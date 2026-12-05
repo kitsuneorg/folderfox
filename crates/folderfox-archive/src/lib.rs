@@ -1,0 +1,283 @@
+//! `folderfox-archive`: extended archive engines for FolderFox.
+//!
+//! Adds pure-Rust RAR 1.5–5 (`rarchive`), ISO 9660 / UDF (`hadris-iso` /
+//! `hadris-udf`), split-volume chaining (`.001`), and a parallel small-file
+//! extraction writer (`parwrite`).
+
+pub mod iso;
+pub mod parwrite;
+pub mod rar;
+pub mod sevenz;
+pub mod streams;
+pub mod tar_arc;
+pub mod volume;
+pub mod zip_arc;
+
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone, Debug)]
+pub struct ArchiveItem {
+    /// Forward-slash relative path inside the archive, no leading/trailing slash.
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub encrypted: bool,
+}
+
+/// Error text of an operation stopped by the user (see [`Observer`]).
+pub const CANCELLED: &str = "CANCELLED";
+
+/// True when `err` reports a cancelled operation.
+pub fn is_cancelled(err: &str) -> bool {
+    err.contains(CANCELLED)
+}
+
+/// What a rewrite of an archive (see `zip_arc::rewrite_observed`,
+/// `tar_arc::rewrite_observed`) does with one entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// Copied as it is (zip: raw, without recompression).
+    Keep,
+    /// Left out of the new archive.
+    Drop,
+    /// Left out only if extraction handles the entry (a file or folder); in a
+    /// tar, links and special entries stay, and so does a folder that still
+    /// has such an entry inside. For moving out of an archive.
+    DropExtracted,
+    /// Copied under this path.
+    Rename(String),
+}
+
+/// Progress and cancel hooks of an extraction. Calls may come from several
+/// worker threads at once.
+pub trait Observer: Sync {
+    /// True once the user cancelled; may block while the job is paused.
+    fn cancelled(&self) -> bool {
+        false
+    }
+    /// Total work is known (or grew): bytes and files still to process.
+    fn set_total(&self, _bytes: u64, _files: u64) {}
+    /// An entry is about to be written.
+    fn begin_file(&self, _name: &str) {}
+    /// `n` more bytes were written.
+    fn bytes(&self, _n: u64) {}
+    /// An entry was written completely.
+    fn file_done(&self) {}
+}
+
+/// An [`Observer`] that never cancels and ignores progress.
+pub struct NoObserver;
+impl Observer for NoObserver {}
+
+/// `io::copy` that reports progress and stops with [`CANCELLED`] once the
+/// observer asks for it (checked before every chunk).
+pub fn copy_observed(
+    r: &mut dyn std::io::Read,
+    w: &mut dyn std::io::Write,
+    obs: &dyn Observer,
+) -> std::io::Result<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        if obs.cancelled() {
+            return Err(std::io::Error::other(CANCELLED));
+        }
+        let n = match r.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        w.write_all(&buf[..n])?;
+        total += n as u64;
+        obs.bytes(n as u64);
+    }
+}
+
+/// A reader that reports to an [`Observer`] and fails with [`CANCELLED`] once
+/// it asks for it (checked before every read). With `count` the bytes read are
+/// reported as progress; without, only cancel/pause is honoured (for data that
+/// is copied along and not part of the totals).
+pub struct ObservedReader<'a, R> {
+    inner: R,
+    obs: &'a dyn Observer,
+    count: bool,
+}
+
+impl<'a, R> ObservedReader<'a, R> {
+    pub fn new(inner: R, obs: &'a dyn Observer, count: bool) -> Self {
+        Self { inner, obs, count }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for ObservedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.obs.cancelled() {
+            return Err(std::io::Error::other(CANCELLED));
+        }
+        let n = self.inner.read(buf)?;
+        if self.count {
+            self.obs.bytes(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+/// Maximum directory nesting depth allowed for archive entry paths.
+pub const MAX_ARCHIVE_DEPTH: usize = 64;
+
+/// Returns `true` if `seg` is a safe single path component for archive extraction:
+/// rejects empty segments, `.`/`..`, NUL bytes, colons (Windows drive letters & NTFS ADS),
+/// and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+pub fn is_safe_component(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') || seg.contains(':') {
+        return false;
+    }
+    let stem = seg
+        .trim_end_matches([' ', '.'])
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    !reserved
+}
+
+/// Validates an archive entry path to prevent Zip-Slip / directory traversal,
+/// NTFS ADS / drive-relative injection, reserved device names, and excessive nesting.
+pub fn safe_rel(s: &str) -> Option<PathBuf> {
+    if s.contains('\0') {
+        return None;
+    }
+    let clean = s.replace('\\', "/");
+    let trimmed = clean.trim_start_matches("./").trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = Path::new(trimmed);
+    let mut depth = 0usize;
+    for c in rel.components() {
+        let Component::Normal(os) = c else {
+            return None;
+        };
+        let seg = os.to_str()?;
+        if !is_safe_component(seg) {
+            return None;
+        }
+        depth += 1;
+        if depth > MAX_ARCHIVE_DEPTH {
+            return None;
+        }
+    }
+    (depth > 0).then(|| rel.to_path_buf())
+}
+
+/// Returns true if `lower` is an archive format handled by `folderfox-archive`.
+pub fn is_extra_archive(lower: &str) -> bool {
+    lower.ends_with(".rar")
+        || lower.ends_with(".iso")
+        || lower.ends_with(".udf")
+        || lower.ends_with(".001")
+}
+
+/// `name (n).ext` for `n >= 2` (the extension of a dotfile is not split off).
+pub fn numbered_path(path: &Path, n: u32) -> PathBuf {
+    let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let numbered = match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{} ({n}){}", &name[..dot], &name[dot..]),
+        _ => format!("{name} ({n})"),
+    };
+    path.with_file_name(numbered)
+}
+
+/// Creates `path` exclusively (never truncates, never follows a symlink at
+/// `path`). If the name is taken, `name (2).ext`, `name (3).ext`... is tried.
+/// Returns the open file and the path actually created.
+pub fn create_new_unique(path: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let mut candidate = path.to_path_buf();
+    for n in 2..10_000u32 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => return Ok((f, candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => candidate = numbered_path(path, n),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free file name"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_new_unique_keeps_existing_files() {
+        let d = std::env::temp_dir().join(format!("folderfox-arc-uniq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "old").unwrap();
+        let (_f, p) = create_new_unique(&d.join("a.txt")).unwrap();
+        assert_eq!(p, d.join("a (2).txt"));
+        let (_f2, p2) = create_new_unique(&d.join("a.txt")).unwrap();
+        assert_eq!(p2, d.join("a (3).txt"));
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "old");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("nowhere"), d.join("link")).unwrap();
+            let (_f3, p3) = create_new_unique(&d.join("link")).unwrap();
+            assert_eq!(p3, d.join("link (2)"));
+            assert!(!d.join("nowhere").exists(), "symlink must not be followed");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn observed_reader_counts_and_cancels() {
+        use std::io::Read as _;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        struct Obs {
+            cancel: AtomicBool,
+            bytes: AtomicU64,
+        }
+        impl Observer for Obs {
+            fn cancelled(&self) -> bool {
+                self.cancel.load(Ordering::Relaxed)
+            }
+            fn bytes(&self, n: u64) {
+                self.bytes.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let obs = Obs { cancel: AtomicBool::new(false), bytes: AtomicU64::new(0) };
+        let mut out = Vec::new();
+        ObservedReader::new(&b"hello"[..], &obs, true).read_to_end(&mut out).unwrap();
+        assert_eq!((out.len(), obs.bytes.load(Ordering::Relaxed)), (5, 5));
+        // Not counted when `count` is off.
+        ObservedReader::new(&b"abc"[..], &obs, false).read_to_end(&mut out).unwrap();
+        assert_eq!(obs.bytes.load(Ordering::Relaxed), 5);
+        obs.cancel.store(true, Ordering::Relaxed);
+        let err = ObservedReader::new(&b"x"[..], &obs, true).read_to_end(&mut out).unwrap_err();
+        assert!(is_cancelled(&err.to_string()));
+    }
+
+    #[test]
+    fn safe_rel_blocks_traversal() {
+        assert_eq!(safe_rel("a/b/c.txt"), Some(PathBuf::from("a/b/c.txt")));
+        assert_eq!(safe_rel("../evil.exe"), None);
+        assert_eq!(safe_rel("/etc/passwd"), Some(PathBuf::from("etc/passwd")));
+        assert_eq!(safe_rel("a/../../b"), None);
+        // NTFS ADS, drive-relative, NUL, Windows reserved names, excessive nesting.
+        assert_eq!(safe_rel("foo.txt:stream"), None);
+        assert_eq!(safe_rel("C:evil.txt"), None);
+        assert_eq!(safe_rel("a/\0b.txt"), None);
+        assert_eq!(safe_rel("dir/CON.txt"), None);
+        assert_eq!(safe_rel("dir/nul"), None);
+        assert_eq!(safe_rel("dir/COM1"), None);
+        let deep = vec!["a"; MAX_ARCHIVE_DEPTH + 1].join("/");
+        assert_eq!(safe_rel(&deep), None);
+    }
+}

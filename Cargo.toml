@@ -1,0 +1,164 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/folderfox-core",
+    "crates/folderfox-archive",
+    "crates/folderfox-win",
+    "crates/folderfox-dialog",
+    "crates/folderfox-cloud",
+    "crates/folderfox-localsend",
+    "crates/folderfox-preview-protocol",
+    "crates/folderfox-preview-worker",
+    "crates/folderfox-setup",
+]
+
+[package]
+name = "folderfox"
+version = "0.1.0"
+edition = "2024"
+description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
+license = "MIT"
+default-run = "folderfox"
+
+[[bin]]
+name = "folderfox"
+path = "src/main.rs"
+
+[[bin]]
+name = "folderfox-look"
+path = "src/bin/folderfox_look.rs"
+
+[dependencies]
+folderfox-core = { path = "crates/folderfox-core" }
+folderfox-archive = { path = "crates/folderfox-archive" }
+folderfox-cloud = { path = "crates/folderfox-cloud" }
+craft-xlsx = { git = "https://github.com/storytold/craft-libs", package = "craft-xlsx", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+# Format conversion backend (src/convert_craft.rs).
+craft-wordmodel = { git = "https://github.com/storytold/craft-libs", package = "craft-wordmodel", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-docx = { git = "https://github.com/storytold/craft-libs", package = "craft-docx", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-markdown = { git = "https://github.com/storytold/craft-libs", package = "craft-markdown", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-html = { git = "https://github.com/storytold/craft-libs", package = "craft-html", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9", features = ["flow"] }
+craft-rtf = { git = "https://github.com/storytold/craft-libs", package = "craft-rtf", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9", features = ["doc"] }
+craft-odf = { git = "https://github.com/storytold/craft-libs", package = "craft-odf", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9", features = ["text"] }
+craft-doc-binary = { git = "https://github.com/storytold/craft-libs", package = "craft-doc-binary", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-epub = { git = "https://github.com/storytold/craft-libs", package = "craft-epub", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-ods = { git = "https://github.com/storytold/craft-libs", package = "craft-ods", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-xls = { git = "https://github.com/storytold/craft-libs", package = "craft-xls", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-csv = { git = "https://github.com/storytold/craft-libs", package = "craft-csv", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft-heif", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+folderfox-localsend = { path = "crates/folderfox-localsend" }
+folderfox-preview-protocol = { path = "crates/folderfox-preview-protocol" }
+libloading = "0.8"
+gpui-kit = "0.11.0"
+notify = "8"
+futures = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "6"
+regex = "1"
+# 3D model preview.
+stl_io = "0.8"
+tobj = "4"
+gltf = { version = "1", default-features = false, features = ["import", "utils"] }
+quick-xml = "0.37"
+# Same major as GPUI's, for RenderImage frames.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "exr", "hdr", "dds", "tga", "qoi", "pnm"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+minisign-verify = "0.2"
+# Linux self-update: reads the signed .tar.gz release package in memory.
+tar = "0.4.46"
+flate2 = "1.1.11"
+# Reads signed update packages (already in the tree via folderfox-archive).
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+# Preview: SVG (heavy PDF/Office/Figma/PSD/STEP/syntect decoders live in folderfox-preview-worker).
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+# Lightweight format readers (src/viewers).
+pelite = "0.10"
+lofty = "0.25"
+ab_glyph = "0.2"
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
+ruzstd = "0.8"
+md-5 = "0.10"
+png = "0.18"
+# Optional: profiling (Tracy) and heap profiling (dhat); see docs/DEVELOPING.md.
+profiling = { version = "1", optional = true }
+dhat = { version = "0.3", optional = true }
+
+[features]
+# Test-data generator (`folderfox --test-data`); not for releases.
+dev = []
+# Zones for the Tracy profiler.
+profile = ["dep:profiling", "profiling/profile-with-tracy"]
+# Heap profile written to dhat-heap.json on exit.
+dhat-heap = ["dep:dhat"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# xdg-desktop-portal FileChooser backend (`folderfox --portal`), Linux only.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+# Clipboard owner serving several MIME types at once (`folderfox --clipboard-serve`).
+wl-clipboard-rs = "0.9"
+x11rb = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+folderfox-win = { path = "crates/folderfox-win" }
+folderfox-dialog = { path = "crates/folderfox-dialog" }
+# The GPUI window's HWND, to parent Explorer preview handlers to it.
+raw-window-handle = "0.6"
+# The `implement` macro (own COM objects: the OLE drop source) refers to it by name.
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Networking_NetworkListManager",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+# unwind: STEP tessellation (truck) may panic on odd geometry; caught per shell.
+panic = "unwind"
+
+# Release with symbols and line tables, for Tracy (sampling and call stacks
+# show "unknown" without them): cargo run --profile profiling --features profile
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"
+
+# Dependencies are optimized even in debug builds: GPUI is slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
+
+[build-dependencies]
+embed-resource = "3"

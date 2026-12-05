@@ -1,0 +1,795 @@
+//! `folderfox --pick` (request JSON on stdin): the file-chooser window used by the portal backend.
+//! The normal workspace with a bar under it; prints one JSON line to stdout
+//! (`PickResult`) and exits. Closing the window means "cancelled".
+
+use crate::ui::CenteredDialog as _;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::fs;
+use crate::i18n::{tr, trf};
+#[cfg(target_os = "linux")]
+use crate::portal::{Filter, Mode, PickRequest, PickResult, path_to_uri, safe_file_name};
+use crate::workspace::Workspace;
+
+#[cfg(not(target_os = "linux"))]
+mod types {
+    use serde::{Deserialize, Serialize};
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Filter {
+        pub name: String,
+        pub patterns: Vec<(u32, String)>,
+    }
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Mode {
+        #[default]
+        Open,
+        Save,
+        SaveFiles,
+    }
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct PickRequest {
+        pub mode: Mode,
+        pub title: String,
+        pub app_id: String,
+        pub accept_label: String,
+        pub multiple: bool,
+        pub directory: bool,
+        pub filters: Vec<Filter>,
+        pub current_filter: Option<usize>,
+        pub current_name: String,
+        pub current_folder: String,
+        pub current_file: String,
+        pub files: Vec<String>,
+    }
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct PickResult {
+        pub uris: Vec<String>,
+        pub cancelled: bool,
+        pub filter: Option<usize>,
+    }
+    pub fn path_to_uri(path: &std::path::Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+    pub fn safe_file_name(n: &str) -> bool {
+        !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', '\0'])
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub use types::{Filter, Mode, PickRequest, PickResult, path_to_uri, safe_file_name};
+
+#[cfg(windows)]
+static WIN_PIPE_OUT: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static DONE: AtomicBool = AtomicBool::new(false);
+
+/// True while this process is a file-chooser window.
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+struct PickerHandle(WeakEntity<PickerRoot>);
+impl Global for PickerHandle {}
+
+/// Called by a pane when files are opened (double-click / Enter). Returns
+/// true when the chooser took them.
+pub fn try_activate(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) -> bool {
+    if !active() {
+        return false;
+    }
+    let Some(h) = cx.try_global::<PickerHandle>().and_then(|h| h.0.upgrade()) else { return true };
+    h.update(cx, |root, cx| root.activated(paths, window, cx));
+    true
+}
+
+// ---- pure helpers ---------------------------------------------------------
+
+/// Lowercased glob patterns of a filter (MIME types mapped to extensions).
+/// `None` means "everything" (a bare `*` or an unknown MIME type).
+pub fn filter_globs(f: &Filter) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for (kind, pat) in &f.patterns {
+        if *kind == 0 {
+            let p = simplify_glob(&pat.to_lowercase());
+            if p == "*" {
+                return None;
+            }
+            out.push(p);
+        } else {
+            out.extend(mime_globs(pat)?.iter().map(|e| format!("*.{e}")));
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn mime_globs(mime: &str) -> Option<&'static [&'static str]> {
+    Some(match mime.to_lowercase().as_str() {
+        "image/*" => &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "tif", "tiff", "avif", "heic", "ico"],
+        "image/png" => &["png"],
+        "image/jpeg" => &["jpg", "jpeg", "jpe"],
+        "image/gif" => &["gif"],
+        "image/webp" => &["webp"],
+        "image/svg+xml" => &["svg"],
+        "image/bmp" => &["bmp"],
+        "image/tiff" => &["tif", "tiff"],
+        "audio/*" => &["mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "wma"],
+        "audio/mpeg" => &["mp3"],
+        "audio/flac" => &["flac"],
+        "audio/ogg" => &["ogg", "opus"],
+        "video/*" => &["mp4", "mkv", "webm", "avi", "mov", "wmv", "m4v"],
+        "video/mp4" => &["mp4", "m4v"],
+        "video/x-matroska" => &["mkv"],
+        "video/webm" => &["webm"],
+        "text/plain" => &["txt", "log", "md"],
+        "text/html" => &["html", "htm"],
+        "text/csv" => &["csv"],
+        "text/markdown" => &["md"],
+        "application/pdf" => &["pdf"],
+        "application/json" => &["json"],
+        "application/zip" => &["zip"],
+        "application/x-tar" => &["tar"],
+        "application/gzip" => &["gz"],
+        "application/x-7z-compressed" => &["7z"],
+        "application/xml" | "text/xml" => &["xml"],
+        _ => return None,
+    })
+}
+
+/// `[jJ]` style classes of one letter collapse to that letter (patterns are
+/// lowercased first), so `*.[jJ][pP][gG]` becomes `*.jpg`.
+fn simplify_glob(p: &str) -> String {
+    let chars: Vec<char> = p.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '['
+            && let Some(end) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let class = &chars[i + 1..i + 1 + end];
+            if !class.is_empty() && class.iter().all(|&c| c == class[0]) && class[0].is_alphanumeric() {
+                out.push(class[0]);
+                i += end + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Matches one non-`*` pattern item at the start of `text`; returns the
+/// number of pattern chars consumed.
+fn glob_item(pat: &[char], text: &[char]) -> Option<usize> {
+    let c = *text.first()?;
+    match pat[0] {
+        '?' => Some(1),
+        '[' => {
+            let Some(end) = pat[1..].iter().position(|&c| c == ']') else {
+                return (c == '[').then_some(1);
+            };
+            let class = &pat[1..1 + end];
+            let (neg, class) = match class.first() {
+                Some('!') | Some('^') => (true, &class[1..]),
+                _ => (false, class),
+            };
+            let mut hit = false;
+            let mut i = 0;
+            while i < class.len() {
+                if i + 2 < class.len() && class[i + 1] == '-' {
+                    hit |= class[i] <= c && c <= class[i + 2];
+                    i += 3;
+                } else {
+                    hit |= class[i] == c;
+                    i += 1;
+                }
+            }
+            (hit != neg).then_some(end + 2)
+        }
+        p => (p == c).then_some(1),
+    }
+}
+
+/// `*`, `?` and `[...]` matching on already lowercased input. Iterative with
+/// single-star backtracking: O(pattern * text) worst case.
+pub fn glob_match(pat: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pat.len() && pat[p] == '*' {
+            star = Some((p + 1, t));
+            p += 1;
+        } else if p < pat.len()
+            && let Some(n) = glob_item(&pat[p..], &text[t..])
+        {
+            p += n;
+            t += 1;
+        } else if let Some((sp, st)) = star {
+            p = sp;
+            t = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    pat[p..].iter().all(|&c| c == '*')
+}
+
+/// Does `name` pass the filter?
+pub fn filter_accepts(f: &Filter, name: &str) -> bool {
+    let Some(globs) = filter_globs(f) else { return true };
+    let text: Vec<char> = name.to_lowercase().chars().collect();
+    globs.iter().any(|g| glob_match(&g.chars().collect::<Vec<_>>(), &text))
+}
+
+/// Text for the pane's mask filter (`*.jpg; *.png`), if it can express the filter.
+pub fn pane_mask(f: &Filter) -> String {
+    match filter_globs(f) {
+        Some(g) if g.iter().all(|p| !p.contains(['[', ' ', ',', ';'])) => g.join("; "),
+        _ => String::new(),
+    }
+}
+
+/// JSON line for stdout.
+pub fn reply_line(r: &PickResult) -> String {
+    serde_json::to_string(r).unwrap_or_else(|_| "{\"cancelled\":true}".into())
+}
+
+fn is_real_dir(p: &Path) -> bool {
+    !fs::is_home(p) && !fs::is_shell_path(p) && p.is_dir()
+}
+
+/// Folder to start in: the request's, else the folder of `current_file`,
+/// else the last one of the main window, else home.
+fn start_folder(req: &PickRequest) -> PathBuf {
+    let pinned = load_app_pin(&req.app_id).unwrap_or_default();
+    let cand = [
+        pinned,
+        PathBuf::from(&req.current_folder),
+        Path::new(&req.current_file).parent().map(Path::to_path_buf).unwrap_or_default(),
+        crate::session::load().and_then(|s| s.tabs.first().map(|t| t.left.clone())).unwrap_or_default(),
+    ];
+    cand.into_iter()
+        .find(|p| !p.as_os_str().is_empty() && is_real_dir(p))
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn emit(r: &PickResult) {
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(mut guard) = WIN_PIPE_OUT.lock()
+            && let Some(mut pipe) = guard.take()
+        {
+            let resp = folderfox_dialog::proto::DialogResponse {
+                cancelled: r.cancelled,
+                paths: r.uris.clone(),
+                filter_index: r.filter.map_or(1, |i| i as u32 + 1),
+            };
+            let _ = folderfox_dialog::proto::write_frame(&mut pipe, &resp);
+            return;
+        }
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", reply_line(r));
+    let _ = out.flush();
+}
+
+/// Loads/saves per-app pinned folder for Open/Save dialogs (`picker_pins.json`).
+fn load_app_pin(app_id: &str) -> Option<PathBuf> {
+    if app_id.is_empty() {
+        return None;
+    }
+    let path = crate::util::config_dir()?.join("picker_pins.json");
+    let map: std::collections::BTreeMap<String, PathBuf> = crate::util::load_json_resilient(&path);
+    map.get(app_id).cloned().filter(|p| p.is_dir())
+}
+
+fn save_app_pin(app_id: &str, folder: &Path) {
+    if app_id.is_empty() {
+        return;
+    }
+    let Some(path) = crate::util::config_dir().map(|d| d.join("picker_pins.json")) else {
+        return;
+    };
+    let mut map: std::collections::BTreeMap<String, PathBuf> = crate::util::load_json_resilient(&path);
+    map.insert(app_id.to_string(), folder.to_path_buf());
+    let _ = crate::util::write_json_atomic(&path, &map, false);
+}
+
+// ---- window ---------------------------------------------------------------
+
+pub struct PickerRoot {
+    ws: Entity<Workspace>,
+    req: PickRequest,
+    name: Entity<InputState>,
+    _name_sub: Subscription,
+    filter_ix: Option<usize>,
+    /// (folder, filter) the pane's mask was last set for.
+    applied: Option<(PathBuf, Option<usize>)>,
+    asking: bool,
+    _poll: Option<Task<()>>,
+}
+
+impl PickerRoot {
+    fn new(req: PickRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ws = cx.new(|cx| Workspace::new(window, cx));
+        let folder = start_folder(&req);
+        let pane = ws.read(cx).active_pane();
+        pane.update(cx, |p, cx| p.navigate(folder, window, cx));
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Имя файла")));
+        if req.mode == Mode::Save {
+            let initial = if !req.current_name.is_empty() {
+                req.current_name.clone()
+            } else {
+                Path::new(&req.current_file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            };
+            name.update(cx, |s, cx| s.set_value(initial, window, cx));
+        }
+        let name_sub = cx.subscribe_in(&name, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.accept(window, cx);
+            }
+        });
+        let filter_ix = req.current_filter.or(if req.filters.is_empty() { None } else { Some(0) });
+        let poll = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+                if this.update_in(cx, |this, window, cx| this.sync_filter(window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { ws, req, name, _name_sub: name_sub, filter_ix, applied: None, asking: false, _poll: Some(poll) }
+    }
+
+    fn pane(&self, cx: &App) -> Entity<crate::pane::FilePane> {
+        self.ws.read(cx).active_pane()
+    }
+
+    fn filter(&self) -> Option<&Filter> {
+        self.filter_ix.and_then(|i| self.req.filters.get(i))
+    }
+
+    /// The pane clears its text filter when navigating; put ours back.
+    fn sync_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.req.directory || self.req.mode == Mode::SaveFiles {
+            return;
+        }
+        let pane = self.pane(cx);
+        let path = pane.read(cx).path.clone();
+        if self.applied.as_ref() == Some(&(path.clone(), self.filter_ix)) {
+            return;
+        }
+        let text = self.filter().map(pane_mask).unwrap_or_default();
+        let input = pane.read(cx).filter.clone();
+        input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.applied = Some((path, self.filter_ix));
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        emit(&PickResult { cancelled: true, ..Default::default() });
+        cx.quit();
+    }
+
+    fn finish(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let uris = paths.iter().map(|p| path_to_uri(p)).collect();
+        emit(&PickResult { uris, cancelled: false, filter: self.filter_ix });
+        cx.quit();
+    }
+
+    fn activated(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        match self.req.mode {
+            Mode::Open if !self.req.directory => self.accept_files(paths, window, cx),
+            Mode::Save => {
+                if let Some(n) = paths.first().and_then(|p| p.file_name()) {
+                    let n = n.to_string_lossy().into_owned();
+                    self.name.update(cx, |s, cx| s.set_value(n, window, cx));
+                    self.accept(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn accept_files(&mut self, mut paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        paths.retain(|p| p.is_file());
+        if paths.is_empty() {
+            window.push_notification(tr("Выберите файл"), cx);
+            return;
+        }
+        if !self.req.multiple {
+            paths.truncate(1);
+        }
+        if let Some(f) = self.filter()
+            && let Some(bad) = paths.iter().find(|p| {
+                p.is_file() && !filter_accepts(f, &p.file_name().unwrap_or_default().to_string_lossy())
+            })
+        {
+            let name = bad.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            window.push_notification(trf("«{}» не подходит под фильтр", &[&name]), cx);
+            return;
+        }
+        self.finish(paths, cx);
+    }
+
+    /// The folder the user is looking at, or the selected folder.
+    fn target_folder(&self, cx: &App) -> Option<PathBuf> {
+        let pane = self.pane(cx);
+        let pane = pane.read(cx);
+        let sel = pane.selected_paths();
+        if self.req.directory
+            && let [one] = sel.as_slice()
+            && one.is_dir()
+        {
+            return Some(one.clone());
+        }
+        is_real_dir(&pane.path).then(|| pane.path.clone())
+    }
+
+    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.req.mode {
+            Mode::Open if !self.req.directory => {
+                let pane = self.pane(cx);
+                let mut paths = pane.read(cx).selected_paths();
+                if paths.is_empty() {
+                    paths.extend(pane.read(cx).cursor_item().map(|(p, _)| p));
+                }
+                // Only folders selected: go inside instead of answering.
+                if !paths.is_empty() && paths.iter().all(|p| p.is_dir()) && paths.len() == 1 {
+                    let dir = paths[0].clone();
+                    pane.update(cx, |p, cx| p.navigate(dir, window, cx));
+                    return;
+                }
+                self.accept_files(paths, window, cx);
+            }
+            Mode::Open => match self.target_folder(cx) {
+                Some(dir) => self.finish(vec![dir], cx),
+                None => window.push_notification(tr("Выберите папку"), cx),
+            },
+            Mode::Save => {
+                let name = self.name.read(cx).value().trim().to_string();
+                if !safe_file_name(&name) {
+                    window.push_notification(tr("Введите имя файла"), cx);
+                    return;
+                }
+                let Some(dir) = self.target_folder(cx) else {
+                    window.push_notification(tr("Откройте папку для сохранения"), cx);
+                    return;
+                };
+                self.save_into(dir, vec![name], window, cx);
+            }
+            Mode::SaveFiles => {
+                let Some(dir) = self.target_folder(cx) else {
+                    window.push_notification(tr("Откройте папку для сохранения"), cx);
+                    return;
+                };
+                self.save_into(dir, self.req.files.clone(), window, cx);
+            }
+        }
+    }
+
+    fn save_into(&mut self, dir: PathBuf, names: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        // Names come from the requesting app: they must stay inside `dir`.
+        let targets: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
+        if names.iter().any(|n| !safe_file_name(n))
+            || targets.iter().any(|t| t.parent() != Some(dir.as_path()))
+        {
+            window.push_notification(tr("Недопустимое имя файла"), cx);
+            return;
+        }
+        if let Some(d) = targets.iter().find(|t| t.is_dir()) {
+            let n = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            window.push_notification(trf("«{}» — это папка", &[&n]), cx);
+            return;
+        }
+        let existing: Vec<String> = targets
+            .iter()
+            .filter(|t| std::fs::symlink_metadata(t).is_ok())
+            .map(|t| t.to_string_lossy().into_owned())
+            .collect();
+        if existing.is_empty() {
+            self.finish(targets, cx);
+            return;
+        }
+        if self.asking {
+            return;
+        }
+        self.asking = true;
+        let me = cx.entity().downgrade();
+        let text = trf("«{}» уже есть. Заменить?", &[&existing.join(", ")]);
+        window.open_centered(cx, move |dialog, _, _| {
+            let (ok, no) = (me.clone(), me.clone());
+            let targets = targets.clone();
+            dialog
+                .title(tr("Файл уже существует"))
+                .w(crate::ui::s(480.))
+                .close_button(false)
+                .overlay_closable(false)
+                .child(text.clone())
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(Button::new("ow-no").small().label(tr("Отмена")).on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let _ = no.update(cx, |r, _| r.asking = false);
+                        }))
+                        .child(Button::new("ow-yes").small().primary().label(tr("Заменить")).on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let targets = targets.clone();
+                                let _ = ok.update(cx, |r, cx| r.finish(targets, cx));
+                            },
+                        )),
+                )
+        });
+    }
+}
+
+impl Render for PickerRoot {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let bg = cx.theme().background;
+        let label = if !self.req.accept_label.is_empty() {
+            self.req.accept_label.replace('_', "")
+        } else {
+            match self.req.mode {
+                Mode::Open if self.req.directory => tr("Выбрать папку").to_string(),
+                Mode::Open => tr("Выбрать").to_string(),
+                _ => tr("Сохранить").to_string(),
+            }
+        };
+        let saving = self.req.mode == Mode::Save;
+        let filter_btn = self.filter().map(|f| f.name.clone()).filter(|_| {
+            !self.req.directory && self.req.mode != Mode::SaveFiles
+        });
+        let count = self.req.filters.len();
+        v_flex()
+            .size_full()
+            .bg(bg)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape"
+                    && !ev.keystroke.modifiers.modified()
+                    && !window.has_active_dialog(cx)
+                {
+                    this.cancel(cx);
+                }
+            }))
+            .child(div().flex_1().min_h_0().child(self.ws.clone()))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .p_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(border)
+                    .when(saving, |d| d.child(div().flex_1().child(Input::new(&self.name).small())))
+                    .when(!saving, |d| d.child(div().flex_1()))
+                    .when_some(filter_btn, |d, name| {
+                        d.child(Button::new("pick-filter").small().label(name).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if count > 1 {
+                                    this.filter_ix = Some((this.filter_ix.unwrap_or(0) + 1) % count);
+                                    this.sync_filter(window, cx);
+                                    cx.notify();
+                                }
+                            },
+                        )))
+                    })
+                    .when(!self.req.app_id.is_empty(), |d| {
+                        let app_id = self.req.app_id.clone();
+                        d.child(
+                            Button::new("pick-pin-app")
+                                .small()
+                                .ghost()
+                                .label(tr("Закрепить папку для программы"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(dir) = this.target_folder(cx) {
+                                        save_app_pin(&app_id, &dir);
+                                        window.push_notification(tr("Папка закреплена для этой программы"), cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("pick-cancel")
+                            .small()
+                            .label(tr("Отмена"))
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                    )
+                    .child(
+                        Button::new("pick-ok")
+                            .small()
+                            .primary()
+                            .label(label)
+                            .on_click(cx.listener(|this, _, window, cx| this.accept(window, cx))),
+                    ),
+            )
+    }
+}
+
+/// Reads the request (one JSON line) from stdin.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn read_request_line() -> String {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    let _ = std::io::BufReader::new(std::io::stdin().take(4 << 20)).read_line(&mut line);
+    line
+}
+
+/// Entry point of `folderfox --pick`; runs the GPUI app.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn run(json: &str) -> i32 {
+    let Ok(req) = serde_json::from_str::<PickRequest>(json) else {
+        eprintln!("folderfox --pick: bad request");
+        emit(&PickResult { cancelled: true, ..Default::default() });
+        return 2;
+    };
+    run_request(req)
+}
+
+/// Entry point of `folderfox --pick-pipe <pipe_name>` invoked by `folderfox_dialog.dll` on Windows.
+#[cfg(windows)]
+pub fn run_windows_pipe(pipe_name: &str) -> i32 {
+    use folderfox_dialog::proto::{DialogMode, DialogRequest, read_frame};
+    let mut pipe = match std::fs::OpenOptions::new().read(true).write(true).open(pipe_name) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("folderfox --pick-pipe: cannot open pipe {pipe_name}: {e}");
+            return 2;
+        }
+    };
+    let req: DialogRequest = match read_frame(&mut pipe) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("folderfox --pick-pipe: bad request: {e}");
+            return 2;
+        }
+    };
+    *WIN_PIPE_OUT.lock().unwrap() = Some(pipe);
+    let filters = req
+        .filters
+        .into_iter()
+        .map(|f| {
+            let patterns = f
+                .spec
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| (0u32, s.to_string()))
+                .collect();
+            Filter { name: f.name, patterns }
+        })
+        .collect::<Vec<_>>();
+    let pick = PickRequest {
+        mode: match req.mode {
+            DialogMode::Save => Mode::Save,
+            DialogMode::Open | DialogMode::Folder => Mode::Open,
+        },
+        title: req.title,
+        app_id: req.app_exe,
+        accept_label: req.ok_label,
+        multiple: req.multi,
+        directory: req.mode == DialogMode::Folder,
+        current_filter: req.filter_index.checked_sub(1).map(|i| i as usize).filter(|&i| i < filters.len()),
+        filters,
+        current_name: req.file_name,
+        current_folder: req.folder.unwrap_or_default(),
+        current_file: String::new(),
+        files: Vec::new(),
+    };
+    run_request(pick)
+}
+
+fn run_request(req: PickRequest) -> i32 {
+    ACTIVE.store(true, Ordering::Relaxed);
+    crate::run_app(move |cx| {
+        let title = if req.title.is_empty() { tr("Выбор файла").to_string() } else { req.title.clone() };
+        let bounds = Bounds::centered(None, size(px(1000.), px(680.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_id: Some("folderfox-picker".into()),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..gpui_kit::component::TitleBar::title_bar_options()
+            }),
+            window_decorations: Some(WindowDecorations::Client),
+            ..gpui_kit::component::TitleBar::window_options()
+        };
+        let handle = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| PickerRoot::new(req, window, cx))
+        });
+        match handle {
+            Ok((_, root)) => cx.set_global(PickerHandle(root.downgrade())),
+            Err(e) => {
+                eprintln!("folderfox --pick: cannot open the window: {e}");
+                emit(&PickResult { cancelled: true, ..Default::default() });
+                cx.quit();
+                return;
+            }
+        }
+        // Closing the window without answering = cancelled.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                emit(&PickResult { cancelled: true, ..Default::default() });
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // gpui_kit's glob re-exports its own `test` attribute.
+    use core::prelude::v1::test;
+
+    fn f(pats: &[(u32, &str)]) -> Filter {
+        Filter { name: "t".into(), patterns: pats.iter().map(|(k, p)| (*k, p.to_string())).collect() }
+    }
+
+    #[test]
+    fn glob_basics() {
+        let m = |p: &str, t: &str| {
+            glob_match(&p.chars().collect::<Vec<_>>(), &t.chars().collect::<Vec<_>>())
+        };
+        assert!(m("*.png", "a.png"));
+        assert!(!m("*.png", "a.jpg"));
+        assert!(m("?.txt", "a.txt"));
+        assert!(m("*.[jp]pg", "x.jpg"));
+        assert!(m("*.[a-c]", "x.b"));
+        assert!(!m("*.[!a-c]", "x.b"));
+        assert!(m("*", ""));
+        assert!(m("a*b*c", "aXbYc"));
+        assert!(!m("a*b*c", "aXbY"));
+        assert!(m("[", "["));
+    }
+
+    #[test]
+    fn glob_pathological() {
+        let pat = "*a".repeat(40) + "b";
+        let text = "a".repeat(5000);
+        let t = std::time::Instant::now();
+        let m = glob_match(&pat.chars().collect::<Vec<_>>(), &text.chars().collect::<Vec<_>>());
+        assert!(!m);
+        assert!(t.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn filters() {
+        let img = f(&[(0, "*.[pP][nN][gG]"), (1, "image/jpeg")]);
+        assert!(filter_accepts(&img, "A.PNG"));
+        assert!(filter_accepts(&img, "b.jpeg"));
+        assert!(!filter_accepts(&img, "c.txt"));
+        assert_eq!(pane_mask(&f(&[(0, "*.[pP][nN][gG]"), (0, "*.gif")])), "*.png; *.gif");
+        assert!(filter_accepts(&f(&[(0, "*")]), "anything"));
+        // Unknown MIME types accept everything.
+        assert!(filter_accepts(&f(&[(1, "application/x-weird")]), "x.y"));
+        assert_eq!(pane_mask(&f(&[(0, "*")])), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reply_json() {
+        let r = PickResult { uris: vec!["file:///a".into()], cancelled: false, filter: Some(1) };
+        assert_eq!(crate::portal::parse_reply(&reply_line(&r)), Some(r));
+    }
+}

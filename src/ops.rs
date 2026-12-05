@@ -1,0 +1,2032 @@
+//! Shell integration: open with the default app, copy/move/delete through the
+//! Windows shell (native progress, conflict dialogs, Recycle Bin), and the file
+//! clipboard in Explorer's format (CF_HDROP + "Preferred DropEffect"), so
+//! copy/paste works both ways between FolderFox and Explorer.
+
+use crate::i18n::tr;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileOp {
+    Copy,
+    Move,
+    Recycle,
+    DeletePermanently,
+}
+
+fn open_temp_dir(key_a: &str, key_b: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key_a.as_bytes().iter().chain(b"\0").chain(key_b.as_bytes().iter()) {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let base = dirs::cache_dir()
+        .map(|d| d.join("FolderFox").join("open"))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("folderfox-open-{}", std::process::id())));
+    base.join(format!("{h:016x}"))
+}
+
+pub fn open(path: &Path) -> Result<(), String> {
+    // A file inside an archive is extracted to a private temp folder first.
+    if let Some((arc, inner)) = crate::fs::archive::split(path).filter(|(_, i)| !i.is_empty()) {
+        let dir = open_temp_dir(&arc.to_string_lossy(), &inner);
+        let _ = std::fs::create_dir_all(&dir);
+        let leaf = inner.rsplit('/').next().unwrap_or(&inner);
+        if !leaf.is_empty() && !leaf.contains(['/', '\\']) && leaf != "." && leaf != ".." {
+            let _ = std::fs::remove_file(dir.join(leaf));
+        }
+        let out = crate::fs::archive::extract(&arc, &inner, &dir)?;
+        return imp::open(&out);
+    }
+    imp::open(path)?;
+    crate::recent_files::add(path);
+    Ok(())
+}
+
+/// Runs a shell file operation on a background thread. The shell shows its own
+/// progress and conflict dialogs; the folder watcher picks up the result.
+/// The returned receiver yields the outcome; a cancel in the shell's own
+/// dialog counts as success.
+pub fn run(
+    op: FileOp,
+    sources: Vec<PathBuf>,
+    dest: Option<PathBuf>,
+) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    if std::env::var_os("FOLDERFOX_DEBUG").is_none() {
+        return run_inner(op, sources, dest);
+    }
+    // Debug trace on stderr: the operation, its paths and the outcome.
+    let desc = format!("{op:?} {sources:?} -> {dest:?}");
+    crate::debug_log!("op start: {desc}");
+    let inner = run_inner(op, sources, dest);
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        if let Ok(result) = futures::executor::block_on(inner) {
+            crate::debug_log!("op done: {desc}: {result:?}");
+            let _ = tx.send(result);
+        }
+    });
+    rx
+}
+
+fn run_inner(
+    op: FileOp,
+    sources: Vec<PathBuf>,
+    dest: Option<PathBuf>,
+) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    if sources.is_empty() {
+        let _ = tx.send(Ok(()));
+        return rx;
+    }
+    // Cloud accounts: copies and moves are jobs, deletes go to the service.
+    if sources.iter().chain(dest.as_ref()).any(|p| crate::cloud_vfs::is_cloud(p)) {
+        match crate::cloud_vfs::precheck(op, &sources, dest.as_deref()) {
+            Err(e) => {
+                let _ = tx.send(Err(e));
+            }
+            Ok(false) => {
+                let _ = tx.send(Ok(()));
+            }
+            Ok(true) => match (op, dest) {
+                (FileOp::Copy | FileOp::Move, Some(d)) => start_job(op, sources, d, tx),
+                _ => return queue::start_cloud_delete_job(sources),
+            },
+        }
+        return rx;
+    }
+    // The start page and browsed network locations are not folders: a file
+    // "copied" there would land relative to the working directory.
+    if dest.as_ref().is_some_and(|d| crate::fs::is_home(d) || crate::gvfs::is_uri(d))
+        || sources.iter().any(|s| crate::fs::is_home(s) || crate::gvfs::is_uri(s))
+    {
+        let _ = tx.send(Err(tr("сюда нельзя копировать: это не папка").into()));
+        return rx;
+    }
+    // Archives: copying out extracts; copying in adds (zip and tar only),
+    // also straight from another archive. A move in either direction is a
+    // copy: putting a file into an archive keeps the original, and taking
+    // one out never changes the archive. Only a delete inside rewrites it.
+    let from_archive = sources.iter().any(|p| crate::fs::archive::is_inside(p));
+    let into_archive = dest.as_ref().is_some_and(|d| crate::fs::archive::split(d).is_some() && !d.is_dir());
+    let op = if (from_archive || into_archive) && op == FileOp::Move { FileOp::Copy } else { op };
+    if into_archive {
+        let Some((arc, _)) = dest.as_ref().and_then(|d| crate::fs::archive::split(d)) else {
+            let _ = tx.send(Err(tr("сюда нельзя копировать: это не папка").into()));
+            return rx;
+        };
+        if !crate::fs::archive::writable(&arc) {
+            let _ = tx.send(Err(tr("в архив этого формата добавлять нельзя: только zip и tar").into()));
+            return rx;
+        }
+        if sources.iter().any(|s| crate::util::path_starts_with(&arc, s)) {
+            let _ = tx.send(Err(tr("нельзя добавить архив в самого себя").into()));
+            return rx;
+        }
+        // A job of the progress panel: bytes, pause and cancel like any copy.
+        start_archive_job(op, sources, dest.unwrap_or_default(), tx);
+        return rx;
+    }
+    if from_archive {
+        // Deleting inside an archive rewrites it, which only zip and tar
+        // allow; copying out works for every format.
+        if op != FileOp::Copy
+            && !sources.iter().all(|s| crate::fs::archive::split(s).is_some_and(|(arc, _)| crate::fs::archive::writable(&arc)))
+        {
+            let _ = tx.send(Err(tr("архив этого формата открыт только для чтения: из него можно лишь копировать").into()));
+            return rx;
+        }
+        // A delete has no destination: the job is shown against the archive.
+        let dest = dest.or_else(|| sources.first().and_then(|s| crate::fs::archive::split(s)).map(|(arc, _)| arc));
+        start_archive_job(op, sources, dest.unwrap_or_default(), tx);
+        return rx;
+    }
+    let shell = sources.iter().chain(dest.as_ref()).any(|p| crate::fs::is_shell_path(p));
+    if let (FileOp::Copy | FileOp::Move, Some(d)) = (op, &dest) {
+        // A folder into itself or one of its subfolders would scramble it.
+        if sources.iter().any(|s| crate::util::path_starts_with(d, s)) {
+            let _ = tx.send(Err(tr("нельзя копировать или перемещать папку в саму себя").into()));
+            return rx;
+        }
+        // Moving into the folder the items are already in does nothing.
+        if op == FileOp::Move
+            && sources.iter().all(|s| s.parent().is_some_and(|p| crate::util::path_eq(p, d)))
+        {
+            let _ = tx.send(Ok(()));
+            return rx;
+        }
+    }
+    // Copies and moves on the file system go through FolderFox's own queue with
+    // its progress panel; deletes and phones (MTP) through the shell.
+    if let (FileOp::Copy | FileOp::Move, Some(dest), false) = (op, &dest, shell) {
+        start_job(op, sources, dest.clone(), tx);
+        return rx;
+    }
+    // Plain deletes and trashing are jobs too (progress, pause, cancel); the
+    // shell path (phones) keeps the shell's own dialog.
+    if !shell && matches!(op, FileOp::Recycle | FileOp::DeletePermanently) {
+        return queue::start_delete_job(op, sources);
+    }
+    std::thread::spawn(move || {
+        let result = if shell {
+            imp::shell_op(op, &sources, dest.as_deref())
+        } else {
+            imp::file_op(op, &sources, dest.as_deref())
+        };
+        if let Err(e) = &result {
+            crate::debug_log!("file operation {op:?} failed: {e}");
+        }
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+/// Moves `paths` to the system Trash / Recycle Bin synchronously.
+pub fn trash_paths(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    imp::file_op(FileOp::Recycle, paths, None)
+}
+
+/// A free "name (копия).ext" next to `path`.
+fn unique_sibling(path: &Path) -> PathBuf {
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (&name[..], ""),
+    };
+    (1..)
+        .map(|n| {
+            let suffix = if n == 1 { " (копия)".to_string() } else { format!(" (копия {n})") };
+            dir.join(format!("{stem}{suffix}{ext}"))
+        })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .unwrap()
+}
+
+/// Renames an item that only exists in the shell namespace (MTP).
+pub fn shell_rename(item: &Path, name: &str) -> std::io::Result<()> {
+    imp::shell_rename(item, name).map_err(std::io::Error::other)
+}
+
+/// Creates a folder in a shell namespace folder (MTP).
+pub fn shell_new_folder(parent: &Path, name: &str) -> std::io::Result<()> {
+    imp::shell_new_folder(parent, name).map_err(std::io::Error::other)
+}
+
+/// Opens a terminal in `dir`. `custom` is the user's command from settings:
+/// "{dir}" is replaced by the folder, otherwise the folder is appended.
+/// Windows: Windows Terminal, else cmd; Linux: $TERMINAL and the usual terminals.
+pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
+    use std::process::Command;
+    #[cfg(not(windows))]
+    use std::process::Stdio;
+    let spawn = |mut c: Command| -> bool {
+        c.current_dir(dir);
+        // Null stdio only on unix: a console program on Windows (cmd /K) exits without a stdin.
+        #[cfg(not(windows))]
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        match c.spawn() {
+            Ok(mut child) => {
+                // Reap the child so it does not stay a zombie.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    if let Some(custom) = custom.map(str::trim).filter(|c| !c.is_empty()) {
+        let parts = split_command(custom);
+        let dir_s = dir.to_string_lossy().into_owned();
+        let has_placeholder = parts.iter().any(|p| p.contains("{dir}"));
+        let mut args: Vec<String> = parts.iter().map(|p| p.replace("{dir}", &dir_s)).collect();
+        if args.is_empty() {
+            return Err(tr("пустая команда терминала").into());
+        }
+        if !has_placeholder {
+            args.push(dir_s);
+        }
+        let mut c = Command::new(&args[0]);
+        c.args(&args[1..]);
+        return if spawn(c) {
+            Ok(())
+        } else {
+            Err(crate::i18n::trf("не удалось запустить: {}", &[&args[0]]))
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let mut wt = Command::new("wt.exe");
+        wt.arg("-d").arg(dir);
+        if spawn(wt) {
+            return Ok(());
+        }
+        let mut cmd = Command::new("cmd.exe");
+        cmd.arg("/K").creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+        if spawn(cmd) { Ok(()) } else { Err(tr("не удалось запустить терминал").into()) }
+    }
+    #[cfg(not(windows))]
+    {
+        let dir_s = dir.to_string_lossy().into_owned();
+        let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
+        if let Some(t) = std::env::var("TERMINAL").ok().filter(|t| !t.trim().is_empty()) {
+            candidates.push((t, vec![]));
+        }
+        let with = |name: &str, args: &[&str]| {
+            let mut v: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            if !args.is_empty() {
+                v.push(dir_s.clone());
+            }
+            (name.to_string(), v)
+        };
+        candidates.push(with("kitty", &["--directory"]));
+        candidates.push(with("foot", &["--working-directory"]));
+        candidates.push(with("alacritty", &["--working-directory"]));
+        candidates.push(with("wezterm", &["start", "--cwd"]));
+        candidates.push(with("ghostty", &["--working-directory"]));
+        candidates.push(with("konsole", &["--workdir"]));
+        candidates.push(with("gnome-terminal", &["--working-directory"]));
+        candidates.push(with("xfce4-terminal", &["--working-directory"]));
+        for t in ["x-terminal-emulator", "xterm"] {
+            candidates.push((t.into(), vec![]));
+        }
+        for (term, args) in candidates {
+            let mut c = Command::new(&term);
+            c.args(&args);
+            if spawn(c) {
+                return Ok(());
+            }
+        }
+        Err(tr("не найден терминал (задайте его в настройках или $TERMINAL)").into())
+    }
+}
+
+/// Splits a command line on spaces, honouring double quotes.
+fn split_command(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------- links
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(windows, allow(dead_code))]
+pub enum LinkKind {
+    Symbolic,
+    Hard,
+    Reflink,
+}
+
+/// Link kinds that can be made for these sources in `dest_dir` (hard links
+/// and reflinks need the same filesystem and plain files; reflinks also a
+/// filesystem that supports them; Windows: symbolic and hard only).
+pub fn link_kinds(sources: &[PathBuf], dest_dir: &Path) -> Vec<LinkKind> {
+    let mut kinds = vec![LinkKind::Symbolic];
+    if sources.is_empty() || crate::fs::is_home(dest_dir) || crate::gvfs::is_uri(dest_dir) {
+        return Vec::new();
+    }
+    let all_files = sources
+        .iter()
+        .all(|s| std::fs::symlink_metadata(s).is_ok_and(|m| m.file_type().is_file()));
+    if all_files && sources.iter().all(|s| same_device(s, dest_dir)) {
+        kinds.push(LinkKind::Hard);
+        #[cfg(target_os = "linux")]
+        if reflink_fs(dest_dir) {
+            kinds.push(LinkKind::Reflink);
+        }
+    }
+    kinds
+}
+
+#[cfg(unix)]
+fn same_device(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_device(a: &Path, b: &Path) -> bool {
+    let root = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+    root(a).is_some() && root(a) == root(b)
+}
+
+/// True when the filesystem at `dir` supports FICLONE (btrfs, xfs, ...).
+#[cfg(target_os = "linux")]
+fn reflink_fs(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    const BTRFS: u32 = 0x9123683E;
+    const XFS: u32 = 0x58465342;
+    const BCACHEFS: u32 = 0xCA451A4E;
+    const OCFS2: u32 = 0x7461636f;
+    let t = st.f_type as u32;
+    t == BTRFS || t == XFS || t == BCACHEFS || t == OCFS2
+}
+
+/// Creates a link to every source in `dest_dir`, named like the source, or
+/// "name (ссылка)" / "name (ссылка 2)" when that is taken.
+pub fn make_links(
+    kind: LinkKind,
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(make_links_sync(kind, &sources, &dest_dir));
+    });
+    rx
+}
+
+fn link_target(dest: &Path, name: &std::ffi::OsStr) -> PathBuf {
+    let first = dest.join(name);
+    if std::fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    let name = name.to_string_lossy();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (&name[..], ""),
+    };
+    (1..)
+        .map(|n| {
+            let word = tr("ссылка");
+            let suffix = if n == 1 { format!(" ({word})") } else { format!(" ({word} {n})") };
+            dest.join(format!("{stem}{suffix}{ext}"))
+        })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .unwrap()
+}
+
+fn make_links_sync(kind: LinkKind, sources: &[PathBuf], dest_dir: &Path) -> Result<(), String> {
+    if crate::fs::is_home(dest_dir) || crate::gvfs::is_uri(dest_dir) || crate::fs::is_shell_path(dest_dir) {
+        return Err(tr("сюда нельзя создать ссылку: это не папка").into());
+    }
+    for src in sources {
+        let name = src.file_name().ok_or_else(|| tr("неверное имя").to_string())?;
+        let target = link_target(dest_dir, name);
+        let abs = if src.is_absolute() { src.clone() } else { std::env::current_dir().map(|c| c.join(src)).unwrap_or(src.clone()) };
+        let res: std::io::Result<()> = match kind {
+            LinkKind::Symbolic => symlink(&abs, &target),
+            LinkKind::Hard => std::fs::hard_link(&abs, &target),
+            LinkKind::Reflink => reflink(&abs, &target),
+        };
+        res.map_err(|e| format!("{}: {e}", src.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(src, dst)
+}
+
+#[cfg(windows)]
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::os::windows::fs::symlink_dir(src, dst)
+    } else {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reflink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let from = std::fs::File::open(src)?;
+    let to = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    // FICLONE = _IOW(0x94, 9, int)
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let rc = unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        drop(to);
+        let _ = std::fs::remove_file(dst);
+        return Err(err);
+    }
+    if let Ok(m) = std::fs::metadata(src) {
+        let _ = std::fs::set_permissions(dst, m.permissions());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reflink(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("reflink is not supported here"))
+}
+
+/// Target of a `.lnk` shortcut, if it can be resolved.
+pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
+    imp::resolve_shortcut(path)
+}
+
+/// What a drop does, Explorer style: Shift moves, Ctrl copies, otherwise move
+/// within the same drive and copy across drives. None when nothing would
+/// happen (dropping into the folder the items are already in, or a folder
+/// into itself).
+pub fn drop_op(sources: &[PathBuf], dest: &Path, shift: bool, ctrl: bool) -> Option<FileOp> {
+    if sources.is_empty() || sources.iter().any(|s| crate::util::path_starts_with(dest, s)) {
+        return None;
+    }
+    // Into an archive files are only added (copied).
+    if crate::fs::archive::split(dest).is_some() && !dest.is_dir() {
+        return Some(FileOp::Copy);
+    }
+    // Out of an archive a drop copies (extracts) unless Shift asks to move,
+    // which only zip and tar archives can do (see `run`).
+    if sources.iter().any(|s| crate::fs::archive::is_inside(s)) {
+        let movable = shift
+            && sources.iter().all(|s| crate::fs::archive::split(s).is_some_and(|(arc, _)| crate::fs::archive::writable(&arc)));
+        return Some(if movable { FileOp::Move } else { FileOp::Copy });
+    }
+    // A cloud follows Explorer's rules too: a move inside one account, a copy
+    // elsewhere unless Shift is held.
+    if crate::cloud_vfs::is_cloud(dest) || sources.iter().any(|s| crate::cloud_vfs::is_cloud(s)) {
+        let op = crate::cloud_vfs::drop_op(crate::cloud_vfs::drop_is_same_account(sources, dest), shift, ctrl);
+        // Dropping into the folder an item is already in is caught by the cloud precheck.
+        return Some(op);
+    }
+    // From or to a network location a drop always copies, never moves.
+    // One read of the mount table for the destination and all sources.
+    let mut all: Vec<&Path> = Vec::with_capacity(sources.len() + 1);
+    all.push(dest);
+    all.extend(sources.iter().map(PathBuf::as_path));
+    if crate::fs::any_network(&all) {
+        return Some(FileOp::Copy);
+    }
+    let op = if shift {
+        FileOp::Move
+    } else if ctrl {
+        FileOp::Copy
+    } else if same_volume(&sources[0], dest) {
+        FileOp::Move
+    } else {
+        FileOp::Copy
+    };
+    let all_here = sources.iter().all(|s| s.parent().is_some_and(|p| crate::util::path_eq(p, dest)));
+    (!(all_here && op == FileOp::Move)).then_some(op)
+}
+
+/// Unix: same st_dev (one stat each); an unreadable path counts as another volume.
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    let root = |p: &Path| {
+        p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+    };
+    root(a) == root(b)
+}
+
+/// Puts files on the system clipboard. `cut` marks them to be moved on paste.
+pub fn clipboard_set(paths: &[PathBuf], cut: bool) -> Result<(), String> {
+    // Cloud items live in FolderFox's own clipboard: the system one cannot carry them.
+    if paths.iter().any(|p| crate::cloud_vfs::is_cloud(p)) {
+        crate::cloud_vfs::clip_set(paths, cut);
+        return Ok(());
+    }
+    crate::cloud_vfs::clip_clear();
+    imp::clipboard_set(paths, cut)
+}
+
+/// `file:///a%20b` URI of a path (used by the Linux clipboard helper).
+#[cfg(target_os = "linux")]
+pub(crate) fn uri_encode(path: &Path) -> String {
+    imp::uri_encode(path)
+}
+
+/// Drops the in-process clipboard state (after a cut was pasted).
+pub fn clipboard_forget() {
+    crate::cloud_vfs::clip_clear();
+    imp::clipboard_forget()
+}
+
+/// Reads files from the system clipboard; the flag is true for a cut.
+pub fn clipboard_get() -> Option<(Vec<PathBuf>, bool)> {
+    imp::clipboard_get()
+}
+
+/// Pastes virtual clipboard files (Outlook, WinZip, RDP) or clipboard text/image
+/// directly into `dest` when no regular `CF_HDROP` files are on the clipboard.
+pub fn paste_virtual_or_content(dest: &Path) -> Result<Vec<PathBuf>, String> {
+    // Text and images are not uploaded to a cloud from the clipboard.
+    if crate::cloud_vfs::is_cloud(dest) {
+        return Ok(Vec::new());
+    }
+    #[cfg(windows)]
+    {
+        if folderfox_win::vfiles::has_virtual_files() {
+            return folderfox_win::vfiles::paste_virtual_files(dest);
+        }
+        folderfox_win::vfiles::paste_text_or_image_as_file(dest)
+            .map(|opt| opt.into_iter().collect())
+    }
+    #[cfg(not(windows))]
+    {
+        imp::paste_content_as_file(dest)
+    }
+}
+
+// ---------------------------------------------------------------- copy queue
+
+#[path = "ops_queue.rs"]
+mod queue;
+#[path = "ops_mv.rs"]
+mod mv;
+pub use queue::{Conflict, ExtractOutcome, JOBS, Job, JobKind, configure_queue, empty_trash_job, has_active_jobs, run_task_job};
+use queue::{start_archive_job, start_fetch_job, start_job};
+
+/// Downloads a cloud file into the cache as a progress-panel job; the
+/// receiver yields the local copy.
+pub fn cloud_fetch_job(path: PathBuf) -> futures::channel::oneshot::Receiver<Result<PathBuf, String>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    start_fetch_job(path, tx);
+    rx
+}
+
+/// Unpacks `archives` into `dest` as a progress-panel job with pause and cancel.
+pub fn extract_job(
+    archives: Vec<PathBuf>,
+    dest: PathBuf,
+    subfolder: bool,
+    password: Option<String>,
+) -> futures::channel::oneshot::Receiver<ExtractOutcome> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    queue::start_extract_job(archives, dest, subfolder, password, tx);
+    rx
+}
+
+/// Packs `sources` into the archive `arc` as a progress-panel job (cancel stops it).
+pub fn pack_job(
+    arc: PathBuf,
+    sources: Vec<PathBuf>,
+    level: crate::fs::archive::Level,
+    password: Option<String>,
+) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    queue::start_pack_job(arc, sources, level, password, tx);
+    rx
+}
+#[cfg(windows)]
+use queue::FAST_RECYCLE;
+#[cfg(test)]
+use queue::{DiskScheduler, new_job, run_job_undo};
+
+
+#[cfg(windows)]
+mod imp {
+    use super::FileOp;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use crate::i18n::{tr, trf};
+use std::path::{Path, PathBuf};
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::Memory::{
+        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows::Win32::System::Ole::CF_HDROP;
+    use windows::Win32::UI::Shell::{
+        DROPFILES, DragQueryFileW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING,
+        HDROP, ShellExecuteW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+
+    const DROPEFFECT_COPY: u32 = 1;
+    const DROPEFFECT_MOVE: u32 = 2;
+    const DROPEFFECT_LINK: u32 = 4;
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Paths joined by NUL and terminated by a double NUL, as the shell expects.
+    fn multi_wide(paths: &[PathBuf]) -> Vec<u16> {
+        let mut out = Vec::new();
+        for p in paths {
+            out.extend(p.as_os_str().encode_wide());
+            out.push(0);
+        }
+        out.push(0);
+        out
+    }
+
+    /// "name (копия).ext", "name (копия 2).ext"... next to `path`.
+    pub fn unique_name(path: &Path) -> PathBuf {
+        super::unique_sibling(path)
+    }
+
+    fn shell_item(path: &Path) -> Result<windows::Win32::UI::Shell::IShellItem, String> {
+        use windows::Win32::UI::Shell::SHCreateItemFromIDList;
+        let _com = crate::winutil::ComGuard::sta();
+        let raw = crate::fs::shell_pidl(path).map_err(|e| e.to_string())?;
+        let pidl = unsafe { crate::winutil::OwnedPidl::from_raw(raw) }.ok_or_else(|| "null pidl".to_string())?;
+        unsafe { SHCreateItemFromIDList(pidl.as_const()) }.map_err(|e| e.message())
+    }
+
+    /// Runs `f` on a new IFileOperation and performs it: the shell shows its
+    /// own progress and conflict dialogs.
+    fn with_file_operation_flags(
+        flags: u32,
+        f: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation) -> windows::core::Result<()>,
+    ) -> Result<(), String> {
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+        use windows::Win32::UI::Shell::{FileOperation, IFileOperation};
+        unsafe {
+            let _com = crate::winutil::ComGuard::sta();
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.message())?;
+            let _ = op.SetOperationFlags(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(flags));
+            f(&op).map_err(|e| e.message())?;
+            match op.PerformOperations() {
+                Ok(()) => Ok(()),
+                // Cancelled in the shell's dialog.
+                Err(e) if e.code().0 as u32 == 0x8007_04C7 => Ok(()),
+                Err(e) => Err(e.message()),
+            }
+        }
+    }
+
+    fn with_file_operation(
+        f: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation) -> windows::core::Result<()>,
+    ) -> Result<(), String> {
+        with_file_operation_flags(FOF_ALLOWUNDO.0, f)
+    }
+
+    pub fn shell_op(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Result<(), String> {
+        let items: Vec<_> = sources.iter().map(|p| shell_item(p)).collect::<Result<_, _>>()?;
+        let dest = dest.map(shell_item).transpose()?;
+        with_file_operation(|fo| unsafe {
+            for item in &items {
+                match (op, &dest) {
+                    (FileOp::Copy, Some(d)) => fo.CopyItem(item, d, PCWSTR::null(), None)?,
+                    (FileOp::Move, Some(d)) => fo.MoveItem(item, d, PCWSTR::null(), None)?,
+                    // Phones have no Recycle Bin; the shell asks before deleting.
+                    (FileOp::Recycle | FileOp::DeletePermanently, _) => fo.DeleteItem(item, None)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn shell_rename(path: &Path, name: &str) -> Result<(), String> {
+        let item = shell_item(path)?;
+        let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        with_file_operation(|fo| unsafe { fo.RenameItem(&item, PCWSTR(name.as_ptr()), None) })
+    }
+
+    pub fn shell_new_folder(parent: &Path, name: &str) -> Result<(), String> {
+        let dest = shell_item(parent)?;
+        let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        with_file_operation(|fo| unsafe {
+            fo.NewItem(&dest, 0x10, PCWSTR(name.as_ptr()), PCWSTR::null(), None)
+        })
+    }
+
+    /// Copies a shell item (a file on a phone) into a temp folder and returns
+    /// its path there, for opening with the default app.
+    pub fn copy_out(path: &Path) -> Result<PathBuf, String> {
+        let dir = super::open_temp_dir("shell", &path.to_string_lossy());
+        let _ = std::fs::create_dir_all(&dir);
+        let raw_name = crate::fs::display_name(path);
+        let safe_name = Path::new(&raw_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+            .unwrap_or("item")
+            .to_string();
+        let target = dir.join(&safe_name);
+        let _ = std::fs::remove_file(&target);
+        shell_op(FileOp::Copy, &[path.to_path_buf()], Some(&dir))?;
+        if target.exists() {
+            return Ok(target);
+        }
+        // Explorer display name can omit extensions on some MTP devices: fall back to the file created inside `dir`.
+        if let Ok(mut rd) = std::fs::read_dir(&dir)
+            && let Some(Ok(first)) = rd.next()
+            && first.path().is_file()
+        {
+            return Ok(first.path());
+        }
+        Err(tr("файл не скопировался").to_string())
+    }
+
+    pub fn open(path: &Path) -> Result<(), String> {
+        // A file on a phone has no path to hand to its app: copy it out first.
+        let copied;
+        let path = if crate::fs::is_shell_path(path) {
+            copied = copy_out(path)?;
+            copied.as_path()
+        } else {
+            path
+        };
+        // Launch Windows Photos / Media Player with sibling files so Back/Next works.
+        if folderfox_win::neighbours::opens_in_windows_media_app(path)
+            && folderfox_win::neighbours::launch_with_neighbours(path, "System.ItemNameDisplay", true).is_ok()
+        {
+            return Ok(());
+        }
+        let file = wide(path);
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // Values above 32 mean success.
+        if result.0 as isize > 32 {
+            Ok(())
+        } else {
+            Err(trf("ShellExecute вернул {}", &[&(result.0 as isize)]))
+        }
+    }
+
+    pub fn file_op(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Result<(), String> {
+        // Fast parallel permanent delete or instant local-drive Recycle Bin move;
+        // fall back to Shell only for locked/UAC/cloud/network/policy items.
+        let remaining: Vec<PathBuf>;
+        let sources = if op == FileOp::DeletePermanently {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let out = folderfox_win::fastdelete::delete_many(sources, &cancel);
+            if out.failed.is_empty() {
+                return Ok(());
+            }
+            remaining = out.failed.into_iter().map(|(p, _)| p).collect();
+            &remaining[..]
+        } else if op == FileOp::Recycle && super::FAST_RECYCLE.load(std::sync::atomic::Ordering::Relaxed) {
+            let out = folderfox_win::fast_recycle::recycle_many(sources);
+            if out.fallback.is_empty() {
+                return Ok(());
+            }
+            remaining = out.fallback;
+            &remaining[..]
+        } else {
+            sources
+        };
+        shell_part(op, sources, dest)
+    }
+
+    /// Delete / trash as a job: the fast paths report progress and can be
+    /// cancelled; whatever they cannot do goes to the shell (its own dialog).
+    pub fn delete_job(job: &super::Job, op: FileOp, sources: &[PathBuf]) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let remaining: Vec<PathBuf>;
+        let stop = || !job.proceed();
+        if op == FileOp::DeletePermanently {
+            *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
+            let out = folderfox_win::fastdelete::delete_many_with(
+                sources,
+                &stop,
+                Some(&job.total_files),
+                Some(&job.done_files),
+            );
+            if job.cancel.load(Relaxed) {
+                return Err(tr("отменено").into());
+            }
+            if out.failed.is_empty() {
+                return Ok(());
+            }
+            remaining = out.failed.into_iter().map(|(p, _)| p).collect();
+        } else if op == FileOp::Recycle && super::FAST_RECYCLE.load(Relaxed) {
+            job.total_files.store(sources.len() as u64, Relaxed);
+            let mut fallback = Vec::new();
+            for chunk in sources.chunks(64) {
+                if stop() {
+                    return Err(tr("отменено").into());
+                }
+                *job.current.lock().unwrap_or_else(|e| e.into_inner()) = chunk[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                fallback.extend(folderfox_win::fast_recycle::recycle_many(chunk).fallback);
+                job.done_files.fetch_add(chunk.len() as u64, Relaxed);
+            }
+            if fallback.is_empty() {
+                return Ok(());
+            }
+            remaining = fallback;
+        } else {
+            remaining = sources.to_vec();
+        }
+        if !job.proceed() {
+            return Err(tr("отменено").into());
+        }
+        shell_part(op, &remaining, None)
+    }
+
+    /// The shell (`IFileOperation`) part of `file_op`.
+    fn shell_part(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Result<(), String> {
+        let _com = crate::winutil::ComGuard::sta();
+        let items: Vec<_> = sources.iter().map(|p| shell_item(p)).collect::<Result<_, _>>()?;
+        let dest_item = dest.map(shell_item).transpose()?;
+        let flags = match op {
+            FileOp::Copy | FileOp::Move => FOF_ALLOWUNDO.0,
+            // WANTNUKEWARNING: ask when an item can't go to Recycle Bin (network/removable/huge).
+            FileOp::Recycle => FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_WANTNUKEWARNING.0,
+            FileOp::DeletePermanently => FOF_NOCONFIRMATION.0,
+        };
+        with_file_operation_flags(flags, |fo| unsafe {
+            for item in &items {
+                match (op, &dest_item) {
+                    (FileOp::Copy, Some(d)) => fo.CopyItem(item, d, PCWSTR::null(), None)?,
+                    (FileOp::Move, Some(d)) => fo.MoveItem(item, d, PCWSTR::null(), None)?,
+                    (FileOp::Recycle | FileOp::DeletePermanently, _) => fo.DeleteItem(item, None)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Opens the clipboard for our window. Another app often holds it for a
+    /// moment, so retry briefly. A NULL owner would make SetClipboardData fail
+    /// after EmptyClipboard, hence the active window handle.
+    unsafe fn open_clipboard() -> windows::core::Result<()> {
+        let owner = unsafe { GetActiveWindow() };
+        let owner = (!owner.is_invalid()).then_some(owner);
+        let mut last = Ok(());
+        for _ in 0..10 {
+            last = unsafe { OpenClipboard(owner) };
+            if last.is_ok() {
+                return last;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        last
+    }
+
+    /// Copies `bytes` into a new movable global block and hands it to the
+    /// clipboard. On failure the block is freed; on success the clipboard owns it.
+    unsafe fn set_global(format: u32, bytes: &[u8], zeroed_prefix: usize) -> windows::core::Result<()> {
+        unsafe {
+            let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, zeroed_prefix + bytes.len())?;
+            let ptr = GlobalLock(mem) as *mut u8;
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(mem));
+                return Err(windows::core::Error::from_thread());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(zeroed_prefix), bytes.len());
+            let _ = GlobalUnlock(mem);
+            if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.0))) {
+                let _ = GlobalFree(Some(mem));
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
+
+    pub fn clipboard_set(paths: &[PathBuf], cut: bool) -> Result<(), String> {
+        // DROPFILES header followed by the double-NUL wide path list.
+        let list = multi_wide(paths);
+        let header = DROPFILES {
+            pFiles: std::mem::size_of::<DROPFILES>() as u32,
+            fWide: true.into(),
+            ..Default::default()
+        };
+        let mut payload = Vec::with_capacity(std::mem::size_of::<DROPFILES>() + list.len() * 2);
+        payload.extend_from_slice(unsafe {
+            std::slice::from_raw_parts(
+                &header as *const DROPFILES as *const u8,
+                std::mem::size_of::<DROPFILES>(),
+            )
+        });
+        payload.extend(list.iter().flat_map(|c| c.to_le_bytes()));
+        let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
+
+        unsafe {
+            open_clipboard().map_err(|e| e.to_string())?;
+            let result = (|| -> windows::core::Result<()> {
+                EmptyClipboard()?;
+                // The drop effect goes first: without it a cut would paste as a copy.
+                let format = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+                if format != 0 {
+                    set_global(format, &effect.to_le_bytes(), 0)?;
+                }
+                set_global(CF_HDROP.0 as u32, &payload, 0)?;
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            result.map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::core::Interface as _;
+        let file = wide(path);
+        unsafe {
+            let _com = crate::winutil::ComGuard::sta();
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            link.cast::<IPersistFile>().ok()?.Load(PCWSTR(file.as_ptr()), STGM_READ).ok()?;
+            let mut buf = [0u16; 1024];
+            link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            (len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
+        }
+    }
+
+    pub fn clipboard_forget() {}
+
+    pub fn clipboard_get() -> Option<(Vec<PathBuf>, bool)> {
+        unsafe {
+            open_clipboard().ok()?;
+            let result = (|| {
+                let handle = GetClipboardData(CF_HDROP.0 as u32).ok()?;
+                let drop = HDROP(handle.0);
+                let count = DragQueryFileW(drop, u32::MAX, None);
+                let mut paths = Vec::with_capacity((count as usize).min(100_000));
+                for i in 0..count {
+                    let len = DragQueryFileW(drop, i, None) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len + 1];
+                    let got = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                    if got > 0 {
+                        paths.push(PathBuf::from(OsString::from_wide(&buf[..got])));
+                    }
+                }
+                if paths.is_empty() {
+                    return None;
+                }
+
+                let format = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+                let cut = if format != 0 {
+                    match GetClipboardData(format) {
+                        Ok(h) if !h.is_invalid() => {
+                            let mem = HGLOBAL(h.0);
+                            let sz = GlobalSize(mem);
+                            let p = GlobalLock(mem) as *const u32;
+                            let cut = !p.is_null()
+                                && sz >= std::mem::size_of::<u32>()
+                                && (std::ptr::read_unaligned(p) & DROPEFFECT_MOVE) != 0;
+                            let _ = GlobalUnlock(mem);
+                            cut
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                Some((paths, cut))
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    //! Minimal fallbacks so the crate builds and runs on Linux for development.
+    use super::FileOp;
+    use crate::i18n::tr;
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use std::sync::Mutex;
+
+    static CLIPBOARD: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
+
+    pub fn open(path: &Path) -> Result<(), String> {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        // Reap the child so it does not stay a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
+    pub fn file_op(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if op == FileOp::DeletePermanently {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            return crate::linux_ext::fast_delete_many(sources, &cancel);
+        }
+        for src in sources {
+            let name = src.file_name().ok_or("bad name")?;
+            let res = match op {
+                FileOp::Copy | FileOp::Move => {
+                    let dest = dest.ok_or("no destination")?;
+                    // Never overwrite: an existing name gets " (копия)".
+                    let target = unique_target(dest, name);
+                    if op == FileOp::Copy {
+                        copy_recursive(src, &target)
+                    } else {
+                        match std::fs::rename(src, &target) {
+                            // Another filesystem: copy, then remove the source.
+                            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                                copy_recursive(src, &target).and_then(|()| remove(src))
+                            }
+                            other => other,
+                        }
+                    }
+                }
+                FileOp::Recycle => trash(src).map_err(std::io::Error::other),
+                FileOp::DeletePermanently => remove(src),
+            };
+            res.map_err(|e| format!("{}: {e}", src.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Delete / trash as a job: permanent deletes count the files first and
+    /// report per removed entry, trashing reports per item.
+    pub fn delete_job(job: &super::Job, op: FileOp, sources: &[PathBuf]) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(target_os = "linux")]
+        if op == FileOp::DeletePermanently {
+            *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
+            return crate::linux_ext::fast_delete_progress(
+                sources,
+                &|| !job.proceed(),
+                Some(&job.total_files),
+                Some(&job.done_files),
+            );
+        }
+        job.total_files.store(sources.len() as u64, Relaxed);
+        for src in sources {
+            if !job.proceed() {
+                return Err(tr("отменено").into());
+            }
+            *job.current.lock().unwrap_or_else(|e| e.into_inner()) =
+                src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match op {
+                FileOp::Recycle => trash(src),
+                _ => remove(src).map_err(|e| e.to_string()),
+            }
+            .map_err(|e| format!("{}: {e}", src.display()))?;
+            job.done_files.fetch_add(1, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn remove(path: &Path) -> std::io::Result<()> {
+        if std::fs::symlink_metadata(path)?.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    }
+
+    /// `dest/name`, or `name (копия)`, `name (копия 2)`... when taken.
+    fn unique_target(dest: &Path, name: &std::ffi::OsStr) -> PathBuf {
+        let first = dest.join(name);
+        if std::fs::symlink_metadata(&first).is_err() {
+            return first;
+        }
+        let name = name.to_string_lossy();
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 => (&name[..i], &name[i..]),
+            _ => (&name[..], ""),
+        };
+        (1..)
+            .map(|n| {
+                let suffix = if n == 1 { " (копия)".to_string() } else { format!(" (копия {n})") };
+                dest.join(format!("{stem}{suffix}{ext}"))
+            })
+            .find(|p| std::fs::symlink_metadata(p).is_err())
+            .unwrap()
+    }
+
+    fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+        let meta = std::fs::symlink_metadata(src)?;
+        if meta.file_type().is_symlink() {
+            #[cfg(unix)]
+            return std::os::unix::fs::symlink(std::fs::read_link(src)?, dst);
+            #[cfg(not(unix))]
+            return std::fs::copy(src, dst).map(|_| ());
+        }
+        if meta.is_dir() {
+            std::fs::create_dir(dst)?;
+            for item in std::fs::read_dir(src)? {
+                let item = item?;
+                copy_recursive(&item.path(), &dst.join(item.file_name()))?;
+            }
+            Ok(())
+        } else {
+            std::fs::copy(src, dst).map(|_| ())
+        }
+    }
+
+    // ------------------------------------------------------------ clipboard
+    // The system clipboard. On Linux, clipboard_set first starts the
+    // `folderfox --clipboard-serve` helper (src/clipboard_serve.rs), which offers
+    // gnome-copied-files and plain-text paths at once, like Thunar. The fallback is wl-clipboard (Wayland) or xclip (X11):
+    // wl-copy/xclip serve one type per call: a copy is text/uri-list, which
+    // every app reads; a cut is x-special/gnome-copied-files ("cut\n" + URIs),
+    // the only common type that carries the cut flag. CLIPBOARD is only the
+    // fallback when no tool works.
+
+    /// Starts `folderfox --clipboard-serve`, which owns the clipboard with every
+    /// target at once (gnome-copied-files, plain paths) until another
+    /// app copies. True once it reported that it owns the clipboard; the child
+    /// is then left running detached (reaped by a thread).
+    #[cfg(target_os = "linux")]
+    fn spawn_clipboard_helper(paths: &[PathBuf], cut: bool) -> bool {
+        use std::os::unix::process::CommandExt;
+        let set = |v: &str| std::env::var_os(v).is_some_and(|x| !x.is_empty());
+        if !set("WAYLAND_DISPLAY") && !set("DISPLAY") {
+            return false;
+        }
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let Ok(mut child) = Command::new(exe)
+            .arg("--clipboard-serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+        else {
+            return false;
+        };
+        let request = crate::clipboard_serve::encode_request(paths, cut, crate::clipboard_serve::offer_uri_list());
+        if let Some(mut stdin) = child.stdin.take() {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&request);
+            });
+        }
+        let ok = child
+            .stdout
+            .take()
+            .is_some_and(|out| crate::clipboard_serve::wait_ack(out, Duration::from_secs(3)));
+        if !ok {
+            let _ = child.kill();
+        }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        ok
+    }
+
+    pub fn clipboard_set(paths: &[PathBuf], cut: bool) -> Result<(), String> {
+        *CLIPBOARD.lock().unwrap() = Some((paths.to_vec(), cut));
+        #[cfg(target_os = "linux")]
+        if spawn_clipboard_helper(paths, cut) {
+            return Ok(());
+        }
+        // Fallback: one type per wl-copy/xclip call.
+        if let Some(tool) = tool() {
+            let uris: Vec<String> = paths.iter().map(|p| uri_encode(p)).collect();
+            let (mime, text) = if cut {
+                ("x-special/gnome-copied-files", format!("cut\n{}", uris.join("\n")))
+            } else {
+                ("text/uri-list", format!("{}\r\n", uris.join("\r\n")))
+            };
+            let cmd = match tool {
+                Tool::Wayland => {
+                    let mut c = Command::new("wl-copy");
+                    c.args(["--type", mime]);
+                    c
+                }
+                Tool::X11 => {
+                    let mut c = Command::new("xclip");
+                    c.args(["-selection", "clipboard", "-t", mime, "-i"]);
+                    c
+                }
+            };
+            // A failure leaves the in-process copy: paste inside FolderFox works.
+            let _ = run_timeout(cmd, Some(text.into_bytes()), false, Duration::from_secs(3));
+        }
+        Ok(())
+    }
+
+    pub fn clipboard_forget() {
+        *CLIPBOARD.lock().unwrap() = None;
+    }
+
+    pub fn clipboard_get() -> Option<(Vec<PathBuf>, bool)> {
+        let own = CLIPBOARD.lock().unwrap().clone();
+        let Some(tool) = tool() else { return own };
+        let wl = matches!(tool, Tool::Wayland);
+        let list_cmd = if wl {
+            let mut c = Command::new("wl-paste");
+            c.arg("--list-types");
+            c
+        } else {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", "TARGETS", "-o"]);
+            c
+        };
+        // Tool hung or did not start: our own copy. Nothing copied: nothing to paste.
+        let Some((ok, types)) = run_timeout(list_cmd, None, true, Duration::from_secs(2)) else { return own };
+        if !ok {
+            return None;
+        }
+        let types = String::from_utf8_lossy(&types).into_owned();
+        let has = |t: &str| types.lines().any(|l| l.trim() == t);
+        let pick = if has("x-special/gnome-copied-files") {
+            "x-special/gnome-copied-files"
+        } else if has("text/uri-list") {
+            "text/uri-list"
+        } else {
+            types
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("text/plain") || *l == "UTF8_STRING" || *l == "STRING")?
+        };
+        let cmd = if wl {
+            let mut c = Command::new("wl-paste");
+            c.args(["--no-newline", "--type", pick]);
+            c
+        } else {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", pick, "-o"]);
+            c
+        };
+        let Some((true, data)) = run_timeout(cmd, None, true, Duration::from_secs(2)) else { return own };
+        let text = String::from_utf8_lossy(&data).into_owned();
+        // Only an explicit gnome header means a cut; uri-list / text never do.
+        let (paths, cut) = match pick {
+            "x-special/gnome-copied-files" => parse_gnome_files(&text),
+            "text/uri-list" => (parse_uri_list(&text), false),
+            _ => (parse_text_paths(&text), false),
+        };
+        if paths.is_empty() {
+            return None;
+        }
+        Some((paths, cut))
+    }
+
+    /// Pastes clipboard PNG image or plain text into `dest` as a new file on Linux (Wayland/X11).
+    pub fn paste_content_as_file(dest: &Path) -> Result<Vec<PathBuf>, String> {
+        let Some(tool) = tool() else {
+            return Err("Нет доступа к буферу обмена (установите wl-clipboard или xclip)".into());
+        };
+        let wl = matches!(tool, Tool::Wayland);
+        let list_cmd = if wl {
+            let mut c = Command::new("wl-paste");
+            c.arg("--list-types");
+            c
+        } else {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", "TARGETS", "-o"]);
+            c
+        };
+        let Some((true, types_raw)) = run_timeout(list_cmd, None, true, Duration::from_secs(2)) else {
+            return Err("Буфер обмена пуст".into());
+        };
+        let types = String::from_utf8_lossy(&types_raw);
+        let has = |t: &str| types.lines().any(|l| l.trim() == t);
+        let (mime, ext) = if has("image/png") {
+            ("image/png", "png")
+        } else if has("text/plain;charset=utf-8") {
+            ("text/plain;charset=utf-8", "txt")
+        } else if has("UTF8_STRING") {
+            ("UTF8_STRING", "txt")
+        } else if has("text/plain") {
+            ("text/plain", "txt")
+        } else {
+            return Err("В буфере нет файла, изображения или текста".into());
+        };
+        let read_cmd = if wl {
+            let mut c = Command::new("wl-paste");
+            c.args(["--no-newline", "--type", mime]);
+            c
+        } else {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", mime, "-o"]);
+            c
+        };
+        let Some((true, data)) = run_timeout(read_cmd, None, true, Duration::from_secs(4)) else {
+            return Err("Не удалось прочитать буфер обмена".into());
+        };
+        if data.is_empty() {
+            return Err("Буфер обмена пуст".into());
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let name = format!("clipboard_{ts}.{ext}");
+        let target = unique_target(dest, std::ffi::OsStr::new(&name));
+        std::fs::write(&target, &data).map_err(|e| e.to_string())?;
+        Ok(vec![target])
+    }
+
+    #[derive(Clone, Copy)]
+    enum Tool {
+        Wayland,
+        X11,
+    }
+
+    fn in_path(name: &str) -> bool {
+        std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+    }
+
+    /// The clipboard tool of this session; PATH is scanned once.
+    fn tool() -> Option<Tool> {
+        static TOOL: std::sync::OnceLock<Option<Tool>> = std::sync::OnceLock::new();
+        *TOOL.get_or_init(|| {
+            let set = |v: &str| std::env::var_os(v).is_some_and(|x| !x.is_empty());
+            if set("WAYLAND_DISPLAY") && in_path("wl-copy") && in_path("wl-paste") {
+                Some(Tool::Wayland)
+            } else if set("DISPLAY") && in_path("xclip") {
+                Some(Tool::X11)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Runs `cmd` with a time limit (killed after it); stdin is fed from
+    /// `input`, stdout captured (at most 4 MiB) when `capture`. None on
+    /// spawn failure or timeout; else (success, stdout).
+    pub(super) fn run_timeout(
+        mut cmd: Command,
+        input: Option<Vec<u8>>,
+        capture: bool,
+        limit: Duration,
+    ) -> Option<(bool, Vec<u8>)> {
+        cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(if capture { Stdio::piped() } else { Stdio::null() })
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&data);
+            });
+        }
+        let reader = child.stdout.take().map(|mut out| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = out.by_ref().take(4 << 20).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let out = reader.and_then(|h| h.join().ok()).unwrap_or_default();
+        status.map(|st| (st.success(), out))
+    }
+
+    /// `file:///a%20b` for an absolute path (everything but unreserved
+    /// characters and '/' is percent-encoded, byte by byte).
+    pub(super) fn uri_encode(path: &Path) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = String::from("file://");
+        for &b in path.as_os_str().as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    /// The path of a `file://` URI (host empty or "localhost"); None otherwise.
+    pub(super) fn uri_decode(uri: &str) -> Option<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let rest = uri.trim().strip_prefix("file://")?;
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        if !rest.starts_with('/') {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+                out.push(u8::from_str_radix(hex?, 16).ok()?);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+
+    const MAX_PATHS: usize = 100_000;
+
+    pub(super) fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .take(MAX_PATHS)
+            .filter_map(uri_decode)
+            .collect()
+    }
+
+    /// "copy\nfile:///a\nfile:///b" or "cut\n...".
+    pub(super) fn parse_gnome_files(text: &str) -> (Vec<PathBuf>, bool) {
+        let mut lines = text.lines();
+        let cut = lines.next().is_some_and(|l| l.trim() == "cut");
+        let rest: Vec<&str> = lines.collect();
+        (parse_uri_list(&rest.join("\n")), cut)
+    }
+
+    /// Plain text: lines that are absolute paths or file:// URIs.
+    pub(super) fn parse_text_paths(text: &str) -> Vec<PathBuf> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(MAX_PATHS)
+            .filter_map(|l| {
+                if l.starts_with("file://") {
+                    uri_decode(l)
+                } else {
+                    // Plain text that merely looks like a path must exist.
+                    l.starts_with('/')
+                        .then(|| PathBuf::from(l))
+                        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                }
+            })
+            .collect()
+    }
+
+    // ---------------------------------------------------------------- trash
+    // freedesktop.org Trash spec 1.0: files/ + info/*.trashinfo.
+
+    /// Moves `path` to the trash: own implementation first, `gio trash` when
+    /// that fails. Never copies across devices.
+    pub(super) fn trash(path: &Path) -> Result<(), String> {
+        match trash_native(path, &home_trash_root(), unsafe { libc::getuid() }) {
+            Ok(()) => Ok(()),
+            Err(native) => match gio_trash(path) {
+                Ok(()) => Ok(()),
+                Err(g) => Err(format!("{native} (gio: {g})")),
+            },
+        }
+    }
+
+    fn gio_trash(path: &Path) -> Result<(), String> {
+        let mut c = Command::new("gio");
+        c.arg("trash").arg("--").arg(path);
+        match run_timeout(c, None, false, Duration::from_secs(20)) {
+            Some((true, _)) => Ok(()),
+            Some((false, _)) => Err("failed".into()),
+            None => Err("not available or timed out".into()),
+        }
+    }
+
+    pub(super) fn home_trash_root() -> PathBuf {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
+            .unwrap_or_else(|| PathBuf::from(format!("/tmp/folderfox-trash-{}", unsafe { libc::getuid() })));
+        base.join("Trash")
+    }
+
+    fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+
+    /// Trashes `path` into `home_root` when it is on the same device, else
+    /// into the trash of its mount's top directory.
+    pub(super) fn trash_native(path: &Path, home_root: &Path, uid: u32) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let err = |e: std::io::Error| e.to_string();
+        let meta = std::fs::symlink_metadata(path).map_err(err)?;
+        // The parent is resolved, the item itself is not (it may be a symlink).
+        let abs = match (path.parent().filter(|p| !p.as_os_str().is_empty()), path.file_name()) {
+            (Some(parent), Some(name)) => std::fs::canonicalize(parent).map_err(err)?.join(name),
+            (None, Some(name)) => std::fs::canonicalize(".").map_err(err)?.join(name),
+            _ => return Err("bad path".into()),
+        };
+        make_private_dir(&home_root.join("files")).map_err(err)?;
+        make_private_dir(&home_root.join("info")).map_err(err)?;
+        let home_dev = std::fs::metadata(home_root).map_err(err)?.dev();
+        if home_dev == meta.dev() {
+            return trash_to(home_root, None, &abs, &local_now()).map_err(err);
+        }
+        // Another mount: its own trash on the top directory of that mount.
+        let mut top = abs.parent().map(Path::to_path_buf).unwrap_or_default();
+        for anc in abs.ancestors().skip(1) {
+            match std::fs::metadata(anc) {
+                Ok(m) if m.dev() == meta.dev() => top = anc.to_path_buf(),
+                _ => break,
+            }
+        }
+        // Spec 1.0: $topdir/.Trash/$uid when .Trash is a sticky non-symlink
+        // dir, else $topdir/.Trash-$uid; every dir must be ours with mode 0700.
+        let shared = top.join(".Trash");
+        let use_shared = std::fs::symlink_metadata(&shared)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.mode() & 0o1000 != 0);
+        let root = if use_shared {
+            let r = shared.join(uid.to_string());
+            match ensure_own_dir(&r, uid) {
+                Ok(()) => r,
+                Err(_) => {
+                    let r = top.join(format!(".Trash-{uid}"));
+                    ensure_own_dir(&r, uid).map_err(err)?;
+                    r
+                }
+            }
+        } else {
+            let r = top.join(format!(".Trash-{uid}"));
+            ensure_own_dir(&r, uid).map_err(err)?;
+            r
+        };
+        ensure_own_dir(&root.join("files"), uid).map_err(err)?;
+        ensure_own_dir(&root.join("info"), uid).map_err(err)?;
+        trash_to(&root, Some(&top), &abs, &local_now()).map_err(err)
+    }
+
+    /// `dir` must be a real directory (not a symlink) owned by `uid` with no
+    /// group/other access; it is created with mode 0700 (not recursively) when absent.
+    fn ensure_own_dir(dir: &Path, uid: u32) -> std::io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+                std::fs::symlink_metadata(dir)?
+            }
+            Err(e) => return Err(e),
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid && meta.mode() & 0o077 == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("unsafe trash dir {}", dir.display())))
+        }
+    }
+
+    /// Renames without replacing an existing target (AlreadyExists then).
+    fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let cs = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+            if let (Ok(f), Ok(t)) = (cs(from), cs(to)) {
+                let r = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        libc::AT_FDCWD,
+                        f.as_ptr(),
+                        libc::AT_FDCWD,
+                        t.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                };
+                if r == 0 {
+                    return Ok(());
+                }
+                let e = std::io::Error::last_os_error();
+                // Old kernels / filesystems without the flag: re-check, then plain rename.
+                if !matches!(e.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
+                    return Err(e);
+                }
+            }
+        }
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        std::fs::rename(from, to)
+    }
+
+    /// Reserves a unique name in `root/info`, then renames the item into
+    /// `root/files`. `top`: the stored path is relative to it.
+    pub(super) fn trash_to(root: &Path, top: Option<&Path>, abs: &Path, now: &str) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
+            _ => (name.clone(), String::new()),
+        };
+        let stored = match top {
+            Some(t) => abs.strip_prefix(t).unwrap_or(abs).to_path_buf(),
+            None => abs.to_path_buf(),
+        };
+        let encoded = uri_encode(&stored);
+        let content = format!(
+            "[Trash Info]\nPath={}\nDeletionDate={now}\n",
+            encoded.trim_start_matches("file://")
+        );
+        for n in 0u32..10_000 {
+            let cand = if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") };
+            let info = root.join("info").join(format!("{cand}.trashinfo"));
+            let dest = root.join("files").join(&cand);
+            if std::fs::symlink_metadata(&dest).is_ok() {
+                continue;
+            }
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&info) {
+                Ok(mut f) => {
+                    let res = f.write_all(content.as_bytes()).and_then(|()| rename_noreplace(abs, &dest));
+                    if let Err(e) = &res {
+                        let _ = std::fs::remove_file(&info);
+                        // The target appeared meanwhile: next name.
+                        if e.kind() == ErrorKind::AlreadyExists {
+                            continue;
+                        }
+                    }
+                    return res;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("no free name in the trash"))
+    }
+
+    fn local_now() -> String {
+        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+    }
+
+    pub fn resolve_shortcut(_: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    pub fn shell_op(_: FileOp, _: &[PathBuf], _: Option<&Path>) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+
+    pub fn unique_name(path: &Path) -> PathBuf {
+        super::unique_sibling(path)
+    }
+
+    pub fn shell_rename(_: &Path, _: &str) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+
+    pub fn shell_new_folder(_: &Path, _: &str) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_payloads_cover_all_targets() {
+        use crate::clipboard_serve::Payloads;
+        let paths = vec![PathBuf::from("/tmp/a b/файл.txt"), PathBuf::from("/x/y")];
+        let copy = Payloads::build(&paths, false, false, uri_encode);
+        assert_eq!(copy.uri_list, None);
+        assert_eq!(
+            String::from_utf8(copy.gnome.clone()).unwrap(),
+            "copy\nfile:///tmp/a%20b/%D1%84%D0%B0%D0%B9%D0%BB.txt\nfile:///x/y"
+        );
+        // Plain text: raw paths, one per line, no URI encoding, no trailing newline.
+        assert_eq!(String::from_utf8(copy.plain).unwrap(), "/tmp/a b/файл.txt\n/x/y");
+        let cut = Payloads::build(&paths, true, true, uri_encode);
+        assert!(cut.gnome.starts_with(b"cut\nfile://"));
+        assert_eq!(
+            String::from_utf8(cut.uri_list.unwrap()).unwrap(),
+            "file:///tmp/a%20b/%D1%84%D0%B0%D0%B9%D0%BB.txt\r\nfile:///x/y\r\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_request_roundtrip() {
+        use crate::clipboard_serve::{decode_request, encode_request};
+        let paths = vec![PathBuf::from("/tmp/a b/файл.txt"), PathBuf::from("/x\ny")];
+        for cut in [false, true] {
+            for uri in [false, true] {
+                assert_eq!(decode_request(&encode_request(&paths, cut, uri)), Some((paths.clone(), cut, uri)));
+            }
+        }
+        assert_eq!(decode_request(b"bogus\n/a\0"), None);
+        assert_eq!(decode_request(b"copy\n"), None);
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("folderfox-ops-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn wait(rx: futures::channel::oneshot::Receiver<Result<(), String>>) -> Result<(), String> {
+        futures::executor::block_on(rx).unwrap()
+    }
+
+    #[test]
+    fn copy_into_same_folder_keeps_both() {
+        let d = tmp("copy-same");
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        wait(run(FileOp::Copy, vec![d.join("a.txt")], Some(d.clone()))).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "x");
+        assert_eq!(std::fs::read_to_string(d.join("a (копия).txt")).unwrap(), "x");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn move_into_same_folder_is_a_no_op() {
+        let d = tmp("move-same");
+        std::fs::write(d.join("a.txt"), "data").unwrap();
+        wait(run(FileOp::Move, vec![d.join("a.txt")], Some(d.clone()))).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "data");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn folder_into_itself_is_refused() {
+        let d = tmp("into-self");
+        std::fs::create_dir_all(d.join("A/sub")).unwrap();
+        std::fs::write(d.join("A/f.txt"), "f").unwrap();
+        assert!(wait(run(FileOp::Move, vec![d.join("A")], Some(d.join("A/sub")))).is_err());
+        assert!(d.join("A/f.txt").exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn copies_a_tree() {
+        let d = tmp("tree");
+        std::fs::create_dir_all(d.join("src/x/y")).unwrap();
+        std::fs::write(d.join("src/x/y/f.txt"), "deep").unwrap();
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        wait(run(FileOp::Copy, vec![d.join("src")], Some(d.join("dst")))).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("dst/src/x/y/f.txt")).unwrap(), "deep");
+        assert!(!d.join("dst/src/x/y/f.txt.folderfox-part").exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    fn job_with(op: FileOp, sources: &[PathBuf], dest: &Path, policy: Conflict) -> Job {
+        let job = new_job(op, sources, dest.to_path_buf());
+        *job.policy.lock().unwrap() = Some(policy);
+        job
+    }
+
+    #[test]
+    fn undo_never_covers_skipped_or_merged_targets() {
+        use crate::history::UndoEntry;
+        let d = tmp("undo-conflicts");
+        std::fs::create_dir_all(d.join("src/box")).unwrap();
+        std::fs::create_dir_all(d.join("dst/box")).unwrap();
+        std::fs::write(d.join("src/a.txt"), "new").unwrap();
+        std::fs::write(d.join("src/b.txt"), "new").unwrap();
+        std::fs::write(d.join("src/box/in.txt"), "new").unwrap();
+        std::fs::write(d.join("dst/a.txt"), "mine").unwrap();
+        std::fs::write(d.join("dst/box/own.txt"), "mine").unwrap();
+        let sources = vec![d.join("src/a.txt"), d.join("src/b.txt"), d.join("src/box")];
+        let dst = d.join("dst");
+
+        // Skip: the user's a.txt and box/ are not the job's to undo.
+        let job = job_with(FileOp::Copy, &sources, &dst, Conflict::Skip);
+        let Some(UndoEntry::Copy(mut got)) = run_job_undo(&job, &sources, &dst).unwrap() else { panic!() };
+        got.sort();
+        assert_eq!(got, vec![dst.join("b.txt"), dst.join("box/in.txt")]);
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "mine");
+
+        // Keep both: undo trashes the renamed copy, not the original.
+        std::fs::remove_file(dst.join("b.txt")).unwrap();
+        std::fs::remove_file(dst.join("box/in.txt")).unwrap();
+        let job = job_with(FileOp::Copy, &sources[..1], &dst, Conflict::Rename);
+        let Some(UndoEntry::Copy(got)) = run_job_undo(&job, &sources[..1], &dst).unwrap() else { panic!() };
+        assert_eq!(got, vec![dst.join("a (копия).txt")]);
+
+        // Move with keep both: undo brings back the moved copy only; a
+        // folder merged into an existing one is not moved back whole.
+        let job = job_with(FileOp::Move, &sources, &dst, Conflict::Rename);
+        let Some(UndoEntry::Move(got)) = run_job_undo(&job, &sources, &dst).unwrap() else { panic!() };
+        assert!(got.contains(&(d.join("src/a.txt"), dst.join("a (копия) (1).txt")))
+            || got.contains(&(d.join("src/a.txt"), dst.join("a (копия 2).txt")))
+            || got.iter().any(|(s, t)| s == &d.join("src/a.txt") && t != &dst.join("a.txt")), "{got:?}");
+        assert!(!got.iter().any(|(_, t)| t == &dst.join("box") || t == &dst.join("a.txt")), "{got:?}");
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(dst.join("box/own.txt")).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn copy_folder_into_same_parent_duplicates() {
+        let d = tmp("copy-folder-same");
+        std::fs::create_dir_all(d.join("box/sub")).unwrap();
+        std::fs::write(d.join("box/sub/f.txt"), "hi").unwrap();
+        wait(run(FileOp::Copy, vec![d.join("box")], Some(d.clone()))).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("box/sub/f.txt")).unwrap(), "hi");
+        assert_eq!(std::fs::read_to_string(d.join("box (копия)/sub/f.txt")).unwrap(), "hi");
+        assert!(!d.join("box/box").exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(not(windows))]
+    mod linux {
+        use super::*;
+        use core::prelude::v1::test;
+        use super::super::imp;
+
+        #[test]
+        fn uri_roundtrip() {
+            let p = PathBuf::from("/tmp/a b/ф#%1.txt");
+            let u = imp::uri_encode(&p);
+            assert!(u.starts_with("file:///tmp/a%20b/"));
+            assert!(!u.contains(' ') && !u.contains('#'));
+            assert_eq!(imp::uri_decode(&u), Some(p));
+            assert_eq!(imp::uri_decode("file://localhost/x%2Fy"), Some(PathBuf::from("/x/y")));
+            assert_eq!(imp::uri_decode("file://host/x"), None);
+            assert_eq!(imp::uri_decode("file:///bad%zz"), None);
+            assert_eq!(imp::uri_decode("http://x/y"), None);
+        }
+
+        #[test]
+        fn parses_clipboard_formats() {
+            let (p, cut) = imp::parse_gnome_files("cut\nfile:///a%20b\nfile:///c");
+            assert!(cut);
+            assert_eq!(p, vec![PathBuf::from("/a b"), PathBuf::from("/c")]);
+            let (_, cut) = imp::parse_gnome_files("copy\nfile:///a");
+            assert!(!cut);
+            assert_eq!(imp::parse_uri_list("# c\r\nfile:///x\r\n\r\nfile:///y\r\n").len(), 2);
+            let t = imp::parse_text_paths("/etc\nhello\nfile:///tmp/q%20z\n");
+            assert_eq!(t, vec![PathBuf::from("/etc"), PathBuf::from("/tmp/q z")]);
+            assert!(imp::parse_text_paths("/definitely/not/here\n/also missing").is_empty());
+        }
+
+        #[test]
+        fn trash_moves_with_info_and_unique_names() {
+            let d = tmp("trash");
+            let root = d.join("Trash");
+            let uid = unsafe { libc::getuid() };
+            for _ in 0..2 {
+                std::fs::write(d.join("f x.txt"), "1").unwrap();
+                imp::trash_native(&d.join("f x.txt"), &root, uid).unwrap();
+                assert!(!d.join("f x.txt").exists());
+            }
+            assert!(root.join("files/f x.txt").exists());
+            assert!(root.join("files/f x (1).txt").exists());
+            let info = std::fs::read_to_string(root.join("info/f x.txt.trashinfo")).unwrap();
+            assert!(info.starts_with("[Trash Info]\nPath="));
+            assert!(info.contains("f%20x.txt\nDeletionDate="));
+            let date = info.lines().nth(2).unwrap().trim_start_matches("DeletionDate=");
+            assert_eq!(date.len(), 19);
+            assert_eq!(&date[10..11], "T");
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn trash_keeps_symlink_target_and_dirs() {
+            let d = tmp("trash-link");
+            let root = d.join("Trash");
+            std::fs::create_dir_all(d.join("real/sub")).unwrap();
+            std::fs::write(d.join("real/sub/f"), "k").unwrap();
+            std::os::unix::fs::symlink(d.join("real"), d.join("lnk")).unwrap();
+            imp::trash_native(&d.join("lnk"), &root, 0).unwrap();
+            assert!(d.join("real/sub/f").exists());
+            assert!(std::fs::symlink_metadata(root.join("files/lnk")).unwrap().file_type().is_symlink());
+            imp::trash_native(&d.join("real"), &root, 0).unwrap();
+            assert!(root.join("files/real/sub/f").exists());
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn permanent_delete_does_not_follow_symlinks() {
+            let d = tmp("rm-link");
+            std::fs::create_dir_all(d.join("real")).unwrap();
+            std::fs::write(d.join("real/f"), "k").unwrap();
+            std::os::unix::fs::symlink(d.join("real"), d.join("lnk")).unwrap();
+            wait(run(FileOp::DeletePermanently, vec![d.join("lnk")], None)).unwrap();
+            assert!(std::fs::symlink_metadata(d.join("lnk")).is_err());
+            assert!(d.join("real/f").exists());
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn links() {
+            let d = tmp("links");
+            std::fs::write(d.join("a.txt"), "x").unwrap();
+            let src = vec![d.join("a.txt")];
+            let kinds = link_kinds(&src, &d);
+            assert!(kinds.contains(&LinkKind::Symbolic) && kinds.contains(&LinkKind::Hard));
+            wait(make_links(LinkKind::Symbolic, src.clone(), d.clone())).unwrap();
+            assert_eq!(std::fs::read_to_string(d.join("a (ссылка).txt")).unwrap(), "x");
+            wait(make_links(LinkKind::Hard, src.clone(), d.clone())).unwrap();
+            assert_eq!(std::fs::read_to_string(d.join("a (ссылка 2).txt")).unwrap(), "x");
+            // Folders get no hard link.
+            std::fs::create_dir(d.join("sub")).unwrap();
+            assert_eq!(link_kinds(&[d.join("sub")], &d), vec![LinkKind::Symbolic]);
+            let _ = std::fs::remove_dir_all(d);
+        }
+
+        #[test]
+        fn splits_commands() {
+            assert_eq!(split_command(r#"kitty --title "a b" {dir}"#), vec!["kitty", "--title", "a b", "{dir}"]);
+        }
+    }
+
+    #[test]
+    fn disk_queue_serializes_same_disk_and_allows_parallel_other_disks() {
+        use std::sync::atomic::Ordering;
+        let sched = DiskScheduler::new();
+        configure_queue(true, true, 1);
+        let j1 = new_job(FileOp::Copy, &[], PathBuf::from("C:\\dest"));
+        let j2 = new_job(FileOp::Copy, &[], PathBuf::from("C:\\dest2"));
+        let j3 = new_job(FileOp::Copy, &[], PathBuf::from("D:\\dest"));
+
+        let g1 = sched.acquire(vec!["drive:C".into()], &j1).unwrap();
+        // Different disk acquires immediately without blocking.
+        let g3 = sched.acquire(vec!["drive:D".into()], &j3).unwrap();
+        assert!(!j3.queued.load(Ordering::Relaxed));
+
+        // Same disk blocks until g1 is released; cancelling unblocks cleanly.
+        j2.cancel.store(true, Ordering::Relaxed);
+        assert!(sched.acquire(vec!["drive:C".into()], &j2).is_none());
+
+        drop(g1);
+        drop(g3);
+        let j2b = new_job(FileOp::Copy, &[], PathBuf::from("C:\\dest2"));
+        assert!(sched.acquire(vec!["drive:C".into()], &j2b).is_some());
+    }
+}

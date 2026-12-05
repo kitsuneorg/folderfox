@@ -1,0 +1,37 @@
+[package]
+name = "folderfox-setup"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Installer and uninstaller for FolderFox (Rust + GPUI)"
+build = "build.rs"
+
+[[bin]]
+name = "folderfox-setup"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "0.11.0"
+# Same build as the main crate's (already in the tree): the embedded payload is a zip.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"

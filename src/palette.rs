@@ -1,0 +1,258 @@
+//! Command palette (Ctrl+Shift+P): every command of `keymap::actions()` with
+//! its label, group and keys, filtered by what is typed. Enter or a click runs
+//! the command in the active pane; the last ten used come first.
+
+use crate::ui::CenteredDialog as _;
+use std::sync::Mutex;
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::i18n::{tr, trf};
+use crate::keymap;
+use crate::workspace::Workspace;
+
+const RECENT_MAX: usize = 10;
+const SHOWN_MAX: usize = 60;
+
+/// Ids of the commands run last, newest first.
+static RECENT: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn remember(id: &'static str) {
+    if let Ok(mut r) = RECENT.lock() {
+        r.retain(|x| *x != id);
+        r.insert(0, id);
+        r.truncate(RECENT_MAX);
+    }
+}
+
+fn recent() -> Vec<&'static str> {
+    RECENT.lock().map(|r| r.clone()).unwrap_or_default()
+}
+
+struct Item {
+    id: &'static str,
+    label: &'static str,
+    group: &'static str,
+    keys: String,
+    /// Lowercased "label russian-label id group" searched by the query.
+    haystack: Vec<char>,
+}
+
+/// Subsequence match of `q` (lowercased) in `text`; consecutive characters
+/// and a match at the start of a word score more. None when not all found.
+fn score(q: &[char], text: &[char]) -> Option<i64> {
+    let (mut qi, mut s, mut last) = (0, 0i64, None::<usize>);
+    for (i, c) in text.iter().enumerate() {
+        if qi < q.len() && *c == q[qi] {
+            s += if last == Some(i.wrapping_sub(1)) { 8 } else { 1 };
+            if i == 0 || text[i - 1] == ' ' {
+                s += 6;
+            }
+            last = Some(i);
+            qi += 1;
+        }
+    }
+    (qi == q.len()).then_some(s)
+}
+
+/// Indices of `items` matching `query`, best first; with no query the
+/// recently used first, then the registry order.
+fn filter(items: &[Item], query: &str, recent: &[&str]) -> Vec<usize> {
+    let q: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    let recency = |id: &str| recent.iter().position(|r| *r == id).map_or(0, |p| (RECENT_MAX - p) as i64);
+    let mut scored: Vec<(i64, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| {
+            let base = if q.is_empty() { 0 } else { score(&q, &it.haystack)? * 10 };
+            // A whole-substring hit beats a scattered one.
+            let bonus = if !q.is_empty() && it.haystack.windows(q.len()).any(|w| w == &q[..]) { 200 } else { 0 };
+            Some((base + bonus + recency(it.id) * 1000 - i as i64 / 4, i))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().take(SHOWN_MAX).map(|(_, i)| i).collect()
+}
+
+fn items(cx: &App) -> Vec<Item> {
+    let defs = keymap::actions();
+    keymap::rows(cx)
+        .into_iter()
+        .filter(|(id, ..)| *id != "OpenPalette")
+        .map(|(id, label, group, keys, _)| {
+            let ru = defs.iter().find(|d| d.id == id).map(|d| d.label).unwrap_or(label);
+            // Both the shown and the Russian label are searchable.
+            let haystack = format!("{label} {ru} {id} {}", tr(group)).to_lowercase().chars().collect();
+            Item { id, label, group, keys: keys.iter().map(|k| keymap::display(k)).collect::<Vec<_>>().join(" / "), haystack }
+        })
+        .collect()
+}
+
+/// Opens the palette as a dialog over `workspace`.
+pub fn open(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| Palette::new(items(cx), workspace, window, cx));
+    let input = view.read(cx).input.clone();
+    let first = std::cell::Cell::new(true);
+    window.open_centered(cx, move |dialog, window, cx| {
+        if first.replace(false) {
+            input.focus_handle(cx).focus(window, cx);
+        }
+        dialog.title(tr("Палитра команд")).w(crate::ui::s(640.)).child(view.clone())
+    });
+}
+
+pub struct Palette {
+    input: Entity<InputState>,
+    items: Vec<Item>,
+    selected: usize,
+    /// Scroll of the result list, kept on the selected row.
+    scroll: ScrollHandle,
+    workspace: WeakEntity<Workspace>,
+    _subs: Vec<Subscription>,
+}
+
+impl Palette {
+    fn new(items: Vec<Item>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Команда или путь (C:\\..., /...)")));
+        let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => {
+                this.selected = 0;
+                this.scroll.scroll_to_item(0);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.run_selected(window, cx),
+            _ => {}
+        })];
+        Self { input, items, selected: 0, scroll: ScrollHandle::new(), workspace, _subs: subs }
+    }
+
+    fn matches(&self, cx: &App) -> Vec<usize> {
+        filter(&self.items, self.input.read(cx).value().as_ref(), &recent())
+    }
+
+    fn looks_like_path(q: &str) -> bool {
+        let t = q.trim();
+        t.starts_with('/')
+            || t.starts_with("\\\\")
+            || (t.len() >= 3
+                && t.as_bytes()[0].is_ascii_alphabetic()
+                && t.as_bytes()[1] == b':'
+                && matches!(t.as_bytes()[2], b'\\' | b'/'))
+    }
+
+    fn run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.input.read(cx).value().trim().to_string();
+        if Self::looks_like_path(&raw) && self.matches(cx).is_empty() {
+            window.close_dialog(cx);
+            crate::workspace::api_open(std::path::PathBuf::from(raw), false, None, cx);
+            return;
+        }
+        let Some(&ix) = self.matches(cx).get(self.selected) else { return };
+        self.run(ix, window, cx);
+    }
+
+    fn run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.items[ix].id;
+        remember(id);
+        window.close_dialog(cx);
+        // Pane commands act where the focus is: give it to the active pane.
+        let _ = self.workspace.update(cx, |ws, cx| ws.focus_active(window, cx));
+        if let Some(def) = keymap::actions().into_iter().find(|d| d.id == id) {
+            window.dispatch_action((def.make)(), cx);
+        }
+    }
+}
+
+impl Render for Palette {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let raw_query = self.input.read(cx).value().trim().to_string();
+        let path_jump = Self::looks_like_path(&raw_query).then_some(raw_query);
+        let matches = self.matches(cx);
+        self.selected = self.selected.min(matches.len().saturating_sub(1));
+        let theme = cx.theme();
+        let (active, muted) = (theme.list_active, theme.muted_foreground);
+        let count = matches.len();
+        v_flex()
+            .gap_2()
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| match ev.keystroke.key.as_str() {
+                "down" => {
+                    this.selected = (this.selected + 1).min(count.saturating_sub(1));
+                    this.scroll.scroll_to_item(this.selected);
+                    cx.notify();
+                }
+                "up" => {
+                    this.selected = this.selected.saturating_sub(1);
+                    this.scroll.scroll_to_item(this.selected);
+                    cx.notify();
+                }
+                _ => {}
+            }))
+            .child(Input::new(&self.input))
+            .when_some(path_jump, |d, target| {
+                let go = target.clone();
+                d.child(
+                    h_flex()
+                        .id("palette-path-jump")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(active)
+                        .cursor_pointer()
+                        .child(div().text_sm().child(trf("Перейти к пути: {}", &[&target])))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            window.close_dialog(cx);
+                            crate::workspace::api_open(std::path::PathBuf::from(&go), false, None, cx);
+                        })),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("palette-list")
+                    .max_h(crate::ui::s(380.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(matches.into_iter().enumerate().map(|(row, ix)| {
+                        let it = &self.items[ix];
+                        h_flex()
+                            .id(("palette-row", row))
+                            .px_2()
+                            .py_1()
+                            .gap_3()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .when(row == self.selected, |d| d.bg(active))
+                            .child(div().text_sm().flex_shrink_0().child(it.label))
+                            .child(div().text_xs().text_color(muted).truncate().child(tr(it.group)))
+                            .child(div().flex_1())
+                            .when(!it.keys.is_empty(), |d| {
+                                d.child(div().text_xs().text_color(muted).flex_shrink_0().child(it.keys.clone()))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| this.run(ix, window, cx)))
+                    })),
+            )
+            .child(div().text_xs().text_color(muted).child(tr("↑↓ — выбор, Enter — выполнить, Esc — закрыть")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, filter};
+
+    fn item(id: &'static str, label: &'static str) -> Item {
+        Item { id, label, group: "", keys: String::new(), haystack: format!("{label} {id}").to_lowercase().chars().collect() }
+    }
+
+    #[test]
+    fn filters_and_ranks() {
+        let items = vec![item("Refresh", "Обновить"), item("Rename", "Переименовать"), item("NewTab", "Новая вкладка")];
+        assert_eq!(filter(&items, "", &[]).len(), 3);
+        assert_eq!(filter(&items, "nwtb", &[]), vec![2]);
+        assert_eq!(filter(&items, "обнов", &[]), vec![0]);
+        assert!(filter(&items, "zzz", &[]).is_empty());
+        // Recently used first with an empty query.
+        assert_eq!(filter(&items, "", &["NewTab"])[0], 2);
+    }
+}

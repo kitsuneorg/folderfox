@@ -1,0 +1,276 @@
+name: build
+
+# Releases only: tests, clippy and smoke checks run locally (Linux) and on a
+# Windows machine before a tag is pushed, so CI minutes go to release builds.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: cargo build --workspace --release --locked
+      - uses: actions/upload-artifact@v5
+        id: unsigned-binaries
+        with:
+          name: folderfox-windows-x64
+          path: |
+            target/release/folderfox.exe
+            target/release/folderfox-look.exe
+            target/release/folderfox-preview-worker.exe
+            target/release/folderfox_dialog.dll
+      # Authenticode signing through SignPath Foundation (free for open source).
+      # Runs only when the SIGNPATH_ORGANIZATION_ID repository variable is set;
+      # every request waits for a manual approval in SignPath. The signed files
+      # replace the built ones, so the installer and the zip carry them.
+      - name: Sign binaries (SignPath)
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: folderfox
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: binaries
+          github-artifact-id: ${{ steps.unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed-binaries
+          parameters: |
+            version: ${{ toJSON(steps.ver.outputs.version) }}
+      - name: Use signed binaries
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          foreach ($f in 'folderfox.exe','folderfox-look.exe','folderfox-preview-worker.exe','folderfox_dialog.dll') {
+            $s = Get-ChildItem -Recurse -File signed-binaries -Filter $f | Select-Object -First 1
+            if (-not $s) { throw "$f missing from the signed artifact" }
+            Copy-Item $s.FullName "target\release\$f" -Force
+          }
+      # libmpv for the installer's optional player task; without it the
+      # installer is built with no such task.
+      - name: libmpv for the installer
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $rel = Invoke-RestMethod -Headers @{ Authorization = "Bearer $env:GH_TOKEN" } `
+            https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } | Select-Object -First 1
+          if (-not $asset) { throw "no mpv-dev x86_64 asset in $($rel.tag_name)" }
+          Invoke-WebRequest $asset.browser_download_url -OutFile mpv-dev.7z
+          7z e mpv-dev.7z -ompv libmpv-2.dll -r -y
+          if (-not (Test-Path mpv\libmpv-2.dll)) { throw "libmpv-2.dll not in $($asset.name)" }
+          @(
+            "libmpv-2.dll is libmpv from mpv (https://mpv.io), GPL-2.0-or-later."
+            "Windows build: $($asset.browser_download_url)"
+            "Source code: https://github.com/mpv-player/mpv and https://github.com/shinchiro/mpv-winbuild-cmake"
+            "Delete this file and libmpv-2.dll to remove the player; FolderFox then shows a video frame instead."
+          ) | Set-Content mpv\libmpv-README.txt
+      # Own installer (crates/folderfox-setup): the release files are zipped and embedded
+      # into folderfox-setup.exe through FOLDERFOX_SETUP_PAYLOAD; libmpv only when the step above got it.
+      - name: Installer
+        shell: pwsh
+        run: |
+          $stage = "$PWD\payload"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          foreach ($f in 'folderfox.exe','folderfox-look.exe','folderfox-preview-worker.exe','folderfox_dialog.dll') {
+            Copy-Item "target\release\$f" $stage
+          }
+          Copy-Item README.md, LICENSE, CHANGELOG.md, CHANGELOG.ru.md $stage
+          if (Test-Path mpv\libmpv-2.dll) { Copy-Item mpv\libmpv-2.dll, mpv\libmpv-README.txt $stage }
+          7z a -tzip -mx=9 "$PWD\payload.zip" "$stage\*" | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:FOLDERFOX_SETUP_PAYLOAD = "$PWD\payload.zip"
+          cargo build -p folderfox-setup --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\folderfox-setup.exe dist\folderfox-setup.exe
+      - uses: actions/upload-artifact@v5
+        id: unsigned-setup
+        with:
+          name: folderfox-windows-setup
+          path: dist/folderfox-setup.exe
+      # The installer is built from the signed files above, then signed itself.
+      - name: Sign installer (SignPath)
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: folderfox
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed-setup
+          parameters: |
+            version: ${{ toJSON(steps.ver.outputs.version) }}
+      - name: Use signed installer
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          $s = Get-ChildItem -Recurse -File signed-setup -Filter folderfox-setup.exe | Select-Object -First 1
+          if (-not $s) { throw "folderfox-setup.exe missing from the signed artifact" }
+          Copy-Item $s.FullName dist\folderfox-setup.exe -Force
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          name="folderfox-$GITHUB_REF_NAME-windows-x64"
+          mkdir -p "dist/$name"
+          cp target/release/folderfox.exe target/release/folderfox-look.exe target/release/folderfox-preview-worker.exe target/release/folderfox_dialog.dll README.md LICENSE CHANGELOG.md CHANGELOG.ru.md "dist/$name/"
+          (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null && rm -r "$name")
+          cp target/release/folderfox.exe "dist/$name.exe"
+          mv dist/folderfox-setup.exe "dist/$name-setup.exe"
+      - uses: actions/upload-artifact@v5
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: release-windows
+          path: dist/*
+
+  linux:
+    # 22.04 for an older glibc, so the binary runs on more distributions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev \
+            desktop-file-utils
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p folderfox -p folderfox-preview-worker
+      - name: Package
+        run: |
+          ref="${GITHUB_REF_NAME//\//-}"
+          name="folderfox-$ref-linux-x64"
+          mkdir -p "dist/$name"
+          cp target/release/folderfox target/release/folderfox-look target/release/folderfox-preview-worker README.md LICENSE CHANGELOG.md packaging/folderfox.desktop packaging/folderfox.png packaging/install.sh packaging/folderfox.portal packaging/org.freedesktop.impl.portal.desktop.folderfox.service "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+      - name: AppImage
+        run: |
+          # libmpv is not bundled: the player loads it at run time when present.
+          ref="${GITHUB_REF_NAME//\//-}"
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/metainfo AppDir/usr/share/icons/hicolor/256x256/apps
+          cp target/release/folderfox target/release/folderfox-look target/release/folderfox-preview-worker AppDir/usr/bin/
+          # AppStream wants the desktop file and the metadata named after the id.
+          id=io.github.kitsuneorg.FolderFox
+          sed 's/^Icon=.*/Icon=folderfox/' packaging/folderfox.desktop > "AppDir/usr/share/applications/$id.desktop"
+          cp "AppDir/usr/share/applications/$id.desktop" "AppDir/$id.desktop"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sed "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"$version\" date=\"$(date -u +%F)\"/>|" \
+            packaging/folderfox.appdata.xml > "AppDir/usr/share/metainfo/$id.appdata.xml"
+          cp packaging/folderfox.png AppDir/folderfox.png
+          cp packaging/folderfox.png AppDir/usr/share/icons/hicolor/256x256/apps/folderfox.png
+          ln -s usr/bin/folderfox AppDir/AppRun
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          # No FUSE on the runner: run the tool extracted.
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run AppDir "dist/folderfox-$ref-x86_64.AppImage"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: folderfox-linux-x64
+          path: |
+            dist/*.tar.gz
+            dist/*.AppImage
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      # Needed to create the GitHub release.
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+      - name: Release notes from CHANGELOG
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            /^## / { if (found) exit; if (index($0, "[" v "]")) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || echo "FolderFox $GITHUB_REF_NAME" > notes.md
+      # Signs every package with the trusted comment `folderfox <version> <file>`;
+      # the updater checks it, so a signature cannot be reused for another
+      # version or file. The secret key (unencrypted, minisign -W) lives in the
+      # MINISIGN_SECRET_KEY repository secret.
+      - name: Sign release files
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          # Without the secret the release is published unsigned; the updater
+          # then only reports the new version and never installs it.
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then echo "::warning::MINISIGN_SECRET_KEY is not set; release files are not signed"; exit 0; fi
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends minisign
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          version="${GITHUB_REF_NAME#v}"
+          for f in artifacts/release-windows/*.zip artifacts/folderfox-linux-x64/*.tar.gz artifacts/folderfox-linux-x64/*.AppImage; do
+            name=$(basename "$f")
+            minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f" -t "folderfox $version $name" < /dev/null
+          done
+          rm -f "$RUNNER_TEMP/minisign.key"
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: FolderFox ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: notes.md
+          files: |
+            artifacts/release-windows/*
+            artifacts/folderfox-linux-x64/*.tar.gz
+            artifacts/folderfox-linux-x64/*.tar.gz.minisig
+            artifacts/folderfox-linux-x64/*.AppImage
+            artifacts/folderfox-linux-x64/*.AppImage.minisig
+          fail_on_unmatched_files: false
+
+  # Opens a pull request to microsoft/winget-pkgs with the new installer:
+  # dev pre-releases go to kitsuneorg.FolderFox.Preview, releases to kitsuneorg.FolderFox.
+  # Needs the WINGET_TOKEN secret (classic token, public_repo) and a fork of
+  # winget-pkgs under the owner's account; the first version of each package
+  # is submitted by hand (packaging/winget). Skipped without the token.
+  winget:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - uses: vedantmgoyal9/winget-releaser@v2
+        if: env.WINGET_TOKEN != ''
+        with:
+          identifier: ${{ contains(github.ref_name, '-') && 'kitsuneorg.FolderFox.Preview' || 'kitsuneorg.FolderFox' }}
+          installers-regex: '-windows-x64-setup\.exe$'
+          release-tag: ${{ github.ref_name }}
+          token: ${{ secrets.WINGET_TOKEN }}

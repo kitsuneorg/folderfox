@@ -1,0 +1,74 @@
+# Starter suppressions for scripts/valgrind.sh: noise from GPU drivers, fontconfig
+# and the Wayland/X11 client libraries, none of which is FolderFox's own memory.
+# Add more with `valgrind --gen-suppressions=all`.
+
+{
+   vulkan-driver-init
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/libvulkan*.so*
+}
+{
+   mesa-driver
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/libvulkan_*.so*
+}
+{
+   mesa-gallium
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/dri/*_dri.so
+}
+{
+   nvidia-driver
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/libnvidia-*.so*
+}
+{
+   fontconfig
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/libfontconfig.so*
+}
+{
+   freetype
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/libfreetype.so*
+}
+{
+   wayland-client
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/libwayland-client.so*
+}
+{
+   xkbcommon
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/libxkbcommon*.so*
+}
+{
+   libxcb
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   obj:*/libxcb*.so*
+}
+{
+   dl-init
+   Memcheck:Leak
+   match-leak-kinds: definite,possible,reachable
+   ...
+   fun:_dl_init
+}

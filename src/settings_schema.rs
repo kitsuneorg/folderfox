@@ -1,0 +1,598 @@
+//! Persistent configuration schemas (`Appearance`, `PreviewSettings`, `UiConfig`, `General`).
+
+use gpui_kit::*;
+
+/// Light/dark/system theme, palettes and colours, in
+/// `%APPDATA%\\FolderFox\\appearance.json`:
+/// `{"mode":"dark","accent":"8b5cf6","dark_preset":"graphite","colors":{"dark.bg":"101010"},"radius":4}`.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Appearance {
+    /// "system", "light" or "dark".
+    #[serde(default)]
+    pub mode: String,
+    /// RGB hex without '#', "system" for the OS accent colour, or None for
+    /// the theme's own.
+    #[serde(default)]
+    pub accent: Option<String>,
+    /// Palette (`themes::PRESETS` key) of each mode; None = gpui-kit's own.
+    #[serde(default)]
+    pub dark_preset: Option<String>,
+    #[serde(default)]
+    pub light_preset: Option<String>,
+    /// Own colours over the palette: "dark.bg" / "light.fg"... -> RGB hex.
+    #[serde(default)]
+    pub colors: std::collections::BTreeMap<String, String>,
+    /// Corner radius in pixels; None = the theme's.
+    #[serde(default)]
+    pub radius: Option<f32>,
+    /// Interface font family; None = the theme's.
+    #[serde(default)]
+    pub ui_font: Option<String>,
+    /// Monospace font family; None = the theme's.
+    #[serde(default)]
+    pub mono_font: Option<String>,
+}
+
+impl Appearance {
+    /// First-run defaults: when the saved file has no `dark_preset` key at all
+    /// (or there is no file), dark mode uses the Carbon palette. An explicit
+    /// value, including `null`, is a user's choice and is kept.
+    pub fn with_defaults(mut self, raw: Option<&str>) -> Self {
+        let json = raw.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+        let has = |k: &str| json.as_ref().is_some_and(|v| v.get(k).is_some());
+        if !has("dark_preset") && self.dark_preset.is_none() {
+            self.dark_preset = Some("carbon".into());
+        }
+        // New profiles follow the OS accent colour; a saved `null` is kept.
+        if !has("accent") && self.accent.is_none() {
+            self.accent = Some("system".into());
+        }
+        self
+    }
+
+    /// The palette key of the mode ("dark" / "light").
+    pub fn preset_of(&self, dark: bool) -> Option<&str> {
+        if dark { self.dark_preset.as_deref() } else { self.light_preset.as_deref() }
+    }
+}
+
+impl Global for Appearance {}
+
+pub const ACCENTS: [(&str, &str); 7] = [
+    ("Синий", "3b82f6"),
+    ("Фиолетовый", "8b5cf6"),
+    ("Розовый", "ec4899"),
+    ("Красный", "ef4444"),
+    ("Оранжевый", "f97316"),
+    ("Зелёный", "22c55e"),
+    ("Бирюзовый", "14b8a6"),
+];
+
+fn appearance_file() -> Option<std::path::PathBuf> {
+    crate::util::config_dir().map(|d| d.join("appearance.json"))
+}
+
+/// Loads and applies the saved appearance; call once at start.
+pub fn init_appearance(cx: &mut App) {
+    crate::themes::scan_user();
+    let raw = appearance_file().and_then(|f| std::fs::read_to_string(f).ok());
+    let saved: Appearance = raw
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Appearance>(t).ok())
+        .unwrap_or_default()
+        .with_defaults(raw.as_deref());
+    apply_appearance(saved, None, cx);
+}
+
+pub fn apply_appearance(a: Appearance, window: Option<&mut Window>, cx: &mut App) {
+    use gpui_kit::component::{Theme, ThemeMode};
+    match a.mode.as_str() {
+        "light" => Theme::change(ThemeMode::Light, window, cx),
+        "dark" => Theme::change(ThemeMode::Dark, window, cx),
+        _ => Theme::sync_system_appearance(window, cx),
+    }
+    {
+        let theme = Theme::global_mut(cx);
+        let dark = theme.mode.is_dark();
+        let mode = if dark { "dark" } else { "light" };
+        let mut base = match a.preset_of(dark).and_then(|k| crate::themes::colors_of(k, dark)) {
+            Some(c) => c.map(crate::themes::color),
+            None => crate::themes::base_of(theme),
+        };
+        let mut changed = a.preset_of(dark).is_some();
+        for (i, (role, _)) in crate::themes::ROLES.iter().enumerate() {
+            if let Some(c) = a.colors.get(&format!("{mode}.{role}")).and_then(|h| crate::themes::parse(h)) {
+                base[i] = c;
+                changed = true;
+            }
+        }
+        if changed {
+            crate::themes::apply(theme, base);
+        }
+        if a.preset_of(dark) == Some("carbon") {
+            crate::design::theme_bridge::apply_tokens(theme, &crate::design::tokens::DesignTokens::CARBON);
+        }
+        if let Some(r) = a.radius {
+            theme.radius = px(r.clamp(0., 16.));
+            theme.radius_lg = px((r * 1.5).clamp(0., 24.));
+        }
+    }
+    let accent_rgb = match a.accent.as_deref() {
+        Some("system") => crate::sysaccent::system_accent(),
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => None,
+    };
+    if let Some(rgb) = accent_rgb {
+        let color: Hsla = gpui_kit::rgb(rgb).into();
+        let theme = Theme::global_mut(cx);
+        theme.primary = color;
+        theme.primary_hover = color.opacity(0.9);
+        theme.primary_active = color.opacity(0.8);
+        theme.ring = color;
+        theme.list_active = color.opacity(0.18);
+        theme.list_active_border = color;
+    }
+    if let Some(path) = appearance_file() {
+        let _ = crate::util::write_json_atomic(&path, &a, false);
+    }
+    let (a_ui_font, a_mono_font) = (a.ui_font.clone(), a.mono_font.clone());
+    cx.set_global(a);
+    // Theme::change resets font sizes; keep the UI scale.
+    let scale = crate::pane::ui_scale(cx);
+    let theme = Theme::global_mut(cx);
+    theme.font_size = px(16. * scale);
+    theme.mono_font_size = px(13. * scale);
+    // Fonts: remember the theme's own on the first call, restore them for None.
+    static THEME_FONTS: std::sync::OnceLock<(SharedString, SharedString)> = std::sync::OnceLock::new();
+    let (def_ui, def_mono) = THEME_FONTS.get_or_init(|| (theme.font_family.clone(), theme.mono_font_family.clone()));
+    let pick = |own: &Option<String>, def: &SharedString| match own.as_deref().map(str::trim) {
+        Some(f) if !f.is_empty() => SharedString::from(f.to_string()),
+        _ => def.clone(),
+    };
+    let (ui, mono) = (pick(&a_ui_font, def_ui), pick(&a_mono_font, def_mono));
+    theme.font_family = ui;
+    theme.mono_font_family = mono;
+    // Dialogs dim the window behind them clearly (the default is ~5%).
+    theme.overlay = gpui_kit::hsla(0., 0., 0., if theme.mode.is_dark() { 0.5 } else { 0.32 });
+    cx.refresh_windows();
+}
+
+/// What the preview pane shows, in `%APPDATA%\\FolderFox\\preview.json`:
+/// `{"off":["exe"],"office_system":true,"max_mb":300}`. Kinds are the keys of
+/// `preview::KINDS`; storing the switched-off ones keeps new kinds on.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PreviewSettings {
+    pub off: std::collections::BTreeSet<String>,
+    /// Windows: Office and other documents through Explorer's preview
+    /// handlers when one is installed (otherwise FolderFox's own text view).
+    pub office_system: bool,
+    /// Heavy formats (3D, STEP, PSD, PDF, RAW, archives) above this size are skipped;
+    /// 0 = no limit.
+    pub max_mb: u64,
+    /// Hints under pictures, models and archives ("wheel to zoom"...).
+    pub hints: bool,
+    /// Format details: pages, tags, picture size...
+    pub props: bool,
+    /// Name, type, size and date of the file under the preview.
+    pub details: bool,
+    /// Files inside archives are unpacked to a temporary folder and shown
+    /// like any other file.
+    pub archive_files: bool,
+    /// Videos play in the preview through libmpv (when installed).
+    pub player: bool,
+}
+
+impl Default for PreviewSettings {
+    fn default() -> Self {
+        Self {
+            off: Default::default(),
+            office_system: true,
+            max_mb: 300,
+            hints: true,
+            props: true,
+            details: true,
+            archive_files: true,
+            player: true,
+        }
+    }
+}
+
+impl Global for PreviewSettings {}
+
+impl PreviewSettings {
+    pub fn get(cx: &App) -> PreviewSettings {
+        cx.try_global::<PreviewSettings>().cloned().unwrap_or_default()
+    }
+
+    pub fn on(&self, kind: &str) -> bool {
+        !self.off.contains(kind)
+    }
+}
+
+fn preview_file() -> Option<std::path::PathBuf> {
+    crate::util::config_dir().map(|d| d.join("preview.json"))
+}
+
+pub fn init_preview_settings(cx: &mut App) {
+    let saved: PreviewSettings = preview_file()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    cx.set_global(saved);
+}
+
+/// Saves and applies; the preview pane reloads what it shows.
+pub fn set_preview_settings(s: PreviewSettings, cx: &mut App) {
+    if let Some(path) = preview_file() {
+        let _ = crate::util::write_json_atomic(&path, &s, false);
+    }
+    cx.set_global(s);
+}
+
+/// Fine-grained UI visibility & feature toggles so users can keep FolderFox as
+/// minimal or as feature-rich as they prefer.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Internal schema version for one-time UI layout migrations.
+    pub layout_version: u8,
+    /// Show the left Sidebar.
+    pub show_sidebar: bool,
+    /// Show the compact tool-icon dock at the bottom of the Sidebar.
+    pub show_sidebar_tools: bool,
+    /// Title-bar tab look: "browser" (rounded tab grown out of the toolbar)
+    /// or "pills" (capsules).
+    pub tab_style: String,
+    /// A collapsed sidebar is a strip of place icons that slides the full
+    /// panel out over the files on hover; off = the classic tool rail.
+    pub sidebar_hover: bool,
+    /// Show the bottom Status Bar.
+    pub show_status_bar: bool,
+    /// Show the clickable Git branch pill in the Status Bar.
+    pub show_status_git: bool,
+    /// Show file metadata hover card near the cursor.
+    pub hover_cards: bool,
+    /// Feature toggles (hide unwanted buttons across toolbar, sidebar, and RMB):
+    pub feat_git: bool,
+    pub feat_disk_usage: bool,
+    pub feat_shelf: bool,
+    pub feat_tags: bool,
+    pub feat_organizer: bool,
+    pub feat_clouds: bool,
+    /// Receiving files over LocalSend (LAN). Off by default (opens a listening port).
+    pub feat_localsend: bool,
+    /// Plain/explicit-TLS FTP profiles in the cloud dialog. Off by default.
+    pub feat_ftp: bool,
+    pub feat_dupes: bool,
+    pub feat_speedtest: bool,
+    pub feat_terminal: bool,
+    pub feat_propcols: bool,
+    pub feat_recycle: bool,
+    pub feat_quicklook: bool,
+    /// WSL distributions in the sidebar (Windows).
+    pub feat_wsl: bool,
+    /// "Convert to" in the file context menu.
+    pub feat_convert: bool,
+}
+
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl UiConfig {
+    pub fn all() -> Self {
+        Self {
+            layout_version: 3,
+            show_sidebar: true,
+            show_sidebar_tools: true,
+            tab_style: "browser".into(),
+            sidebar_hover: true,
+            show_status_bar: true,
+            show_status_git: true,
+            hover_cards: true,
+            feat_git: true,
+            feat_disk_usage: true,
+            feat_shelf: true,
+            feat_tags: true,
+            feat_organizer: true,
+            feat_clouds: true,
+            feat_localsend: false,
+            feat_ftp: false,
+            feat_dupes: true,
+            feat_speedtest: true,
+            feat_terminal: true,
+            feat_propcols: true,
+            feat_recycle: true,
+            feat_quicklook: true,
+            feat_wsl: true,
+            feat_convert: true,
+        }
+    }
+
+    pub fn standard() -> Self {
+        Self {
+            layout_version: 3,
+            show_sidebar: true,
+            show_sidebar_tools: true,
+            tab_style: "browser".into(),
+            sidebar_hover: true,
+            show_status_bar: true,
+            show_status_git: true,
+            hover_cards: true,
+            feat_git: true,
+            feat_disk_usage: true,
+            feat_shelf: true,
+            feat_tags: true,
+            feat_organizer: false,
+            feat_clouds: true,
+            feat_localsend: false,
+            feat_ftp: false,
+            feat_dupes: false,
+            feat_speedtest: false,
+            feat_terminal: true,
+            feat_propcols: false,
+            feat_recycle: true,
+            feat_quicklook: true,
+            feat_wsl: true,
+            feat_convert: true,
+        }
+    }
+
+    pub fn minimal() -> Self {
+        Self {
+            layout_version: 3,
+            show_sidebar: true,
+            show_sidebar_tools: false,
+            tab_style: "browser".into(),
+            sidebar_hover: true,
+            show_status_bar: true,
+            show_status_git: false,
+            hover_cards: true,
+            feat_git: false,
+            feat_disk_usage: false,
+            feat_shelf: false,
+            feat_tags: false,
+            feat_organizer: false,
+            feat_clouds: false,
+            feat_localsend: false,
+            feat_ftp: false,
+            feat_dupes: false,
+            feat_speedtest: false,
+            feat_terminal: true,
+            feat_propcols: false,
+            feat_recycle: true,
+            feat_quicklook: true,
+            feat_wsl: true,
+            feat_convert: true,
+        }
+    }
+}
+
+/// General options, in `%APPDATA%\\FolderFox\\general.json`:
+/// `{"search":"auto","language":"ru","disk_search":true}`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct General {
+    /// "auto" (index, else fzf, else folder walk), "index", "fzf" or "builtin".
+    pub search: String,
+    /// "ru" or "en".
+    pub language: String,
+    /// The disk search field in the toolbar; when off only the filter is
+    /// there and Ctrl+E brings the field up while it is used.
+    pub disk_search: bool,
+    /// Filter and search fields stay open in the toolbar instead of folding
+    /// into icons when empty.
+    pub fields_open: bool,
+    /// Show " → target" after symlink names in the file list.
+    pub show_link_targets: bool,
+    /// Hidden files (dot files, Windows hidden attribute) in every pane; Ctrl+H flips it.
+    pub show_hidden: bool,
+    /// Terminal command for "open terminal here" (empty = automatic).
+    pub terminal: String,
+    /// Folders handed over by other programs: "tab" (a new tab of the open
+    /// window) or "window" (a new window).
+    pub folder_target: String,
+    /// Show the FPS / frame time / memory badge in the status bar (also in release builds).
+    pub show_perf: bool,
+    /// Keep running quietly in the system tray (Windows) with trimmed RAM when windows close.
+    pub keep_in_tray: bool,
+    /// Intercept newly opened Windows Explorer windows (`CabinetWClass`) and redirect to FolderFox.
+    pub catch_explorer: bool,
+    /// Icon pack: "" = platform default, "builtin", "system", "theme:<id>" (freedesktop) or a legacy folder pack name.
+    pub icon_pack: String,
+    /// Use FolderFox's own fast context menu on Windows (with "Windows system menu..." & Shift+RMB fallback).
+    pub own_context_menu: bool,
+    /// Move local-drive files straight into `$Recycle.Bin` instead of waiting for Shell COM.
+    pub fast_recycle: bool,
+    /// Serialize concurrent copy/move jobs targeting the same physical disk.
+    pub disk_queue_enabled: bool,
+    /// Maximum concurrent copy/move jobs per physical disk when `disk_queue_enabled` is on.
+    pub disk_queue_max_per_disk: usize,
+    /// Periodically check for signed releases in the background (skips metered connections & active copies).
+    pub auto_update: bool,
+    /// Optional mirror / proxy base URL for release checks (empty = GitHub Releases directly).
+    pub update_mirror: String,
+    /// Linux: also put `text/uri-list` on the clipboard when copying files.
+    /// Off = Thunar-like (text fields get plain paths); on helps apps that
+    /// only read uri-list (Dolphin, Qt dialogs, browser uploads).
+    pub clipboard_uri_list: bool,
+    /// Right-button mouse gestures in file panes (see `gesture.rs`).
+    pub mouse_gestures: bool,
+    /// Scrollbar over the right edge of the file list.
+    pub list_scrollbar: bool,
+    /// Middle-button autoscroll in the file list.
+    pub middle_autoscroll: bool,
+    /// Fine (continuous) view zoom; off = the old whole levels.
+    pub smooth_zoom: bool,
+    /// Custom UI chrome & feature visibility settings.
+    pub ui: UiConfig,
+    /// "Convert to" options (ffmpeg).
+    pub convert: crate::convert::ConvertConfig,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            search: "auto".into(),
+            // First start: the system language (Russian or English).
+            language: crate::i18n::system_language().into(),
+            disk_search: true,
+            fields_open: false,
+            show_link_targets: false,
+            show_hidden: false,
+            terminal: String::new(),
+            folder_target: "tab".into(),
+            show_perf: cfg!(feature = "dev"),
+            keep_in_tray: false,
+            catch_explorer: false,
+            icon_pack: String::new(),
+            own_context_menu: true,
+            fast_recycle: true,
+            disk_queue_enabled: true,
+            disk_queue_max_per_disk: 1,
+            auto_update: true,
+            update_mirror: String::new(),
+            clipboard_uri_list: false,
+            mouse_gestures: true,
+            list_scrollbar: true,
+            middle_autoscroll: true,
+            smooth_zoom: true,
+            ui: UiConfig::default(),
+            convert: Default::default(),
+        }
+    }
+}
+
+impl Global for General {}
+
+impl General {
+    pub fn get(cx: &App) -> General {
+        cx.try_global::<General>().cloned().unwrap_or_default()
+    }
+
+    pub fn search_engine(&self) -> crate::everything::Engine {
+        use crate::everything::Engine;
+        match self.search.as_str() {
+            "index" => Engine::Index,
+            "builtin" => Engine::Builtin,
+            "fzf" => Engine::Fzf,
+            "folderfox" => Engine::FolderFox,
+            _ => Engine::Auto,
+        }
+    }
+}
+
+fn general_file() -> Option<std::path::PathBuf> {
+    crate::util::config_dir().map(|d| d.join("general.json"))
+}
+
+pub fn init_general(cx: &mut App) {
+    let mut saved: General = general_file()
+        .map(|f| crate::util::load_json_resilient(&f))
+        .unwrap_or_default();
+    if saved.ui.layout_version == 2 {
+        // One-time migration from dev.16 layouts: show the tool dock again.
+        saved.ui.show_sidebar_tools = true;
+        saved.ui.layout_version = 3;
+        if let Some(path) = general_file() {
+            let _ = crate::util::write_json_atomic(&path, &saved, false);
+        }
+    } else if saved.ui.layout_version < 3 {
+        saved.ui.layout_version = 3;
+    }
+    crate::gesture::set_enabled(saved.mouse_gestures);
+    crate::i18n::set_language(&saved.language);
+    crate::pane::configure_list_features(saved.smooth_zoom, saved.list_scrollbar, saved.middle_autoscroll);
+    crate::icon_theme::set_active(&saved.icon_pack);
+    crate::ops::configure_queue(
+        saved.fast_recycle,
+        saved.disk_queue_enabled,
+        saved.disk_queue_max_per_disk,
+    );
+    #[cfg(target_os = "linux")]
+    crate::clipboard_serve::set_offer_uri_list(saved.clipboard_uri_list);
+    #[cfg(windows)]
+    apply_explorer_catch(saved.catch_explorer);
+    cx.set_global(saved);
+}
+
+#[cfg(windows)]
+fn apply_explorer_catch(on: bool) {
+    folderfox_win::explorer_catch::set_enabled(on, |caught| {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cmd = std::process::Command::new(exe);
+            if let Some(sel) = caught.selected {
+                cmd.arg(sel);
+            } else {
+                cmd.arg(caught.folder);
+            }
+            let _ = cmd.spawn();
+        }
+    });
+}
+
+pub fn set_general(g: General, cx: &mut App) {
+    crate::gesture::set_enabled(g.mouse_gestures);
+    crate::i18n::set_language(&g.language);
+    crate::pane::configure_list_features(g.smooth_zoom, g.list_scrollbar, g.middle_autoscroll);
+    crate::icon_theme::set_active(&g.icon_pack);
+    crate::ops::configure_queue(
+        g.fast_recycle,
+        g.disk_queue_enabled,
+        g.disk_queue_max_per_disk,
+    );
+    #[cfg(target_os = "linux")]
+    crate::clipboard_serve::set_offer_uri_list(g.clipboard_uri_list);
+    #[cfg(windows)]
+    apply_explorer_catch(g.catch_explorer);
+    if let Some(path) = general_file() {
+        let _ = crate::util::write_json_atomic(&path, &g, false);
+    }
+    cx.set_global(g);
+    cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod appearance_default_tests {
+    use super::Appearance;
+
+    #[test]
+    fn accent_defaults_to_system_only_when_unset() {
+        assert_eq!(Appearance::default().with_defaults(None).accent.as_deref(), Some("system"));
+        let raw = r#"{"mode":"dark"}"#;
+        let a: Appearance = serde_json::from_str(raw).unwrap();
+        assert_eq!(a.with_defaults(Some(raw)).accent.as_deref(), Some("system"));
+        // An explicit null ("as in the theme") and an explicit colour are kept.
+        let raw = r#"{"accent":null}"#;
+        let a: Appearance = serde_json::from_str(raw).unwrap();
+        assert_eq!(a.with_defaults(Some(raw)).accent, None);
+        let raw = r#"{"accent":"8b5cf6"}"#;
+        let a: Appearance = serde_json::from_str(raw).unwrap();
+        assert_eq!(a.with_defaults(Some(raw)).accent.as_deref(), Some("8b5cf6"));
+    }
+
+    #[test]
+    fn dark_defaults_to_carbon_only_when_unset() {
+        // No file: Carbon in dark, light untouched.
+        let a = Appearance::default().with_defaults(None);
+        assert_eq!(a.preset_of(true), Some("carbon"));
+        assert_eq!(a.preset_of(false), None);
+        // File without the key.
+        let raw = r#"{"mode":"dark"}"#;
+        let a: Appearance = serde_json::from_str(raw).unwrap();
+        assert_eq!(a.with_defaults(Some(raw)).preset_of(true), Some("carbon"));
+        // Explicit null and explicit preset are kept.
+        let raw = r#"{"mode":"dark","dark_preset":null}"#;
+        let a: Appearance = serde_json::from_str(raw).unwrap();
+        assert_eq!(a.with_defaults(Some(raw)).preset_of(true), None);
+        let raw = r#"{"dark_preset":"graphite","light_preset":"x"}"#;
+        let a: Appearance = serde_json::from_str(raw).unwrap();
+        let a = a.with_defaults(Some(raw));
+        assert_eq!(a.preset_of(true), Some("graphite"));
+        assert_eq!(a.preset_of(false), Some("x"));
+    }
+}

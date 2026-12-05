@@ -1,0 +1,989 @@
+//! Background auto-updater with `minisign` signature verification,
+//! metered-network & active-copy guards, and automatic rollback.
+//!
+//! Model (three install kinds, see `PackageKind`):
+//! - Windows portable / per-user install in a writable folder: a release
+//!   carries `folderfox-v<ver>-windows-x64.zip` (exe, look, preview worker, dialog
+//!   DLL) and `<zip>.minisig`.
+//! - Linux tar.gz install (exe folder writable, not an AppImage, not under
+//!   `/usr` outside `/usr/local`): `folderfox-v<ver>-linux-x64.tar.gz` (a top
+//!   folder with `folderfox`, `folderfox-look`, `folderfox-preview-worker`, ...) + `.minisig`.
+//! - AppImage whose folder is writable: `folderfox-v<ver>-x86_64.AppImage` +
+//!   `.AppImage.minisig`; the whole file is replaced.
+//!
+//! CI signs every package with the trusted comment `folderfox <ver> <asset>`, so
+//! the signature binds version and file name: an old signed package cannot be
+//! replayed as a newer one or under another name.
+//! - `check_and_stage` downloads both, verifies them with the key compiled into
+//!   this binary and stores them in `.folderfox-update/` beside the exe (or beside
+//!   the AppImage).
+//! - `startup_guard` (next launch, before GPUI) verifies the staged package
+//!   again, refuses anything not newer than the running version, extracts the
+//!   known files (archives; bare names at any depth, regular files only) as
+//!   `<name>.new`, swaps every file (`<name>` -> `<name>.bak`), probes
+//!   `<exe> --verify-update` and rolls everything back on failure. An AppImage
+//!   is written as `<appimage>.new`, probed, swapped in, probed again and
+//!   restored from `<appimage>.bak` if that fails. The `.bak` files and the
+//!   stage folder are removed once the new version starts cleanly.
+//! - Where FolderFox cannot replace its own files (Program Files without
+//!   elevation, read-only folders, system packages) it only reports the new
+//!   version.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::i18n::{tr, trf};
+
+/// Default GitHub Releases API endpoint for FolderFox.
+pub const RELEASES_API: &str = "https://api.github.com/repos/kitsuneorg/folderfox/releases/latest";
+
+/// Embedded minisign public key (base64, `RW...`). Debug builds may override it
+/// with `FOLDERFOX_UPDATE_PUBKEY` for testing; release builds always use this one.
+pub const MINISIGN_PUBLIC_KEY: &str = "RWTzUEz+clzHnx3b9CKnsQ4gGr85/sAIo6r5DVwxhqW3fja0G9nlKlJ+";
+
+/// Current package version compiled into this binary.
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    UpToDate,
+    Staged { version: String },
+    AvailableUnsigned { version: String, url: String },
+    /// A newer release exists but this install cannot update itself (read-only
+    /// folder, AppImage, Linux package): the user installs it from `url`.
+    Manual { version: String, url: String },
+    SkippedBusy,
+    SkippedMetered,
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct UpdateState {
+    /// "idle" | "staged" | "pending_verify" | "rolled_back"
+    #[serde(default)]
+    stage: String,
+    #[serde(default)]
+    from_version: String,
+    #[serde(default)]
+    to_version: String,
+    #[serde(default)]
+    last_check_unix: u64,
+    #[serde(default)]
+    rollback_reason: Option<String>,
+}
+
+fn state_file() -> Option<PathBuf> {
+    dirs::data_local_dir()
+        .or_else(dirs::cache_dir)
+        .map(|d| d.join("FolderFox").join("update_state.json"))
+}
+
+fn load_state() -> UpdateState {
+    state_file()
+        .map(|p| crate::util::load_json_resilient(&p))
+        .unwrap_or_default()
+}
+
+fn save_state(st: &UpdateState) {
+    if let Some(p) = state_file() {
+        let _ = crate::util::write_json_atomic(&p, st, false);
+    }
+}
+
+fn status_cell() -> &'static Mutex<Option<String>> {
+    static STATUS: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    STATUS.get_or_init(|| Mutex::new(None))
+}
+
+fn set_status_banner(msg: Option<String>) {
+    *status_cell().lock().unwrap_or_else(|e| e.into_inner()) = msg;
+}
+
+/// Returns the latest user-visible updater status or rollback notice, if any.
+pub fn status_notice() -> Option<String> {
+    status_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Runs BEFORE GPUI starts on every process launch.
+/// - Handles `--verify-update`: exits immediately with code 0 (proves OS/AV allowed the new binary to execute).
+/// - If a verified package is staged, installs it (see the module docs) and
+///   rolls every file back if the new exe does not start.
+/// - If we are booting right after a successful swap (`pending_verify`), cleans up `<exe>.bak`.
+pub fn startup_guard() {
+    if std::env::args().nth(1).as_deref() == Some("--verify-update") {
+        std::process::exit(0);
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let (kind, target) = install_target(&exe);
+    let mut state = load_state();
+    let bak = sidecar_path(&target, "bak");
+
+    if state.stage == "pending_verify" {
+        // The updated binary started cleanly: drop the backups.
+        if let Some(dir) = target.parent() {
+            // Never touch bare names next to an AppImage: that folder is not ours.
+            for name in kind.files() {
+                let _ = std::fs::remove_file(sidecar_path(&dir.join(name), "bak"));
+            }
+            let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
+        }
+        let _ = std::fs::remove_file(&bak);
+        let ver = state.to_version.clone();
+        state.stage = "idle".into();
+        state.rollback_reason = None;
+        save_state(&state);
+        if !ver.is_empty() {
+            set_status_banner(Some(trf("FolderFox обновлён до v{}", &[&ver])));
+        }
+        return;
+    }
+
+    if state.stage == "staged" {
+        let result = apply_staged_package(kind, &target, &state.to_version);
+        match result {
+            Ok(()) => {
+                state.stage = "pending_verify".into();
+                save_state(&state);
+                // Hand off execution to the new binary with the original arguments.
+                let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                if std::process::Command::new(&target).args(args).spawn().is_ok() {
+                    std::process::exit(0);
+                }
+            }
+            Err(e) => {
+                if let Some(dir) = target.parent() {
+                    let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
+                }
+                crate::debug_log!("updater: staged package rejected: {e}");
+                state.stage = "rolled_back".into();
+                state.rollback_reason = Some(trf("Обновление не установлено, выполнен откат: {}", &[&e]));
+                save_state(&state);
+                set_status_banner(state.rollback_reason.clone());
+            }
+        }
+        return;
+    }
+
+    if state.stage == "rolled_back" {
+        set_status_banner(state.rollback_reason.clone());
+    }
+}
+
+/// Folder beside the exe holding the verified package until the next launch.
+const STAGE_DIR: &str = ".folderfox-update";
+/// Files a Windows update may replace; anything else in the package is ignored.
+const WINDOWS_FILES: &[&str] = &["folderfox.exe", "folderfox-look.exe", "folderfox-preview-worker.exe", "folderfox_dialog.dll"];
+/// Files a Linux tar.gz update may replace (bare names, any folder depth).
+const LINUX_FILES: &[&str] = &["folderfox", "folderfox-look", "folderfox-preview-worker"];
+/// Largest package accepted (download and each extracted file).
+const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
+/// The AppImage probe mounts a squashfs, so it gets more time than a plain exe.
+const APPIMAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What a release asset looks like for a given install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageKind {
+    /// `folderfox-v<ver>-windows-x64.zip`, several files swapped in the exe folder.
+    WindowsZip,
+    /// `folderfox-v<ver>-linux-x64.tar.gz`, several files swapped in the exe folder.
+    LinuxTar,
+    /// `folderfox-v<ver>-x86_64.AppImage`, the single AppImage file is replaced.
+    AppImage,
+}
+
+impl PackageKind {
+    /// Files replaced inside the folder of the exe (empty for an AppImage).
+    fn files(self) -> &'static [&'static str] {
+        match self {
+            PackageKind::WindowsZip => WINDOWS_FILES,
+            PackageKind::LinuxTar => LINUX_FILES,
+            PackageKind::AppImage => &[],
+        }
+    }
+}
+
+/// `folderfox-v0.12.0-windows-x64.zip`, `folderfox-v0.12.0-linux-x64.tar.gz` or
+/// `folderfox-v0.12.0-x86_64.AppImage`, as CI names them.
+pub fn package_asset(kind: PackageKind, version: &str) -> String {
+    match kind {
+        PackageKind::WindowsZip => format!("folderfox-v{version}-windows-x64.zip"),
+        PackageKind::LinuxTar => format!("folderfox-v{version}-linux-x64.tar.gz"),
+        PackageKind::AppImage => format!("folderfox-v{version}-x86_64.AppImage"),
+    }
+}
+
+/// The trusted comment CI signs into `<package>.minisig`.
+pub fn expected_comment(kind: PackageKind, version: &str) -> String {
+    format!("folderfox {version} {}", package_asset(kind, version))
+}
+
+fn release_key() -> String {
+    #[cfg(debug_assertions)]
+    if let Some(k) = std::env::var("FOLDERFOX_UPDATE_PUBKEY").ok().filter(|s| !s.trim().is_empty()) {
+        return k;
+    }
+    MINISIGN_PUBLIC_KEY.to_string()
+}
+
+/// Verifies a package: signature by `pubkey`, trusted comment bound to
+/// `version`, and `version` newer than the running one.
+pub fn verify_package(kind: PackageKind, zip: &[u8], sig_text: &str, version: &str, pubkey: &str) -> Result<(), String> {
+    if !is_newer_version(CURRENT_VERSION, version) {
+        return Err(format!("v{version} is not newer than v{CURRENT_VERSION}"));
+    }
+    let pk = minisign_verify::PublicKey::from_base64(pubkey.trim()).map_err(|e| format!("invalid public key: {e}"))?;
+    let sig = minisign_verify::Signature::decode(sig_text.trim()).map_err(|e| format!("invalid signature: {e}"))?;
+    pk.verify(zip, &sig, false).map_err(|e| format!("signature mismatch: {e}"))?;
+    let want = expected_comment(kind, version);
+    if sig.trusted_comment().trim() != want {
+        return Err(format!("signed for '{}', expected '{want}'", sig.trusted_comment().trim()));
+    }
+    Ok(())
+}
+
+/// Reads the package files that this install kind replaces. AppImages have no
+/// inner files (the whole blob is the package) and are sanity-checked instead.
+fn package_entries(kind: PackageKind, data: &[u8]) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    match kind {
+        PackageKind::WindowsZip => zip_entries(data, WINDOWS_FILES),
+        PackageKind::LinuxTar => tar_entries(data, LINUX_FILES, MAX_PACKAGE),
+        PackageKind::AppImage => {
+            if data.len() < 4096 || !data.starts_with(b"\x7fELF") {
+                return Err("not an AppImage (no ELF header)".into());
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Reads `known` files (by bare file name, any folder inside the zip).
+/// `known[0]` is required.
+fn zip_entries(zip: &[u8], known: &[&'static str]) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    use std::io::Read as _;
+    let mut arc = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for i in 0..arc.len() {
+        let mut f = arc.by_index(i).map_err(|e| e.to_string())?;
+        if !f.is_file() {
+            continue;
+        }
+        let name = f.name().rsplit(['/', '\\']).next().unwrap_or("").to_string();
+        let Some(known) = known.iter().find(|k| k.eq_ignore_ascii_case(&name)) else { continue };
+        if out.iter().any(|(n, _)| n == known) {
+            return Err(format!("duplicate {name} in package"));
+        }
+        let mut buf = Vec::new();
+        (&mut f).take(MAX_PACKAGE + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() as u64 > MAX_PACKAGE {
+            return Err(format!("{name} is too large"));
+        }
+        out.push((*known, buf));
+    }
+    if !out.iter().any(|(n, _)| *n == known[0]) {
+        return Err(format!("{} missing from package", known[0]));
+    }
+    Ok(out)
+}
+
+/// Reads `known` files (exact bare names, any folder depth) from a `.tar.gz`
+/// in memory. Only regular files count: symlinks, hard links, devices and
+/// directories are ignored. Each file is limited to `max_file` bytes.
+/// `known[0]` is required.
+fn tar_entries(targz: &[u8], known: &[&'static str], max_file: u64) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    use std::io::Read as _;
+    let gz = flate2::read::GzDecoder::new(targz);
+    let mut arc = tar::Archive::new(gz);
+    let mut out: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    for entry in arc.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            continue;
+        }
+        let path = entry.path().map_err(|e| e.to_string())?.into_owned();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(known) = known.iter().find(|k| **k == name) else { continue };
+        if out.iter().any(|(n, _)| n == known) {
+            return Err(format!("duplicate {name} in package"));
+        }
+        if entry.size() > max_file {
+            return Err(format!("{name} is too large"));
+        }
+        let mut buf = Vec::new();
+        (&mut entry).take(max_file + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() as u64 > max_file {
+            return Err(format!("{name} is too large"));
+        }
+        out.push((*known, buf));
+    }
+    if !out.iter().any(|(n, _)| *n == known[0]) {
+        return Err(format!("{} missing from package", known[0]));
+    }
+    Ok(out)
+}
+
+/// Verifies the staged package again (the files on disk may have been swapped
+/// since the download) and installs it with an all-or-nothing rollback.
+/// `target` is the exe, or the AppImage file for `PackageKind::AppImage`.
+fn apply_staged_package(kind: PackageKind, target: &Path, version: &str) -> Result<(), String> {
+    let dir = target.parent().ok_or("no exe folder")?;
+    let stage = dir.join(STAGE_DIR);
+    let asset = package_asset(kind, version);
+    let data = crate::util::read_limited(&stage.join(&asset), MAX_PACKAGE).map_err(|e| format!("{asset}: {e}"))?;
+    let sig = std::fs::read_to_string(stage.join(format!("{asset}.minisig"))).map_err(|e| format!("signature: {e}"))?;
+    verify_package(kind, &data, &sig, version, &release_key())?;
+    let files = package_entries(kind, &data)?;
+    if kind == PackageKind::AppImage {
+        return install_appimage(target, &data);
+    }
+    let targets: Vec<(PathBuf, Vec<u8>)> = files.into_iter().map(|(n, b)| (dir.join(n), b)).collect();
+    install_files(&targets, target)
+}
+
+/// Replaces an AppImage: writes `<appimage>.new`, probes it, swaps it in
+/// (`<appimage>` -> `<appimage>.bak`) and probes the final file; any failure
+/// puts the original back. The `.bak` stays until the new version has started
+/// cleanly (see `startup_guard`).
+fn install_appimage(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let new = sidecar_path(target, "new");
+    let bak = sidecar_path(target, "bak");
+    let fail_new = |e: String| {
+        let _ = std::fs::remove_file(&new);
+        e
+    };
+    std::fs::write(&new, bytes).map_err(|e| fail_new(format!("{}: {e}", new.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| fail_new(format!("{}: {e}", new.display())))?;
+    }
+    if !probe_binary(&new, APPIMAGE_PROBE_TIMEOUT) {
+        return Err(fail_new(tr("новая версия не запустилась").into()));
+    }
+    let had = target.exists();
+    if had {
+        let _ = std::fs::remove_file(&bak);
+        std::fs::rename(target, &bak).map_err(|e| fail_new(format!("{}: {e}", target.display())))?;
+    }
+    if let Err(e) = std::fs::rename(&new, target) {
+        if had {
+            let _ = std::fs::rename(&bak, target);
+        }
+        return Err(fail_new(format!("{}: {e}", target.display())));
+    }
+    if probe_binary(target, APPIMAGE_PROBE_TIMEOUT) {
+        Ok(())
+    } else {
+        let _ = std::fs::remove_file(target);
+        if had {
+            let _ = std::fs::rename(&bak, target);
+        }
+        Err(tr("новая версия не запустилась").into())
+    }
+}
+
+/// Writes every file as `<name>.new`, swaps them in (`<name>` -> `<name>.bak`),
+/// then probes `exe --verify-update`. Any failure restores every original.
+fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String> {
+    for (path, bytes) in files {
+        let new = sidecar_path(path, "new");
+        if let Err(e) = std::fs::write(&new, bytes) {
+            for (p, _) in files {
+                let _ = std::fs::remove_file(sidecar_path(p, "new"));
+            }
+            return Err(format!("{}: {e}", new.display()));
+        }
+    }
+    // (path, had an original that is now at .bak)
+    let mut swapped: Vec<(PathBuf, bool)> = Vec::new();
+    let rollback = |swapped: &[(PathBuf, bool)]| {
+        for (p, had) in swapped.iter().rev() {
+            let _ = std::fs::remove_file(p);
+            if *had {
+                let _ = std::fs::rename(sidecar_path(p, "bak"), p);
+            }
+        }
+        for (p, _) in files {
+            let _ = std::fs::remove_file(sidecar_path(p, "new"));
+        }
+    };
+    for (path, _) in files {
+        let bak = sidecar_path(path, "bak");
+        let had = path.exists();
+        if had {
+            let _ = std::fs::remove_file(&bak);
+            if let Err(e) = std::fs::rename(path, &bak) {
+                rollback(&swapped);
+                return Err(format!("{}: {e}", path.display()));
+            }
+        }
+        if let Err(e) = std::fs::rename(sidecar_path(path, "new"), path) {
+            if had {
+                let _ = std::fs::rename(&bak, path);
+            }
+            rollback(&swapped);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        swapped.push((path.clone(), had));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    if probe_binary(exe, Duration::from_secs(5)) {
+        Ok(())
+    } else {
+        rollback(&swapped);
+        Err(tr("новая версия не запустилась (антивирус?)").into())
+    }
+}
+
+/// Which package this install takes and the file it replaces: the exe, or the
+/// AppImage file when running from one (not necessarily updatable, see
+/// `self_update_kind`).
+fn install_target(exe: &Path) -> (PackageKind, PathBuf) {
+    if cfg!(windows) {
+        return (PackageKind::WindowsZip, exe.to_path_buf());
+    }
+    match std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        Some(p) => (PackageKind::AppImage, PathBuf::from(p)),
+        None => (PackageKind::LinuxTar, exe.to_path_buf()),
+    }
+}
+
+/// System-package locations (`/usr/bin`, ...) belong to the package manager;
+/// `/usr/local` is a manual install.
+fn is_system_path(p: &Path) -> bool {
+    p.starts_with("/usr") && !p.starts_with("/usr/local")
+}
+
+/// Pure decision behind `self_update_kind`: `writable(dir)` tells whether new
+/// files can be created in `dir`, `is_file` whether `target` exists as a file.
+fn updatable(kind: PackageKind, target: &Path, is_file: bool, writable: &dyn Fn(&Path) -> bool) -> bool {
+    let Some(dir) = target.parent() else { return false };
+    match kind {
+        PackageKind::WindowsZip => writable(dir),
+        PackageKind::LinuxTar => !is_system_path(target) && writable(dir),
+        PackageKind::AppImage => is_file && writable(dir),
+    }
+}
+
+/// The package kind and target file when this install can replace itself
+/// (false in Program Files without elevation, read-only or system folders).
+fn self_update_kind(exe: &Path) -> Option<(PackageKind, PathBuf)> {
+    let (kind, target) = install_target(exe);
+    let is_file = target.is_file();
+    updatable(kind, &target, is_file, &dir_writable).then_some((kind, target))
+}
+
+fn dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".folderfox-write-probe-{}", std::process::id()));
+    let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+fn sidecar_path(exe: &Path, suffix: &str) -> PathBuf {
+    let mut s = exe.as_os_str().to_os_string();
+    s.push(".");
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn probe_binary(exe: &Path, timeout: Duration) -> bool {
+    let Ok(mut child) = std::process::Command::new(exe)
+        .arg("--verify-update")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Starts the silent periodic background update checker (30s startup delay,
+/// max once every 24h, skips active copies & metered connections).
+pub fn start_background(auto_update: bool, mirror: String) {
+    if !auto_update {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("folderfox-updater".into()).spawn(move || {
+        std::thread::sleep(Duration::from_secs(30));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let st = load_state();
+        if now.saturating_sub(st.last_check_unix) < 24 * 3600 {
+            return;
+        }
+        let outcome = check_and_stage(&mirror, false);
+        if let CheckOutcome::Staged { version } = outcome {
+            set_status_banner(Some(trf(
+                "Обновление v{} загружено и проверено — применится при следующем запуске",
+                &[&version],
+            )));
+        }
+    });
+}
+
+/// Checks for an update now and downloads/verifies/stages it if signed.
+/// When `force` is `false` (background check), skips if copying or on metered internet.
+pub fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
+    if !force && crate::ops::has_active_jobs() {
+        return CheckOutcome::SkippedBusy;
+    }
+    if !force && is_metered_connection() {
+        return CheckOutcome::SkippedMetered;
+    }
+    let api_url = build_api_url(mirror);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .new_agent();
+
+    let mut resp = match agent
+        .get(&api_url)
+        .header("User-Agent", &format!("FolderFox/{CURRENT_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(e) => return CheckOutcome::Error(e.to_string()),
+    };
+
+    let body: serde_json::Value = match resp.body_mut().read_json() {
+        Ok(v) => v,
+        Err(e) => return CheckOutcome::Error(e.to_string()),
+    };
+
+    // Update last-check timestamp regardless of result.
+    let mut state = load_state();
+    state.last_check_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    save_state(&state);
+
+    let tag = body["tag_name"].as_str().unwrap_or("");
+    let remote_ver = tag.trim_start_matches('v');
+    if remote_ver.is_empty() || !is_newer_version(CURRENT_VERSION, remote_ver) {
+        return CheckOutcome::UpToDate;
+    }
+    let html_url = body["html_url"]
+        .as_str()
+        .unwrap_or("https://github.com/kitsuneorg/folderfox/releases")
+        .to_string();
+
+    let Ok(exe) = std::env::current_exe() else {
+        return CheckOutcome::Error("cannot locate current executable".into());
+    };
+    let Some((kind, target)) = self_update_kind(&exe) else {
+        return CheckOutcome::Manual { version: remote_ver.to_string(), url: html_url };
+    };
+
+    let assets = body["assets"].as_array();
+    let asset_url = |wanted: &str| {
+        assets.and_then(|list| {
+            list.iter().find_map(|a| {
+                let name = a["name"].as_str()?;
+                (name == wanted).then(|| a["browser_download_url"].as_str().map(str::to_string)).flatten()
+            })
+        })
+    };
+    let package = package_asset(kind, remote_ver);
+    let (Some(zip_url), Some(sig_url)) = (asset_url(&package), asset_url(&format!("{package}.minisig"))) else {
+        return CheckOutcome::AvailableUnsigned { version: remote_ver.to_string(), url: html_url };
+    };
+
+    // Re-check busy/metered right before downloading the package.
+    if !force && crate::ops::has_active_jobs() {
+        return CheckOutcome::SkippedBusy;
+    }
+    if !force && is_metered_connection() {
+        return CheckOutcome::SkippedMetered;
+    }
+
+    let sig_text = match download_text(&agent, &apply_mirror(mirror, &sig_url), 16 * 1024) {
+        Ok(s) => s,
+        Err(e) => return CheckOutcome::Error(format!("sig download: {e}")),
+    };
+    let zip_bytes = match download_bytes(&agent, &apply_mirror(mirror, &zip_url), MAX_PACKAGE) {
+        Ok(b) => b,
+        Err(e) => return CheckOutcome::Error(format!("package download: {e}")),
+    };
+    if let Err(e) = verify_package(kind, &zip_bytes, &sig_text, remote_ver, &release_key()) {
+        return CheckOutcome::Error(format!("verification failed: {e}"));
+    }
+    if let Err(e) = package_entries(kind, &zip_bytes) {
+        return CheckOutcome::Error(format!("bad package: {e}"));
+    }
+
+    let Some(dir) = target.parent() else {
+        return CheckOutcome::Error("cannot locate install folder".into());
+    };
+    let stage = dir.join(STAGE_DIR);
+    let _ = std::fs::remove_dir_all(&stage);
+    let staged = std::fs::create_dir_all(&stage)
+        .and_then(|_| std::fs::write(stage.join(&package), &zip_bytes))
+        .and_then(|_| std::fs::write(stage.join(format!("{package}.minisig")), &sig_text));
+    if let Err(e) = staged {
+        let _ = std::fs::remove_dir_all(&stage);
+        return CheckOutcome::Error(format!("cannot stage update beside the install: {e}"));
+    }
+
+    state.stage = "staged".into();
+    state.from_version = CURRENT_VERSION.into();
+    state.to_version = remote_ver.to_string();
+    state.rollback_reason = None;
+    save_state(&state);
+
+    CheckOutcome::Staged { version: remote_ver.to_string() }
+}
+
+fn download_text(agent: &ureq::Agent, url: &str, max_bytes: u64) -> Result<String, String> {
+    let bytes = download_bytes(agent, url, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+fn download_bytes(agent: &ureq::Agent, url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut resp = agent
+        .get(url)
+        .header("User-Agent", &format!("FolderFox/{CURRENT_VERSION}"))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 > max_bytes {
+        return Err("download exceeds size limit".into());
+    }
+    Ok(out)
+}
+
+pub fn build_api_url(mirror: &str) -> String {
+    let m = mirror.trim().trim_end_matches('/');
+    // Only https mirrors: the release JSON picks the files to download.
+    if m.is_empty() || !m.starts_with("https://") {
+        RELEASES_API.to_string()
+    } else if m.contains("repos/") || m.ends_with(".json") {
+        m.to_string()
+    } else {
+        format!("{m}/{RELEASES_API}")
+    }
+}
+
+fn apply_mirror(mirror: &str, url: &str) -> String {
+    let m = mirror.trim().trim_end_matches('/');
+    if m.is_empty() || !m.starts_with("https://") || m.ends_with(".json") || url.starts_with(m) {
+        url.to_string()
+    } else {
+        format!("{m}/{url}")
+    }
+}
+
+/// Parses `MAJOR.MINOR.PATCH[-dev.N]` for reliable update ordering:
+/// `0.12.0-dev.10 < 0.12.0-dev.11 < 0.12.0 < 0.13.0`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let parse = |s: &str| -> (u32, u32, u32, bool, u32) {
+        let s = s.trim().trim_start_matches('v');
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (s, None),
+        };
+        let mut nums = core.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+        let maj = nums.next().unwrap_or(0);
+        let min = nums.next().unwrap_or(0);
+        let pat = nums.next().unwrap_or(0);
+        let is_stable = pre.is_none();
+        let pre_num = pre
+            .and_then(|p| p.rsplit('.').next())
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        (maj, min, pat, is_stable, pre_num)
+    };
+    parse(candidate) > parse(current)
+}
+
+/// Returns `true` if the OS reports a metered or roaming internet connection.
+#[allow(clippy::needless_bool)]
+pub fn is_metered_connection() -> bool {
+    if std::env::var_os("FOLDERFOX_FORCE_METERED").is_some() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Networking::NetworkListManager::{
+            INetworkCostManager, NLM_CONNECTION_COST_APPROACHINGDATALIMIT,
+            NLM_CONNECTION_COST_FIXED, NLM_CONNECTION_COST_OVERDATALIMIT,
+            NLM_CONNECTION_COST_ROAMING, NLM_CONNECTION_COST_VARIABLE, NetworkListManager,
+        };
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+
+        let _com = crate::winutil::ComGuard::sta();
+        let mgr: Result<INetworkCostManager, _> =
+            unsafe { CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL) };
+        if let Ok(mgr) = mgr {
+            let mut cost = 0u32;
+            if unsafe { mgr.GetCost(&mut cost, std::ptr::null()) }.is_ok() {
+                let metered_mask = (NLM_CONNECTION_COST_FIXED.0
+                    | NLM_CONNECTION_COST_VARIABLE.0
+                    | NLM_CONNECTION_COST_OVERDATALIMIT.0
+                    | NLM_CONNECTION_COST_ROAMING.0
+                    | NLM_CONNECTION_COST_APPROACHINGDATALIMIT.0) as u32;
+                return (cost & metered_mask) != 0;
+            }
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ordering_handles_dev_and_stable() {
+        assert!(is_newer_version("0.12.0-dev.10", "0.12.0-dev.11"));
+        assert!(is_newer_version("0.12.0-dev.11", "0.12.0"));
+        assert!(is_newer_version("0.12.0", "0.12.1"));
+        assert!(is_newer_version("0.12.9", "0.13.0"));
+        assert!(!is_newer_version("0.12.0-dev.11", "0.12.0-dev.11"));
+        assert!(!is_newer_version("0.12.0", "0.12.0-dev.99"));
+    }
+
+    #[test]
+    fn mirror_url_formatting() {
+        assert_eq!(build_api_url(""), RELEASES_API);
+        assert_eq!(
+            build_api_url("https://mirror.example.com/"),
+            format!("https://mirror.example.com/{RELEASES_API}")
+        );
+        assert_eq!(
+            build_api_url("https://mirror.example.com/latest.json"),
+            "https://mirror.example.com/latest.json"
+        );
+    }
+
+    #[test]
+    fn package_names_and_comment_bind_version() {
+        let win = package_asset(PackageKind::WindowsZip, "0.12.0");
+        assert_eq!(win, "folderfox-v0.12.0-windows-x64.zip");
+        assert_eq!(package_asset(PackageKind::LinuxTar, "0.12.0"), "folderfox-v0.12.0-linux-x64.tar.gz");
+        assert_eq!(package_asset(PackageKind::AppImage, "0.12.0"), "folderfox-v0.12.0-x86_64.AppImage");
+        assert_eq!(expected_comment(PackageKind::WindowsZip, "0.12.0"), format!("folderfox 0.12.0 {win}"));
+        // The comment differs per kind, so a signature for one asset is not valid for another.
+        assert_eq!(
+            expected_comment(PackageKind::AppImage, "0.12.0"),
+            "folderfox 0.12.0 folderfox-v0.12.0-x86_64.AppImage"
+        );
+        assert_ne!(
+            expected_comment(PackageKind::LinuxTar, "0.12.0"),
+            expected_comment(PackageKind::AppImage, "0.12.0")
+        );
+        assert_ne!(
+            expected_comment(PackageKind::LinuxTar, "0.12.0"),
+            expected_comment(PackageKind::LinuxTar, "0.12.1")
+        );
+    }
+
+    #[test]
+    fn package_must_be_newer_and_signed() {
+        let k = PackageKind::LinuxTar;
+        let older = verify_package(k, b"zip", "x", "0.0.1", MINISIGN_PUBLIC_KEY);
+        assert!(older.unwrap_err().contains("not newer"));
+        let unsigned = verify_package(k, b"zip", "not a signature", "999.0.0", MINISIGN_PUBLIC_KEY);
+        assert!(unsigned.is_err());
+    }
+
+    #[test]
+    fn https_only_mirrors() {
+        assert_eq!(build_api_url("http://mirror.example.com"), RELEASES_API);
+        assert_eq!(apply_mirror("http://mirror.example.com", "https://github.com/x"), "https://github.com/x");
+    }
+
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut w = zip::ZipWriter::new(&mut out);
+        for (name, data) in files {
+            w.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn package_entries_take_known_files_only() {
+        let exe = WINDOWS_FILES[0];
+        let z = zip_of(&[(&format!("folderfox-v1-x/{exe}"), b"EXE"), ("folderfox-v1-x/README.md", b"r"), ("evil/../x.dll", b"d")]);
+        let e = package_entries(PackageKind::WindowsZip, &z).unwrap();
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0], (exe, b"EXE".to_vec()));
+        let no_exe = zip_of(&[("README.md", b"r")]);
+        assert!(package_entries(PackageKind::WindowsZip, &no_exe).is_err());
+    }
+
+    #[test]
+    fn failed_probe_restores_every_file() {
+        let dir = std::env::temp_dir().join(format!("folderfox-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("folderfox-fake.exe");
+        let worker = dir.join("worker-fake.exe");
+        std::fs::write(&exe, b"OLD_EXE").unwrap();
+        std::fs::write(&worker, b"OLD_WORKER").unwrap();
+        // Not runnable: the probe fails and everything must be restored.
+        let files = vec![(exe.clone(), b"NEW_EXE".to_vec()), (worker.clone(), b"NEW_WORKER".to_vec())];
+        assert!(install_files(&files, &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"OLD_EXE");
+        assert_eq!(std::fs::read(&worker).unwrap(), b"OLD_WORKER");
+        for p in [&exe, &worker] {
+            assert!(!sidecar_path(p, "new").exists() && !sidecar_path(p, "bak").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Builds a `.tar.gz` from `(path, kind, data)`; symlinks use `data` as the link target.
+    fn targz_of(files: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+        let mut tb = tar::Builder::new(Vec::new());
+        for (path, ty, data) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(*ty);
+            h.set_mode(0o755);
+            if *ty == tar::EntryType::Symlink {
+                h.set_size(0);
+                tb.append_link(&mut h, path, std::str::from_utf8(data).unwrap()).unwrap();
+            } else {
+                h.set_size(data.len() as u64);
+                tb.append_data(&mut h, path, *data).unwrap();
+            }
+        }
+        let tar_bytes = tb.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    const REG: tar::EntryType = tar::EntryType::Regular;
+
+    #[test]
+    fn tar_entries_take_known_files_from_nested_folder_only() {
+        let t = targz_of(&[
+            ("folderfox-v1-linux-x64/folderfox", REG, b"EXE"),
+            ("folderfox-v1-linux-x64/folderfox-look", REG, b"LOOK"),
+            ("folderfox-v1-linux-x64/README.md", REG, b"r"),
+            ("folderfox-v1-linux-x64/install.sh", REG, b"sh"),
+            ("folderfox-v1-linux-x64/folderfox.desktop", REG, b"d"),
+            ("a/b/c/folderfox-preview-worker", REG, b"W"),
+        ]);
+        let e = package_entries(PackageKind::LinuxTar, &t).unwrap();
+        assert_eq!(e.len(), 3);
+        assert!(e.contains(&("folderfox", b"EXE".to_vec())));
+        assert!(e.contains(&("folderfox-look", b"LOOK".to_vec())));
+        assert!(e.contains(&("folderfox-preview-worker", b"W".to_vec())));
+        // Flat archive works too.
+        let flat = targz_of(&[("folderfox", REG, b"EXE")]);
+        assert_eq!(package_entries(PackageKind::LinuxTar, &flat).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tar_entries_require_main_binary_and_reject_duplicates() {
+        let no_exe = targz_of(&[("d/README.md", REG, b"r"), ("d/folderfox-look", REG, b"L")]);
+        assert!(package_entries(PackageKind::LinuxTar, &no_exe).unwrap_err().contains("missing"));
+        let dup = targz_of(&[("one/folderfox", REG, b"A"), ("two/folderfox", REG, b"B")]);
+        assert!(package_entries(PackageKind::LinuxTar, &dup).unwrap_err().contains("duplicate"));
+        assert!(package_entries(PackageKind::LinuxTar, b"not a tarball").is_err());
+    }
+
+    #[test]
+    fn tar_entries_ignore_symlinks_and_non_regular() {
+        let t = targz_of(&[
+            ("d/folderfox", REG, b"EXE"),
+            // A symlink named like a known file must neither count nor be a duplicate.
+            ("d/sub/folderfox-look", tar::EntryType::Symlink, b"/etc/passwd"),
+            ("d/folderfox-preview-worker", tar::EntryType::Directory, b""),
+        ]);
+        let e = package_entries(PackageKind::LinuxTar, &t).unwrap();
+        assert_eq!(e, vec![("folderfox", b"EXE".to_vec())]);
+        // A symlink alone does not satisfy the required main binary.
+        let only_link = targz_of(&[("d/folderfox", tar::EntryType::Symlink, b"/bin/sh")]);
+        assert!(package_entries(PackageKind::LinuxTar, &only_link).is_err());
+    }
+
+    #[test]
+    fn tar_entries_reject_oversized_files() {
+        let t = targz_of(&[("d/folderfox", REG, b"0123456789abcdef")]);
+        assert!(tar_entries(&t, LINUX_FILES, 8).unwrap_err().contains("too large"));
+        assert!(tar_entries(&t, LINUX_FILES, 16).is_ok());
+        // Oversized files that are not part of the package are skipped, not rejected.
+        let t2 = targz_of(&[("d/folderfox", REG, b"EXE"), ("d/big.bin", REG, b"0123456789abcdef")]);
+        assert_eq!(tar_entries(&t2, LINUX_FILES, 8).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn appimage_blob_needs_elf_header() {
+        let mut ok = vec![0u8; 8192];
+        ok[..4].copy_from_slice(b"\x7fELF");
+        assert!(package_entries(PackageKind::AppImage, &ok).unwrap().is_empty());
+        assert!(package_entries(PackageKind::AppImage, &vec![0u8; 8192]).is_err());
+        assert!(package_entries(PackageKind::AppImage, b"\x7fELF").is_err());
+    }
+
+    #[test]
+    fn install_kinds_decide_self_update() {
+        let yes = |_: &Path| true;
+        let no = |_: &Path| false;
+        let p = Path::new;
+        // Windows: any writable folder.
+        assert!(updatable(PackageKind::WindowsZip, p("C:/F/folderfox.exe"), true, &yes));
+        assert!(!updatable(PackageKind::WindowsZip, p("C:/Program Files/F/folderfox.exe"), true, &no));
+        // Linux tar.gz: writable, not a system package path.
+        assert!(updatable(PackageKind::LinuxTar, p("/home/u/folderfox/folderfox"), true, &yes));
+        assert!(updatable(PackageKind::LinuxTar, p("/usr/local/bin/folderfox"), true, &yes));
+        assert!(!updatable(PackageKind::LinuxTar, p("/usr/bin/folderfox"), true, &yes));
+        assert!(!updatable(PackageKind::LinuxTar, p("/opt/folderfox/folderfox"), true, &no));
+        // AppImage: needs the file to exist and a writable folder.
+        assert!(updatable(PackageKind::AppImage, p("/home/u/Apps/f.AppImage"), true, &yes));
+        assert!(!updatable(PackageKind::AppImage, p("/home/u/Apps/f.AppImage"), false, &yes));
+        assert!(!updatable(PackageKind::AppImage, p("/opt/f.AppImage"), true, &no));
+    }
+
+    #[test]
+    fn appimage_install_rolls_back_when_probe_fails() {
+        let dir = std::env::temp_dir().join(format!("folderfox-appimage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("folderfox-test.AppImage");
+        std::fs::write(&img, b"OLD_IMAGE").unwrap();
+        // Garbage is not executable: the probe of `.new` fails, the original stays untouched.
+        assert!(install_appimage(&img, b"NEW_IMAGE").is_err());
+        assert_eq!(std::fs::read(&img).unwrap(), b"OLD_IMAGE");
+        assert!(!sidecar_path(&img, "new").exists() && !sidecar_path(&img, "bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

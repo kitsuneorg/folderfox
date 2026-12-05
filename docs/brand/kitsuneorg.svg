@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="PaperFox logo">
+  <defs>
+    <linearGradient id="pf-tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#202227"/>
+      <stop offset="100%" stop-color="#141518"/>
+    </linearGradient>
+    <linearGradient id="pf-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3A3D45" stop-opacity="0.75"/>
+      <stop offset="45%" stop-color="#25272D" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#0E0F12" stop-opacity="0.8"/>
+    </linearGradient>
+    <linearGradient id="pf-orange" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#F06435"/>
+      <stop offset="100%" stop-color="#DF4C20"/>
+    </linearGradient>
+    <linearGradient id="pf-center" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#EC5E2F"/>
+      <stop offset="100%" stop-color="#DC481C"/>
+    </linearGradient>
+    <linearGradient id="pf-rust" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#AC3515"/>
+      <stop offset="100%" stop-color="#8F270E"/>
+    </linearGradient>
+    <linearGradient id="pf-cream" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFF0D8"/>
+      <stop offset="100%" stop-color="#F6DFBF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Dark obsidian squircle tile -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#pf-tile)"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" fill="none" stroke="url(#pf-rim)" stroke-width="3"/>
+
+  <!-- Left ear & upper cheek (vibrant vermilion, smooth rounded ear tip) -->
+  <path fill="url(#pf-orange)" d="
+    M 110 124
+    C 107 109 121 99 134 106
+    L 246 169
+    L 186 259
+    L 108 296
+    L 139 240
+    Z
+  "/>
+
+  <!-- Right ear & upper cheek (deep terracotta shadow side) -->
+  <path fill="url(#pf-rust)" d="
+    M 342 104
+    L 404 172
+    L 373 240
+    L 404 296
+    L 326 259
+    L 266 169
+    Z
+  "/>
+
+  <!-- Subtle shadow under the folded right ear -->
+  <polygon points="338,108 331,182 404,172" fill="#6F1B08" opacity="0.55"/>
+
+  <!-- Folded cream paper corner on the right ear -->
+  <path fill="url(#pf-cream)" d="
+    M 342 104
+    L 342 162
+    Q 342 172 352 172
+    L 404 172
+    Z
+  "/>
+
+  <!-- Center origami snout diamond -->
+  <polygon points="256,178 317,269 256,412 195,269" fill="url(#pf-center)"/>
+
+  <!-- Left cream cheek -->
+  <polygon points="109,309 185,274 244,414" fill="url(#pf-cream)"/>
+
+  <!-- Right cream cheek -->
+  <polygon points="403,309 327,274 268,414" fill="url(#pf-cream)"/>
+</svg>

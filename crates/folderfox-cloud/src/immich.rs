@@ -1,0 +1,812 @@
+//! Self-hosted **Immich** REST API integration (`https://api.immich.app/introduction`).
+//!
+//! Supports both official authentication methods:
+//! - **API Key** (`x-api-key: <key>`) when `username` is empty
+//! - **Email + Password** (`POST /api/auth/login` -> `Authorization: Bearer <accessToken>`)
+//!
+//! Virtual directory layout:
+//! - `/` -> `Albums`, `Favorites`, `Recent`
+//! - `/Albums` -> owned + shared Immich albums (`GET /api/albums`)
+//! - `/Albums/<album_id>` -> assets inside that album (`POST /api/search/metadata`
+//!   with `albumIds`: newer servers no longer embed `assets` in `GET /api/albums/{id}`)
+//! - `/Favorites` -> favorite assets (`POST /api/search/metadata`)
+//! - `/Recent` -> newest assets (`POST /api/search/metadata`)
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+use serde::Deserialize;
+
+use crate::{CANCELLED, CloudProfile, Op, Progress, ProgressReader, RemoteEntry, copy_with};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Album {
+    id: String,
+    album_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Asset {
+    id: String,
+    #[serde(default)]
+    original_file_name: String,
+    #[serde(default)]
+    exif_info: Option<ExifInfo>,
+    #[serde(default)]
+    file_created_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExifInfo {
+    #[serde(default)]
+    file_size_in_byte: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SearchResp {
+    assets: SearchAssets,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchAssets {
+    #[serde(default)]
+    items: Vec<Asset>,
+    /// Next page number as a string, `null` on the last page.
+    #[serde(default)]
+    next_page: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginResp {
+    access_token: String,
+}
+
+enum Auth {
+    ApiKey(String),
+    Bearer(String),
+}
+
+static TOKEN_CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+
+fn token_cache() -> &'static Mutex<HashMap<(String, String), String>> {
+    TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Builds the HTTP agent. Certificate verification is on unless the profile
+/// explicitly opted out (`insecure_tls`, for self-signed servers).
+fn http_agent(p: &CloudProfile) -> ureq::Agent {
+    build_agent(p, Some(std::time::Duration::from_secs(30)))
+}
+
+/// Agent for file transfers: no overall deadline (large files), only a connect timeout.
+fn transfer_agent(p: &CloudProfile) -> ureq::Agent {
+    build_agent(p, None)
+}
+
+fn build_agent(p: &CloudProfile, global: Option<std::time::Duration>) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .disable_verification(p.insecure_tls)
+        .build();
+    ureq::Agent::config_builder()
+        .timeout_global(global)
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .tls_config(tls)
+        .build()
+        .into()
+}
+
+/// Normalizes an Immich endpoint to `<scheme>://<host>/api`.
+/// Domains without a scheme or explicit port default to `https://` so HTTP->HTTPS
+/// redirects never strip authentication headers; IPs, `localhost`, and explicit
+/// `:port` addresses default to `http://`.
+pub fn api_base(p: &CloudProfile) -> String {
+    let with_scheme = crate::with_scheme(&p.endpoint);
+    if with_scheme.ends_with("/api") {
+        with_scheme
+    } else {
+        format!("{with_scheme}/api")
+    }
+}
+
+fn login_bearer(agent: &ureq::Agent, base: &str, email: &str, password: &str) -> Result<String, String> {
+    let body = serde_json::json!({
+        "email": email,
+        "password": password,
+    });
+    let mut resp = agent
+        .post(&format!("{base}/auth/login"))
+        .header("Accept", "application/json")
+        .send_json(&body)
+        .map_err(|e| format_immich_err("auth/login", base, &e))?;
+    let data: LoginResp = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("Immich auth JSON error: {e}"))?;
+    if data.access_token.is_empty() {
+        return Err("Immich auth/login не вернул accessToken".into());
+    }
+    Ok(data.access_token)
+}
+
+fn resolve_auth(agent: &ureq::Agent, p: &CloudProfile, base: &str, force_refresh: bool) -> Result<Auth, String> {
+    let user = p.username.trim();
+    let secret = p.secret.trim();
+    if secret.is_empty() {
+        return Err("Укажите API-ключ (или Email + Пароль) для Immich".into());
+    }
+    if user.is_empty() {
+        let key = secret.strip_prefix("Bearer ").unwrap_or(secret).trim();
+        return Ok(Auth::ApiKey(key.to_string()));
+    }
+    let cache_key = (base.to_string(), user.to_string());
+    if !force_refresh
+        && let Some(tok) = token_cache().lock().unwrap().get(&cache_key).cloned()
+    {
+        return Ok(Auth::Bearer(tok));
+    }
+    let tok = login_bearer(agent, base, user, secret)?;
+    token_cache().lock().unwrap().insert(cache_key, tok.clone());
+    Ok(Auth::Bearer(tok))
+}
+
+fn apply_auth_get(
+    req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    auth: &Auth,
+) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    match auth {
+        Auth::ApiKey(k) => req.header("x-api-key", k),
+        Auth::Bearer(t) => req.header("Authorization", &format!("Bearer {t}")),
+    }
+}
+
+fn apply_auth_post(
+    req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    auth: &Auth,
+) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+    match auth {
+        Auth::ApiKey(k) => req.header("x-api-key", k),
+        Auth::Bearer(t) => req.header("Authorization", &format!("Bearer {t}")),
+    }
+}
+
+fn is_401(err: &ureq::Error) -> bool {
+    matches!(err, ureq::Error::StatusCode(401))
+}
+
+fn format_immich_err(op: &str, base: &str, err: &ureq::Error) -> String {
+    if is_401(err) {
+        format!(
+            "Immich 401 Unauthorized ({base}/{op}) — проверьте API-ключ (Настройки Immich → API Keys, права album.read / asset.read) или введите Email + Пароль"
+        )
+    } else {
+        format!("Immich {op} ({base}): {err}")
+    }
+}
+
+fn get_json<T: for<'de> Deserialize<'de>>(p: &CloudProfile, base: &str, path: &str) -> Result<T, String> {
+    let agent = http_agent(p);
+    let url = format!("{base}/{path}");
+    let auth = resolve_auth(&agent, p, base, false)?;
+    let call = |a: &Auth| {
+        apply_auth_get(agent.get(&url).header("Accept", "application/json"), a).call()
+    };
+    let mut resp = match call(&auth) {
+        Ok(r) => r,
+        Err(e) if is_401(&e) && !p.username.trim().is_empty() => {
+            let fresh = resolve_auth(&agent, p, base, true)?;
+            call(&fresh).map_err(|e2| format_immich_err(path, base, &e2))?
+        }
+        Err(e) => return Err(format_immich_err(path, base, &e)),
+    };
+    resp.body_mut()
+        .read_json()
+        .map_err(|e| format!("Immich JSON ({path}): {e}"))
+}
+
+fn post_json<T: for<'de> Deserialize<'de>>(
+    p: &CloudProfile,
+    base: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<T, String> {
+    let agent = http_agent(p);
+    let url = format!("{base}/{path}");
+    let auth = resolve_auth(&agent, p, base, false)?;
+    let call = |a: &Auth| {
+        apply_auth_post(agent.post(&url).header("Accept", "application/json"), a).send_json(body)
+    };
+    let mut resp = match call(&auth) {
+        Ok(r) => r,
+        Err(e) if is_401(&e) && !p.username.trim().is_empty() => {
+            let fresh = resolve_auth(&agent, p, base, true)?;
+            call(&fresh).map_err(|e2| format_immich_err(path, base, &e2))?
+        }
+        Err(e) => return Err(format_immich_err(path, base, &e)),
+    };
+    resp.body_mut()
+        .read_json()
+        .map_err(|e| format!("Immich JSON ({path}): {e}"))
+}
+
+pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String> {
+    let rel = rel_path.trim_matches('/');
+    if rel.is_empty() {
+        return Ok(vec![
+            dir_entry("Albums", "Albums"),
+            dir_entry("Favorites", "Favorites"),
+            dir_entry("Recent", "Recent"),
+        ]);
+    }
+    let base = api_base(p);
+    if rel == "Albums" {
+        return Ok(albums(p, &base)?
+            .into_iter()
+            .map(|(name, id)| RemoteEntry {
+                rel_path: format!("Albums/{name}"),
+                name,
+                is_dir: true,
+                size: 0,
+                modified_unix: None,
+                remote_id: Some(id),
+                thumbnail_url: None,
+                parent_id: None,
+            })
+            .collect());
+    }
+    if let Some(album_name) = rel.strip_prefix("Albums/") {
+        let album_id = resolve_album(p, &base, album_name, None)?;
+        let assets = search_all(p, &base, |page| album_search_body(&album_id, page), 100)?;
+        return Ok(assets_to_entries(&base, rel, Some(&album_id), assets));
+    }
+    if rel == "Favorites" {
+        let assets = search_all(p, &base, |page| favorites_search_body(page), 100)?;
+        return Ok(assets_to_entries(&base, rel, None, assets));
+    }
+    if rel == "Recent" {
+        let (assets, _) = search_page(p, &base, &recent_search_body(1))?;
+        return Ok(assets_to_entries(&base, rel, None, assets));
+    }
+    Ok(Vec::new())
+}
+
+const SEARCH_PAGE_SIZE: u32 = 1000;
+
+fn album_search_body(album_id: &str, page: u32) -> serde_json::Value {
+    serde_json::json!({
+        "albumIds": [album_id], "withExif": true, "order": "desc",
+        "size": SEARCH_PAGE_SIZE, "page": page,
+    })
+}
+
+fn favorites_search_body(page: u32) -> serde_json::Value {
+    serde_json::json!({
+        "isFavorite": true, "withExif": true, "order": "desc",
+        "size": SEARCH_PAGE_SIZE, "page": page,
+    })
+}
+
+fn recent_search_body(page: u32) -> serde_json::Value {
+    serde_json::json!({ "withExif": true, "order": "desc", "size": 250, "page": page })
+}
+
+/// One `POST /search/metadata` page -> (assets, next page number).
+fn search_page(p: &CloudProfile, base: &str, body: &serde_json::Value) -> Result<(Vec<Asset>, Option<u32>), String> {
+    let data: SearchResp = post_json(p, base, "search/metadata", body)?;
+    let next = data.assets.next_page.as_deref().and_then(|s| s.parse().ok());
+    Ok((data.assets.items, next))
+}
+
+fn search_all(
+    p: &CloudProfile,
+    base: &str,
+    body: impl Fn(u32) -> serde_json::Value,
+    max_pages: u32,
+) -> Result<Vec<Asset>, String> {
+    let mut all = Vec::new();
+    let mut page = 1;
+    for _ in 0..max_pages {
+        let (items, next) = search_page(p, base, &body(page))?;
+        all.extend(items);
+        match next {
+            Some(n) if n > page => page = n,
+            _ => break,
+        }
+    }
+    Ok(all)
+}
+
+fn dir_entry(name: &str, rel: &str) -> RemoteEntry {
+    RemoteEntry {
+        name: name.into(),
+        rel_path: rel.into(),
+        is_dir: true,
+        size: 0,
+        modified_unix: None,
+        remote_id: None,
+        thumbnail_url: None,
+        parent_id: None,
+    }
+}
+
+/// Makes names unique within one folder: later duplicates become
+/// `name (2).ext`, so every item has its own path. Slashes are replaced.
+fn dedupe(name: &str, seen: &mut HashMap<String, u32>) -> String {
+    let name = name.replace(['/', '\\'], "_");
+    let n = seen.entry(name.clone()).or_insert(0);
+    *n += 1;
+    if *n == 1 {
+        return name;
+    }
+    let count = *n;
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (&name[..], ""),
+    };
+    let fresh = format!("{stem} ({count}){ext}");
+    seen.insert(fresh.clone(), 1);
+    fresh
+}
+
+/// Display names for `(raw name, id)` pairs: unique, and independent of the
+/// order the server lists them in (duplicates are numbered by id).
+fn stable_names(items: &[(String, String)]) -> Vec<String> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| items[a].0.cmp(&items[b].0).then_with(|| items[a].1.cmp(&items[b].1)));
+    let mut seen = HashMap::new();
+    let mut out = vec![String::new(); items.len()];
+    for i in order {
+        out[i] = dedupe(&items[i].0, &mut seen);
+    }
+    out
+}
+
+/// `(display name, id, raw name)` of every album; display names are unique
+/// and usable as path segments.
+fn albums_full(p: &CloudProfile, base: &str) -> Result<Vec<(String, String, String)>, String> {
+    let list: Vec<Album> = get_json(p, base, "albums")?;
+    let pairs: Vec<(String, String)> = list.into_iter().map(|a| (a.album_name, a.id)).collect();
+    let names = stable_names(&pairs);
+    Ok(names.into_iter().zip(pairs).map(|(n, (raw, id))| (n, id, raw)).collect())
+}
+
+/// `(name, id)` of every album.
+fn albums(p: &CloudProfile, base: &str) -> Result<Vec<(String, String)>, String> {
+    Ok(albums_full(p, base)?.into_iter().map(|(n, id, _)| (n, id)).collect())
+}
+
+/// Picks the album called `name` from `list`. With `expected` (the id seen
+/// when the folder was listed) it must still be that very album; without it
+/// the name must belong to exactly one album.
+fn pick_album(list: &[(String, String, String)], name: &str, expected: Option<&str>) -> Result<String, String> {
+    let Some((_, id, raw)) = list.iter().find(|(n, _, _)| n == name) else {
+        return Err(format!("Immich: альбом не найден: {name}"));
+    };
+    match expected {
+        Some(want) if want == id => Ok(id.clone()),
+        Some(_) => Err(format!("Immich: альбом «{name}» изменился на сервере, обновите папку")),
+        None if list.iter().filter(|(_, _, r)| r == raw).count() > 1 => {
+            Err(format!("Immich: имя альбома «{name}» неоднозначно, обновите папку"))
+        }
+        None => Ok(id.clone()),
+    }
+}
+
+fn resolve_album(p: &CloudProfile, base: &str, name: &str, expected: Option<&str>) -> Result<String, String> {
+    pick_album(&albums_full(p, base)?, name, expected)
+}
+
+fn assets_to_entries(base: &str, parent_rel: &str, parent_id: Option<&str>, assets: Vec<Asset>) -> Vec<RemoteEntry> {
+    let pairs: Vec<(String, String)> = assets
+        .iter()
+        .map(|a| (if a.original_file_name.is_empty() { a.id.clone() } else { a.original_file_name.clone() }, a.id.clone()))
+        .collect();
+    let names = stable_names(&pairs);
+    assets
+        .into_iter()
+        .zip(names)
+        .map(|(a, name)| {
+            let size = a.exif_info.and_then(|e| e.file_size_in_byte).unwrap_or(0);
+            let thumb = format!("{base}/assets/{}/thumbnail", a.id);
+            let modified = a.file_created_at.as_deref().and_then(crate::parse_rfc3339);
+            RemoteEntry {
+                rel_path: format!("{parent_rel}/{name}"),
+                name,
+                is_dir: false,
+                size,
+                modified_unix: modified,
+                remote_id: Some(a.id),
+                thumbnail_url: Some(thumb),
+                parent_id: parent_id.map(str::to_string),
+            }
+        })
+        .collect()
+}
+
+pub fn download(p: &CloudProfile, entry: &RemoteEntry, dest: &Path, progress: &dyn Progress) -> Result<(), String> {
+    let id = entry
+        .remote_id
+        .as_deref()
+        .ok_or("Неизвестный ID файла Immich")?;
+    let agent = transfer_agent(p);
+    let base = api_base(p);
+    let url = format!("{base}/assets/{id}/original");
+    let auth = resolve_auth(&agent, p, &base, false)?;
+    let mut resp = apply_auth_get(agent.get(&url), &auth)
+        .call()
+        .map_err(|e| format_immich_err("download", &base, &e))?;
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    copy_with(&mut resp.body_mut().as_reader(), &mut out, progress)?;
+    Ok(())
+}
+
+/// Downloads the small preview of an asset (its `thumbnail_url`) to `dest`.
+/// Uses the short-timeout agent and the same auth as the other calls; the
+/// URL must belong to this server (credentials are never sent elsewhere).
+pub fn download_thumbnail(p: &CloudProfile, entry: &RemoteEntry, dest: &Path) -> Result<(), String> {
+    let agent = http_agent(p);
+    let base = api_base(p);
+    let url = entry.thumbnail_url.as_deref().ok_or("У файла нет миниатюры")?;
+    if !thumbnail_url_ok(&base, url) {
+        return Err("Адрес миниатюры не принадлежит серверу Immich".into());
+    }
+    let auth = resolve_auth(&agent, p, &base, false)?;
+    let mut resp = apply_auth_get(agent.get(url), &auth)
+        .call()
+        .map_err(|e| format_immich_err("thumbnail", &base, &e))?;
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    use std::io::Read as _;
+    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    std::io::copy(&mut resp.body_mut().as_reader().take(THUMB_MAX), &mut out).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A thumbnail is at most this large (a preview, never a full photo).
+const THUMB_MAX: u64 = 8 << 20;
+
+/// The thumbnail address must start with the API base of the profile.
+fn thumbnail_url_ok(base: &str, url: &str) -> bool {
+    url.strip_prefix(base).is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[derive(Deserialize)]
+struct Created {
+    id: String,
+}
+
+/// Uploads `src` as a new asset (streamed), then files it into the album or
+/// marks it a favorite according to `remote_dir`.
+pub fn put(p: &CloudProfile, src: &Path, remote_dir: &str, name: &str, dest_id: Option<&str>, progress: &dyn Progress) -> Result<(), String> {
+    use std::io::Read as _;
+    let dir = remote_dir.trim_matches('/');
+    let base = api_base(p);
+    let album = match dir.strip_prefix("Albums/") {
+        Some(album_name) => Some(resolve_album(p, &base, album_name, dest_id)?),
+        None => None,
+    };
+    let file = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (boundary, head, tail) = upload_frame(name, meta.len(), mtime);
+    let total = head.len() as u64 + meta.len() + tail.len() as u64;
+    let mut body = ProgressReader::new(std::io::Cursor::new(head).chain(file).chain(std::io::Cursor::new(tail)), progress);
+
+    let agent = transfer_agent(p);
+    let url = format!("{base}/assets");
+    let auth = resolve_auth(&agent, p, &base, false)?;
+    let sent = apply_auth_post(
+        agent
+            .post(&url)
+            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+            .header("Content-Length", total.to_string())
+            .header("Accept", "application/json"),
+        &auth,
+    )
+    .send(ureq::SendBody::from_reader(&mut body));
+    let mut resp = match sent {
+        Ok(r) => r,
+        Err(_) if progress.cancelled() => return Err(CANCELLED.into()),
+        Err(e) => return Err(format_immich_err("upload", &base, &e)),
+    };
+    let created: Created = resp.body_mut().read_json().map_err(|e| format!("Immich JSON (upload): {e}"))?;
+    if let Some(album_id) = album {
+        call_json(p, &base, "PUT", &format!("albums/{album_id}/assets"), &serde_json::json!({ "ids": [created.id] }))?;
+    } else if dir == "Favorites" {
+        call_json(p, &base, "PUT", "assets", &serde_json::json!({ "ids": [created.id], "isFavorite": true }))?;
+    }
+    Ok(())
+}
+
+/// JSON request with any method; an empty answer gives `Null`.
+fn call_json(p: &CloudProfile, base: &str, method: &str, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let agent = http_agent(p);
+    let url = format!("{base}/{path}");
+    let run = |a: &Auth| match method {
+        "PUT" => apply_auth_post(agent.put(&url).header("Accept", "application/json"), a).send_json(body),
+        "PATCH" => apply_auth_post(agent.patch(&url).header("Accept", "application/json"), a).send_json(body),
+        "DELETE" => {
+            apply_auth_post(agent.delete(&url).force_send_body().header("Accept", "application/json"), a).send_json(body)
+        }
+        _ => apply_auth_post(agent.post(&url).header("Accept", "application/json"), a).send_json(body),
+    };
+    let auth = resolve_auth(&agent, p, base, false)?;
+    let mut resp = match run(&auth) {
+        Ok(r) => r,
+        Err(e) if is_401(&e) && !p.username.trim().is_empty() => {
+            let fresh = resolve_auth(&agent, p, base, true)?;
+            run(&fresh).map_err(|e2| format_immich_err(path, base, &e2))?
+        }
+        Err(e) => return Err(format_immich_err(path, base, &e)),
+    };
+    let text = resp.body_mut().read_to_string().map_err(|e| format!("Immich ({path}): {e}"))?;
+    if text.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(&text).map_err(|e| format!("Immich JSON ({path}): {e}"))
+}
+
+fn segments(rel: &str) -> Vec<&str> {
+    rel.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// What Immich lets each action do at a place (see [`crate::supports`]).
+pub fn supports(op: Op, rel_path: &str) -> bool {
+    let seg = segments(rel_path);
+    match (op, seg.as_slice()) {
+        (Op::Upload, ["Recent" | "Favorites"] | ["Albums", _]) => true,
+        (Op::Mkdir, ["Albums"]) => true,
+        (Op::Rename, ["Albums", _]) => true,
+        (Op::Delete, ["Albums", _] | ["Albums", _, _] | ["Favorites" | "Recent", _]) => true,
+        _ => false,
+    }
+}
+
+/// Shows a photo in `dest_dir` too: adds it to the album or marks it a favorite.
+pub fn link(p: &CloudProfile, entry: &RemoteEntry, dest_dir: &str, dest_id: Option<&str>) -> Result<(), String> {
+    let base = api_base(p);
+    let id = entry.remote_id.as_deref().ok_or("Неизвестный ID Immich")?;
+    let seg = segments(dest_dir);
+    match seg.as_slice() {
+        ["Albums", album] => {
+            let album_id = resolve_album(p, &base, album, dest_id)?;
+            call_json(p, &base, "PUT", &format!("albums/{album_id}/assets"), &serde_json::json!({ "ids": [id] })).map(|_| ())
+        }
+        ["Favorites"] => call_json(p, &base, "PUT", "assets", &serde_json::json!({ "ids": [id], "isFavorite": true })).map(|_| ()),
+        // Every photo is in `Recent` already.
+        ["Recent"] => Ok(()),
+        _ => Err(crate::UNSUPPORTED.into()),
+    }
+}
+
+/// Takes a photo out of the folder it was listed in, never to the trash.
+pub fn unlink(p: &CloudProfile, entry: &RemoteEntry) -> Result<(), String> {
+    let base = api_base(p);
+    let id = entry.remote_id.as_deref().ok_or("Неизвестный ID Immich")?;
+    match segments(&entry.rel_path).as_slice() {
+        ["Albums", _, _] => {
+            let album_id = entry.parent_id.as_deref().ok_or("Immich: неизвестный ID альбома, обновите папку")?;
+            call_json(p, &base, "DELETE", &format!("albums/{album_id}/assets"), &serde_json::json!({ "ids": [id] })).map(|_| ())
+        }
+        ["Favorites", _] => call_json(p, &base, "PUT", "assets", &serde_json::json!({ "ids": [id], "isFavorite": false })).map(|_| ()),
+        // `Recent` is not a place a photo can leave.
+        _ => Ok(()),
+    }
+}
+
+/// Creates an album named `name` (only inside `Albums`).
+pub fn mkdir(p: &CloudProfile, _parent_rel: &str, name: &str) -> Result<(), String> {
+    let base = api_base(p);
+    call_json(p, &base, "POST", "albums", &serde_json::json!({ "albumName": name })).map(|_| ())
+}
+
+/// Renames an album.
+pub fn rename(p: &CloudProfile, entry: &RemoteEntry, new_name: &str) -> Result<(), String> {
+    let base = api_base(p);
+    let id = entry.remote_id.as_deref().ok_or("Неизвестный ID альбома Immich")?;
+    call_json(p, &base, "PATCH", &format!("albums/{id}"), &serde_json::json!({ "albumName": new_name })).map(|_| ())
+}
+
+/// Deletes an album (its photos stay), takes a photo out of its album, or
+/// moves a photo of `Favorites`/`Recent` to the Immich trash.
+pub fn delete(p: &CloudProfile, entry: &RemoteEntry) -> Result<(), String> {
+    let base = api_base(p);
+    let id = entry.remote_id.as_deref().ok_or("Неизвестный ID Immich")?;
+    let seg = segments(&entry.rel_path);
+    match seg.as_slice() {
+        ["Albums", _] => call_json(p, &base, "DELETE", &format!("albums/{id}"), &serde_json::json!({})),
+        ["Albums", _, _] => {
+            let album_id = entry.parent_id.as_deref().ok_or("Immich: неизвестный ID альбома, обновите папку")?;
+            call_json(p, &base, "DELETE", &format!("albums/{album_id}/assets"), &serde_json::json!({ "ids": [id] }))
+        }
+        _ => call_json(p, &base, "DELETE", "assets", &serde_json::json!({ "ids": [id], "force": false })),
+    }
+    .map(|_| ())
+}
+
+/// ISO 8601 UTC timestamp (`2024-05-01T12:34:56.000Z`) for unix seconds.
+fn iso_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Builds the `POST /assets` multipart frame around the file bytes:
+/// `(boundary, head, tail)`. Required by current servers: `assetData`,
+/// `fileCreatedAt`, `fileModifiedAt`; `deviceAssetId`/`deviceId` are still
+/// required by older servers and ignored by newer ones.
+fn upload_frame(name: &str, size: u64, mtime: i64) -> (String, Vec<u8>, Vec<u8>) {
+    let boundary = "----FolderFoxImmichBoundary7MA4YWxkTrZu0gW".to_string();
+    let ts = iso_utc(mtime);
+    let safe_name = name.replace(['"', '\r', '\n'], "_");
+    let mut head = Vec::with_capacity(1024);
+    for (k, v) in [
+        ("deviceAssetId", format!("folderfox-{safe_name}-{size}-{mtime}")),
+        ("deviceId", "folderfox".to_string()),
+        ("fileCreatedAt", ts.clone()),
+        ("fileModifiedAt", ts),
+        ("filename", safe_name.clone()),
+    ] {
+        head.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes(),
+        );
+    }
+    head.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"assetData\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
+    (boundary, head, tail)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn thumbnail_url_must_stay_on_the_server() {
+        let base = "https://i.example.com/api";
+        assert!(thumbnail_url_ok(base, "https://i.example.com/api/assets/a1/thumbnail"));
+        assert!(!thumbnail_url_ok(base, "https://evil.example.com/api/assets/a1/thumbnail"));
+        assert!(!thumbnail_url_ok(base, "https://i.example.com/apix/assets"));
+    }
+
+    use super::*;
+    use crate::CloudKind;
+
+    fn prof(ep: &str) -> CloudProfile {
+        CloudProfile {
+            id: "1".into(),
+            name: "imm".into(),
+            kind: CloudKind::Immich,
+            endpoint: ep.into(),
+            username: String::new(),
+            secret: "k".into(),
+            root_path: String::new(),
+            insecure_tls: false,
+            key_file: String::new(),
+        }
+    }
+
+    #[test]
+    fn search_bodies_use_page_and_album_ids() {
+        let b = album_search_body("11111111-1111-4111-8111-111111111111", 2);
+        assert_eq!(b["albumIds"][0], "11111111-1111-4111-8111-111111111111");
+        assert_eq!(b["page"], 2);
+        assert_eq!(b["withExif"], true);
+        assert_eq!(favorites_search_body(1)["isFavorite"], true);
+        assert!(recent_search_body(1).get("isFavorite").is_none());
+    }
+
+    #[test]
+    fn search_response_parsing() {
+        let j = r#"{"albums":{"total":0,"count":0,"items":[],"facets":[]},
+          "assets":{"total":1,"count":1,"nextPage":"2","facets":[],"items":[
+            {"id":"a1","originalFileName":"IMG_1.jpg","fileCreatedAt":"2024-05-01T12:34:56.000Z",
+             "type":"IMAGE","exifInfo":{"fileSizeInByte":2048}}]}}"#;
+        let r: SearchResp = serde_json::from_str(j).unwrap();
+        assert_eq!(r.assets.next_page.as_deref(), Some("2"));
+        let e = assets_to_entries("https://i.example.com/api", "Albums/x", Some("alb"), r.assets.items);
+        assert_eq!(e[0].name, "IMG_1.jpg");
+        assert_eq!(e[0].size, 2048);
+        assert_eq!(e[0].rel_path, "Albums/x/IMG_1.jpg");
+        assert_eq!(e[0].modified_unix, Some(1714566896));
+        assert_eq!(e[0].thumbnail_url.as_deref(), Some("https://i.example.com/api/assets/a1/thumbnail"));
+        let last: SearchResp = serde_json::from_str(r#"{"assets":{"items":[],"nextPage":null}}"#).unwrap();
+        assert!(last.assets.next_page.is_none());
+    }
+
+    #[test]
+    fn albums_and_login_parsing() {
+        let a: Vec<Album> = serde_json::from_str(
+            r#"[{"id":"x","albumName":"Trip","assetCount":3,"shared":false,"hasSharedLink":false}]"#,
+        )
+        .unwrap();
+        assert_eq!(a[0].album_name, "Trip");
+        let l: LoginResp = serde_json::from_str(
+            r#"{"accessToken":"tok","userId":"u","userEmail":"a@example.com","name":"n","isAdmin":false}"#,
+        )
+        .unwrap();
+        assert_eq!(l.access_token, "tok");
+    }
+
+    #[test]
+    fn upload_body_has_required_fields() {
+        assert_eq!(iso_utc(1714566896), "2024-05-01T12:34:56.000Z");
+        let (b, head, tail) = upload_frame("a\"b.jpg", 4, 1714566896);
+        let mut body = head;
+        body.extend_from_slice(b"DATA");
+        body.extend_from_slice(&tail);
+        let text = String::from_utf8_lossy(&body).to_string();
+        for k in ["assetData", "fileCreatedAt", "fileModifiedAt", "deviceAssetId", "deviceId", "filename"] {
+            assert!(text.contains(&format!("name=\"{k}\"")), "{k}");
+        }
+        assert!(text.contains("2024-05-01T12:34:56.000Z"));
+        assert!(text.contains("filename=\"a_b.jpg\""));
+        assert!(text.ends_with(&format!("--{b}--\r\n")));
+    }
+
+    #[test]
+    fn duplicate_names_do_not_depend_on_listing_order() {
+        let a = vec![("x.jpg".to_string(), "id2".to_string()), ("x.jpg".to_string(), "id1".to_string())];
+        let b = vec![("x.jpg".to_string(), "id1".to_string()), ("x.jpg".to_string(), "id2".to_string())];
+        assert_eq!(stable_names(&a), ["x (2).jpg", "x.jpg"]);
+        assert_eq!(stable_names(&b), ["x.jpg", "x (2).jpg"]);
+    }
+
+    #[test]
+    fn album_pick_refuses_changed_or_ambiguous() {
+        let l = |v: &[(&str, &str, &str)]| v.iter().map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string())).collect::<Vec<_>>();
+        let uniq = l(&[("Trip", "a1", "Trip")]);
+        assert_eq!(pick_album(&uniq, "Trip", None).unwrap(), "a1");
+        assert_eq!(pick_album(&uniq, "Trip", Some("a1")).unwrap(), "a1");
+        assert!(pick_album(&uniq, "Trip", Some("zz")).is_err());
+        assert!(pick_album(&uniq, "Nope", None).is_err());
+        let dup = l(&[("Trip", "a1", "Trip"), ("Trip (2)", "a2", "Trip")]);
+        assert!(pick_album(&dup, "Trip", None).is_err());
+        assert_eq!(pick_album(&dup, "Trip (2)", Some("a2")).unwrap(), "a2");
+    }
+
+    #[test]
+    fn duplicate_names_get_suffixes() {
+        let mut seen = HashMap::new();
+        assert_eq!(dedupe("a.jpg", &mut seen), "a.jpg");
+        assert_eq!(dedupe("a.jpg", &mut seen), "a (2).jpg");
+        assert_eq!(dedupe("a.jpg", &mut seen), "a (3).jpg");
+        assert_eq!(dedupe("x/y", &mut seen), "x_y");
+        assert_eq!(dedupe("Trip", &mut seen), "Trip");
+        assert_eq!(dedupe("Trip", &mut seen), "Trip (2)");
+    }
+
+    #[test]
+    fn api_base_prefers_https_for_domains_and_http_for_local() {
+        assert_eq!(api_base(&prof("imm.example.dev")), "https://imm.example.dev/api");
+        assert_eq!(api_base(&prof("https://imm.example.dev/api/")), "https://imm.example.dev/api");
+        assert_eq!(api_base(&prof("192.168.1.50:2283")), "http://192.168.1.50:2283/api");
+        assert_eq!(api_base(&prof("localhost:2283")), "http://localhost:2283/api");
+        assert_eq!(api_base(&prof("http://imm.local/")), "http://imm.local/api");
+    }
+}

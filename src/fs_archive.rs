@@ -1,0 +1,1861 @@
+//! Archives (zip, 7z, rar, iso, tar, compressed streams) browsed as folders.
+
+use crate::i18n::{tr, trf};
+use super::Entry;
+use folderfox_archive::streams::Comp;
+use folderfox_archive::{NoObserver, Observer};
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+/// Name suffixes of compressed streams; `true` = a tar inside. Tar suffixes
+/// come before the bare ones they end with (`.tar.gz` before `.gz`).
+const STREAMS: &[(&str, Comp, bool)] = &[
+    (".tar.gz", Comp::Gz, true),
+    (".tgz", Comp::Gz, true),
+    (".tar.zst", Comp::Zst, true),
+    (".tzst", Comp::Zst, true),
+    (".tar.xz", Comp::Xz, true),
+    (".txz", Comp::Xz, true),
+    (".tar.bz2", Comp::Bz2, true),
+    (".tbz2", Comp::Bz2, true),
+    (".tbz", Comp::Bz2, true),
+    (".tar", Comp::Plain, true),
+    (".gz", Comp::Gz, false),
+    (".zst", Comp::Zst, false),
+    (".xz", Comp::Xz, false),
+    (".bz2", Comp::Bz2, false),
+];
+
+fn stream_of(lower: &str) -> Option<(&'static str, Comp, bool)> {
+    STREAMS.iter().find(|(suffix, _, _)| lower.ends_with(suffix)).copied()
+}
+
+pub fn is_archive_name(lower: &str) -> bool {
+    lower.ends_with(".zip")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".rar")
+        || lower.ends_with(".iso")
+        || lower.ends_with(".udf")
+        || stream_of(lower).is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Zip,
+    SevenZ,
+    Rar,
+    Iso,
+    Tar(Comp),
+    /// One compressed file that is not a tar.
+    Single(Comp),
+}
+
+/// A decoder over the file, streaming (memory stays bounded).
+fn open_stream(arc: &Path, comp: Comp) -> Result<Box<dyn io::Read>, String> {
+    folderfox_archive::streams::open_stream(arc, comp)
+}
+
+/// True when the first block of the stream is a tar header (`ustar` magic).
+fn holds_tar(arc: &Path, comp: Comp) -> bool {
+    let Ok(mut r) = open_stream(arc, comp) else { return false };
+    let mut head = [0u8; 512];
+    let mut got = 0;
+    while got < head.len() {
+        match io::Read::read(&mut r, &mut head[got..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
+        }
+    }
+    got == head.len() && &head[257..262] == b"ustar"
+}
+
+fn kind_of(arc: &Path) -> Kind {
+    let lower = arc.to_string_lossy().to_lowercase();
+    if lower.ends_with(".zip") {
+        Kind::Zip
+    } else if lower.ends_with(".7z") {
+        Kind::SevenZ
+    } else if lower.ends_with(".rar") {
+        Kind::Rar
+    } else if lower.ends_with(".iso") || lower.ends_with(".udf") {
+        Kind::Iso
+    } else {
+        match stream_of(&lower) {
+            Some((_, comp, true)) => Kind::Tar(comp),
+            Some((_, comp, false)) if holds_tar(arc, comp) => Kind::Tar(comp),
+            Some((_, comp, false)) => Kind::Single(comp),
+            None => Kind::Tar(Comp::Plain),
+        }
+    }
+}
+
+/// Name of the one file inside a single-file compressed stream: the
+/// archive's name without its suffix.
+fn single_name(arc: &Path) -> String {
+    let name = arc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let cut = stream_of(&name.to_lowercase()).map_or(0, |(suffix, _, _)| suffix.len());
+    let stem = &name[..name.len() - cut];
+    if stem.is_empty() { "data".to_string() } else { stem.to_string() }
+}
+
+/// Unpacked size of a single-file stream when it is cheap to know, else 0.
+fn single_size(arc: &Path, comp: Comp) -> u64 {
+    use io::{Read as _, Seek as _};
+    let Ok(mut file) = std::fs::File::open(arc) else { return 0 };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    match comp {
+        // The trailer holds the size modulo 2^32: right below ~4 GiB, which a
+        // file this small cannot exceed.
+        Comp::Gz if (4..4 * 1024 * 1024).contains(&len) => {
+            let mut tail = [0u8; 4];
+            if file.seek(io::SeekFrom::End(-4)).is_ok() && file.read_exact(&mut tail).is_ok() {
+                u64::from(u32::from_le_bytes(tail))
+            } else {
+                0
+            }
+        }
+        Comp::Xz => folderfox_archive::streams::xz_uncompressed_size(file),
+        _ => 0,
+    }
+}
+
+#[derive(Clone)]
+struct Item {
+    /// "a/b/c", '/'-separated, no leading or trailing slash.
+    path: String,
+    is_dir: bool,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+type Index = Arc<Vec<Item>>;
+type CacheEntry = (PathBuf, Option<SystemTime>, u64, Index);
+
+/// Indexes of recently opened archives, by path, mtime and byte length.
+static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (archive file, path inside it) when `path` is an archive or inside one.
+pub fn split(path: &Path) -> Option<(PathBuf, String)> {
+    for anc in path.ancestors() {
+        let name = anc.file_name()?.to_string_lossy().to_lowercase();
+        if is_archive_name(&name) && anc.is_file() {
+            let inner: Vec<String> = path
+                .strip_prefix(anc)
+                .ok()?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            return Some((anc.to_path_buf(), inner.join("/")));
+        }
+    }
+    None
+}
+
+/// True when `path` is strictly inside an archive (not the archive file).
+pub fn is_inside(path: &Path) -> bool {
+    split(path).is_some_and(|(_, inner)| !inner.is_empty())
+}
+
+fn clean(p: &str) -> String {
+    p.replace('\\', "/").trim_start_matches("./").trim_matches('/').to_string()
+}
+
+fn safe_archive_rel(s: &str) -> Option<&Path> {
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    let rel = Path::new(s);
+    let mut depth = 0usize;
+    for c in rel.components() {
+        let Component::Normal(os) = c else {
+            return None;
+        };
+        let seg = os.to_str()?;
+        if !folderfox_archive::is_safe_component(seg) {
+            return None;
+        }
+        depth += 1;
+        if depth > folderfox_archive::MAX_ARCHIVE_DEPTH {
+            return None;
+        }
+    }
+    (depth > 0).then_some(rel)
+}
+
+fn index(arc: &Path) -> Result<Index, String> {
+    let meta = std::fs::metadata(arc).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let arc_len = meta.as_ref().map_or(0, |m| m.len());
+    if let Some((_, _, _, idx)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(p, m, l, _)| p == arc && *m == mtime && *l == arc_len)
+    {
+        return Ok(idx.clone());
+    }
+    let mut items = match kind_of(arc) {
+        Kind::Zip => read_zip(arc)?,
+        Kind::SevenZ => read_7z(arc)?,
+        Kind::Rar => folderfox_archive::rar::list(arc, None)?
+            .into_iter()
+            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified })
+            .collect(),
+        Kind::Iso => folderfox_archive::iso::list(arc)?
+            .into_iter()
+            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified })
+            .collect(),
+        Kind::Tar(comp) => read_tar(arc, comp)?,
+        Kind::Single(comp) => vec![Item {
+            path: single_name(arc),
+            is_dir: false,
+            size: single_size(arc, comp),
+            modified: mtime,
+        }],
+    };
+    for it in &mut items {
+        it.path = clean(&it.path);
+    }
+    items.retain(|it| safe_archive_rel(&it.path).is_some());
+    // Folders are often implied by the files in them.
+    let mut dirs: BTreeSet<String> = items.iter().filter(|i| i.is_dir).map(|i| i.path.clone()).collect();
+    let mut implied = Vec::new();
+    for it in &items {
+        let mut p = it.path.as_str();
+        while let Some(i) = p.rfind('/') {
+            p = &p[..i];
+            if dirs.insert(p.to_string()) {
+                implied.push(Item { path: p.to_string(), is_dir: true, size: 0, modified: None });
+            }
+        }
+    }
+    items.extend(implied);
+    let idx = Arc::new(items);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(p, _, _, _)| p != arc);
+    cache.push((arc.to_path_buf(), mtime, arc_len, idx.clone()));
+    if cache.len() > 8 {
+        cache.remove(0);
+    }
+    Ok(idx)
+}
+
+fn read_zip(arc: &Path) -> Result<Vec<Item>, String> {
+    folderfox_archive::zip_arc::list(arc).map(|items| {
+        items
+            .into_iter()
+            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified })
+            .collect()
+    })
+}
+
+fn read_7z(arc: &Path) -> Result<Vec<Item>, String> {
+    folderfox_archive::sevenz::list(arc).map(|items| {
+        items
+            .into_iter()
+            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified })
+            .collect()
+    })
+}
+
+fn read_tar(arc: &Path, comp: Comp) -> Result<Vec<Item>, String> {
+    folderfox_archive::tar_arc::list(arc, comp).map(|items| {
+        items
+            .into_iter()
+            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified })
+            .collect()
+    })
+}
+
+/// What an archive holds, for the preview: totals of files, folders and
+/// unpacked bytes.
+pub struct Overview {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+}
+
+pub fn overview(arc: &Path) -> io::Result<Overview> {
+    let idx = index(arc).map_err(io::Error::other)?;
+    let (mut files, mut dirs, mut bytes) = (0u64, 0u64, 0u64);
+    for it in idx.iter() {
+        if it.is_dir {
+            dirs += 1;
+        } else {
+            files += 1;
+            bytes = bytes.saturating_add(it.size);
+        }
+    }
+    Ok(Overview { files, dirs, bytes })
+}
+
+/// Children of `inner` inside the archive.
+pub fn list(arc: &Path, inner: &str) -> io::Result<Vec<Entry>> {
+    let idx = index(arc).map_err(io::Error::other)?;
+    let prefix = if inner.is_empty() { String::new() } else { format!("{inner}/") };
+    let mut seen = HashMap::new();
+    for it in idx.iter() {
+        let Some(rest) = it.path.strip_prefix(&prefix) else { continue };
+        if rest.is_empty() || rest.contains('/') {
+            continue;
+        }
+        seen.entry(rest.to_string()).or_insert_with(|| {
+            Entry::new(rest.to_string(), it.is_dir, rest.starts_with('.'), if it.is_dir { 0 } else { it.size }, it.modified)
+        });
+    }
+    Ok(seen.into_values().collect())
+}
+
+/// Path under `target` for an archive path below `inner`, refusing `..` or drive prefixes.
+fn out_path(target: &Path, inner: &str, path: &str) -> Option<PathBuf> {
+    let rest = if path == inner { "" } else { path.strip_prefix(&format!("{inner}/"))? };
+    if rest.is_empty() {
+        return Some(target.to_path_buf());
+    }
+    let rel = safe_archive_rel(rest)?;
+    Some(target.join(rel))
+}
+
+fn free_name(path: PathBuf) -> PathBuf {
+    if std::fs::symlink_metadata(&path).is_err() {
+        return path;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    (1..).map(|n| dir.join(format!("{name} ({n})"))).find(|p| std::fs::symlink_metadata(p).is_err()).unwrap()
+}
+
+/// Extracts `inner` (a file or a folder) into the folder `dest`; returns
+/// what was created.
+pub fn extract(arc: &Path, inner: &str, dest: &Path) -> Result<PathBuf, String> {
+    let prefix = format!("{inner}/");
+    if let Ok(items) = index(arc) {
+        let total = items
+            .iter()
+            .filter(|i| !i.is_dir && (i.path == inner || i.path.starts_with(&prefix)))
+            .fold(0u64, |a, i| a.saturating_add(i.size));
+        check_extract_budget(total, dest, MAX_EXTRACT_BYTES)?;
+    }
+    extract_limited(arc, inner, dest, u64::MAX)
+}
+
+/// `extract` that fails once more than `limit` bytes would be written.
+pub fn extract_limited(arc: &Path, inner: &str, dest: &Path, limit: u64) -> Result<PathBuf, String> {
+    extract_limited_observed(arc, inner, dest, limit, &NoObserver)
+}
+
+/// (unpacked bytes, file count) of `inner` (a file or a folder) in the archive.
+pub fn inner_totals(arc: &Path, inner: &str) -> Option<(u64, u64)> {
+    let prefix = format!("{inner}/");
+    index(arc).ok().map(|items| {
+        items
+            .iter()
+            .filter(|i| !i.is_dir && (i.path == inner || i.path.starts_with(&prefix)))
+            .fold((0u64, 0u64), |(b, n), i| (b.saturating_add(i.size), n + 1))
+    })
+}
+
+/// `extract` that reports progress to `obs` and stops with
+/// `folderfox_archive::CANCELLED` when it asks to; the file being written is removed.
+pub fn extract_observed(arc: &Path, inner: &str, dest: &Path, obs: &dyn Observer) -> Result<PathBuf, String> {
+    if let Some((total, _)) = inner_totals(arc, inner) {
+        check_extract_budget(total, dest, MAX_EXTRACT_BYTES)?;
+    }
+    extract_limited_observed(arc, inner, dest, u64::MAX, obs)
+}
+
+fn extract_limited_observed(
+    arc: &Path,
+    inner: &str,
+    dest: &Path,
+    limit: u64,
+    obs: &dyn Observer,
+) -> Result<PathBuf, String> {
+    if obs.cancelled() {
+        return Err(folderfox_archive::CANCELLED.into());
+    }
+    match kind_of(arc) {
+        Kind::Rar => return folderfox_archive::rar::extract(arc, inner, dest, None, obs),
+        Kind::Iso => return folderfox_archive::iso::extract(arc, inner, dest),
+        _ => {}
+    }
+    let name = inner.rsplit('/').next().unwrap_or(inner);
+    let safe_name = safe_archive_rel(name).ok_or_else(|| tr("недопустимое имя в архиве").to_string())?;
+    let target = free_name(dest.join(safe_name));
+    if !crate::util::path_starts_with(&target, dest) {
+        return Err(tr("недопустимое имя в архиве").into());
+    }
+    let wanted = |p: &str| {
+        let p = clean(p);
+        (safe_archive_rel(&p).is_some() && (p == inner || p.starts_with(&format!("{inner}/")))).then_some(p)
+    };
+    unpack_with_password(arc, &wanted, &|p| out_path(&target, inner, p), limit, None, obs)?;
+    Ok(target)
+}
+
+/// The archive name without its archive extension: "a.tar.gz" → "a".
+pub fn stem(arc: &Path) -> String {
+    let name = arc.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let lower = name.to_lowercase();
+    let cut = [".zip", ".7z", ".rar", ".iso", ".udf"]
+        .iter()
+        .find(|s| lower.ends_with(*s))
+        .map(|s| s.len())
+        .or_else(|| stream_of(&lower).map(|(s, _, _)| s.len()))
+        .unwrap_or(0);
+    let stem = &name[..name.len() - cut];
+    if stem.is_empty() { name } else { stem.to_string() }
+}
+
+/// A relative path of plain components only.
+fn safe_rel(p: &str) -> Option<&Path> {
+    safe_archive_rel(p)
+}
+
+/// Sentinel prefix returned when an archive needs a password or the given password was wrong.
+pub const PASSWORD_REQUIRED_PREFIX: &str = "PASSWORD_REQUIRED:";
+
+/// Returns `true` if `err` indicates an encrypted archive requiring a password (or wrong password).
+pub fn is_password_error(err: &str) -> bool {
+    if err.contains(PASSWORD_REQUIRED_PREFIX) {
+        return true;
+    }
+    let low = err.to_ascii_lowercase();
+    low.contains("password")
+        || low.contains("encrypted")
+        || low.contains("decrypt")
+        || low.contains("парол")
+}
+
+/// Unpacks the whole archive into the folder `dest`. With `subfolder`
+/// into a new folder named after the archive, else straight into `dest`;
+/// names already taken there get " (1)", " (2)"... Returns the new
+/// folder, or `dest`.
+#[allow(dead_code)]
+pub fn extract_all(arc: &Path, dest: &Path, subfolder: bool) -> Result<PathBuf, String> {
+    extract_all_with_password(arc, dest, subfolder, None)
+}
+
+/// Default cap on the declared unpacked size of a normal (non-preview) extraction.
+pub const MAX_EXTRACT_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+
+/// Fails when the archive declares more unpacked data than `max` bytes or than
+/// the destination volume has free, so extraction cannot silently fill a disk.
+/// Archives whose index cannot be read are not checked here (the declared size
+/// is unknown); their writes stay exclusive and partial files are removed.
+fn check_extract_budget(total: u64, dest: &Path, max: u64) -> Result<(), String> {
+    if total > max {
+        return Err(trf(
+            "Распакованный размер архива ({}) превышает допустимый предел ({})",
+            &[&crate::fs::format_size(total), &crate::fs::format_size(max)],
+        ));
+    }
+    let probe = dest
+        .ancestors()
+        .find(|a| a.exists())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dest.to_path_buf());
+    if let Some((free, _)) = crate::fs::space_of(&probe)
+        && total > free
+    {
+        return Err(trf(
+            "Недостаточно места: нужно {}, свободно {}",
+            &[&crate::fs::format_size(total), &crate::fs::format_size(free)],
+        ));
+    }
+    Ok(())
+}
+
+/// After a password failure the new folder is empty: remove it so a retry
+/// does not land in "name (1)".
+fn drop_if_password_error(err: &str, target: &Path) {
+    if is_password_error(err) {
+        let _ = std::fs::remove_dir(target);
+    }
+}
+
+fn declared_total(arc: &Path) -> Option<u64> {
+    declared_totals(arc).map(|(bytes, _)| bytes)
+}
+
+/// (unpacked bytes, file count) the archive declares, when its index can be
+/// read (an archive with encrypted headers cannot, so progress is unknown).
+pub fn declared_totals(arc: &Path) -> Option<(u64, u64)> {
+    index(arc).ok().map(|items| {
+        items
+            .iter()
+            .filter(|i| !i.is_dir)
+            .fold((0u64, 0u64), |(b, n), i| (b.saturating_add(i.size), n + 1))
+    })
+}
+
+/// Unpacks the whole archive with an optional password (ZIP AES/ZipCrypto, 7z AES-256, RAR).
+pub fn extract_all_with_password(
+    arc: &Path,
+    dest: &Path,
+    subfolder: bool,
+    password: Option<&str>,
+) -> Result<PathBuf, String> {
+    extract_all_observed(arc, dest, subfolder, password, &NoObserver)
+}
+
+/// `extract_all_with_password` that reports progress to `obs` and stops with
+/// `folderfox_archive::CANCELLED` when it asks to. Files written completely stay;
+/// the one being written is removed.
+pub fn extract_all_observed(
+    arc: &Path,
+    dest: &Path,
+    subfolder: bool,
+    password: Option<&str>,
+    obs: &dyn Observer,
+) -> Result<PathBuf, String> {
+    if obs.cancelled() {
+        return Err(folderfox_archive::CANCELLED.into());
+    }
+    if let Some(total) = declared_total(arc) {
+        check_extract_budget(total, dest, MAX_EXTRACT_BYTES)?;
+    }
+    match kind_of(arc) {
+        Kind::Rar => {
+            let target = if subfolder { free_name(dest.join(stem(arc))) } else { dest.to_path_buf() };
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            if let Err(e) = folderfox_archive::rar::extract(arc, "", &target, password, obs) {
+                drop_if_password_error(&e, &target);
+                return Err(e);
+            }
+            return Ok(target);
+        }
+        Kind::Iso => {
+            let target = if subfolder { free_name(dest.join(stem(arc))) } else { dest.to_path_buf() };
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            folderfox_archive::iso::extract(arc, "", &target)?;
+            return Ok(target);
+        }
+        _ => {}
+    }
+    let wanted = |p: &str| {
+        let c = clean(p);
+        safe_archive_rel(&c).is_some().then_some(c)
+    };
+    if subfolder {
+        let target = free_name(dest.join(stem(arc)));
+        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        if let Err(e) =
+            unpack_with_password(arc, &wanted, &|p| safe_rel(p).map(|r| target.join(r)), u64::MAX, password, obs)
+        {
+            drop_if_password_error(&e, &target);
+            return Err(e);
+        }
+        return Ok(target);
+    }
+    // Each top-level item gets a free name next to the existing files
+    // (case-keyed on Windows so "foo.txt" and "FOO.txt" don't collide).
+    let mut tops: HashMap<String, PathBuf> = HashMap::new();
+    // If listing encrypted 7z headers fails without password, fall back to direct extraction into dest.
+    if let Ok(items) = index(arc) {
+        for item in items.iter() {
+            let top = item.path.split('/').next().unwrap_or_default();
+            let key = crate::util::name_key(top);
+            if !top.is_empty() && !tops.contains_key(&key) && safe_rel(top).is_some() {
+                let mut place = free_name(dest.join(top));
+                // Two tops may not get the same free name ("a (1)" and "a").
+                let mut n = 1;
+                while tops.values().any(|v| crate::util::path_eq(v, &place)) {
+                    n += 1;
+                    place = free_name(dest.join(format!("{top} ({n})")));
+                }
+                tops.insert(key, place);
+            }
+        }
+    }
+    let place = |p: &str| {
+        let (top, rest) = p.split_once('/').unwrap_or((p, ""));
+        if let Some(base) = tops.get(&crate::util::name_key(top)) {
+            if rest.is_empty() { Some(base.clone()) } else { safe_rel(rest).map(|r| base.join(r)) }
+        } else {
+            safe_rel(p).map(|r| dest.join(r))
+        }
+    };
+    unpack_with_password(arc, &wanted, &place, u64::MAX, password, obs)?;
+    Ok(dest.to_path_buf())
+}
+
+/// Writes the entries `wanted` accepts (it returns the cleaned path) to
+/// where `place` puts them; at most `limit` bytes in all.
+/// ZIP archives with >= 8 files and no byte limit unpack in parallel across
+/// worker threads inside `folderfox-archive`.
+fn unpack_with_password(
+    arc: &Path,
+    wanted: &dyn Fn(&str) -> Option<String>,
+    place: &dyn Fn(&str) -> Option<PathBuf>,
+    limit: u64,
+    password: Option<&str>,
+    obs: &dyn Observer,
+) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    let written = std::cell::Cell::new(0u64);
+    let write = |path: &str, is_dir: bool, reader: &mut dyn io::Read| -> Result<(), String> {
+        let Some(out) = place(path) else { return Ok(()) };
+        if obs.cancelled() {
+            return Err(folderfox_archive::CANCELLED.into());
+        }
+        if is_dir {
+            return std::fs::create_dir_all(&out).map_err(|e| e.to_string());
+        }
+        if let Some(dir) = out.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        // Never truncate an existing file or follow a symlink: take a free name instead.
+        let (mut file, actual) = folderfox_archive::create_new_unique(&out).map_err(|e| e.to_string())?;
+        obs.begin_file(path);
+        let left = limit.saturating_sub(written.get());
+        let res = (|| -> Result<(), String> {
+            let n = folderfox_archive::copy_observed(&mut reader.take(left.saturating_add(1)), &mut file, obs)
+                .map_err(|e| e.to_string())?;
+            written.set(written.get().saturating_add(n));
+            if n > left {
+                return Err(tr("распакованный файл больше допустимого").into());
+            }
+            file.flush().map_err(|e| e.to_string())?;
+            obs.file_done();
+            Ok(())
+        })();
+        if res.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&actual);
+        }
+        res
+    };
+    let kind = kind_of(arc);
+    if kind == Kind::Zip {
+        folderfox_archive::zip_arc::unpack(
+            arc,
+            wanted,
+            place,
+            limit,
+            password,
+            tr("распакованный файл больше допустимого"),
+            tr("архив защищён паролем"),
+            tr("неверный пароль"),
+            obs,
+        )?;
+    } else if kind == Kind::SevenZ {
+        folderfox_archive::sevenz::for_each_entry(arc, password, |name, is_dir, data| {
+            if let Some(p) = wanted(name) {
+                write(&p, is_dir, data)?;
+            }
+            Ok(())
+        })
+        .map_err(|msg| {
+            if is_password_error(&msg) {
+                format!("{PASSWORD_REQUIRED_PREFIX} {msg}")
+            } else {
+                msg
+            }
+        })?;
+    } else if let Kind::Single(comp) = kind {
+        let mut reader = open_stream(arc, comp)?;
+        let p = single_name(arc);
+        if let Some(p) = wanted(&p) {
+            write(&p, false, &mut reader)?;
+        }
+    } else {
+        let Kind::Tar(comp) = kind else { return Err(tr("не архив").into()) };
+        folderfox_archive::tar_arc::for_each_entry(arc, comp, |path, is_dir, data| {
+            if let Some(p) = wanted(path) {
+                write(&p, is_dir, data)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------- writing
+
+/// Files can be added to zip and tar archives (plain or gz/bz2/xz/zst).
+pub fn writable(arc: &Path) -> bool {
+    matches!(kind_of(arc), Kind::Zip | Kind::Tar(_))
+}
+
+/// Adds `sources` (files or folders on disk) into the folder `inner_dir`
+/// of the archive. Names already taken get " (копия)". The archive is
+/// written to a copy that replaces it only when complete. (Jobs use
+/// `add_observed`; this is kept for tests.)
+#[cfg(test)]
+pub fn add(arc: &Path, inner_dir: &str, sources: &[PathBuf]) -> Result<(), String> {
+    add_observed(arc, inner_dir, sources, &NoObserver)
+}
+
+/// `add` that reports the bytes and files written to `obs` (see
+/// `tree_totals` for the expected totals) and stops with
+/// `folderfox_archive::CANCELLED` when it asks to; the archive stays untouched then.
+pub fn add_observed(arc: &Path, inner_dir: &str, sources: &[PathBuf], obs: &dyn Observer) -> Result<(), String> {
+    add_with(arc, inner_dir, sources, Level::Normal, None, obs)
+}
+
+/// (bytes, files) that adding `sources` (files and folders on disk) writes.
+pub fn tree_totals(sources: &[PathBuf]) -> (u64, u64) {
+    let mut plan = Vec::new();
+    for src in sources {
+        // Unreadable items fail later with a proper error; here they count as nothing.
+        let _ = collect(src, "x", &mut plan, 0);
+    }
+    plan.iter()
+        .filter(|(_, name)| !name.ends_with('/'))
+        .fold((0u64, 0u64), |(b, n), (p, _)| (b.saturating_add(std::fs::metadata(p).map_or(0, |m| m.len())), n + 1))
+}
+
+/// How hard new archive entries are compressed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Level {
+    /// Stored as is (zip "stored", xz preset 0, zstd uncompressed).
+    Store,
+    Fast,
+    #[default]
+    Normal,
+    Max,
+}
+
+impl Level {
+    pub const ALL: [Level; 4] = [Level::Store, Level::Fast, Level::Normal, Level::Max];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Store => "Без сжатия",
+            Level::Fast => "Быстро",
+            Level::Normal => "Обычно",
+            Level::Max => "Максимум",
+        }
+    }
+
+    /// The `-m<n>` method of the rar command line (0 store ... 5 best).
+    fn rar_method(self) -> u32 {
+        match self {
+            Level::Store => 0,
+            Level::Fast => 1,
+            Level::Normal => 3,
+            Level::Max => 5,
+        }
+    }
+
+    /// The usual 0-9 scale (deflate, bzip2, xz presets).
+    fn number(self) -> u32 {
+        match self {
+            Level::Store => 0,
+            Level::Fast => 1,
+            Level::Normal => 6,
+            Level::Max => 9,
+        }
+    }
+}
+
+fn add_with(
+    arc: &Path,
+    inner_dir: &str,
+    sources: &[PathBuf],
+    level: Level,
+    password: Option<&str>,
+    obs: &dyn Observer,
+) -> Result<(), String> {
+    let kind = kind_of(arc);
+    if !matches!(kind, Kind::Zip | Kind::Tar(_)) {
+        return Err(tr("в архив этого формата добавлять нельзя: только zip и tar").into());
+    }
+    // A link to the archive is followed: the real file is rewritten, the link stays.
+    let arc = &resolve_archive(arc);
+    let _lock = lock_archive(arc, obs)?;
+    if sources.iter().any(|s| crate::util::path_starts_with(arc, s)) {
+        return Err(tr("нельзя добавить архив в самого себя").into());
+    }
+    // A missing archive is a new, empty one (see `create`).
+    let mut taken: BTreeSet<String> =
+        if arc.exists() { index(arc)?.iter().map(|i| i.path.clone()).collect() } else { BTreeSet::new() };
+    let base = clean(inner_dir);
+    // (file on disk, name in the archive); names ending in '/' are folders.
+    let mut plan: Vec<(PathBuf, String)> = Vec::new();
+    for src in sources {
+        let name = src.file_name().ok_or_else(|| tr("не архив").to_string())?.to_string_lossy().into_owned();
+        let target = free_inner(&taken, &base, &name);
+        let first = plan.len();
+        collect(src, &target, &mut plan, 0)?;
+        for (_, n) in &plan[first..] {
+            taken.insert(n.trim_end_matches('/').to_string());
+        }
+    }
+    let tmp = part_of(arc, "part");
+    let result = match kind {
+        Kind::Zip => add_zip(arc, &tmp, &plan, level, password, obs),
+        Kind::Tar(comp) => add_tar(arc, &tmp, comp, &plan, level, obs),
+        _ => unreachable!(),
+    };
+    replace_archive(arc, &tmp, result)
+}
+
+/// The real file behind an archive path that may be a symlink.
+fn resolve_archive(arc: &Path) -> PathBuf {
+    std::fs::canonicalize(arc).unwrap_or_else(|_| arc.to_path_buf())
+}
+
+/// Archives being rewritten right now by this process.
+static REWRITING: (Mutex<BTreeSet<PathBuf>>, std::sync::Condvar) = (Mutex::new(BTreeSet::new()), std::sync::Condvar::new());
+
+/// Held while one archive is rewritten, so two jobs on the same archive run
+/// one after the other instead of losing each other's changes.
+struct ArchiveLock(PathBuf);
+
+impl Drop for ArchiveLock {
+    fn drop(&mut self) {
+        REWRITING.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        REWRITING.1.notify_all();
+    }
+}
+
+/// Waits for its turn on `arc` (a resolved path); a cancel ends the wait.
+fn lock_archive(arc: &Path, obs: &dyn Observer) -> Result<ArchiveLock, String> {
+    let mut busy = REWRITING.0.lock().unwrap_or_else(|e| e.into_inner());
+    while busy.contains(arc) {
+        if obs.cancelled() {
+            return Err(folderfox_archive::CANCELLED.into());
+        }
+        busy = REWRITING.1.wait_timeout(busy, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    busy.insert(arc.to_path_buf());
+    Ok(ArchiveLock(arc.to_path_buf()))
+}
+
+/// Atomically replaces `arc` with the finished `tmp` when `result` is Ok
+/// (retrying the rename on Windows, where an antivirus or indexer may hold
+/// the file for a moment); on any error `tmp` is removed and `arc` stays as it was.
+fn replace_archive(arc: &Path, tmp: &Path, result: Result<(), String>) -> Result<(), String> {
+    let renamed = result.and_then(|()| {
+        // The new file keeps the mode of the one it replaces.
+        if let Ok(m) = std::fs::metadata(arc) {
+            let _ = std::fs::set_permissions(tmp, m.permissions());
+        }
+        let mut last = None;
+        for attempt in 0..8u32 {
+            match std::fs::rename(tmp, arc) {
+                Ok(()) => return Ok(()),
+                Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && attempt < 7 => {
+                    last = Some(e);
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(last.map(|e| e.to_string()).unwrap_or_else(|| "rename".into()))
+    });
+    match renamed {
+        Ok(()) => {
+            CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(p, _, _, _)| p != arc && std::fs::canonicalize(p).ok().as_deref() != Some(arc));
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(e)
+        }
+    }
+}
+
+// ------------------------------------------------- removing and renaming
+
+/// Message for formats entries cannot be removed from or renamed in.
+fn read_only_error() -> String {
+    tr("архив этого формата открыт только для чтения: изменять его можно только в zip и tar").into()
+}
+
+/// True when `c` (a cleaned entry path) is `inner` or lies below it.
+fn is_under(c: &str, inner: &str) -> bool {
+    c == inner || c.strip_prefix(inner).is_some_and(|r| r.starts_with('/'))
+}
+
+/// Cleans and checks entries to remove: no empty path (that is the archive itself).
+fn clean_inners(inners: &[String]) -> Result<Vec<String>, String> {
+    let out: Vec<String> = inners.iter().map(|i| clean(i)).collect();
+    if out.iter().any(String::is_empty) {
+        return Err(tr("не архив").into());
+    }
+    Ok(out)
+}
+
+/// (unpacked bytes, files) a rewrite of `arc` without `inners` copies along.
+pub fn remove_totals(arc: &Path, inners: &[String]) -> (u64, u64) {
+    let inners: Vec<String> = inners.iter().map(|i| clean(i)).collect();
+    index(arc).map_or((0, 0), |items| {
+        items
+            .iter()
+            .filter(|i| !i.is_dir && !inners.iter().any(|n| is_under(&i.path, n)))
+            .fold((0u64, 0u64), |(b, n), i| (b.saturating_add(i.size), n + 1))
+    })
+}
+
+/// Rewrites `arc` through `edit` into a temp file next to it and replaces
+/// the original only when that is complete. Cancel or failure leaves the
+/// archive untouched and removes the temp file.
+fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn Observer) -> Result<(), String> {
+    let kind = kind_of(arc);
+    if !matches!(kind, Kind::Zip | Kind::Tar(_)) {
+        return Err(read_only_error());
+    }
+    if obs.cancelled() {
+        return Err(folderfox_archive::CANCELLED.into());
+    }
+    let arc = &resolve_archive(arc);
+    let _lock = lock_archive(arc, obs)?;
+    let tmp = part_of(arc, "part");
+    let result = match kind {
+        Kind::Zip => folderfox_archive::zip_arc::rewrite_observed(arc, &tmp, edit, obs),
+        Kind::Tar(comp) => {
+            let plain = part_of(arc, "tar");
+            folderfox_archive::tar_arc::rewrite_observed(arc, &tmp, &plain, comp, Level::Normal.number(), edit, obs)
+        }
+        _ => unreachable!(),
+    };
+    replace_archive(arc, &tmp, result)
+}
+
+/// Removes the entries `inners` (files, and folders with everything in them)
+/// from a zip or tar archive by rewriting it; see `remove_totals` for the
+/// expected progress totals. Nothing to remove changes nothing.
+pub fn remove_observed(arc: &Path, inners: &[String], obs: &dyn Observer) -> Result<(), String> {
+    remove_with(arc, inners, obs, folderfox_archive::Edit::Drop)
+}
+
+fn remove_with(arc: &Path, inners: &[String], obs: &dyn Observer, drop: folderfox_archive::Edit) -> Result<(), String> {
+    if !writable(arc) {
+        return Err(read_only_error());
+    }
+    let inners = clean_inners(inners)?;
+    if !index(arc)?.iter().any(|i| inners.iter().any(|n| is_under(&i.path, n))) {
+        return Ok(());
+    }
+    rewrite(
+        arc,
+        &|raw| {
+            let c = clean(raw);
+            // Entries with unsafe names are not listed, so never extracted or removed.
+            if safe_archive_rel(&c).is_some() && inners.iter().any(|n| is_under(&c, n)) {
+                drop.clone()
+            } else {
+                folderfox_archive::Edit::Keep
+            }
+        },
+        obs,
+    )
+}
+
+/// Renames the entry `inner` (a file, or a folder with everything in it) to
+/// `new_name` within its folder. Returns the new path inside the archive.
+pub fn rename_inner(arc: &Path, inner: &str, new_name: &str, obs: &dyn Observer) -> Result<String, String> {
+    if !writable(arc) {
+        return Err(read_only_error());
+    }
+    let from = clean(inner);
+    if from.is_empty() || new_name.contains(['/', '\\']) || !folderfox_archive::is_safe_component(new_name) {
+        return Err(tr("недопустимое имя в архиве").into());
+    }
+    let to = match from.rfind('/') {
+        Some(i) => format!("{}/{new_name}", &from[..i]),
+        None => new_name.to_string(),
+    };
+    if from == to {
+        return Ok(to);
+    }
+    let items = index(arc)?;
+    let key = crate::util::name_key;
+    if items.iter().any(|i| key(&i.path) == key(&to)) && key(&from) != key(&to) {
+        return Err(trf("«{}» уже существует", &[&new_name]));
+    }
+    rewrite(
+        arc,
+        &|raw| {
+            let c = clean(raw);
+            if !is_under(&c, &from) {
+                return folderfox_archive::Edit::Keep;
+            }
+            let mut name = format!("{to}{}", &c[from.len()..]);
+            if raw.ends_with('/') {
+                name.push('/');
+            }
+            folderfox_archive::Edit::Rename(name)
+        },
+        obs,
+    )?;
+    Ok(to)
+}
+
+/// A name a new archive can get: zip or tar (plain or gz/bz2/xz/zst), and rar
+/// when the external `rar` program is installed.
+pub fn creatable(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".zip")
+        || stream_of(&lower).is_some_and(|(_, _, tar)| tar)
+        || (lower.ends_with(".rar") && rar_binary().is_some())
+}
+
+/// True when a new archive of this name can be protected by a password
+/// (zip: AES-256; rar: `-hp`). Tar formats have no encryption.
+pub fn supports_password(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".zip") || (lower.ends_with(".rar") && rar_binary().is_some())
+}
+
+/// The first `names` file that exists (and is executable on Unix) in `dirs`.
+pub fn find_binary_in<I: IntoIterator<Item = PathBuf>>(dirs: I, names: &[&str]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in names {
+            let cand = dir.join(name);
+            let Ok(meta) = std::fs::metadata(&cand) else { continue };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            if meta.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Folders searched for `rar`: the PATH, and on Windows the WinRAR folders.
+fn rar_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> =
+        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if cfg!(windows) {
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(var) {
+                dirs.push(PathBuf::from(base).join("WinRAR"));
+            }
+        }
+    }
+    dirs
+}
+
+/// The external `rar` program, looked up once.
+pub fn rar_binary() -> Option<&'static Path> {
+    static RAR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let names: &[&str] = if cfg!(windows) { &["Rar.exe", "rar.exe"] } else { &["rar"] };
+    RAR.get_or_init(|| find_binary_in(rar_search_dirs(), names)).as_deref()
+}
+
+/// Command line (without the program) that packs `sources` into `arc`.
+/// The password is passed as `-hp<password>` (it also encrypts file names).
+fn rar_args(arc: &Path, sources: &[PathBuf], level: Level, password: Option<&str>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec!["a".into(), "-ep1".into(), "-idq".into(), "-r".into()];
+    args.push(format!("-m{}", level.rar_method()).into());
+    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        args.push(format!("-hp{pw}").into());
+    }
+    args.push("--".into());
+    args.push(arc.into());
+    args.extend(sources.iter().map(|s| s.as_os_str().to_owned()));
+    args
+}
+
+/// Packs `sources` into the new rar archive `arc` with the external `rar`.
+/// Progress is the growth of the archive file against the size of the
+/// sources. On cancel or failure the partial archive is removed.
+fn create_rar(
+    arc: &Path,
+    sources: &[PathBuf],
+    level: Level,
+    password: Option<&str>,
+    obs: &dyn Observer,
+) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    let bin = rar_binary().ok_or_else(|| tr("не найден rar: установите WinRAR или rar").to_string())?;
+    let mut plan = Vec::new();
+    for s in sources {
+        let name = s.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        collect(s, &name, &mut plan, 0)?;
+    }
+    let total: u64 = plan.iter().filter(|(_, n)| !n.ends_with('/')).filter_map(|(p, _)| p.metadata().ok()).map(|m| m.len()).sum();
+    obs.set_total(total, 1);
+    // Absolute paths: a name can then never read as a switch or "@listfile".
+    let abs: Vec<PathBuf> = sources.iter().map(|s| std::path::absolute(s).unwrap_or_else(|_| s.clone())).collect();
+    let arc_abs = std::path::absolute(arc).unwrap_or_else(|_| arc.to_path_buf());
+    let mut cmd = Command::new(bin);
+    cmd.args(rar_args(&arc_abs, &abs, level, password))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("rar: {e}"))?;
+    let mut stderr = child.stderr.take();
+    let err_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.take(4096).read_to_string(&mut text);
+        }
+        text
+    });
+    let mut seen = 0u64;
+    let outcome = loop {
+        if obs.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(folderfox_archive::CANCELLED.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => break Err(e.to_string()),
+        }
+        if let Ok(m) = std::fs::metadata(&arc_abs) {
+            let len = m.len();
+            if len > seen {
+                obs.bytes(len - seen);
+                seen = len;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stderr_text = err_reader.join().unwrap_or_default();
+    let result = match outcome {
+        Ok(status) if status.success() => {
+            obs.file_done();
+            Ok(())
+        }
+        Ok(status) => {
+            let detail = stderr_text.trim();
+            Err(if detail.is_empty() { trf("rar завершился с кодом {}", &[&status.code().unwrap_or(-1)]) } else { detail.to_string() })
+        }
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&arc_abs);
+    }
+    result
+}
+
+/// Packs `sources` into the new archive `arc`; its format comes from the
+/// name (`creatable`).
+#[allow(dead_code)]
+pub fn create(arc: &Path, sources: &[PathBuf], level: Level) -> Result<(), String> {
+    create_with(arc, sources, level, None, &NoObserver)
+}
+
+/// `create` with an optional password (zip AES-256, rar) and cancel support
+/// (rar only: it runs the external program).
+pub fn create_with(
+    arc: &Path,
+    sources: &[PathBuf],
+    level: Level,
+    password: Option<&str>,
+    obs: &dyn Observer,
+) -> Result<(), String> {
+    let name = arc.file_name().unwrap_or_default().to_string_lossy();
+    if !creatable(&name) {
+        return Err(tr("формат архива: .zip, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2").into());
+    }
+    let password = password.filter(|p| !p.is_empty());
+    if password.is_some() && !supports_password(&name) {
+        return Err(tr("Этот формат не поддерживает пароль").into());
+    }
+    if std::fs::symlink_metadata(arc).is_ok() {
+        return Err(trf("«{}» уже существует", &[&name]));
+    }
+    if sources.iter().any(|s| crate::util::path_starts_with(arc, s)) {
+        return Err(tr("нельзя добавить архив в самого себя").into());
+    }
+    if name.to_lowercase().ends_with(".rar") {
+        return create_rar(arc, sources, level, password, obs);
+    }
+    add_with(arc, "", sources, level, password, obs)
+}
+
+/// "archive.zip" → ".archive.zip.<pid>.<seq>.<tag>" next to it.
+fn part_of(arc: &Path, tag: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = arc.file_name().and_then(|n| n.to_str()).unwrap_or("arc");
+    arc.with_file_name(format!(".{name}.{pid}.{seq}.{tag}.tmp"))
+}
+
+/// `base/name`, or `base/stem (копия)ext`, `(копия 2)`... when taken.
+fn free_inner(taken: &BTreeSet<String>, base: &str, name: &str) -> String {
+    let join = |n: &str| if base.is_empty() { n.to_string() } else { format!("{base}/{n}") };
+    let first = join(name);
+    if !taken.contains(&first) {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (1..)
+        .map(|n| {
+            let suffix = if n == 1 { " (копия)".to_string() } else { format!(" (копия {n})") };
+            join(&format!("{stem}{suffix}{ext}"))
+        })
+        .find(|c| !taken.contains(c))
+        .unwrap_or(first)
+}
+
+/// Walks `src` into `plan`. Symlinks to files are stored as the file;
+/// symlinks to folders are skipped (no loops).
+fn collect(src: &Path, name: &str, plan: &mut Vec<(PathBuf, String)>, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    if meta.is_dir() {
+        plan.push((src.to_path_buf(), format!("{name}/")));
+        let mut kids: Vec<PathBuf> = std::fs::read_dir(src)
+            .map_err(|e| format!("{}: {e}", src.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        kids.sort();
+        for kid in kids {
+            let kid_name = kid.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            collect(&kid, &format!("{name}/{kid_name}"), plan, depth + 1)?;
+        }
+    } else if meta.is_file() || std::fs::metadata(src).is_ok_and(|m| m.is_file()) {
+        plan.push((src.to_path_buf(), name.to_string()));
+    }
+    Ok(())
+}
+
+fn add_zip(
+    arc: &Path,
+    tmp: &Path,
+    plan: &[(PathBuf, String)],
+    level: Level,
+    password: Option<&str>,
+    obs: &dyn Observer,
+) -> Result<(), String> {
+    folderfox_archive::zip_arc::write_plan_observed(arc, tmp, plan, level.number(), password, obs)
+}
+
+fn add_tar(
+    arc: &Path,
+    tmp: &Path,
+    comp: Comp,
+    plan: &[(PathBuf, String)],
+    level: Level,
+    obs: &dyn Observer,
+) -> Result<(), String> {
+    let plain = part_of(arc, "tar");
+    folderfox_archive::tar_arc::write_plan_observed(arc, tmp, &plain, comp, plan, level.number(), obs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_zip_extraction_and_aes_password() {
+        let dir = std::env::temp_dir().join(format!("folderfox-arc-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) Multi-file ZIP (>= 8 files) triggers parallel extraction path.
+        let par_zip = dir.join("many.zip");
+        let owned: Vec<(String, Vec<u8>)> = (0..16)
+            .map(|i| (format!("sub/f{i}.txt"), format!("payload-{i}").into_bytes()))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        folderfox_archive::zip_arc::write_memory_entries(&par_zip, &refs).unwrap();
+        let out_par = extract_all(&par_zip, &dir, true).unwrap();
+        for i in 0..16 {
+            assert_eq!(
+                std::fs::read_to_string(out_par.join(format!("sub/f{i}.txt"))).unwrap(),
+                format!("payload-{i}")
+            );
+        }
+
+        // 2) AES-256 encrypted ZIP fails with password error when empty and succeeds with right password.
+        let enc_zip = dir.join("secret.zip");
+        folderfox_archive::zip_arc::write_aes256_entry(
+            &enc_zip,
+            "top_secret.txt",
+            b"classified-content",
+            "folderfox-pw-42",
+        )
+        .unwrap();
+        let err = extract_all(&enc_zip, &dir, true).unwrap_err();
+        assert!(is_password_error(&err), "expected password error, got: {err}");
+        let out_enc = extract_all_with_password(&enc_zip, &dir, true, Some("folderfox-pw-42")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out_enc.join("top_secret.txt")).unwrap(),
+            "classified-content"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adds_into_zip_and_tar_gz() {
+        let dir = std::env::temp_dir().join(format!("folderfox-arc-add-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "A").unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), "B").unwrap();
+        let zip_path = dir.join("t.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip_path, &[("x/a.txt", b"old")]).unwrap();
+        add(&zip_path, "x", &[dir.join("src/a.txt"), dir.join("src/sub")]).unwrap();
+        let names: Vec<String> = index(&zip_path).unwrap().iter().map(|i| i.path.clone()).collect();
+        assert!(names.contains(&"x/a.txt".to_string()));
+        assert!(names.contains(&"x/a (копия).txt".to_string()));
+        assert!(names.contains(&"x/sub/b.txt".to_string()));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let got = extract(&zip_path, "x/a (копия).txt", &out).unwrap();
+        assert_eq!(std::fs::read_to_string(got).unwrap(), "A");
+
+        let tgz = dir.join("t.tar.gz");
+        folderfox_archive::tar_arc::write_tar_gz_file(&tgz, "keep.txt", &dir.join("src/a.txt")).unwrap();
+        add(&tgz, "", &[dir.join("src/sub")]).unwrap();
+        let names: Vec<String> = index(&tgz).unwrap().iter().map(|i| i.path.clone()).collect();
+        assert!(names.contains(&"keep.txt".to_string()) && names.contains(&"sub/b.txt".to_string()));
+        assert!(!part_of(&tgz, "folderfox-tar").exists() && !part_of(&tgz, "folderfox-part").exists());
+        assert!(add(&dir.join("t.7z"), "", &[]).is_err() || !writable(&dir.join("t.7z")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_whole_archives() {
+        let dir = std::env::temp_dir().join(format!("folderfox-arc-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "A").unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), "B").unwrap();
+        let arc = dir.join("pack.tar.gz");
+        create(&arc, &[dir.join("src/a.txt"), dir.join("src/sub")], Level::Fast).unwrap();
+        assert_eq!(stem(&arc), "pack");
+
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let got = extract_all(&arc, &out, true).unwrap();
+        assert_eq!(got, out.join("pack"));
+        assert_eq!(std::fs::read_to_string(out.join("pack/sub/b.txt")).unwrap(), "B");
+        assert_eq!(extract_all(&arc, &out, true).unwrap(), out.join("pack (1)"));
+
+        // Here: a taken name gets a free one, nothing is overwritten.
+        std::fs::write(out.join("a.txt"), "mine").unwrap();
+        extract_all(&arc, &out, false).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(out.join("a.txt (1)")).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(out.join("sub/b.txt")).unwrap(), "B");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creates_new_archives() {
+        let dir = std::env::temp_dir().join(format!("folderfox-arc-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "A").unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), "B").unwrap();
+        let sources = [dir.join("src/a.txt"), dir.join("src/sub")];
+        for name in ["n.zip", "n.tar", "n.tar.gz", "n.tar.xz", "n.tar.zst", "n.tar.bz2"] {
+            let arc = dir.join(name);
+            create(&arc, &sources, Level::Max).unwrap();
+            let names: Vec<String> = index(&arc).unwrap().iter().map(|i| i.path.clone()).collect();
+            assert!(names.contains(&"a.txt".to_string()) && names.contains(&"sub/b.txt".to_string()), "{name}: {names:?}");
+            assert!(create(&arc, &sources, Level::Store).is_err(), "{name}: overwrote");
+        }
+        for (i, level) in Level::ALL.into_iter().enumerate() {
+            for ext in ["zip", "tar.gz", "tar.xz", "tar.bz2", "tar.zst"] {
+                let arc = dir.join(format!("l{i}.{ext}"));
+                create(&arc, &sources, level).unwrap();
+                let out = dir.join(format!("out-l{i}-{ext}"));
+                std::fs::create_dir_all(&out).unwrap();
+                extract_all(&arc, &out, false).unwrap();
+                assert_eq!(std::fs::read_to_string(out.join("sub/b.txt")).unwrap(), "B", "{level:?} {ext}");
+            }
+        }
+        assert!(create(&dir.join("n.7z"), &sources, Level::Normal).is_err());
+        assert!(create(&dir.join("n.gz"), &sources, Level::Normal).is_err());
+        assert!(create(&dir.join("src/sub/in.zip"), &[dir.join("src")], Level::Normal).is_err());
+        assert!(creatable("A.TGZ") && !creatable("a.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_listing_and_extract() {
+        let dir = std::env::temp_dir().join(format!("folderfox-zip-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let zip_path = dir.join("t.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip_path, &[("a/b.txt", b"hello"), ("c.txt", b"")]).unwrap();
+        let root = list(&zip_path, "").unwrap();
+        assert_eq!(root.len(), 2); // "a" (implied folder) and "c.txt"
+        assert!(root.iter().any(|e| e.name == "a" && e.is_dir));
+        assert_eq!(split(&zip_path.join("a").join("b.txt")).unwrap().1, "a/b.txt");
+        let out = extract(&zip_path, "a", &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("b.txt")).unwrap(), "hello");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tar_bytes() -> Vec<u8> {
+        folderfox_archive::tar_arc::write_tar_bytes(&[("d/one.txt", b"hello tar"), ("two.txt", b"2")]).unwrap()
+    }
+
+    fn compress(comp: Comp, data: &[u8]) -> Vec<u8> {
+        folderfox_archive::streams::compress_bytes(data, comp, 1).unwrap()
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("folderfox-arc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn compressed_tars_list_and_extract() {
+        let dir = scratch("tar");
+        let tar = tar_bytes();
+        let cases = [
+            ("a.tar.zst", Comp::Zst),
+            ("b.tzst", Comp::Zst),
+            ("c.tar.xz", Comp::Xz),
+            ("d.txz", Comp::Xz),
+            ("e.tar.bz2", Comp::Bz2),
+            ("f.tbz2", Comp::Bz2),
+            ("g.tbz", Comp::Bz2),
+            ("h.tar.gz", Comp::Gz),
+            ("i.tgz", Comp::Gz),
+            ("j.tar", Comp::Plain),
+            // A tar named like a single stream is still opened as a tar.
+            ("k.xz", Comp::Xz),
+            ("l.zst", Comp::Zst),
+            ("m.gz", Comp::Gz),
+            ("n.bz2", Comp::Bz2),
+        ];
+        for (name, comp) in cases {
+            assert!(is_archive_name(name), "{name}");
+            let path = dir.join(name);
+            std::fs::write(&path, compress(comp, &tar)).unwrap();
+            let root = list(&path, "").unwrap();
+            assert_eq!(root.len(), 2, "{name}");
+            assert!(root.iter().any(|e| e.name == "d" && e.is_dir), "{name}");
+            let ov = overview(&path).unwrap();
+            assert_eq!((ov.files, ov.bytes), (2, 10), "{name}");
+            let out = extract(&path, "d", &dir).unwrap();
+            assert_eq!(std::fs::read_to_string(out.join("one.txt")).unwrap(), "hello tar", "{name}");
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn single_compressed_files_are_one_file_archives() {
+        let dir = scratch("single");
+        let text: Vec<u8> = b"just some log text\n".repeat(50);
+        for (name, comp) in [("app.log.gz", Comp::Gz), ("app.log.zst", Comp::Zst), ("app.log.xz", Comp::Xz), ("app.log.bz2", Comp::Bz2)] {
+            let path = dir.join(name);
+            std::fs::write(&path, compress(comp, &text)).unwrap();
+            assert_eq!(kind_of(&path), Kind::Single(comp), "{name}");
+            let root = list(&path, "").unwrap();
+            assert_eq!(root.len(), 1, "{name}");
+            assert_eq!(root[0].name, "app.log");
+            assert!(!root[0].is_dir);
+            if matches!(comp, Comp::Gz | Comp::Xz) {
+                assert_eq!(root[0].size, text.len() as u64, "{name}: cheap size");
+            }
+            assert_eq!(split(&path.join("app.log")).unwrap().1, "app.log");
+            let out = extract(&path, "app.log", &dir).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), text, "{name}");
+            std::fs::remove_file(out).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn broken_stream_is_an_error() {
+        let dir = scratch("broken");
+        let path = dir.join("x.tar.zst");
+        std::fs::write(&path, b"not zstd at all").unwrap();
+        assert!(list(&path, "").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn traversal_and_drive_paths_are_rejected() {
+        assert!(safe_archive_rel("../evil.txt").is_none());
+        assert!(safe_archive_rel("a/../../evil.txt").is_none());
+        assert!(safe_archive_rel("foo.txt:ads").is_none());
+        assert!(safe_archive_rel("dir/CON.txt").is_none());
+        assert!(safe_archive_rel("a/\0b.txt").is_none());
+        if cfg!(windows) {
+            assert!(safe_archive_rel("C:evil.txt").is_none());
+            assert!(safe_archive_rel("C:/evil.txt").is_none());
+        }
+        let dir = scratch("zipslip");
+        let zip_path = dir.join("slip.zip");
+        let outside = dir.parent().unwrap().join(format!("folderfox-zipslip-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        let evil2 = format!("../{}", outside.file_name().unwrap().to_string_lossy());
+        folderfox_archive::zip_arc::write_memory_entries(
+            &zip_path,
+            &[("../evil.txt", b"pwn"), (evil2.as_str(), b"pwn"), ("safe.txt", b"ok")],
+        )
+        .unwrap();
+        let root = list(&zip_path, "").unwrap();
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].name, "safe.txt");
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        extract_all(&zip_path, &out_dir, false).unwrap();
+        assert_eq!(std::fs::read_to_string(out_dir.join("safe.txt")).unwrap(), "ok");
+        assert!(!outside.exists());
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extract_budget_rejects_oversize_and_no_space() {
+        let d = std::env::temp_dir();
+        assert!(check_extract_budget(10, &d, 5).is_err());
+        assert!(check_extract_budget(1, &d, MAX_EXTRACT_BYTES).is_ok());
+        if let Some((free, _)) = crate::fs::space_of(&d) {
+            assert!(check_extract_budget(free.saturating_add(1 << 30), &d, u64::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn extract_all_keeps_existing_and_dedupes() {
+        let dir = std::env::temp_dir().join(format!("folderfox-arc-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("t.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip_path, &[("a.txt", b"zip")]).unwrap();
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("a.txt"), "old").unwrap();
+        extract_all(&zip_path, &out, false).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_zip_with_password_roundtrip() {
+        let dir = scratch("zip-pw");
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "A").unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), "B").unwrap();
+        let sources = [dir.join("src/a.txt"), dir.join("src/sub")];
+        let arc = dir.join("p.zip");
+        create_with(&arc, &sources, Level::Normal, Some("pw-7"), &NoObserver).unwrap();
+        let out = dir.join("o1");
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(is_password_error(&extract_all(&arc, &out, false).unwrap_err()));
+        let err = extract_all_with_password(&arc, &out, false, Some("bad")).unwrap_err();
+        assert!(is_password_error(&err), "{err}");
+        extract_all_with_password(&arc, &out, false, Some("pw-7")).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("sub/b.txt")).unwrap(), "B");
+        // Tar has no encryption: refused, nothing written.
+        let tgz = dir.join("p.tar.gz");
+        assert!(create_with(&tgz, &sources, Level::Normal, Some("x"), &NoObserver).is_err());
+        assert!(!tgz.exists());
+        assert!(supports_password("a.ZIP") && !supports_password("a.tar.gz"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CancelAfterFiles(std::sync::atomic::AtomicUsize, usize);
+    impl Observer for CancelAfterFiles {
+        fn cancelled(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Relaxed) >= self.1
+        }
+        fn file_done(&self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn cancelled_extraction_keeps_finished_files_only() {
+        let dir = scratch("cancel");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("src/f{i}.txt")), vec![b'x'; 200_000]).unwrap();
+        }
+        let sources: Vec<PathBuf> = (0..5).map(|i| dir.join(format!("src/f{i}.txt"))).collect();
+        for ext in ["tar.gz", "zip"] {
+            let arc = dir.join(format!("c.{ext}"));
+            create(&arc, &sources, Level::Fast).unwrap();
+            let out = dir.join(format!("out-{ext}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let obs = CancelAfterFiles(0.into(), 2);
+            let err = extract_all_observed(&arc, &out, false, None, &obs).unwrap_err();
+            assert!(folderfox_archive::is_cancelled(&err), "{ext}: {err}");
+            let sizes: Vec<u64> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).collect();
+            assert_eq!(sizes.len(), 2, "{ext}");
+            assert!(sizes.iter().all(|s| *s == 200_000), "{ext}: partial file left");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_rar_in_a_path_like_list() {
+        let dir = scratch("rarfind");
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        for d in [&a, &b, &c] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let write_exe = |p: &Path, exec: bool| {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 })).unwrap();
+            }
+            let _ = exec;
+        };
+        assert_eq!(find_binary_in([a.clone(), b.clone()], &["rar"]), None);
+        write_exe(&b.join("rar"), true);
+        write_exe(&c.join("rar"), true);
+        assert_eq!(find_binary_in([a.clone(), b.clone(), c.clone()], &["rar"]), Some(b.join("rar")));
+        // A folder named like the program is not the program.
+        std::fs::create_dir_all(a.join("rar")).unwrap();
+        assert_eq!(find_binary_in([a.clone(), c.clone()], &["rar"]), Some(c.join("rar")));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(b.join("rar")).unwrap();
+            write_exe(&b.join("rar"), false);
+            assert_eq!(find_binary_in([b.clone()], &["rar"]), None, "not executable");
+        }
+        // Names are tried per folder in order.
+        write_exe(&a.join("Rar.exe"), true);
+        assert_eq!(find_binary_in([a.clone()], &["Rar.exe", "rar.exe"]), Some(a.join("Rar.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rar_command_line_has_no_shell_and_levels_map() {
+        let args = rar_args(Path::new("/o/a.rar"), &[PathBuf::from("/s/x y"), PathBuf::from("/s/-z")], Level::Max, Some("p w"));
+        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..3], ["a", "-ep1", "-idq"]);
+        assert!(args.contains(&"-m5".to_string()) && args.contains(&"-hpp w".to_string()));
+        let dashes = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[dashes + 1..], ["/o/a.rar", "/s/x y", "/s/-z"]);
+        let plain = rar_args(Path::new("a.rar"), &[], Level::Store, Some(""));
+        assert!(plain.iter().any(|a| a == "-m0") && !plain.iter().any(|a| a.to_string_lossy().starts_with("-hp")));
+    }
+
+    /// Observer that asks to cancel from the `n`-th check on.
+    struct CancelAfter(std::sync::atomic::AtomicUsize, usize);
+    impl Observer for CancelAfter {
+        fn cancelled(&self) -> bool {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.1
+        }
+    }
+
+    fn rewrite_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("folderfox-arc-rw-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn big() -> Vec<u8> {
+        (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+    }
+
+    /// Content of every file entry (and the folder names) of a readable archive.
+    fn contents(arc: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let dest = arc.with_extension("out");
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(&dest).unwrap();
+        for it in index(arc).unwrap().iter() {
+            if it.is_dir {
+                out.insert(format!("{}/", it.path), Vec::new());
+            } else {
+                let got = extract(arc, &it.path, &dest).unwrap();
+                out.insert(it.path.clone(), std::fs::read(&got).unwrap());
+                std::fs::remove_file(got).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dest);
+        out
+    }
+
+    fn no_leftovers(dir: &Path, expected: usize) {
+        let n = std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_file()).count();
+        assert_eq!(n, expected, "temp files left in {}", dir.display());
+    }
+
+    #[test]
+    fn remove_from_zip_and_targz_keeps_the_rest() {
+        let dir = rewrite_dir("remove");
+        let blob = big();
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("keep.txt", b"keep me"),
+            ("d/", b""),
+            ("d/a.txt", b"aaa"),
+            ("d/sub/b.txt", b"bbb"),
+            ("e/c.bin", &blob),
+            ("z.txt", b"zzz"),
+        ];
+        let zip = dir.join("t.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &entries).unwrap();
+        let tgz = dir.join("t.tar.gz");
+        let files: Vec<(&str, &[u8])> = entries.iter().filter(|(n, _)| !n.ends_with('/')).cloned().collect();
+        folderfox_archive::tar_arc::write_tar_gz_memory(&tgz, &files).unwrap();
+        for arc in [&zip, &tgz] {
+            let before = contents(arc);
+            // A file, a whole folder and a name that is not there.
+            remove_observed(arc, &["z.txt".into(), "d".into(), "nope".into()], &NoObserver).unwrap();
+            let after = contents(arc);
+            let mut want = before.clone();
+            want.retain(|k, _| k != "z.txt" && k != "d/" && !k.starts_with("d/"));
+            assert_eq!(after, want, "{}", arc.display());
+            assert_eq!(after["e/c.bin"], blob);
+            assert_eq!(after["keep.txt"], b"keep me");
+        }
+        // Removing the last entries leaves a valid, empty archive.
+        remove_observed(&zip, &["keep.txt".into(), "e".into()], &NoObserver).unwrap();
+        assert!(index(&zip).unwrap().is_empty());
+        no_leftovers(&dir, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_entries_are_copied_raw() {
+        let dir = rewrite_dir("raw");
+        let blob = big();
+        let zip = dir.join("r.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("a.bin", &blob), ("b.txt", b"b")]).unwrap();
+        let raw = |p: &Path, name: &str| {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+            let at = (0..z.len()).find(|&i| z.by_index_raw(i).unwrap().name() == name).unwrap();
+            let mut e = z.by_index_raw(at).unwrap();
+            let mut v = Vec::new();
+            io::Read::read_to_end(&mut e, &mut v).unwrap();
+            (v, e.crc32(), e.compressed_size())
+        };
+        let before = raw(&zip, "a.bin");
+        remove_observed(&zip, &["b.txt".into()], &NoObserver).unwrap();
+        assert_eq!(raw(&zip, "a.bin"), before, "compressed bytes must be copied as they are");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_rewrite_leaves_the_archive_untouched() {
+        let dir = rewrite_dir("cancel");
+        let blob = big();
+        let files: Vec<(&str, &[u8])> = vec![("a.txt", b"a"), ("b.bin", &blob), ("c.txt", b"c"), ("d.txt", b"d")];
+        let zip = dir.join("c.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &files).unwrap();
+        let tgz = dir.join("c.tar.gz");
+        folderfox_archive::tar_arc::write_tar_gz_memory(&tgz, &files).unwrap();
+        for arc in [&zip, &tgz] {
+            let bytes = std::fs::read(arc).unwrap();
+            // Cancel at the very start, and part-way through the entries.
+            for after in [0usize, 2] {
+                let obs = CancelAfter(Default::default(), after);
+                let err = remove_observed(arc, &["a.txt".into()], &obs).unwrap_err();
+                assert!(folderfox_archive::is_cancelled(&err), "{err}");
+                assert_eq!(std::fs::read(arc).unwrap(), bytes, "{}", arc.display());
+            }
+        }
+        no_leftovers(&dir, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_inside_zip_and_targz() {
+        let dir = rewrite_dir("rename");
+        let files: Vec<(&str, &[u8])> = vec![("top.txt", b"t"), ("d/a.txt", b"a"), ("d/sub/b.txt", b"b"), ("other.txt", b"o")];
+        let zip = dir.join("n.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &files).unwrap();
+        let tgz = dir.join("n.tar.gz");
+        folderfox_archive::tar_arc::write_tar_gz_memory(&tgz, &files).unwrap();
+        for arc in [&zip, &tgz] {
+            assert_eq!(rename_inner(arc, "d", "e", &NoObserver).unwrap(), "e");
+            assert_eq!(rename_inner(arc, "top.txt", "new.txt", &NoObserver).unwrap(), "new.txt");
+            let got = contents(arc);
+            let names: Vec<&str> = got.keys().map(String::as_str).collect();
+            assert_eq!(names, ["e/", "e/a.txt", "e/sub/", "e/sub/b.txt", "new.txt", "other.txt"], "{}", arc.display());
+            assert_eq!(got["e/sub/b.txt"], b"b");
+            // Taken names and bad names are refused, the archive stays.
+            assert!(rename_inner(arc, "new.txt", "other.txt", &NoObserver).is_err());
+            assert!(rename_inner(arc, "new.txt", "../x", &NoObserver).is_err());
+            assert!(rename_inner(arc, "new.txt", "a/b", &NoObserver).is_err());
+            assert_eq!(contents(arc), got);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_formats_refuse_changes() {
+        let dir = rewrite_dir("ro");
+        let gz = dir.join("a.txt.gz");
+        std::fs::write(&gz, b"not really gzip").unwrap();
+        assert!(!writable(&gz));
+        assert_eq!(remove_observed(&gz, &["a.txt".into()], &NoObserver).unwrap_err(), read_only_error());
+        assert_eq!(rename_inner(&dir.join("x.7z"), "a", "b", &NoObserver).unwrap_err(), read_only_error());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_keeps_unsafe_entries_it_never_listed() {
+        let dir = rewrite_dir("slip");
+        let zip = dir.join("s.zip");
+        folderfox_archive::zip_arc::write_memory_entries(
+            &zip,
+            &[("d/ok.txt", b"ok"), ("d/../../evil.txt", b"evil"), ("other.txt", b"o")],
+        )
+        .unwrap();
+        // The unsafe name is not listed, so it is neither extracted nor removed.
+        assert!(index(&zip).unwrap().iter().all(|i| !i.path.contains("..")));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        extract(&zip, "d", &out).unwrap();
+        assert!(!dir.join("evil.txt").exists() && !out.join("evil.txt").exists());
+        remove_observed(&zip, &["d".into()], &NoObserver).unwrap();
+        let names: Vec<String> = folderfox_archive::zip_arc::list(&zip).unwrap().into_iter().map(|i| i.path).collect();
+        assert_eq!(names, ["d/../../evil.txt", "other.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewrite_keeps_mode_and_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = rewrite_dir("mode");
+        let real = dir.join("real.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&real, &[("a.txt", b"a"), ("b.txt", b"b")]).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("link.zip");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        remove_observed(&link, &["a.txt".into()], &NoObserver).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        let names: Vec<String> = folderfox_archive::zip_arc::list(&real).unwrap().into_iter().map(|i| i.path).collect();
+        assert_eq!(names, ["b.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_locks_on_one_archive_serialize() {
+        let dir = rewrite_dir("lock");
+        let arc = dir.join("l.zip");
+        let first = lock_archive(&arc, &NoObserver).unwrap();
+        // A second taker is cancelled while it waits.
+        let err = lock_archive(&arc, &CancelAfter(Default::default(), 1)).err().unwrap();
+        assert!(folderfox_archive::is_cancelled(&err));
+        drop(first);
+        assert!(lock_archive(&arc, &NoObserver).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

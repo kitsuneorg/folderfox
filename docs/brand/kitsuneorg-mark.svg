@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="PaperFox mark">
+  <defs>
+    <linearGradient id="pfm-orange" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#F06435"/>
+      <stop offset="100%" stop-color="#DF4C20"/>
+    </linearGradient>
+    <linearGradient id="pfm-center" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#EC5E2F"/>
+      <stop offset="100%" stop-color="#DC481C"/>
+    </linearGradient>
+    <linearGradient id="pfm-rust" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#AC3515"/>
+      <stop offset="100%" stop-color="#8F270E"/>
+    </linearGradient>
+    <linearGradient id="pfm-cream" x1="0" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#FFF0D8"/>
+      <stop offset="100%" stop-color="#F6DFBF"/>
+    </linearGradient>
+  </defs>
+
+  <g transform="translate(0, 6) scale(1.16)" transform-origin="256 256">
+    <path fill="url(#pfm-orange)" d="M 110 124 C 107 109 121 99 134 106 L 246 169 L 186 259 L 108 296 L 139 240 Z"/>
+    <path fill="url(#pfm-rust)" d="M 342 104 L 404 172 L 373 240 L 404 296 L 326 259 L 266 169 Z"/>
+    <polygon points="338,108 331,182 404,172" fill="#6F1B08" opacity="0.55"/>
+    <path fill="url(#pfm-cream)" d="M 342 104 L 342 162 Q 342 172 352 172 L 404 172 Z"/>
+    <polygon points="256,178 317,269 256,412 195,269" fill="url(#pfm-center)"/>
+    <polygon points="109,309 185,274 244,414" fill="url(#pfm-cream)"/>
+    <polygon points="403,309 327,274 268,414" fill="url(#pfm-cream)"/>
+  </g>
+</svg>

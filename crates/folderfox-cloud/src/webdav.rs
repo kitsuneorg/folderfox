@@ -1,0 +1,493 @@
+//! WebDAV client supporting Nextcloud, OwnCloud, Cloudreve WebDAV, and generic
+//! WebDAV servers (`PROPFIND`, `GET`, `PUT`, `MKCOL`, `DELETE`).
+
+use std::path::Path;
+
+use base64::Engine as _;
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+use crate::{CANCELLED, CloudKind, CloudProfile, Progress, ProgressReader, RemoteEntry, copy_with};
+
+fn auth_header(p: &CloudProfile) -> Option<String> {
+    if p.username.is_empty() && p.secret.is_empty() {
+        return None;
+    }
+    let raw = format!("{}:{}", p.username, p.secret);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+    Some(format!("Basic {b64}"))
+}
+
+/// Agent for WebDAV verbs (`PROPFIND`, `MKCOL`, `MOVE`), which ureq refuses
+/// unless non-standard methods are allowed.
+fn dav_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .allow_non_standard_methods(true)
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .build()
+        .into()
+}
+
+/// Agent for file bodies: no overall deadline, but a dead server is noticed.
+fn transfer_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(15)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(120)))
+        .build()
+        .into()
+}
+
+fn base_url(p: &CloudProfile) -> String {
+    let ep = p.endpoint.trim_end_matches('/');
+    // Nextcloud convenience: if user only entered `https://nc.example.com`, expand to WebDAV root.
+    if p.kind == CloudKind::Nextcloud && !ep.contains("/remote.php/dav") && !p.username.is_empty() {
+        format!("{ep}/remote.php/dav/files/{}", encode_segment(&p.username))
+    } else {
+        ep.to_string()
+    }
+}
+
+fn full_url(p: &CloudProfile, rel_path: &str) -> String {
+    let base = base_url(p);
+    let root = p.root_path.trim_matches('/');
+    let rel = rel_path.trim_matches('/');
+    let mut url = base;
+    for part in root.split('/').chain(rel.split('/')).filter(|s| !s.is_empty()) {
+        url.push('/');
+        url.push_str(&encode_segment(part));
+    }
+    url
+}
+
+fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes `%XX` escapes on bytes (a stray `%` or a multi-byte character
+/// after it is kept as is).
+fn decode_percent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The decoded path of a URL or href without scheme, host and edge slashes.
+fn url_path(u: &str) -> String {
+    let rest = match u.find("://") {
+        Some(i) => &u[i + 3..],
+        None => u,
+    };
+    let path = if u.contains("://") { rest.find('/').map_or("", |j| &rest[j..]) } else { rest };
+    decode_percent(path.split(['?', '#']).next().unwrap_or("")).trim_matches('/').to_string()
+}
+
+pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String> {
+    let url = format!("{}/", full_url(p, rel_path).trim_end_matches('/'));
+    let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:resourcetype/>
+    <d:getcontentlength/>
+    <d:getlastmodified/>
+  </d:prop>
+</d:propfind>"#;
+
+    let agent = dav_agent();
+    let mut builder = ureq::http::Request::builder()
+        .method("PROPFIND")
+        .uri(&url)
+        .header("Depth", "1")
+        .header("Content-Type", "application/xml; charset=utf-8");
+    if let Some(auth) = auth_header(p) {
+        builder = builder.header("Authorization", auth);
+    }
+    let req = builder
+        .body(propfind_body)
+        .map_err(|e| format!("WebDAV build error: {e}"))?;
+    let mut resp = agent
+        .run(req)
+        .map_err(|e| format!("WebDAV PROPFIND error: {e}"))?;
+    let xml = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("WebDAV read error: {e}"))?;
+    parse_multistatus(&xml, rel_path, &url_path(&url))
+}
+
+/// Reads a `PROPFIND` answer. `self_path` is the URL path that was asked
+/// for: the response with that href is the folder itself and is left out. If
+/// none matches (a server that rewrites hrefs), only a leading folder
+/// response is dropped, so a file is never lost.
+pub fn parse_multistatus(xml: &str, rel_path: &str, self_path: &str) -> Result<Vec<RemoteEntry>, String> {
+    struct Raw {
+        href: String,
+        is_dir: bool,
+        size: u64,
+        modified: Option<i64>,
+    }
+    let mut reader = Reader::from_str(xml);
+    let mut raws: Vec<Raw> = Vec::new();
+    let mut in_response = false;
+    let mut cur_tag = String::new();
+    let mut cur = Raw { href: String::new(), is_dir: false, size: 0, modified: None };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = local_name(e.name().as_ref());
+                if local.eq_ignore_ascii_case("response") {
+                    in_response = true;
+                    cur = Raw { href: String::new(), is_dir: false, size: 0, modified: None };
+                } else if in_response {
+                    if local.eq_ignore_ascii_case("collection") {
+                        cur.is_dir = true;
+                    }
+                    cur_tag = local;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if in_response && local_name(e.name().as_ref()).eq_ignore_ascii_case("collection") {
+                    cur.is_dir = true;
+                }
+            }
+            Ok(Event::Text(t)) if in_response => {
+                let txt = t.unescape().unwrap_or_default().trim().to_string();
+                if cur_tag.eq_ignore_ascii_case("href") {
+                    cur.href.push_str(&txt);
+                } else if cur_tag.eq_ignore_ascii_case("getcontentlength") {
+                    cur.size = txt.parse().unwrap_or(0);
+                } else if cur_tag.eq_ignore_ascii_case("getlastmodified") {
+                    cur.modified = crate::parse_http_date(&txt);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = local_name(e.name().as_ref());
+                if local.eq_ignore_ascii_case("response") && in_response {
+                    in_response = false;
+                    raws.push(std::mem::replace(&mut cur, Raw { href: String::new(), is_dir: false, size: 0, modified: None }));
+                }
+                cur_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("XML parse error: {e}")),
+            _ => {}
+        }
+    }
+
+    let want = self_path.trim_matches('/');
+    let self_ix = raws
+        .iter()
+        .position(|r| url_path(&r.href) == want)
+        .or_else(|| raws.first().filter(|r| r.is_dir).map(|_| 0));
+    let rel_prefix = rel_path.trim_matches('/');
+    let mut entries = Vec::new();
+    for (i, r) in raws.into_iter().enumerate() {
+        if Some(i) == self_ix {
+            continue;
+        }
+        let decoded = decode_percent(r.href.trim_end_matches('/'));
+        let name = decoded.rsplit('/').next().unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let child_rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
+        entries.push(RemoteEntry {
+            name,
+            rel_path: child_rel,
+            is_dir: r.is_dir,
+            size: if r.is_dir { 0 } else { r.size },
+            modified_unix: r.modified,
+            remote_id: None,
+            thumbnail_url: None,
+            parent_id: None,
+        });
+    }
+    Ok(entries)
+}
+
+fn local_name(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    s.rsplit(':').next().unwrap_or(&s).to_string()
+}
+
+pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Progress) -> Result<(), String> {
+    let url = full_url(p, rel_path);
+    let mut req = transfer_agent().get(&url);
+    if let Some(auth) = auth_header(p) {
+        req = req.header("Authorization", &auth);
+    }
+    let mut resp = req.call().map_err(|e| format!("WebDAV GET error: {e}"))?;
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    copy_with(&mut resp.body_mut().as_reader(), &mut out, progress)?;
+    Ok(())
+}
+
+/// Uploads `src` as `name` inside `remote_dir`, streaming the file (a PUT
+/// replaces an existing item).
+pub fn put(
+    p: &CloudProfile,
+    src: &Path,
+    remote_dir: &str,
+    name: &str,
+    overwrite: bool,
+    progress: &dyn Progress,
+) -> Result<(), String> {
+    let rel = join_rel(remote_dir, name);
+    let url = full_url(p, &rel);
+    let file = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut reader = ProgressReader::new(file, progress);
+    let mut req = transfer_agent()
+        .put(&url)
+        .header("Content-Type", "application/octet-stream")
+        .header("Content-Length", size.to_string());
+    // Without Replace never overwrite a file that appeared in the meantime.
+    if !overwrite {
+        req = req.header("If-None-Match", "*");
+    }
+    if let Some(auth) = auth_header(p) {
+        req = req.header("Authorization", &auth);
+    }
+    match req.send(ureq::SendBody::from_reader(&mut reader)) {
+        Ok(_) => Ok(()),
+        Err(_) if progress.cancelled() => Err(CANCELLED.into()),
+        Err(e) => Err(format!("WebDAV PUT error: {e}")),
+    }
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    let dir = dir.trim_matches('/');
+    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+}
+
+/// Sends a body-less WebDAV request (`MKCOL`, `MOVE`).
+fn dav_call(p: &CloudProfile, method: &str, url: &str, extra: &[(&str, String)]) -> Result<(), String> {
+    let mut builder = ureq::http::Request::builder().method(method).uri(url);
+    if let Some(auth) = auth_header(p) {
+        builder = builder.header("Authorization", auth);
+    }
+    for (k, v) in extra {
+        builder = builder.header(*k, v.as_str());
+    }
+    let req = builder.body(()).map_err(|e| format!("WebDAV build error: {e}"))?;
+    dav_agent()
+        .run(req)
+        .map(|_| ())
+        .map_err(|e| format!("WebDAV {method} error: {e}"))
+}
+
+/// Creates the collection `name` inside `parent_rel`.
+pub fn mkdir(p: &CloudProfile, parent_rel: &str, name: &str) -> Result<(), String> {
+    let url = format!("{}/", full_url(p, &join_rel(parent_rel, name)));
+    dav_call(p, "MKCOL", &url, &[])
+}
+
+/// Renames the item at `rel_path` within its folder (`MOVE`, never replacing).
+pub fn rename(p: &CloudProfile, rel_path: &str, new_name: &str) -> Result<(), String> {
+    let (parent, _) = crate::split_rel(rel_path);
+    move_to(p, rel_path, parent, new_name)
+}
+
+/// Server-side `MOVE` of `rel_path` into `dest_dir` as `new_name`; never
+/// replaces an existing item (`Overwrite: F`).
+pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str) -> Result<(), String> {
+    let dest = full_url(p, &join_rel(dest_dir, new_name));
+    dav_call(p, "MOVE", &full_url(p, rel_path), &[("Destination", dest), ("Overwrite", "F".to_string())])
+}
+
+pub fn delete(p: &CloudProfile, rel_path: &str) -> Result<(), String> {
+    let url = full_url(p, rel_path);
+    let mut req = dav_agent().delete(&url);
+    if let Some(auth) = auth_header(p) {
+        req = req.header("Authorization", &auth);
+    }
+    req.call().map_err(|e| format!("WebDAV DELETE error: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One-shot HTTP server: returns the request head and body it received.
+    fn serve_once(status: &'static str) -> (String, std::thread::JoinHandle<(String, Vec<u8>)>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            let (head, mut body) = loop {
+                let n = sock.read(&mut buf).unwrap();
+                data.extend_from_slice(&buf[..n]);
+                if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break (String::from_utf8_lossy(&data[..i]).to_string(), data[i + 4..].to_vec());
+                }
+            };
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                .unwrap_or(0);
+            while body.len() < len {
+                let n = sock.read(&mut buf).unwrap();
+                body.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+            (head, body)
+        });
+        (url, h)
+    }
+
+    fn mock_profile(url: &str) -> CloudProfile {
+        CloudProfile {
+            id: "t".into(),
+            name: "t".into(),
+            kind: CloudKind::WebDav,
+            endpoint: url.into(),
+            username: "u".into(),
+            secret: "s".into(),
+            root_path: "root".into(),
+            insecure_tls: false,
+            key_file: String::new(),
+        }
+    }
+
+    #[test]
+    fn put_streams_the_file_with_its_length() {
+        let (url, server) = serve_once("201 Created");
+        let dir = std::env::temp_dir().join(format!("folderfox-dav-put-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.bin");
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        struct Count(std::cell::Cell<u64>);
+        impl Progress for Count {
+            fn bytes(&self, n: u64) {
+                self.0.set(self.0.get() + n);
+            }
+        }
+        let count = Count(Default::default());
+        put(&mock_profile(&url), &src, "d", "b c.bin", false, &count).unwrap();
+        let (head, body) = server.join().unwrap();
+        assert!(head.starts_with("PUT /root/d/b%20c.bin "), "{head}");
+        assert!(head.to_ascii_lowercase().contains("content-length: 300000"));
+        assert!(!head.to_ascii_lowercase().contains("transfer-encoding"));
+        assert!(head.to_ascii_lowercase().contains("authorization: basic"));
+        assert!(head.to_ascii_lowercase().contains("if-none-match: *"), "no silent overwrite: {head}");
+        assert_eq!(body, data);
+        assert_eq!(count.0.get(), 300_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mkdir_and_rename_send_the_right_verbs() {
+        let (url, server) = serve_once("201 Created");
+        mkdir(&mock_profile(&url), "a", "new dir").unwrap();
+        let (head, _) = server.join().unwrap();
+        assert!(head.starts_with("MKCOL /root/a/new%20dir/ "), "{head}");
+        let (url, server) = serve_once("201 Created");
+        rename(&mock_profile(&url), "a/old.txt", "n.txt").unwrap();
+        let (head, _) = server.join().unwrap();
+        assert!(head.starts_with("MOVE /root/a/old.txt "), "{head}");
+        assert!(head.contains("/root/a/n.txt"), "{head}");
+        assert!(head.to_ascii_lowercase().contains("overwrite: f"), "{head}");
+    }
+
+    #[test]
+    fn percent_decoding_never_panics_on_bytes() {
+        assert_eq!(decode_percent("a%20b%D1%84"), "a bф");
+        assert_eq!(decode_percent("%aé"), "%aé");
+        assert_eq!(decode_percent("100%"), "100%");
+        assert_eq!(decode_percent("%4"), "%4");
+        assert_eq!(decode_percent("%zz%41"), "%zzA");
+    }
+
+    #[test]
+    fn the_folder_itself_is_found_by_href_not_by_position() {
+        // The folder answer comes last: the first response is a real file.
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/x/first.txt</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop></d:propstat></d:response>
+          <d:response><d:href>/dav/x/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+          <d:response><d:href>https://h.example/dav/x/sub%20dir/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+          </d:multistatus>"#;
+        let items = parse_multistatus(xml, "x", "dav/x").unwrap();
+        let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["first.txt", "sub dir"]);
+        assert_eq!(url_path("https://h.example/dav/x/sub%20dir/?a=1"), "dav/x/sub dir");
+        // A server that rewrites hrefs: a leading folder is still dropped, a leading file is kept.
+        let rewritten = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/other/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+          <d:response><d:href>/other/a.txt</d:href><d:propstat><d:prop/></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(parse_multistatus(rewritten, "", "dav/x").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parses_modified_and_builds_urls() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href></d:response>
+          <d:response><d:href>/dav/a%20b.txt</d:href><d:propstat><d:prop><d:getcontentlength>5</d:getcontentlength>
+          <d:getlastmodified>Wed, 01 May 2024 12:34:56 GMT</d:getlastmodified></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let items = parse_multistatus(xml, "x", "dav").unwrap();
+        assert_eq!(items[0].modified_unix, Some(1714566896));
+        assert_eq!(items[0].rel_path, "x/a b.txt");
+        assert_eq!(join_rel("/a/", "b"), "a/b");
+        assert_eq!(join_rel("", "b"), "b");
+    }
+
+    #[test]
+    fn parses_nextcloud_multistatus_xml() {
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response>
+            <d:href>/remote.php/dav/files/alex/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alex/Photos/</d:href>
+            <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+          </d:response>
+          <d:response>
+            <d:href>/remote.php/dav/files/alex/hello%20world.txt</d:href>
+            <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1234</d:getcontentlength></d:prop></d:propstat>
+          </d:response>
+        </d:multistatus>"#;
+        let items = parse_multistatus(xml, "", "remote.php/dav/files/alex").unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_dir && items[0].name == "Photos");
+        assert!(!items[1].is_dir && items[1].name == "hello world.txt" && items[1].size == 1234);
+    }
+}

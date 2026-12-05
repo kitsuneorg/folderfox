@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Pocket mark">
+  <defs>
+    <linearGradient id="pkm-folder-back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#A83415"/>
+      <stop offset="100%" stop-color="#7E210B"/>
+    </linearGradient>
+    <linearGradient id="pkm-sheet-back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F7E1C4"/>
+      <stop offset="100%" stop-color="#EBD0AC"/>
+    </linearGradient>
+    <linearGradient id="pkm-sheet-front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFF2DC"/>
+      <stop offset="100%" stop-color="#F8E2C2"/>
+    </linearGradient>
+    <linearGradient id="pkm-pocket" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#EE6233"/>
+      <stop offset="55%" stop-color="#E55325"/>
+      <stop offset="100%" stop-color="#D64318"/>
+    </linearGradient>
+    <linearGradient id="pkm-crease-light" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FF8C61" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#EE6233" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="pkm-crease-dark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#9A2A0E" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#9A2A0E" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="pkm-dogear" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F16637"/>
+      <stop offset="100%" stop-color="#D7451B"/>
+    </linearGradient>
+    <clipPath id="pkm-front-clip">
+      <rect x="92" y="256" width="328" height="168" rx="28"/>
+    </clipPath>
+  </defs>
+
+  <g transform="translate(0, -14) scale(1.24)" transform-origin="256 270">
+    <path fill="url(#pkm-folder-back)" d="M 116 116 L 204 116 C 214 116 221 121 227 129 L 236 141 C 240 146 246 149 253 149 L 396 149 C 409 149 420 160 420 173 L 420 396 C 420 411 407 424 392 424 L 120 424 C 105 424 92 411 92 396 L 92 140 C 92 127 103 116 116 116 Z"/>
+    <rect x="128" y="164" width="256" height="120" rx="13" fill="url(#pkm-sheet-back)"/>
+    <path fill="url(#pkm-sheet-front)" d="M 157 182 L 342 182 L 394 234 L 394 282 L 144 282 L 144 195 C 144 188 150 182 157 182 Z"/>
+    <path fill="#C9A37A" opacity="0.45" d="M 342 232 L 394 234 L 394 242 L 349 239 Q 342 238 342 232 Z"/>
+    <path fill="url(#pkm-dogear)" d="M 342 182 L 342 224 Q 342 234 352 234 L 394 234 Z"/>
+    <rect x="92" y="256" width="328" height="168" rx="28" fill="url(#pkm-pocket)"/>
+    <g clip-path="url(#pkm-front-clip)">
+      <polygon points="116,256 420,256 420,418" fill="url(#pkm-crease-light)"/>
+      <polygon points="92,256 116,256 410,424 92,424" fill="url(#pkm-crease-dark)"/>
+      <line x1="116" y1="256" x2="404" y2="418" stroke="#FFA37D" stroke-opacity="0.28" stroke-width="2"/>
+    </g>
+    <rect x="93" y="257" width="326" height="166" rx="27" fill="none" stroke="#FF9B73" stroke-opacity="0.32" stroke-width="2"/>
+  </g>
+</svg>

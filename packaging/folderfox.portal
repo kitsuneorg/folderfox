@@ -1,0 +1,5 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.folderfox
+Interfaces=org.freedesktop.impl.portal.FileChooser
+# A desktop name nobody has: FolderFox is used only when portals.conf picks it.
+UseIn=folderfox

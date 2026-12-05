@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FolderFox
+GenericName=File Manager
+Comment=Fast file manager
+Exec=folderfox %F
+Icon=folderfox
+StartupWMClass=folderfox
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;

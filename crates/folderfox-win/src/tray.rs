@@ -1,0 +1,164 @@
+//! System tray icon (`Shell_NotifyIconW`) for background fast-start mode.
+//!
+//! Runs on its own dedicated message-loop thread. Left-click opens a new FolderFox
+//! window instantly; right-click shows Open / Exit menu.
+
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+};
+use windows::core::{PCWSTR, w};
+
+const WM_TRAY: u32 = WM_APP + 42;
+const WM_TRAY_STOP: u32 = WM_APP + 43;
+const CMD_OPEN: u32 = 1;
+const CMD_EXIT: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayEvent {
+    OpenWindow,
+    QuitApp,
+}
+
+type TrayHandler = Box<dyn Fn(TrayEvent) + Send>;
+
+static TRAY_HWND: OnceLock<Mutex<isize>> = OnceLock::new();
+static HANDLER: OnceLock<Mutex<Option<TrayHandler>>> = OnceLock::new();
+
+/// Shows the FolderFox tray icon (idempotent).
+pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static) {
+    let h_cell = HANDLER.get_or_init(|| Mutex::new(None));
+    *h_cell.lock().unwrap() = Some(Box::new(on_event));
+
+    let hwnd_cell = TRAY_HWND.get_or_init(|| Mutex::new(0));
+    if *hwnd_cell.lock().unwrap() != 0 {
+        return;
+    }
+
+    let _ = std::thread::Builder::new().name("folderfox-tray".into()).spawn(move || unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let class = w!("FolderFoxTrayWindow");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("FolderFox"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        ) else {
+            return;
+        };
+        *hwnd_cell.lock().unwrap() = hwnd.0 as isize;
+
+        let icon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::dangling::<u16>()))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default();
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY,
+            hIcon: icon,
+            ..Default::default()
+        };
+        let tip = "FolderFox";
+        for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+            *dst = src;
+        }
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = DestroyWindow(hwnd);
+        *hwnd_cell.lock().unwrap() = 0;
+    });
+}
+
+/// Removes the tray icon and stops its message thread.
+pub fn stop() {
+    if let Some(cell) = TRAY_HWND.get() {
+        let h = *cell.lock().unwrap();
+        if h != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(h as *mut _)), WM_TRAY_STOP, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn emit(ev: TrayEvent) {
+    if let Some(cell) = HANDLER.get()
+        && let Some(f) = cell.lock().unwrap().as_ref()
+    {
+        f(ev);
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_TRAY_STOP {
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    if msg == WM_TRAY {
+        let ev = lp.0 as u32;
+        if ev == WM_LBUTTONUP {
+            emit(TrayEvent::OpenWindow);
+            return LRESULT(0);
+        }
+        if ev == WM_RBUTTONUP {
+            unsafe {
+                let Ok(menu) = CreatePopupMenu() else { return LRESULT(0) };
+                let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, w!("Открыть FolderFox"));
+                let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Выход"));
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = SetForegroundWindow(hwnd);
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                    pt.x,
+                    pt.y,
+                    Some(0),
+                    hwnd,
+                    None,
+                );
+                let _ = DestroyMenu(menu);
+                if cmd.0 as u32 == CMD_OPEN {
+                    emit(TrayEvent::OpenWindow);
+                } else if cmd.0 as u32 == CMD_EXIT {
+                    emit(TrayEvent::QuitApp);
+                }
+            }
+            return LRESULT(0);
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}

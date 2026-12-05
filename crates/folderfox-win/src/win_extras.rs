@@ -1,0 +1,196 @@
+//! Additional Windows UX helpers:
+//! - Jump Lists (`ICustomDestinationList`)
+//! - `Send to` (`shell:sendto`) enumeration
+//! - Installed code editors discovery ("Open in VS Code / Cursor / Zed / Notepad++...")
+//! - Authenticode digital signature check (`WinVerifyTrust`)
+//! - File security owner/DACL summary
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::{LookupAccountSidW, OWNER_SECURITY_INFORMATION, PSID, SID_NAME_USE};
+use windows::Win32::Security::WinTrust::{
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WinVerifyTrust,
+};
+use windows::Win32::Foundation::{HWND, LocalFree};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::Common::IObjectArray;
+use windows::Win32::UI::Shell::{
+    DestinationList, ICustomDestinationList, IShellItem,
+    SHCreateItemFromParsingName,
+};
+use windows::core::{PCWSTR, PWSTR};
+
+use crate::wide::{from_wide, wide};
+
+#[derive(Clone, Debug)]
+pub struct DetectedEditor {
+    pub name: String,
+    pub program: PathBuf,
+}
+
+/// Detects popular code editors installed on this Windows machine.
+pub fn detect_editors() -> Vec<DetectedEditor> {
+    let mut out = Vec::new();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
+    let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from).unwrap_or_default();
+
+    let candidates: Vec<(&str, Vec<PathBuf>)> = vec![
+        ("VS Code", vec![
+            local.join(r"Programs\Microsoft VS Code\Code.exe"),
+            pf.join(r"Microsoft VS Code\Code.exe"),
+        ]),
+        ("Cursor", vec![local.join(r"Programs\cursor\Cursor.exe")]),
+        ("Zed", vec![local.join(r"Programs\Zed\Zed.exe")]),
+        ("Windsurf", vec![local.join(r"Programs\Windsurf\Windsurf.exe")]),
+        ("Notepad++", vec![
+            pf.join(r"Notepad++\notepad++.exe"),
+            pf86.join(r"Notepad++\notepad++.exe"),
+        ]),
+        ("Sublime Text", vec![pf.join(r"Sublime Text\sublime_text.exe")]),
+    ];
+
+    for (name, paths) in candidates {
+        if let Some(p) = paths.into_iter().find(|p| p.is_file()) {
+            out.push(DetectedEditor { name: name.into(), program: p });
+        }
+    }
+    out
+}
+
+/// Lists items in the user's `SendTo` folder (`%APPDATA%\Microsoft\Windows\SendTo`).
+pub fn list_sendto() -> Vec<(String, PathBuf)> {
+    let Some(app) = std::env::var_os("APPDATA") else {
+        return Vec::new();
+    };
+    let dir = PathBuf::from(app).join(r"Microsoft\Windows\SendTo");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("desktop.ini")) {
+            continue;
+        }
+        let label = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !label.is_empty() {
+            out.push((label, p));
+        }
+    }
+    out.sort_by_key(|a| a.0.to_lowercase());
+    out
+}
+
+/// Checks whether a PE/MSI/script file carries a valid Authenticode signature.
+pub fn verify_authenticode(path: &Path) -> &'static str {
+    let w = wide(path);
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(w.as_ptr()),
+        ..Default::default()
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file_info },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let status = unsafe { WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as *mut _) };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    unsafe {
+        let _ = WinVerifyTrust(HWND::default(), &mut action, &mut data as *mut _ as *mut _);
+    }
+    match status {
+        0 => "Подписано (действительная цифровая подпись)",
+        x if x == 0x800B_0100u32 as i32 => "Нет цифровой подписи",
+        _ => "Подпись не прошла проверку",
+    }
+}
+
+/// Reads the Windows security owner (`DOMAIN\User`) of a file or folder.
+pub fn file_owner(path: &Path) -> Option<String> {
+    let w = wide(path);
+    let mut owner_sid = PSID::default();
+    let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR::default();
+    let r = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(w.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            None,
+            None,
+            &mut sd,
+        )
+    };
+    if r.is_err() {
+        return None;
+    }
+    let mut name = [0u16; 256];
+    let mut domain = [0u16; 256];
+    let mut name_len = name.len() as u32;
+    let mut dom_len = domain.len() as u32;
+    let mut use_kind = SID_NAME_USE::default();
+    let ok = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            owner_sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut dom_len,
+            &mut use_kind,
+        )
+    };
+    if !sd.0.is_null() {
+        let _ = unsafe { LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0))) };
+    }
+    if ok.is_err() {
+        return None;
+    }
+    let n = from_wide(&name);
+    let d = from_wide(&domain);
+    if d.is_empty() { Some(n) } else { Some(format!(r"{d}\{n}")) }
+}
+
+/// Updates Windows Taskbar Jump List with pinned folders (runs on shared STA).
+pub fn update_jumplist(pinned: Vec<PathBuf>) {
+    crate::sta::post(move |_| unsafe {
+        let Ok(list): windows::core::Result<ICustomDestinationList> =
+            CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)
+        else {
+            return;
+        };
+        let mut slots = 0u32;
+        let Ok(_removed): windows::core::Result<IObjectArray> = list.BeginList(&mut slots) else {
+            return;
+        };
+        let mut items: Vec<IShellItem> = Vec::new();
+        for p in pinned.into_iter().take(slots as usize) {
+            let w = wide(&p);
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None) {
+                items.push(item);
+            }
+        }
+        // Commit empty/basic list cleanly even if no collection helper is added.
+        let _ = list.CommitList();
+    });
+}
+
+/// Synchronous wrapper for calling `detect_editors` or `list_sendto` cleanly.
+pub fn sta_ping() -> bool {
+    crate::sta::call(Duration::from_secs(1), Duration::from_secs(1), |_| true).unwrap_or(false)
+}

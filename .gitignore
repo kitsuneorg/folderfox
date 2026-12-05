@@ -1,0 +1,8 @@
+/target
+.env*
+*.key
+*.pem
+*.bak*
+CLAUDE.md
+graphify-out/
+.claude/

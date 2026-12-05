@@ -1,0 +1,627 @@
+//! `folderfox-cloud`: unified remote storage & self-hosted cloud VFS for FolderFox.
+//!
+//! Supported backends (Windows & Linux):
+//! - **WebDAV** (Nextcloud, OwnCloud, Cloudreve WebDAV, generic WebDAV)
+//! - **Immich** (REST API with `x-api-key`: Albums, Favorites, thumbnails, downloads)
+//! - **Cloudreve** (REST API v3/v4 + WebDAV bridge)
+//! - **SFTP** (`russh` + `russh-sftp`, pure Rust; host keys checked against `known_hosts`)
+//! - **FTP** (`ftp://` plain, `ftps://` explicit TLS with certificate verification, via `suppaftp`)
+
+pub mod cloudreve;
+pub mod ftp;
+pub mod immich;
+pub mod known_hosts;
+pub mod sftp;
+pub mod webdav;
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CloudKind {
+    WebDav,
+    Nextcloud,
+    Immich,
+    Cloudreve,
+    Ftp,
+    Sftp,
+}
+
+impl CloudKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CloudKind::WebDav => "WebDAV",
+            CloudKind::Nextcloud => "Nextcloud",
+            CloudKind::Immich => "Immich",
+            CloudKind::Cloudreve => "Cloudreve",
+            CloudKind::Ftp => "FTP",
+            CloudKind::Sftp => "SFTP",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: CloudKind,
+    /// Base URL (e.g. `https://cloud.example.com`, `ftp://host:21`).
+    pub endpoint: String,
+    #[serde(default)]
+    pub username: String,
+    /// Password, App Password, or API Key (Immich `x-api-key` / Cloudreve token).
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default)]
+    pub root_path: String,
+    /// Skip TLS certificate verification (self-signed servers). Insecure; off
+    /// by default. Only honoured by the Immich backend.
+    #[serde(default)]
+    pub insecure_tls: bool,
+    /// SFTP: private key file (the `secret` is then its passphrase).
+    #[serde(default)]
+    pub key_file: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteEntry {
+    pub name: String,
+    /// Virtual path relative to profile root (`"Albums/Vacation/img.jpg"`).
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix: Option<i64>,
+    /// Optional opaque backend identifier (Immich asset/album UUID, Cloudreve object ID).
+    pub remote_id: Option<String>,
+    /// Optional thumbnail URL for fast gallery previews.
+    pub thumbnail_url: Option<String>,
+    /// Immich: the album an asset was listed in (its id), so that taking it
+    /// out of the album never goes through the album's display name.
+    pub parent_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudProfiles {
+    pub profiles: Vec<CloudProfile>,
+}
+
+impl CloudProfiles {
+    pub fn find(&self, id: &str) -> Option<&CloudProfile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    pub fn upsert(&mut self, profile: CloudProfile) {
+        if let Some(slot) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+            *slot = profile;
+        } else {
+            self.profiles.push(profile);
+        }
+    }
+
+    pub fn remove(&mut self, id: &str) -> bool {
+        let before = self.profiles.len();
+        self.profiles.retain(|p| p.id != id);
+        self.profiles.len() != before
+    }
+}
+
+/// Progress sink and cancel check for transfers. `bytes` is called with the
+/// size of every chunk moved; `cancelled` is polled between chunks (it may
+/// block while a job is paused) and a `true` stops the transfer.
+pub trait Progress {
+    fn bytes(&self, _n: u64) {}
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+/// A [`Progress`] that ignores everything.
+pub struct NoProgress;
+impl Progress for NoProgress {}
+
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A number that is unique within this run (for temporary file names).
+pub(crate) fn next_seq() -> u64 {
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Error text of a transfer stopped by [`Progress::cancelled`].
+pub const CANCELLED: &str = "cancelled";
+
+/// True for the error of a cancelled transfer.
+pub fn is_cancelled(err: &str) -> bool {
+    err == CANCELLED
+}
+
+/// A reader that reports every chunk to a [`Progress`] and fails once it is
+/// cancelled.
+pub(crate) struct ProgressReader<'a, R> {
+    inner: R,
+    progress: &'a dyn Progress,
+}
+
+impl<'a, R> ProgressReader<'a, R> {
+    pub(crate) fn new(inner: R, progress: &'a dyn Progress) -> Self {
+        Self { inner, progress }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for ProgressReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.progress.cancelled() {
+            return Err(std::io::Error::other(CANCELLED));
+        }
+        let n = self.inner.read(buf)?;
+        self.progress.bytes(n as u64);
+        Ok(n)
+    }
+}
+
+/// Copies `reader` into `out` in chunks, reporting progress; stops with
+/// [`CANCELLED`] once cancelled.
+pub(crate) fn copy_with(
+    reader: &mut dyn std::io::Read,
+    out: &mut dyn std::io::Write,
+    progress: &dyn Progress,
+) -> Result<u64, String> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        if progress.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(total);
+        }
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        progress.bytes(n as u64);
+        total += n as u64;
+    }
+}
+
+/// What a backend can do at a place. For `Upload` and `Mkdir` the path is the
+/// target folder, for `Delete` and `Rename` the item itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Upload,
+    Mkdir,
+    Delete,
+    Rename,
+}
+
+/// Whether `op` makes sense at `rel_path` for `kind` (no network access).
+/// Plain file services allow everything everywhere; Immich is a photo
+/// library whose folders are virtual: albums can be created, renamed and
+/// deleted, photos uploaded into an album or `Recent` and removed, nothing
+/// else.
+pub fn supports(kind: CloudKind, op: Op, rel_path: &str) -> bool {
+    if kind != CloudKind::Immich {
+        return true;
+    }
+    immich::supports(op, rel_path)
+}
+
+/// Lists entries inside `rel_path` (empty = root) on `profile`.
+pub fn list(profile: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String> {
+    match profile.kind {
+        CloudKind::WebDav | CloudKind::Nextcloud => webdav::list(profile, rel_path),
+        CloudKind::Immich => immich::list(profile, rel_path),
+        CloudKind::Cloudreve => cloudreve::list(profile, rel_path),
+        CloudKind::Ftp => ftp::list(profile, rel_path),
+        CloudKind::Sftp => sftp::list(profile, rel_path),
+    }
+}
+
+/// True when an error text means "no such folder" (and not a network or
+/// permission failure).
+pub fn looks_missing(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("404") || low.contains("550") || low.contains("not found") || low.contains("not exist") || low.contains("no such")
+}
+
+/// Like [`list`], but `Ok(None)` for a folder that does not exist; every
+/// other failure stays an error (so a failed listing is never read as "empty").
+pub fn list_existing(profile: &CloudProfile, rel_path: &str) -> Result<Option<Vec<RemoteEntry>>, String> {
+    match list(profile, rel_path) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if looks_missing(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Like [`list`], but fails when the answer could not be read in full (an
+/// FTP line that does not parse), so it can be trusted to say a folder is
+/// empty.
+pub fn list_complete(profile: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String> {
+    match profile.kind {
+        CloudKind::Ftp => ftp::list_strict(profile, rel_path),
+        _ => list(profile, rel_path),
+    }
+}
+
+/// Makes `entry` (an Immich photo) appear also in the folder `dest_dir`
+/// without transferring it: added to an album or marked a favorite. Other
+/// services have no such thing.
+pub fn link_within(profile: &CloudProfile, entry: &RemoteEntry, dest_dir: &str, dest_id: Option<&str>) -> Result<(), String> {
+    match profile.kind {
+        CloudKind::Immich => immich::link(profile, entry, dest_dir, dest_id),
+        _ => Err(UNSUPPORTED.into()),
+    }
+}
+
+/// Takes `entry` (an Immich photo) out of the folder it was listed in
+/// without deleting it: removed from its album or unmarked as a favorite.
+/// Never moves it to the trash.
+pub fn unlink_within(profile: &CloudProfile, entry: &RemoteEntry) -> Result<(), String> {
+    match profile.kind {
+        CloudKind::Immich => immich::unlink(profile, entry),
+        _ => Err(UNSUPPORTED.into()),
+    }
+}
+
+/// Splits `"a/b/c"` into `("a/b", "c")`; a single name has an empty parent.
+pub fn split_rel(rel_path: &str) -> (&str, &str) {
+    let rel = rel_path.trim_matches('/');
+    match rel.rsplit_once('/') {
+        Some((parent, name)) => (parent, name),
+        None => ("", rel),
+    }
+}
+
+/// Finds the item at `rel_path` by listing its folder.
+pub fn find_entry(profile: &CloudProfile, rel_path: &str) -> Result<RemoteEntry, String> {
+    let (parent, name) = split_rel(rel_path);
+    if name.is_empty() {
+        return Err("корень облака не является элементом".into());
+    }
+    list(profile, parent)?
+        .into_iter()
+        .find(|e| e.name == name)
+        .ok_or_else(|| format!("не найдено: {name}"))
+}
+
+/// Immich only: downloads the server-made thumbnail of `entry` to
+/// `local_dest` (a small image). Other kinds have none.
+pub fn download_thumbnail(profile: &CloudProfile, entry: &RemoteEntry, local_dest: &Path) -> Result<(), String> {
+    match profile.kind {
+        CloudKind::Immich => immich::download_thumbnail(profile, entry, local_dest),
+        _ => Err(UNSUPPORTED.into()),
+    }
+}
+
+/// Downloads a remote file to `local_dest`.
+pub fn download(profile: &CloudProfile, entry: &RemoteEntry, local_dest: &Path) -> Result<(), String> {
+    download_with(profile, entry, local_dest, &NoProgress)
+}
+
+/// Like [`download`], reporting progress and honouring cancel. A cancelled or
+/// failed download may leave a partial `local_dest`.
+pub fn download_with(
+    profile: &CloudProfile,
+    entry: &RemoteEntry,
+    local_dest: &Path,
+    progress: &dyn Progress,
+) -> Result<(), String> {
+    match profile.kind {
+        CloudKind::WebDav | CloudKind::Nextcloud => webdav::download(profile, &entry.rel_path, local_dest, progress),
+        CloudKind::Immich => immich::download(profile, entry, local_dest, progress),
+        CloudKind::Cloudreve => cloudreve::download(profile, entry, local_dest, progress),
+        CloudKind::Ftp => ftp::download(profile, &entry.rel_path, local_dest, progress),
+        CloudKind::Sftp => sftp::download(profile, &entry.rel_path, local_dest, progress),
+    }
+}
+
+/// Uploads `local_src` into `remote_dir` under its own name.
+pub fn upload(profile: &CloudProfile, local_src: &Path, remote_dir: &str) -> Result<(), String> {
+    let name = local_src.file_name().and_then(|n| n.to_str()).ok_or("Некорректное имя файла")?;
+    put(profile, local_src, remote_dir, name, false, &NoProgress)
+}
+
+/// Uploads `local_src` into `remote_dir` as `remote_name`. With `overwrite`
+/// an existing item of that name is replaced (services that refuse to upload
+/// over a file get it deleted first).
+pub fn put(
+    profile: &CloudProfile,
+    local_src: &Path,
+    remote_dir: &str,
+    remote_name: &str,
+    overwrite: bool,
+    progress: &dyn Progress,
+) -> Result<(), String> {
+    put_to(profile, local_src, remote_dir, None, remote_name, overwrite, progress)
+}
+
+/// Like [`put`]; `dest_id` is the remote id of the target folder as it was
+/// listed (Immich albums are checked against it, never found by name alone).
+pub fn put_to(
+    profile: &CloudProfile,
+    local_src: &Path,
+    remote_dir: &str,
+    dest_id: Option<&str>,
+    remote_name: &str,
+    overwrite: bool,
+    progress: &dyn Progress,
+) -> Result<(), String> {
+    if !supports(profile.kind, Op::Upload, remote_dir) {
+        return Err(unsupported(profile.kind));
+    }
+    match profile.kind {
+        CloudKind::WebDav | CloudKind::Nextcloud => webdav::put(profile, local_src, remote_dir, remote_name, overwrite, progress),
+        CloudKind::Immich => immich::put(profile, local_src, remote_dir, remote_name, dest_id, progress),
+        CloudKind::Cloudreve => cloudreve::put(profile, local_src, remote_dir, remote_name, overwrite, progress),
+        CloudKind::Ftp => ftp::put(profile, local_src, remote_dir, remote_name, overwrite, progress),
+        CloudKind::Sftp => sftp::put(profile, local_src, remote_dir, remote_name, overwrite, progress),
+    }
+}
+
+/// Creates the folder `name` inside `parent_rel`.
+pub fn mkdir(profile: &CloudProfile, parent_rel: &str, name: &str) -> Result<(), String> {
+    if !supports(profile.kind, Op::Mkdir, parent_rel) {
+        return Err(unsupported(profile.kind));
+    }
+    match profile.kind {
+        CloudKind::WebDav | CloudKind::Nextcloud => webdav::mkdir(profile, parent_rel, name),
+        CloudKind::Immich => immich::mkdir(profile, parent_rel, name),
+        CloudKind::Cloudreve => cloudreve::mkdir(profile, parent_rel, name),
+        CloudKind::Ftp => ftp::mkdir(profile, parent_rel, name),
+        CloudKind::Sftp => sftp::mkdir(profile, parent_rel, name),
+    }
+}
+
+/// Renames an item inside its folder.
+pub fn rename(profile: &CloudProfile, entry: &RemoteEntry, new_name: &str) -> Result<(), String> {
+    if !supports(profile.kind, Op::Rename, &entry.rel_path) {
+        return Err(unsupported(profile.kind));
+    }
+    match profile.kind {
+        CloudKind::WebDav | CloudKind::Nextcloud => webdav::rename(profile, &entry.rel_path, new_name),
+        CloudKind::Immich => immich::rename(profile, entry, new_name),
+        CloudKind::Cloudreve => cloudreve::rename(profile, entry, new_name),
+        CloudKind::Ftp => ftp::rename(profile, &entry.rel_path, new_name),
+        CloudKind::Sftp => sftp::rename(profile, &entry.rel_path, new_name),
+    }
+}
+
+/// Deletes a remote file or directory (folders with their contents).
+pub fn delete(profile: &CloudProfile, entry: &RemoteEntry) -> Result<(), String> {
+    if !supports(profile.kind, Op::Delete, &entry.rel_path) {
+        return Err(unsupported(profile.kind));
+    }
+    match profile.kind {
+        CloudKind::WebDav | CloudKind::Nextcloud => webdav::delete(profile, &entry.rel_path),
+        CloudKind::Immich => immich::delete(profile, entry),
+        CloudKind::Cloudreve => cloudreve::delete(profile, entry),
+        CloudKind::Ftp => ftp::delete(profile, &entry.rel_path, entry.is_dir),
+        CloudKind::Sftp => sftp::delete(profile, &entry.rel_path, entry.is_dir),
+    }
+}
+
+/// Whether a server-side move inside one account exists for `kind`
+/// (Immich moves photos by album links instead, see [`link_within`]).
+pub fn can_move_within(kind: CloudKind) -> bool {
+    !matches!(kind, CloudKind::Immich)
+}
+
+/// Moves `entry` into the folder `dest_dir` of the same account as
+/// `new_name` on the server, without transferring data. Never replaces an
+/// existing item. [`UNSUPPORTED`] means "copy and delete instead".
+pub fn move_within(profile: &CloudProfile, entry: &RemoteEntry, dest_dir: &str, new_name: &str) -> Result<(), String> {
+    if !supports(profile.kind, Op::Rename, &entry.rel_path) || !supports(profile.kind, Op::Upload, dest_dir) {
+        return Err(unsupported(profile.kind));
+    }
+    match profile.kind {
+        CloudKind::WebDav | CloudKind::Nextcloud => webdav::move_to(profile, &entry.rel_path, dest_dir, new_name),
+        CloudKind::Cloudreve => cloudreve::move_to(profile, entry, dest_dir, new_name),
+        CloudKind::Ftp => ftp::move_to(profile, &entry.rel_path, dest_dir, new_name),
+        CloudKind::Sftp => sftp::move_to(profile, &entry.rel_path, dest_dir, new_name),
+        CloudKind::Immich => Err(unsupported(profile.kind)),
+    }
+}
+
+/// Error text for an action the service cannot do at that place.
+pub const UNSUPPORTED: &str = "unsupported";
+
+fn unsupported(_kind: CloudKind) -> String {
+    UNSUPPORTED.into()
+}
+
+/// True for the error of an action the service does not support there.
+pub fn is_unsupported(err: &str) -> bool {
+    err == UNSUPPORTED
+}
+
+/// Adds a scheme to a user-typed endpoint. Domains default to `https://` so a
+/// redirect never strips auth headers; IPs, `localhost` and explicit `:port`
+/// addresses default to `http://`.
+pub(crate) fn with_scheme(raw: &str) -> String {
+    let raw = raw.trim().trim_end_matches('/');
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return raw.to_string();
+    }
+    let host = raw.split('/').next().unwrap_or(raw);
+    let is_local = host.starts_with("localhost")
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with('[')
+        || host.contains(':')
+        || host.split('.').all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()));
+    if is_local { format!("http://{raw}") } else { format!("https://{raw}") }
+}
+
+/// Percent-encodes one path segment (RFC 3986 unreserved characters kept).
+pub(crate) fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Parses an RFC 3339 timestamp (`2024-05-01T12:34:56.000Z`, with optional
+/// fraction and `+hh:mm` offset) into unix seconds.
+pub(crate) fn parse_rfc3339(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (date, rest) = s.split_once(['T', 't', ' '])?;
+    let mut d = date.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let m: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time, off) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
+        (t, 0)
+    } else if let Some(i) = rest.rfind(['+', '-']) {
+        let (t, o) = rest.split_at(i);
+        let sign = if o.starts_with('-') { -1 } else { 1 };
+        let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "0"));
+        (t, sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60))
+    } else {
+        (rest, 0)
+    };
+    let time = time.split('.').next()?;
+    let mut t = time.split(':');
+    let hh: i64 = t.next()?.parse().ok()?;
+    let mm: i64 = t.next()?.parse().ok()?;
+    let ss: i64 = t.next().unwrap_or("0").parse().ok()?;
+    // Days from civil (Howard Hinnant).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss - off)
+}
+
+/// Parses an HTTP date (`Wed, 01 May 2024 12:34:56 GMT`) into unix seconds.
+pub(crate) fn parse_http_date(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let s = s.split_once(',').map_or(s, |(_, rest)| rest).trim();
+    let mut it = s.split_whitespace();
+    let day: i64 = it.next()?.parse().ok()?;
+    let mon = it.next()?;
+    let year: i64 = it.next()?.parse().ok()?;
+    let time = it.next()?;
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let m = MONTHS.iter().position(|n| mon.len() >= 3 && mon[..3].eq_ignore_ascii_case(n))? as i64 + 1;
+    let iso = format!("{year:04}-{m:02}-{day:02}T{time}Z");
+    parse_rfc3339(&iso)
+}
+
+/// Builds the `cloud://<profile_id>/<rel_path>` URI.
+pub fn make_uri(profile_id: &str, rel_path: &str) -> String {
+    let rel = rel_path.trim_matches('/');
+    if rel.is_empty() {
+        format!("cloud://{profile_id}/")
+    } else {
+        format!("cloud://{profile_id}/{rel}")
+    }
+}
+
+/// Parses `cloud://<profile_id>/<rel_path>` into `(profile_id, rel_path)`.
+pub fn parse_uri(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix("cloud://")?;
+    match rest.split_once('/') {
+        Some((id, rel)) if !id.is_empty() => Some((id, rel.trim_matches('/'))),
+        None if !rest.is_empty() => Some((rest, "")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_profile_json_defaults_to_verified_tls() {
+        let j = r#"{"id":"a","name":"n","kind":"Immich","endpoint":"https://x"}"#;
+        let p: CloudProfile = serde_json::from_str(j).unwrap();
+        assert!(!p.insecure_tls);
+    }
+
+    #[test]
+    fn rfc3339_and_encoding() {
+        assert_eq!(parse_rfc3339("1970-01-02T00:00:00Z"), Some(86400));
+        assert_eq!(parse_rfc3339("2024-05-01T12:34:56.789Z"), Some(1714566896));
+        assert_eq!(parse_rfc3339("2024-05-01T14:34:56+02:00"), Some(1714566896));
+        assert_eq!(parse_rfc3339("garbage"), None);
+        assert_eq!(pct_encode("a b/ф"), "a%20b%2F%D1%84");
+        assert_eq!(with_scheme("cloud.example.com/"), "https://cloud.example.com");
+        assert_eq!(with_scheme("192.0.2.5:5212"), "http://192.0.2.5:5212");
+    }
+
+    #[test]
+    fn only_a_missing_folder_reads_as_missing() {
+        assert!(looks_missing("WebDAV PROPFIND error: http status: 404"));
+        assert!(looks_missing("FTP LIST error: 550 No such file or directory"));
+        assert!(!looks_missing("WebDAV PROPFIND error: http status: 401"));
+        assert!(!looks_missing("FTP connect host:21: connection timed out"));
+        assert!(!looks_missing("Immich 500"));
+    }
+
+    #[test]
+    fn http_dates_and_rel_split() {
+        assert_eq!(parse_http_date("Wed, 01 May 2024 12:34:56 GMT"), Some(1714566896));
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("nonsense"), None);
+        assert_eq!(split_rel("a/b/c.txt"), ("a/b", "c.txt"));
+        assert_eq!(split_rel("/c.txt/"), ("", "c.txt"));
+        assert_eq!(split_rel(""), ("", ""));
+    }
+
+    #[test]
+    fn plain_services_allow_everything_immich_is_selective() {
+        for op in [Op::Upload, Op::Mkdir, Op::Delete, Op::Rename] {
+            assert!(supports(CloudKind::Nextcloud, op, "a/b"));
+            assert!(supports(CloudKind::Ftp, op, ""));
+        }
+        assert!(!supports(CloudKind::Immich, Op::Upload, ""));
+        assert!(supports(CloudKind::Immich, Op::Upload, "Albums/Trip"));
+        assert!(supports(CloudKind::Immich, Op::Mkdir, "Albums"));
+        assert!(!supports(CloudKind::Immich, Op::Mkdir, "Albums/Trip"));
+        assert!(!supports(CloudKind::Immich, Op::Rename, "Albums/Trip/a.jpg"));
+        assert!(supports(CloudKind::Immich, Op::Rename, "Albums/Trip"));
+        assert!(supports(CloudKind::Immich, Op::Delete, "Recent/a.jpg"));
+        assert!(!supports(CloudKind::Immich, Op::Delete, "Albums"));
+    }
+
+    struct Counting(std::cell::Cell<u64>, bool);
+    impl Progress for Counting {
+        fn bytes(&self, n: u64) {
+            self.0.set(self.0.get() + n);
+        }
+        fn cancelled(&self) -> bool {
+            self.1
+        }
+    }
+
+    #[test]
+    fn copy_reports_bytes_and_stops_on_cancel() {
+        let data = vec![7u8; 600_000];
+        let (p, mut out) = (Counting(Default::default(), false), Vec::new());
+        assert_eq!(copy_with(&mut &data[..], &mut out, &p), Ok(600_000));
+        assert_eq!((out.len(), p.0.get()), (600_000, 600_000));
+        let c = Counting(Default::default(), true);
+        assert_eq!(copy_with(&mut &data[..], &mut Vec::new(), &c), Err(CANCELLED.to_string()));
+        let mut r = ProgressReader::new(&data[..], &c);
+        assert!(std::io::Read::read(&mut r, &mut [0u8; 8]).is_err());
+    }
+
+    #[test]
+    fn cloud_uri_roundtrip() {
+        let u = make_uri("immich-home", "Albums/Trip 2026");
+        assert_eq!(u, "cloud://immich-home/Albums/Trip 2026");
+        assert_eq!(parse_uri(&u), Some(("immich-home", "Albums/Trip 2026")));
+        assert_eq!(parse_uri("cloud://nc/"), Some(("nc", "")));
+    }
+}

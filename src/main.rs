@@ -1,0 +1,466 @@
+// Release builds are GUI apps without a console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+/// A Tracy zone for the rest of the enclosing block; nothing without `--features profile`.
+#[allow(unused_macros)]
+macro_rules! prof_scope {
+    ($name:literal) => {
+        #[cfg(feature = "profile")]
+        profiling::scope!($name);
+    };
+}
+
+mod about;
+mod recent_files;
+#[cfg(target_os = "linux")]
+mod clipboard_serve;
+mod api;
+mod apps;
+mod cloud_ui;
+mod cloud_vfs;
+mod collections_ui;
+mod convert_craft;
+mod convert_ui;
+mod compare_ui;
+mod custom_actions_ui;
+mod defaultfm;
+mod design;
+mod connect;
+#[cfg(feature = "dev")]
+mod devdata;
+mod disk_usage;
+mod dragout;
+mod dupes;
+mod everything;
+mod fs;
+mod gesture;
+mod git_ui;
+mod gitcmd;
+mod gvfs;
+mod hash;
+mod history;
+mod i18n;
+mod icon_fd;
+mod icon_theme;
+mod icons;
+mod index;
+mod instance;
+mod keymap;
+#[cfg(target_os = "linux")]
+mod linux_ext;
+mod linux_vault;
+mod localsend_ui;
+mod look;
+mod menu;
+mod mft_daemon;
+mod model3d;
+mod nav_touch;
+mod netcache;
+mod ops;
+mod organizer;
+mod pane;
+mod picker;
+mod place_names;
+#[cfg(target_os = "linux")]
+mod portal;
+mod palette;
+mod perf;
+mod portable_props;
+mod prop_chooser;
+mod props;
+mod player;
+mod prevhandler;
+mod preview;
+mod preview_client;
+mod recycle_ui;
+mod rotate;
+mod session;
+mod settings;
+mod shelf;
+mod sysaccent;
+mod wsl;
+mod convert;
+mod speedtest;
+mod tags;
+mod theme_studio;
+mod themes;
+mod thumb_store;
+mod tree;
+mod ui;
+mod ui_stall;
+mod updater;
+mod util;
+#[cfg(windows)]
+mod winutil;
+mod shellmenu;
+mod sshconfig;
+mod sshfs;
+mod viewers;
+mod workspace;
+
+use gpui_kit::*;
+
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+fn main() {
+    // Lightweight elevated NTFS MFT+USN helper daemon: exit before initializing GPUI.
+    if std::env::args_os().skip(1).any(|a| a == "--mft-daemon") {
+        mft_daemon::run_daemon();
+        return;
+    }
+    // Linux clipboard owner serving several MIME types (spawned by ops::clipboard_set).
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clipboard-serve")) {
+        std::process::exit(clipboard_serve::run());
+    }
+    updater::startup_guard();
+    #[cfg(windows)]
+    folderfox_win::ownfolder::leave();
+    #[cfg(feature = "dhat-heap")]
+    let _heap_profiler = dhat::Profiler::new_heap();
+    // Generates the sandbox and makes it the start folder.
+    #[cfg(feature = "dev")]
+    devdata::handle_cli();
+    // DirectLook isolated preview process (`folderfox --look <path> [--at <x>,<y>]`).
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("--look"))
+            && let Some(target) = args.next()
+        {
+            let mut hint_at = None;
+            while let Some(flag) = args.next() {
+                if flag == "--at"
+                    && let Some(val) = args.next()
+                    && let Some((xs, ys)) = val.to_string_lossy().split_once(',')
+                    && let (Ok(x), Ok(y)) = (xs.parse::<f32>(), ys.parse::<f32>())
+                {
+                    hint_at = Some((x, y));
+                }
+            }
+            std::process::exit(look::run(std::path::PathBuf::from(target), hint_at));
+        }
+    }
+    // Linux: file-chooser portal backend and its picker window.
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args().skip(1);
+        match args.next().as_deref() {
+            Some("--portal") => std::process::exit(portal::run()),
+            Some("--pick") => std::process::exit(picker::run(&picker::read_request_line())),
+            _ => {}
+        }
+    }
+    // Windows special invocation modes: Open/Save dialog IPC, Photos neighbour helper, background tray.
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args().skip(1);
+        match args.next().as_deref() {
+            Some("--open-with-folder") => std::process::exit(folderfox_win::neighbours::helper_main()),
+            Some("--pick-pipe") => {
+                let pipe = args.next().unwrap_or_default();
+                std::process::exit(picker::run_windows_pipe(&pipe));
+            }
+            _ => {}
+        }
+    }
+    // Unified local JSON API CLI (`folderfox --api '{"v":1,"cmd":"state"}'` or `folderfox --api -`).
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--api") {
+            let payload = args.next().unwrap_or_else(|| "-".into());
+            std::process::exit(api::run_cli(&payload));
+        }
+    }
+    let start_hidden = std::env::args().any(|a| a == "--no-window");
+    // Used by the Windows installer: make / stop being the default file manager.
+    match std::env::args().nth(1).as_deref() {
+        Some("--set-default") => std::process::exit(exit_code(defaultfm::set())),
+        Some("--restore-default") if defaultfm::is_default() => std::process::exit(exit_code(defaultfm::restore())),
+        Some("--restore-default") => std::process::exit(0),
+        _ => {}
+    }
+    // A second launch hands its folders to the running window and exits.
+    let (requests, api_rx) = match instance::acquire() {
+        instance::Role::Handed => std::process::exit(0),
+        instance::Role::Primary(rx, api_rx, api_tx) => {
+            #[cfg(windows)]
+            api::start_wm_copydata_listener(api_tx);
+            #[cfg(not(windows))]
+            let _ = api_tx;
+            (Some(rx), Some(api_rx))
+        }
+        instance::Role::Alone => (None, None),
+    };
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            std::thread::spawn(move || folderfox_win::dialog_reg::heal_on_startup(&exe));
+        }
+        folderfox_win::removal::start(|_drive, done| {
+            // Release any cached index buffers and acknowledge safe USB removal immediately.
+            index::release_memory();
+            let _ = done.send(());
+        });
+    }
+    run_app(move |cx: &mut App| {
+        if !start_hidden {
+            assert!(workspace::open_main_window(cx), "failed to open the main window");
+        }
+        // A day-old own index is rebuilt in the background.
+        index::refresh_if_stale();
+
+        #[cfg(windows)]
+        let tray_rx: Option<futures::channel::mpsc::UnboundedReceiver<folderfox_win::tray::TrayEvent>> = {
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            if settings::General::get(cx).keep_in_tray || start_hidden {
+                folderfox_win::tray::start(move |ev| {
+                    let _ = tx.unbounded_send(ev);
+                });
+                Some(rx)
+            } else {
+                None
+            }
+        };
+        #[cfg(windows)]
+        if let Some(mut rx) = tray_rx {
+            use futures::StreamExt as _;
+            cx.spawn(async move |cx| {
+                while let Some(ev) = rx.next().await {
+                    match ev {
+                        folderfox_win::tray::TrayEvent::OpenWindow => {
+                            cx.update(|cx| {
+                                if cx.windows().is_empty() {
+                                    let _ = workspace::open_main_window(cx);
+                                }
+                                cx.activate(true);
+                            });
+                        }
+                        folderfox_win::tray::TrayEvent::QuitApp => {
+                            cx.update(|cx| {
+                                folderfox_win::tray::stop();
+                                cx.quit();
+                            });
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+
+        #[cfg(target_os = "linux")]
+        let linux_tray_rx: Option<futures::channel::mpsc::UnboundedReceiver<linux_ext::TrayEvent>> = {
+            let (tx, rx) = futures::channel::mpsc::unbounded();
+            if settings::General::get(cx).keep_in_tray || start_hidden {
+                linux_ext::start_tray(move |ev| {
+                    let _ = tx.unbounded_send(ev);
+                });
+                Some(rx)
+            } else {
+                None
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(mut rx) = linux_tray_rx {
+            use futures::StreamExt as _;
+            cx.spawn(async move |cx| {
+                while let Some(ev) = rx.next().await {
+                    match ev {
+                        linux_ext::TrayEvent::OpenWindow => {
+                            cx.update(|cx| {
+                                if cx.windows().is_empty() {
+                                    let _ = workspace::open_main_window(cx);
+                                }
+                                cx.activate(true);
+                            });
+                        }
+                        linux_ext::TrayEvent::QuitApp => {
+                            cx.update(|cx| {
+                                linux_ext::stop_tray();
+                                cx.quit();
+                            });
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                #[cfg(windows)]
+                if settings::General::get(cx).keep_in_tray {
+                    // Trim caches & working set so background tray mode uses minimal RAM.
+                    index::release_memory();
+                    icons::IconCache::global(cx).update(cx, |c, _| c.clear_cache());
+                    folderfox_win::memory::trim_working_set();
+                    return;
+                }
+                #[cfg(target_os = "linux")]
+                if settings::General::get(cx).keep_in_tray {
+                    index::release_memory();
+                    icons::IconCache::global(cx).update(cx, |c, _| c.clear_cache());
+                    linux_ext::trim_memory();
+                    return;
+                }
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.on_app_quit(|_| async {
+            #[cfg(windows)]
+            folderfox_win::tray::stop();
+            #[cfg(target_os = "linux")]
+            linux_ext::stop_tray();
+            instance::release();
+        })
+        .detach();
+        if let Some(rx) = requests {
+            workspace::serve_requests(rx, cx);
+        }
+        if let Some(rx) = api_rx {
+            workspace::serve_api(rx, cx);
+        }
+        {
+            let g = settings::General::get(cx);
+            updater::start_background(g.auto_update, g.update_mirror);
+        }
+        if !start_hidden {
+            cx.activate(true);
+        }
+    });
+}
+
+/// FOLDERFOX_DEBUG=1: a line to stderr and, since a Windows release build has
+/// no console, also to `%TEMP%\\folderfox-debug.log`.
+pub(crate) fn debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("FOLDERFOX_DEBUG").is_some())
+}
+
+pub(crate) fn write_debug_log(line: std::fmt::Arguments) {
+    if !debug_enabled() {
+        return;
+    }
+    eprintln!("[folderfox] {line}");
+    if cfg!(windows) {
+        use std::io::Write as _;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::env::temp_dir().join("folderfox-debug.log"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// `debug_log!("...", args)`: see `write_debug_log`.
+macro_rules! debug_log {
+    ($($arg:tt)*) => { $crate::write_debug_log(format_args!($($arg)*)) };
+}
+pub(crate) use debug_log;
+
+/// 0 on success; the error goes to stderr.
+fn exit_code(result: Result<(), String>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("folderfox: {e}");
+            1
+        }
+    }
+}
+
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Archive,
+        ArrowLeftRight,
+        ChartPie,
+        ClipboardPaste,
+        Cloud,
+        Columns2,
+        Columns3,
+        Command,
+        Copy,
+        Download,
+        ExternalLink,
+        Eye,
+        EyeOff,
+        FileText,
+        Files,
+        FolderPlus,
+        FolderTree,
+        Gauge,
+        GitBranch,
+        Clock,
+        House,
+        Image,
+        Info,
+        LayoutDashboard,
+        Layers,
+        LayoutGrid,
+        List,
+        ListFilter,
+        Monitor,
+        Music,
+        Pencil,
+        Pin,
+        PinOff,
+        Redo2,
+        RotateCw,
+        ScanEye,
+        Scissors,
+        Search,
+        Send,
+        SlidersHorizontal,
+        Tag,
+        Terminal,
+        Trash,
+        Undo2,
+        User,
+        Video,
+        WandSparkles,
+    ]
+);
+
+struct FolderFoxAssets;
+
+impl gpui_kit::AssetSource for FolderFoxAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(b) = ExtraIcons.load(path)? {
+            return Ok(Some(b));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        let mut out = gpui_kit::assets::Assets.list(path)?;
+        out.extend(ExtraIcons.list(path)?);
+        Ok(out)
+    }
+}
+
+/// Shared GPUI + FolderFox initialization used by the main window and Linux picker.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
+    gpui_kit::application().with_assets(FolderFoxAssets).run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        settings::init_appearance(cx);
+        settings::init_preview_settings(cx);
+        settings::init_general(cx);
+        place_names::init(cx);
+        tags::init(cx);
+        shelf::init(cx);
+        prop_chooser::init(cx);
+        icons::IconCache::init(cx);
+        preview::ThumbCache::init(cx);
+        // After gpui_kit::init: the keymap snapshots the library's bindings.
+        keymap::init(cx);
+        f(cx);
+    });
+}

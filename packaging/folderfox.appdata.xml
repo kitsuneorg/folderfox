@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kitsuneorg.FolderFox</id>
+  <name>FolderFox</name>
+  <summary>Fast native file manager</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.kitsuneorg">
+    <name>FolderFox developers</name>
+  </developer>
+  <description>
+    <p>
+      FolderFox is a GPU-drawn file manager written in Rust with GPUI. It stays
+      smooth in folders with hundreds of thousands of files.
+    </p>
+    <ul>
+      <li>Tabs and two panes, folder tree, command palette</li>
+      <li>Own copy queue with pause, conflicts and progress</li>
+      <li>Preview of images, PDF, documents, code, 3D models, video and audio</li>
+      <li>Archives as folders; create and extract zip and tar archives</li>
+      <li>Network locations through GVfs and sshfs, USB sticks, MTP devices</li>
+      <li>Can be the default file manager and the system file chooser</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.kitsuneorg.FolderFox.desktop</launchable>
+  <url type="homepage">https://github.com/kitsuneorg/folderfox</url>
+  <url type="bugtracker">https://github.com/kitsuneorg/folderfox/issues</url>
+  <categories>
+    <category>System</category>
+    <category>FileTools</category>
+    <category>FileManager</category>
+  </categories>
+  <provides>
+    <binary>folderfox</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-05"/>
+  </releases>
+</component>
