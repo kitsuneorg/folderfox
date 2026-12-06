@@ -1864,7 +1864,9 @@ impl Workspace {
         if !text.ends_with(std::path::MAIN_SEPARATOR) {
             text.push(std::path::MAIN_SEPARATOR);
         }
-        self.address.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.address.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+        // set_value does not emit InputEvent::Change: list the new folder here.
+        self.update_suggestions(text, cx);
         true
     }
 
@@ -2280,6 +2282,9 @@ impl Workspace {
                 .occlude()
                 .size(crate::ui::s(24.))
                 .flex_shrink_0()
+                // Browser tabs (32 px) sit on the bottom edge: centre the
+                // button on them, not on the bottom of the row.
+                .when(!pills, |d| d.mb((px(32.) - crate::ui::s(24.)) / 2.))
                 .items_center()
                 .justify_center()
                 .rounded_md()

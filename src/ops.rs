@@ -489,6 +489,30 @@ pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
     imp::resolve_shortcut(path)
 }
 
+/// Runs a context menu verb of the shell on `path` ("runas" = run as
+/// administrator, "pintostartscreen" = pin to Start). Windows only; blocks
+/// until the shell took the request (a UAC prompt is shown by the system).
+pub fn shell_verb(path: &Path, verb: &str) -> Result<(), String> {
+    imp::shell_verb(path, verb)
+}
+
+/// What "Open file location" goes to: the target of a shortcut or link,
+/// otherwise the item itself. Returns the folder to open and the name to select.
+pub fn location_of(path: &Path) -> Option<(PathBuf, String)> {
+    let is_lnk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    let target = if cfg!(windows) && is_lnk {
+        resolve_shortcut(path)?
+    } else if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let t = std::fs::read_link(path).ok()?;
+        if t.is_absolute() { t } else { path.parent()?.join(t) }
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target.parent()?.to_path_buf();
+    let name = target.file_name()?.to_string_lossy().into_owned();
+    Some((parent, name))
+}
+
 /// What a drop does, Explorer style: Shift moves, Ctrl copies, otherwise move
 /// within the same drive and copy across drives. None when nothing would
 /// happen (dropping into the folder the items are already in, or a folder
@@ -993,6 +1017,27 @@ use std::path::{Path, PathBuf};
             })();
             let _ = CloseClipboard();
             result.map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn shell_verb(path: &Path, verb: &str) -> Result<(), String> {
+        use windows::Win32::UI::Shell::{SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+        let file = wide(path);
+        let verb_w: Vec<u16> = verb.encode_utf16().chain(std::iter::once(0)).collect();
+        let dir = path.parent().map(wide);
+        unsafe {
+            let _com = crate::winutil::ComGuard::sta();
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                // Verbs of context menu handlers (pin to Start) need the item's menu.
+                fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
+                lpVerb: PCWSTR(verb_w.as_ptr()),
+                lpFile: PCWSTR(file.as_ptr()),
+                lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            ShellExecuteExW(&mut info).map_err(|e| e.message().to_string())
         }
     }
 
@@ -1733,6 +1778,10 @@ mod imp {
 
     pub fn resolve_shortcut(_: &Path) -> Option<PathBuf> {
         None
+    }
+
+    pub fn shell_verb(_: &Path, _: &str) -> Result<(), String> {
+        Err(tr("только в Windows").into())
     }
 
     pub fn shell_op(_: FileOp, _: &[PathBuf], _: Option<&Path>) -> Result<(), String> {

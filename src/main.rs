@@ -44,6 +44,7 @@ mod icon_fd;
 mod icon_theme;
 mod icons;
 mod index;
+mod index_changes;
 mod instance;
 mod keymap;
 #[cfg(target_os = "linux")]
@@ -52,7 +53,8 @@ mod linux_vault;
 mod localsend_ui;
 mod look;
 mod menu;
-mod mft_daemon;
+mod mft_build;
+mod new_file;
 mod model3d;
 mod nav_touch;
 mod netcache;
@@ -105,9 +107,10 @@ use gpui_kit::*;
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 fn main() {
-    // Lightweight elevated NTFS MFT+USN helper daemon: exit before initializing GPUI.
-    if std::env::args_os().skip(1).any(|a| a == "--mft-daemon") {
-        mft_daemon::run_daemon();
+    // One-shot elevated index build from the NTFS MFT: exit before GPUI starts.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "--mft-build") {
+        mft_build::run(args.next().map(std::path::PathBuf::from));
         return;
     }
     // Linux clipboard owner serving several MIME types (spawned by ops::clipboard_set).
@@ -315,6 +318,7 @@ fn main() {
             folderfox_win::tray::stop();
             #[cfg(target_os = "linux")]
             linux_ext::stop_tray();
+            index::flush();
             instance::release();
         })
         .detach();
@@ -378,46 +382,60 @@ fn exit_code(result: Result<(), String>) -> i32 {
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        AppWindow,
         Archive,
         ArrowLeftRight,
+        ArrowRightLeft,
         ChartPie,
+        Clipboard,
         ClipboardPaste,
+        Clock,
         Cloud,
         Columns2,
         Columns3,
         Command,
         Copy,
+        CopyPlus,
         Download,
         ExternalLink,
         Eye,
         EyeOff,
+        FilePlus,
         FileText,
         Files,
+        FolderInput,
         FolderPlus,
+        FolderSearch,
         FolderTree,
         Gauge,
         GitBranch,
-        Clock,
         House,
         Image,
         Info,
-        LayoutDashboard,
         Layers,
+        LayoutDashboard,
         LayoutGrid,
+        Link,
         List,
         ListFilter,
         Monitor,
         Music,
+        Package,
+        PackageOpen,
         Pencil,
+        PencilLine,
         Pin,
         PinOff,
         Redo2,
+        RotateCcw,
         RotateCw,
         ScanEye,
         Scissors,
         Search,
         Send,
+        ShieldCheck,
         SlidersHorizontal,
+        SquareArrowOutUpRight,
         Tag,
         Terminal,
         Trash,

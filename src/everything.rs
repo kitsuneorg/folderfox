@@ -36,13 +36,10 @@ pub fn search(query: String, root: std::path::PathBuf, engine: Engine) -> future
         Engine::Index => imp::search(query, tx),
         Engine::Auto => {
             // Priority:
-            // 1. FolderFox's own live NTFS MFT+USN daemon if running;
-            // 2. Live system index (Everything on Windows, locate on Linux);
-            // 3. FolderFox's live-watcher + trigram index if built;
-            // 4. fzf or plain folder walk.
-            if crate::index::config().mode == crate::index::IndexMode::NtfsMft
-                && crate::mft_daemon::is_running()
-            {
+            // 1. FolderFox's own index when built (kept live by its change layer);
+            // 2. System index (Everything on Windows, locate on Linux);
+            // 3. fzf or plain folder walk.
+            if crate::index::exists() {
                 own_index(query, tx);
                 return rx;
             }
@@ -57,7 +54,6 @@ pub fn search(query: String, root: std::path::PathBuf, engine: Engine) -> future
                     Ok(Ok(found)) => {
                         let _ = tx.send(Ok(found));
                     }
-                    _ if crate::index::exists() => own_index(query, tx),
                     _ if fzf_available() => fzf(query, root, tx),
                     _ => builtin(query, root, tx),
                 }

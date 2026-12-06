@@ -34,7 +34,18 @@ const FOOTER: u64 = 8 + 4 + 8 + 4 + 8;
 /// An index older than this is rebuilt in the background at start.
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
 
-fn index_dir() -> Option<PathBuf> {
+/// Index folder given on the command line (the elevated MFT builder may run
+/// as another account, so it is told where the user's index lives).
+static DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_dir(dir: PathBuf) {
+    let _ = DIR_OVERRIDE.set(dir);
+}
+
+pub fn index_dir() -> Option<PathBuf> {
+    if let Some(d) = DIR_OVERRIDE.get() {
+        return Some(d.clone());
+    }
     dirs::data_local_dir().map(|d| d.join("FolderFox").join("index"))
 }
 
@@ -44,22 +55,9 @@ fn index_file() -> Option<PathBuf> {
 
 // ------------------------------------------------------------------ config
 
-/// How FolderFox's built-in whole-disk index stays up to date.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IndexMode {
-    /// Option 1: trigram disk snapshot + real-time filesystem watcher delta (no admin rights).
-    #[default]
-    LiveWatcher,
-    /// Option 2: Windows NTFS MFT + live USN Journal engine (1-to-1 Everything analog).
-    NtfsMft,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Active built-in index mode.
-    pub mode: IndexMode,
     /// Folders not indexed (with everything inside).
     pub excluded: Vec<PathBuf>,
 }
@@ -76,171 +74,366 @@ fn save_config(c: &Config) -> Result<(), String> {
     crate::util::write_json_atomic(&dir.join("config.json"), c, false).map_err(|e| e.to_string())
 }
 
-/// Switches FolderFox's built-in index mode (`LiveWatcher` or `NtfsMft`) and starts/stops watchers.
-pub fn set_mode(mode: IndexMode) -> Result<(), String> {
-    let mut c = config();
-    c.mode = mode;
-    save_config(&c)?;
-    match mode {
-        IndexMode::LiveWatcher => start_live_watcher(),
-        IndexMode::NtfsMft => {
-            // Keep live watcher as fallback only if index.bin exists and MFT isn't running.
-            if exists() {
-                start_live_watcher();
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Whether `path` is left out of the index (itself or a folder above it).
 pub fn is_excluded(path: &Path) -> bool {
     config().excluded.iter().any(|e| crate::util::path_starts_with(path, e))
 }
 
-// ------------------------------------------------------------ live watcher
+// ------------------------------------------------------------ live changes
 
-const MAX_DELTA_ENTRIES: usize = 25_000;
+use crate::index_changes::Changes;
 
-#[derive(Default)]
-struct LiveDelta {
-    /// Normalized path key -> (original path, is_dir).
-    added: HashMap<String, (PathBuf, bool)>,
-    /// Normalized path keys removed or moved away since the last index snapshot.
-    removed: HashSet<String>,
-    watched_roots: usize,
-    running: bool,
+/// Changes since the index was built (see `index_changes`), loaded from
+/// `changes.json` on first use.
+static CHANGES: std::sync::LazyLock<Mutex<Changes>> = std::sync::LazyLock::new(|| Mutex::new(load_changes()));
+/// Folders reported changed by the live watcher, refreshed in batches.
+static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+static WATCHED: AtomicU64 = AtomicU64::new(0);
+/// Linux: the inotify watch limit was reached (some folders are not watched live).
+static WATCH_LIMIT: AtomicBool = AtomicBool::new(false);
+
+fn changes_file() -> Option<PathBuf> {
+    index_dir().map(|d| d.join("changes.json"))
 }
 
-static LIVE_DELTA: std::sync::LazyLock<Mutex<LiveDelta>> =
-    std::sync::LazyLock::new(|| Mutex::new(LiveDelta::default()));
-static WATCHER_STOP: AtomicBool = AtomicBool::new(false);
+/// Build time of the index on disk (0 when there is none).
+fn built_secs() -> u64 {
+    index_file().and_then(|f| Index::open(&f).ok()).map_or(0, |i| i.meta.built)
+}
 
-fn norm_key(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    let trimmed = s.trim_end_matches(['/', '\\']);
-    if cfg!(windows) {
-        trimmed.to_lowercase()
-    } else {
-        trimmed.to_string()
+fn load_changes() -> Changes {
+    let built = built_secs();
+    changes_file()
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| serde_json::from_slice::<Changes>(&b).ok())
+        .filter(|c| c.built == built)
+        .unwrap_or_else(|| Changes::new(built))
+}
+
+/// The layer for the index on disk now: reloaded when another process (the
+/// MFT builder) or a rebuild replaced the index.
+fn changes() -> std::sync::MutexGuard<'static, Changes> {
+    let mut g = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let built = built_secs();
+    if g.built != built {
+        *g = load_changes();
+    }
+    g
+}
+
+fn save_changes(c: &mut Changes) {
+    if !c.dirty {
+        return;
+    }
+    // The index was replaced meanwhile (another process): this layer is stale.
+    if c.built != built_secs() {
+        return;
+    }
+    write_changes(c);
+    c.dirty = false;
+}
+
+/// Starts over after the index was (re)built: no changes, journal positions
+/// as of the start of the build.
+/// Called before the new index is renamed into place, so `changes.json`
+/// already belongs to it when another process sees the new index.
+fn reset_changes(built: u64, journals: HashMap<String, (u64, i64)>) {
+    let mut c = Changes::new(built);
+    c.journals = journals;
+    write_changes(&c);
+    *CHANGES.lock().unwrap_or_else(|e| e.into_inner()) = c;
+}
+
+/// Writes the layer whatever index is on disk now.
+fn write_changes(c: &Changes) {
+    if let Some(f) = changes_file() {
+        let _ = crate::util::write_bytes_atomic(&f, &serde_json::to_vec(c).unwrap_or_default(), false);
     }
 }
 
-fn record_live_event(path: PathBuf, removed: bool, skip: &[PathBuf]) {
-    if skip.iter().any(|s| crate::util::path_starts_with(&path, s)) {
-        return;
-    }
-    let key = norm_key(&path);
-    if key.is_empty() {
-        return;
-    }
-    let Ok(mut d) = LIVE_DELTA.lock() else { return };
-    if removed {
-        d.added.remove(&key);
-        if d.removed.len() < MAX_DELTA_ENTRIES {
-            d.removed.insert(key);
-        }
-        return;
-    }
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) => {
-            let is_dir = meta.is_dir();
-            d.removed.remove(&key);
-            if d.added.len() < MAX_DELTA_ENTRIES {
-                d.added.insert(key, (path, is_dir));
+/// Folder names left out of the live watch on Linux: caches and build
+/// output change all the time; the periodic sweep still catches them.
+#[cfg(target_os = "linux")]
+const NO_LIVE_WATCH: &[&str] =
+    &["node_modules", ".cache", ".cargo", ".rustup", ".npm", ".gradle", ".m2", ".git", "__pycache__", ".venv", "Trash"];
+
+/// Direct child folders of `dir` in the snapshot (keys as in `index_changes::key`).
+fn base_child_dirs(idx: &mut Index, dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let text = dir.to_string_lossy().to_lowercase();
+    let Ok(blocks) = candidate_blocks(idx, text.trim_end_matches(['/', '\\'])) else { return out };
+    for b in blocks {
+        let Ok(raw) = idx.block(b as usize) else { continue };
+        for rec in raw.split(|&x| x == 0).filter(|r| r.len() > 1 && r[0] == b'd') {
+            let path = Path::new(std::str::from_utf8(&rec[1..]).unwrap_or(""));
+            if path.parent().is_some_and(|p| crate::util::path_eq(p, dir))
+                && let Some(name) = path.file_name()
+            {
+                out.insert(crate::index_changes::key(&name.to_string_lossy()));
             }
         }
-        Err(_) => {
-            // Path disappeared (e.g. RenameFrom source).
-            d.added.remove(&key);
-            if d.removed.len() < MAX_DELTA_ENTRIES {
-                d.removed.insert(key);
-            }
-        }
     }
+    out
 }
 
-fn clear_live_delta() {
-    if let Ok(mut d) = LIVE_DELTA.lock() {
-        d.added.clear();
-        d.removed.clear();
-    }
-}
-
-/// Starts background recursive filesystem watchers (`ReadDirectoryChangesW` on Windows,
-/// `inotify` on Linux) on local index roots so newly created/renamed/deleted files
-/// appear immediately in FolderFox's built-in index without Administrator privileges.
-pub fn start_live_watcher() {
-    {
-        let Ok(mut d) = LIVE_DELTA.lock() else { return };
-        if d.running {
+/// Lists `dirs` again into the change layer; a full rebuild starts when the
+/// layer grew too big.
+fn refresh_dirs(dirs: impl IntoIterator<Item = PathBuf>) {
+    let mut skip = skip_list();
+    // FolderFox's own files change on every save: never a reason to list.
+    skip.extend(index_dir());
+    let skip_fn = |p: &Path| {
+        skip.iter().any(|s| crate::util::path_starts_with(p, s))
+            || p.file_name().is_some_and(|n| skip_name(&n.to_string_lossy()))
+    };
+    let Some(mut idx) = index_file().and_then(|f| Index::open(&f).ok()) else { return };
+    let idx = std::cell::RefCell::new(&mut idx);
+    let base = |d: &Path| base_child_dirs(&mut idx.borrow_mut(), d);
+    let overflow = {
+        let mut c = changes();
+        if c.built == 0 {
             return;
         }
-        d.running = true;
+        for d in dirs {
+            c.refresh(&d, &crate::index_changes::list_fs, &base, &skip_fn);
+        }
+        c.overflow
+    };
+    if overflow {
+        let _ = rebuild_all();
     }
-    WATCHER_STOP.store(false, Ordering::SeqCst);
+}
+
+fn queue_change(path: PathBuf) {
+    if index_dir().is_some_and(|d| crate::util::path_starts_with(&path, &d)) {
+        return;
+    }
+    if let Ok(mut p) = PENDING.lock()
+        && p.len() < 100_000
+    {
+        p.push(path);
+    }
+}
+
+/// Starts the live watcher: `ReadDirectoryChangesW` on the fixed drives
+/// (Windows), `inotify` on the home folder without caches (Linux). Changed
+/// folders are listed again in batches; the journal (Windows) and a folder
+/// mtime sweep (Linux) catch what changed while FolderFox was closed.
+pub fn start_live_watcher() {
+    if WATCHER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let _ = std::thread::Builder::new().name("folderfox-live-index".into()).spawn(move || {
-        use notify::{EventKind, RecursiveMode, Watcher as _};
+        use notify::EventKind;
         let (tx, rx) = std::sync::mpsc::channel();
         let Ok(mut watcher) = notify::recommended_watcher(move |res| {
             let _ = tx.send(res);
         }) else {
-            if let Ok(mut d) = LIVE_DELTA.lock() {
-                d.running = false;
-            }
+            WATCHER_RUNNING.store(false, Ordering::SeqCst);
             return;
         };
-        let mut skip = pruned_paths();
-        skip.extend(config().excluded);
-        let roots = live_watch_roots();
-        let mut count = 0usize;
-        for root in &roots {
-            if watcher.watch(root, RecursiveMode::Recursive).is_ok() {
-                count += 1;
-            }
-        }
-        if let Ok(mut d) = LIVE_DELTA.lock() {
-            d.watched_roots = count;
-        }
-        while !WATCHER_STOP.load(Ordering::Relaxed) {
-            match rx.recv_timeout(Duration::from_secs(1)) {
+        add_watches(&mut watcher);
+        // What changed while FolderFox was closed.
+        catch_up_offline();
+        let mut last_batch = std::time::Instant::now();
+        let mut last_save = std::time::Instant::now();
+        let mut last_sweep = std::time::Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(Ok(ev)) => {
-                    let is_remove = matches!(ev.kind, EventKind::Remove(_));
-                    let is_change = matches!(
-                        ev.kind,
-                        EventKind::Create(_)
-                            | EventKind::Remove(_)
-                            | EventKind::Modify(notify::event::ModifyKind::Name(_))
-                    );
-                    if !is_change {
+                    if !matches!(ev.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)) | EventKind::Any) {
                         continue;
                     }
                     for path in ev.paths {
-                        record_live_event(path, is_remove, &skip);
+                        #[cfg(target_os = "linux")]
+                        if matches!(ev.kind, EventKind::Create(_)) && path.is_dir() {
+                            watch_tree(&mut watcher, &path);
+                        }
+                        if let Some(parent) = path.parent() {
+                            queue_change(parent.to_path_buf());
+                        }
                     }
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
+            if last_batch.elapsed() >= Duration::from_millis(300) {
+                last_batch = std::time::Instant::now();
+                let mut batch = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+                batch.sort();
+                batch.dedup();
+                if !batch.is_empty() {
+                    refresh_dirs(batch);
+                }
+            }
+            if last_save.elapsed() >= Duration::from_secs(10) {
+                last_save = std::time::Instant::now();
+                save_changes(&mut changes());
+            }
+            if last_sweep.elapsed() >= SWEEP_EVERY {
+                last_sweep = std::time::Instant::now();
+                catch_up_offline();
+            }
         }
-        drop(watcher);
-        if let Ok(mut d) = LIVE_DELTA.lock() {
-            d.running = false;
-            d.watched_roots = 0;
-        }
+        WATCHER_RUNNING.store(false, Ordering::SeqCst);
     });
 }
 
-fn live_watch_roots() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        default_roots()
+/// How often the journal (Windows) / folder mtimes (Linux) are checked
+/// while running: changes the live watch does not see (folders left out of
+/// it, other mounts) show up at the latest after this.
+#[cfg(windows)]
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+#[cfg(not(windows))]
+const SWEEP_EVERY: Duration = Duration::from_secs(30 * 60);
+
+#[cfg(windows)]
+fn add_watches(watcher: &mut notify::RecommendedWatcher) {
+    use notify::{RecursiveMode, Watcher as _};
+    let mut n = 0;
+    for root in default_roots() {
+        if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
+            n += 1;
+        }
     }
-    #[cfg(not(windows))]
-    {
-        // Watching `/` recursively exhausts Linux inotify user_watches; watch user home instead.
-        dirs::home_dir().into_iter().collect()
+    WATCHED.store(n, Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
+fn add_watches(watcher: &mut notify::RecommendedWatcher) {
+    WATCHED.store(0, Ordering::Relaxed);
+    WATCH_LIMIT.store(false, Ordering::Relaxed);
+    if let Some(home) = dirs::home_dir() {
+        watch_tree(watcher, &home);
     }
+}
+
+/// Watches `root` and the folders under it one by one, leaving out caches.
+#[cfg(not(windows))]
+fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
+    use notify::{RecursiveMode, Watcher as _};
+    let excluded = config().excluded;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if WATCH_LIMIT.load(Ordering::Relaxed) {
+            return;
+        }
+        if excluded.iter().any(|e| crate::util::path_starts_with(&dir, e)) {
+            continue;
+        }
+        match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                WATCHED.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) => {
+                WATCH_LIMIT.store(true, Ordering::Relaxed);
+                return;
+            }
+            Err(_) => continue,
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = e.file_name();
+            if NO_LIVE_WATCH.iter().any(|n| name == *n) {
+                continue;
+            }
+            stack.push(e.path());
+        }
+    }
+}
+
+/// Windows: folders the NTFS journal reports changed since the saved
+/// position (read without admin rights). A lost position means a rebuild.
+#[cfg(windows)]
+fn catch_up_offline() {
+    let journals = changes().journals.clone();
+    let mut dirs = Vec::new();
+    let mut moved = HashMap::new();
+    let mut lost = false;
+    for (root, (id, next)) in journals {
+        let root_path = PathBuf::from(&root);
+        match folderfox_win::usn::changed_folders(&root_path, id, next, 200_000) {
+            Ok((frns, at)) => {
+                for frn in frns {
+                    if let Some(p) = folderfox_win::usn::path_of_id(&root_path, frn) {
+                        dirs.push(p);
+                    }
+                }
+                moved.insert(root, (id, at));
+            }
+            Err(folderfox_win::usn::JournalGap::Lost) => lost = true,
+            Err(folderfox_win::usn::JournalGap::Unreadable) => {}
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    if !dirs.is_empty() {
+        refresh_dirs(dirs);
+    }
+    {
+        let mut c = changes();
+        for (root, pos) in moved {
+            if c.journals.get(&root) != Some(&pos) {
+                c.journals.insert(root, pos);
+                c.dirty = true;
+            }
+        }
+        save_changes(&mut c);
+    }
+    if lost {
+        let _ = rebuild_all();
+    }
+}
+
+/// Linux: compares every indexed folder's mtime with the one stored at the
+/// build (`dirs.tsv`) or at its last listing, and lists the changed ones.
+#[cfg(not(windows))]
+fn catch_up_offline() {
+    use std::io::BufRead as _;
+    let Some(list) = index_dir().map(|d| d.join("dirs.tsv")) else { return };
+    let Ok(f) = std::fs::File::open(&list) else { return };
+    let mut changed = Vec::new();
+    let gone = crate::index_changes::GONE;
+    // Mtimes of the folders listed since the build, read once.
+    let listed: HashMap<String, i64> =
+        changes().dirs.iter().map(|(k, st)| (k.clone(), st.mtime)).collect();
+    for line in io::BufReader::new(f).lines().map_while(Result::ok) {
+        let Some((m, path)) = line.split_once('\t') else { continue };
+        let stored = listed.get(&crate::index_changes::key(path)).copied().unwrap_or_else(|| m.parse().unwrap_or(0));
+        let path = PathBuf::from(path);
+        let now = std::fs::metadata(&path).map(|m| crate::index_changes::mtime_secs(&m)).unwrap_or(gone);
+        if now != stored {
+            changed.push(path);
+        }
+    }
+    // Folders found since the build are not in the list: check them too.
+    let extra: Vec<(PathBuf, i64)> = changes()
+        .dirs
+        .values()
+        .filter(|s| s.children.is_some())
+        .map(|s| (s.path.clone(), s.mtime))
+        .collect();
+    for (path, stored) in extra {
+        let now = std::fs::metadata(&path).map(|m| crate::index_changes::mtime_secs(&m)).unwrap_or(gone);
+        if now != stored {
+            changed.push(path);
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    if !changed.is_empty() {
+        refresh_dirs(changed);
+    }
+    save_changes(&mut changes());
+}
+
+/// Saves the change layer (on exit).
+pub fn flush() {
+    save_changes(&mut changes());
 }
 
 // ------------------------------------------------------------------ status
@@ -260,11 +453,19 @@ pub struct Status {
     /// Paths seen so far by a build that is running.
     pub building: Option<u64>,
     pub error: Option<String>,
-    /// Number of roots actively watched by Option 1 (`LiveWatcher`).
-    pub watcher_roots: usize,
-    /// Pending live-watcher additions / removals layered on top of `index.bin`.
-    pub delta_added: usize,
-    pub delta_removed: usize,
+    /// Folders (Linux) or drives (Windows) watched live; 0 = watcher off.
+    pub watched: u64,
+    /// Linux: the inotify limit was reached, some folders are not watched live.
+    pub watch_limit: bool,
+    /// Folders changed since the build and the entries listed in them.
+    pub changed_dirs: usize,
+    pub changed_entries: usize,
+}
+
+/// A build of this process is running.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_building() -> bool {
+    BUILDING.load(Ordering::Relaxed)
 }
 
 pub fn status() -> Status {
@@ -273,10 +474,13 @@ pub fn status() -> Status {
         error: LAST_ERROR.lock().ok().and_then(|e| e.clone()),
         ..Status::default()
     };
-    if let Ok(d) = LIVE_DELTA.lock() {
-        s.watcher_roots = d.watched_roots;
-        s.delta_added = d.added.len();
-        s.delta_removed = d.removed.len();
+    if WATCHER_RUNNING.load(Ordering::Relaxed) {
+        s.watched = WATCHED.load(Ordering::Relaxed);
+    }
+    s.watch_limit = WATCH_LIMIT.load(Ordering::Relaxed);
+    if let Ok(c) = CHANGES.try_lock() {
+        s.changed_dirs = c.len();
+        s.changed_entries = c.entry_count();
     }
     if let Some(file) = index_file()
         && let Ok(idx) = Index::open(&file)
@@ -290,7 +494,6 @@ pub fn status() -> Status {
 
 pub fn exists() -> bool {
     index_file().is_some_and(|f| f.is_file())
-        || LIVE_DELTA.lock().is_ok_and(|d| !d.added.is_empty())
 }
 
 // ----------------------------------------------------------------- records
@@ -298,13 +501,13 @@ pub fn exists() -> bool {
 /// Paths packed into one buffer: each record is a flag byte (`d` folder,
 /// `f` anything else) followed by the UTF-8 path.
 #[derive(Default)]
-struct Records {
+pub(crate) struct Records {
     data: Vec<u8>,
     spans: Vec<(usize, u32)>,
 }
 
 impl Records {
-    fn push(&mut self, is_dir: bool, path: &str) {
+    pub(crate) fn push(&mut self, is_dir: bool, path: &str) {
         let start = self.data.len();
         self.data.push(if is_dir { b'd' } else { b'f' });
         self.data.extend_from_slice(path.as_bytes());
@@ -376,13 +579,45 @@ fn skip_name(name: &str) -> bool {
     cfg!(windows) && (name.eq_ignore_ascii_case("$Recycle.Bin") || name.eq_ignore_ascii_case("System Volume Information"))
 }
 
+/// Folders never indexed: pruned system paths and the user's exclusions.
+pub(crate) fn skip_list() -> Vec<PathBuf> {
+    let mut skip = pruned_paths();
+    skip.extend(config().excluded);
+    skip
+}
+
+/// Whether a path found some other way (the MFT) belongs in the index.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn keeps(path: &str, skip: &[PathBuf]) -> bool {
+    if path.split(['\\', '/']).any(skip_name) {
+        return false;
+    }
+    let p = Path::new(path);
+    !skip.iter().any(|s| crate::util::path_starts_with(p, s))
+}
+
+/// Walks `roots` into `rec` (used for drives the MFT cannot read).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn walk_roots(roots: &[PathBuf], skip: &[PathBuf], rec: &mut Records) {
+    let cancel = AtomicBool::new(false);
+    let mut times = Vec::new();
+    for r in roots {
+        walk(r, skip, rec, &mut times, &cancel);
+    }
+}
+
 /// Records `root` and everything under it (links are recorded, not followed).
-fn walk(root: &Path, skip: &[PathBuf], out: &mut Records, cancel: &AtomicBool) {
+fn walk(root: &Path, skip: &[PathBuf], out: &mut Records, dir_times: &mut Vec<(i64, String)>, cancel: &AtomicBool) {
     let Some(text) = root.to_str() else { return };
     if skip.iter().any(|s| crate::util::path_starts_with(root, s)) {
         return;
     }
     out.push(true, text);
+    // Folder mtimes for the Linux sweep (Windows reads the journal instead).
+    let keep_times = !cfg!(windows);
+    if keep_times && let Ok(m) = std::fs::metadata(root) {
+        dir_times.push((crate::index_changes::mtime_secs(&m), text.to_string()));
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
@@ -404,6 +639,9 @@ fn walk(root: &Path, skip: &[PathBuf], out: &mut Records, cancel: &AtomicBool) {
             out.push(is_dir, text);
             PROGRESS.fetch_add(1, Ordering::Relaxed);
             if is_dir {
+                if keep_times && let Ok(m) = item.metadata() {
+                    dir_times.push((crate::index_changes::mtime_secs(&m), text.to_string()));
+                }
                 stack.push(path);
             }
         }
@@ -447,14 +685,20 @@ struct Posting {
 }
 
 /// Writes `records` (sorted) as the index at `file` (through a temporary file).
-fn write_index(records: &Records, file: &Path) -> io::Result<()> {
+/// `publish(built)` runs right before the new file replaces the old one, so
+/// the change layer for it is on disk first.
+fn write_index(records: &Records, file: &Path, publish: &mut dyn FnMut(u64)) -> io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = file.with_extension("part");
+    // Per process: the elevated MFT builder may write at the same time.
+    let tmp = file.with_extension(format!("part.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    // Always later than the index it replaces: other processes notice it.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let built = now.max(built_secs() + 1);
     let result = (|| -> io::Result<()> {
-        let mut w = BufWriter::new(std::fs::File::create(&tmp)?);
-        let built = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let mut w = BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
         w.write_all(MAGIC)?;
         w.write_all(&VERSION.to_le_bytes())?;
         w.write_all(&(BLOCK as u32).to_le_bytes())?;
@@ -523,6 +767,7 @@ fn write_index(records: &Records, file: &Path) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    publish(built);
     // Windows refuses to replace a file a search has open: retry a moment.
     let mut last = None;
     for _ in 0..20 {
@@ -715,12 +960,14 @@ fn path_matches_query(path: &str, q_norm: &str, whole_path: bool, wild: bool) ->
     }
 }
 
-fn merge_live_delta(
+/// Snapshot hits without the entries that are gone, plus the matching
+/// entries of changed folders (first, as they are the newest).
+fn merge_changes(
     base: Vec<(PathBuf, bool)>,
     query: &str,
     limit: usize,
-    added: &HashMap<String, (PathBuf, bool)>,
-    removed: &HashSet<String>,
+    changes: &Changes,
+    cancelled: &dyn Fn() -> bool,
 ) -> Vec<(PathBuf, bool)> {
     let q = query.trim().to_lowercase();
     if q.is_empty() || limit == 0 {
@@ -729,59 +976,41 @@ fn merge_live_delta(
     let whole_path = q.contains(['/', '\\']);
     let wild = q.contains(['*', '?']);
     let q_norm = if whole_path { q.replace('\\', "/") } else { q };
-
     let mut out = Vec::with_capacity(base.len().min(limit));
     let mut seen: HashSet<String> = HashSet::new();
-
-    // Put brand-new live-watched paths first so freshly created/downloaded files appear immediately.
-    for (key, (path, is_dir)) in added {
-        if out.len() >= limit {
-            break;
+    for (n, (path, is_dir)) in changes.entries().enumerate() {
+        if out.len() >= limit || (n % 4096 == 0 && cancelled()) {
+            return out;
         }
-        let s = path.to_string_lossy();
-        if path_matches_query(&s, &q_norm, whole_path, wild) && seen.insert(key.clone()) {
-            out.push((path.clone(), *is_dir));
+        if path_matches_query(&path.to_string_lossy(), &q_norm, whole_path, wild)
+            && seen.insert(crate::index_changes::key(&path.to_string_lossy()))
+        {
+            out.push((path, is_dir));
         }
     }
-
     for (path, is_dir) in base {
         if out.len() >= limit {
             break;
         }
-        let key = norm_key(&path);
-        if removed.contains(&key) {
-            continue;
-        }
-        if seen.insert(key) {
+        if changes.visible(&path) && seen.insert(crate::index_changes::key(&path.to_string_lossy())) {
             out.push((path, is_dir));
         }
     }
     out
 }
 
-/// Searches FolderFox's built-in index:
-/// - In `IndexMode::NtfsMft` (Windows): queries the live NTFS MFT+USN engine first if active;
-/// - Otherwise (or as fallback): merges the real-time `LiveDelta` watcher layer with `index.bin`.
+/// Searches FolderFox's own index: the snapshot on disk with the changes
+/// made since it was built.
 pub fn search(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<(PathBuf, bool)>, String> {
-    if config().mode == IndexMode::NtfsMft
-        && let Ok(hits) = crate::mft_daemon::search(query, limit)
-    {
-        return Ok(hits);
-    }
     let file = index_file().ok_or("no data dir")?;
-    let (added, removed) = match LIVE_DELTA.lock() {
-        Ok(d) => (d.added.clone(), d.removed.clone()),
-        Err(_) => (HashMap::new(), HashSet::new()),
-    };
-    let base = if file.is_file() {
-        let mut idx = Index::open(&file).map_err(|e| e.to_string())?;
-        search_in(&mut idx, query, limit, cancelled)?
-    } else if !added.is_empty() {
-        Vec::new()
-    } else {
+    if !file.is_file() {
         return Err(tr("индекс FolderFox ещё не построен (Настройки → Поиск)").into());
-    };
-    Ok(merge_live_delta(base, query, limit, &added, &removed))
+    }
+    let mut idx = Index::open(&file).map_err(|e| e.to_string())?;
+    // Some snapshot hits may be gone: ask for a few more.
+    let base = search_in(&mut idx, query, limit + limit / 2 + 16, cancelled)?;
+    let c = changes();
+    Ok(merge_changes(base, query, limit, &c, cancelled))
 }
 
 fn candidate_blocks(idx: &mut Index, q: &str) -> Result<Vec<u32>, String> {
@@ -862,7 +1091,7 @@ fn under(path: &str, dir: &str) -> bool {
 
 /// Runs `job` on a background thread unless a build is running.
 fn spawn_job(job: impl FnOnce(&AtomicBool) -> Result<(), String> + Send + 'static) -> Result<(), String> {
-    if BUILDING.swap(true, Ordering::SeqCst) {
+    if crate::mft_build::running() || BUILDING.swap(true, Ordering::SeqCst) {
         return Err(tr("индекс уже строится").into());
     }
     CANCEL.store(false, Ordering::SeqCst);
@@ -894,16 +1123,66 @@ pub fn rebuild_all() -> Result<(), String> {
 
 fn build_from(roots: &[PathBuf], cancel: &AtomicBool) -> Result<(), String> {
     let file = index_file().ok_or("no data dir")?;
-    let mut skip = pruned_paths();
-    skip.extend(config().excluded);
+    let skip = skip_list();
+    // Journal positions before the walk: whatever changes during it is
+    // read from the journal afterwards.
+    let journals = journal_positions(roots);
     let mut rec = Records::default();
+    let mut dir_times = Vec::new();
     for root in roots {
-        walk(root, &skip, &mut rec, cancel);
+        walk(root, &skip, &mut rec, &mut dir_times, cancel);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(tr("отменено").into());
     }
     rec.sort();
-    write_index(&rec, &file).map_err(|e| e.to_string())?;
-    clear_live_delta();
-    Ok(())
+    write_dir_times(&dir_times);
+    write_index(&rec, &file, &mut |built| reset_changes(built, journals.clone())).map_err(|e| e.to_string())
+
+}
+
+/// Current NTFS journal position of every root's volume (Windows).
+pub fn journal_positions(roots: &[PathBuf]) -> HashMap<String, (u64, i64)> {
+    #[cfg(windows)]
+    {
+        roots
+            .iter()
+            .filter_map(|r| folderfox_win::usn::query(r).map(|j| (r.to_string_lossy().into_owned(), (j.id, j.next))))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = roots;
+        HashMap::new()
+    }
+}
+
+/// Linux: every indexed folder with its mtime at build time (`dirs.tsv`),
+/// for the sweep that finds what changed while FolderFox was closed.
+fn write_dir_times(dirs: &[(i64, String)]) {
+    if cfg!(windows) {
+        return;
+    }
+    let Some(f) = index_dir().map(|d| d.join("dirs.tsv")) else { return };
+    let mut text = String::with_capacity(dirs.len() * 48);
+    for (m, p) in dirs {
+        if !p.contains(['\n', '\t']) {
+            text.push_str(&m.to_string());
+            text.push('\t');
+            text.push_str(p);
+            text.push('\n');
+        }
+    }
+    let _ = crate::util::write_bytes_atomic(&f, text.as_bytes(), false);
+}
+
+/// Writes an index built elsewhere (the elevated MFT builder) and starts
+/// the change layer at the given journal positions.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn write_built(mut rec: Records, journals: HashMap<String, (u64, i64)>) -> Result<(), String> {
+    let file = index_file().ok_or("no data dir")?;
+    rec.sort();
+    write_index(&rec, &file, &mut |built| reset_changes(built, journals.clone())).map_err(|e| e.to_string())
 }
 
 /// Scans `dir` again: its paths in the index are replaced by what is on
@@ -933,14 +1212,21 @@ fn rescan_now(dir: &Path, cancel: &AtomicBool) -> Result<(), String> {
     }
     let mut skip = pruned_paths();
     skip.extend(config().excluded);
-    walk(dir, &skip, &mut rec, cancel);
+    let mut dir_times = Vec::new();
+    walk(dir, &skip, &mut rec, &mut dir_times, cancel);
     if cancel.load(Ordering::Relaxed) {
         return Err(tr("отменено").into());
     }
     rec.sort();
-    write_index(&rec, &file).map_err(|e| e.to_string())?;
-    clear_live_delta();
-    Ok(())
+    // Changes inside `dir` are in the new snapshot; the others stay.
+    write_index(&rec, &file, &mut |built| {
+        let mut c = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        c.forget_under(dir);
+        c.built = built;
+        c.dirty = false;
+        write_changes(&c);
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Leaves `dir` out of the index (or takes it back) and updates the index.
@@ -962,75 +1248,34 @@ pub fn reset() -> Result<(), String> {
         return Err(tr("индекс уже строится").into());
     }
     *META_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    clear_live_delta();
+    *CHANGES.lock().unwrap_or_else(|e| e.into_inner()) = Changes::new(0);
+    if let Some(d) = index_dir() {
+        let _ = std::fs::remove_file(d.join("changes.json"));
+        let _ = std::fs::remove_file(d.join("dirs.tsv"));
+    }
     match index_file() {
         Some(f) if f.exists() => std::fs::remove_file(f).map_err(|e| e.to_string()),
         _ => Ok(()),
     }
 }
 
-/// At start: rebuild an index older than a day, in the background.
-/// Releases any in-memory hot search cache (called when entering idle background
-/// tray mode so resident RAM drops to minimum).
+/// Trims the working set (idle tray mode); the index keeps nothing big in memory.
 #[allow(dead_code)]
 pub fn release_memory() {
     #[cfg(windows)]
-    {
-        if let Ok(mut guard) = HOT_SOA.lock() {
-            *guard = Vec::new();
-        }
-        folderfox_win::memory::trim_working_set();
-    }
+    folderfox_win::memory::trim_working_set();
 }
 
-#[cfg(windows)]
-static HOT_SOA: Mutex<Vec<folderfox_win::nameindex::SoaIndex>> = Mutex::new(Vec::new());
-
-/// Attempts an unprivileged USN catch-up on any loaded hot SoA indexes (takes ~0.2 s
-/// instead of walking whole drives). Returns `(refreshed_dirs, had_gap)`.
-/// When `catch_up_usn` reports a journal ID change or cursor gap (`Err(())`),
-/// the stale volume index is dropped so the next rebuild recreates a clean snapshot (`FEN-013.1`).
-#[cfg(windows)]
-#[allow(dead_code)]
-pub fn catch_up_usn_checked() -> (usize, bool) {
-    let Ok(mut guard) = HOT_SOA.lock() else { return (0, false) };
-    let mut total = 0usize;
-    let mut had_gap = false;
-    guard.retain_mut(|idx| match idx.catch_up_usn(50_000) {
-        Ok(n) => {
-            total += n;
-            true
-        }
-        Err(()) => {
-            had_gap = true;
-            false
-        }
-    });
-    (total, had_gap)
-}
-
-#[cfg(windows)]
-#[allow(dead_code)]
-pub fn catch_up_usn() -> usize {
-    catch_up_usn_checked().0
-}
-
-/// Starts the live filesystem watcher (Option 1) and rebuilds the on-disk snapshot
-/// if it is older than [`STALE_AFTER`] or if USN reported a journal ID reset / cursor gap.
+/// At start: the live watcher (with the catch-up of what changed while
+/// FolderFox was closed), and a rebuild in the background when the index is
+/// older than [`STALE_AFTER`] or its change layer overflowed.
 pub fn refresh_if_stale() {
-    let cfg = config();
-    if cfg.mode == IndexMode::LiveWatcher || exists() {
-        start_live_watcher();
+    if !exists() {
+        return;
     }
-    #[cfg(windows)]
-    let usn_gap = catch_up_usn_checked().1;
-    #[cfg(not(windows))]
-    let usn_gap = false;
-    if usn_gap
-        || status()
-            .built
-            .is_some_and(|built| built.elapsed().is_ok_and(|age| age > STALE_AFTER))
-    {
+    start_live_watcher();
+    let stale = status().built.is_some_and(|built| built.elapsed().is_ok_and(|age| age > STALE_AFTER));
+    if stale || changes().overflow {
         let _ = rebuild_all();
     }
 }
@@ -1071,7 +1316,7 @@ mod tests {
         paths.push(("/home/me/Проекты/FolderFox/README.md".into(), false));
         paths.push(("/home/me/notes/folderfox-ideas.txt".into(), false));
         let refs: Vec<(&str, bool)> = paths.iter().map(|(p, d)| (p.as_str(), *d)).collect();
-        write_index(&records(&refs), &file).unwrap();
+        write_index(&records(&refs), &file, &mut |_| {}).unwrap();
         let mut idx = Index::open(&file).unwrap();
         assert_eq!(idx.meta.records, 2003);
         let never = || false;
@@ -1103,10 +1348,10 @@ mod tests {
         let file = dir.join("index.bin");
         let t = std::time::Instant::now();
         let mut rec = Records::default();
-        walk(Path::new("/usr"), &[], &mut rec, &AtomicBool::new(false));
+        walk(Path::new("/usr"), &[], &mut rec, &mut Vec::new(), &AtomicBool::new(false));
         let walked = t.elapsed();
         rec.sort();
-        write_index(&rec, &file).unwrap();
+        write_index(&rec, &file, &mut |_| {}).unwrap();
         let built = t.elapsed();
         let raw: usize = rec.data.len() + rec.spans.len();
         let size = std::fs::metadata(&file).unwrap().len();
@@ -1142,11 +1387,23 @@ mod tests {
         std::fs::write(dir.join("keep/sub/a.txt"), "").unwrap();
         std::fs::write(dir.join("skip/sub/b.txt"), "").unwrap();
         let mut rec = Records::default();
-        walk(&dir, &[dir.join("skip")], &mut rec, &AtomicBool::new(false));
+        walk(&dir, &[dir.join("skip")], &mut rec, &mut Vec::new(), &AtomicBool::new(false));
         let all: Vec<String> = (0..rec.spans.len()).map(|i| String::from_utf8_lossy(&rec.get(i)[1..]).into_owned()).collect();
         assert!(all.iter().any(|p| p.ends_with("a.txt")));
         assert!(!all.iter().any(|p| p.contains("skip")), "{all:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mft_paths_follow_exclusions() {
+        let skip = vec![PathBuf::from("/data/skip")];
+        assert!(keeps("/data/keep/a.txt", &skip));
+        assert!(!keeps("/data/skip", &skip));
+        assert!(!keeps("/data/skip/sub/b.txt", &skip));
+        assert!(keeps("/data/skipped.txt", &skip));
+        if cfg!(windows) {
+            assert!(!keeps(r"C:\$Recycle.Bin\x", &[]));
+        }
     }
 
     #[test]
@@ -1166,20 +1423,26 @@ mod tests {
     }
 
     #[test]
-    fn live_delta_merges_adds_and_filters_removes() {
-        let base = vec![
-            (PathBuf::from("F:\\games\\old.dem"), false),
-            (PathBuf::from("F:\\games\\deleted.dem"), false),
-        ];
-        let mut added = HashMap::new();
-        let fresh = PathBuf::from("F:\\games\\9114928543.dem");
-        added.insert(norm_key(&fresh), (fresh.clone(), false));
-        let mut removed = HashSet::new();
-        removed.insert(norm_key(Path::new("F:\\games\\deleted.dem")));
-
-        let hits = merge_live_delta(base, ".dem", 10, &added, &removed);
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].0, fresh);
-        assert_eq!(hits[1].0, PathBuf::from("F:\\games\\old.dem"));
+    fn changes_hide_gone_hits_and_add_new_ones() {
+        use crate::index_changes::{Child, DirState, key};
+        let base = vec![(PathBuf::from("/g/old.dem"), false), (PathBuf::from("/g/deleted.dem"), false)];
+        let mut c = Changes::new(1);
+        c.dirs.insert(
+            key("/g"),
+            DirState {
+                path: "/g".into(),
+                mtime: 0,
+                children: Some(vec![
+                    Child { name: "new.dem".into(), is_dir: false },
+                    Child { name: "old.dem".into(), is_dir: false },
+                ]),
+            },
+        );
+        let hits = merge_changes(base, ".dem", 10, &c, &|| false);
+        let paths: Vec<_> = hits.iter().map(|h| h.0.clone()).collect();
+        assert!(paths.contains(&PathBuf::from("/g/new.dem")));
+        assert!(paths.contains(&PathBuf::from("/g/old.dem")));
+        assert!(!paths.contains(&PathBuf::from("/g/deleted.dem")));
+        assert_eq!(paths.len(), 2);
     }
 }

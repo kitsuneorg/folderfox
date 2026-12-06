@@ -79,12 +79,21 @@ pub struct SettingsView {
     about_loading: bool,
     index_status: Option<crate::index::Status>,
     index_config: Option<crate::index::Config>,
-    mft_status: Option<crate::mft_daemon::MftStatus>,
+    mft_status: Option<crate::mft_build::MftState>,
     /// FolderFox is the default file manager (None while checking) and the
     /// outcome of the last set/restore.
     default_fm: Option<bool>,
     default_note: Option<SharedString>,
     filter: Entity<InputState>,
+    /// Search over all settings (top of the side bar).
+    query_input: Entity<InputState>,
+    /// While a search runs, `toggle_row` and `settings_card` hand their
+    /// matching elements over here instead of drawing them in place.
+    found: std::cell::RefCell<Option<Vec<(usize, AnyElement)>>>,
+    /// The section being collected for `found`.
+    found_tab: std::cell::Cell<usize>,
+    /// The lowercased query while collecting.
+    found_query: std::cell::RefCell<String>,
     /// Terminal command field of the appearance tab.
     terminal_input: Entity<InputState>,
     /// Optional update mirror / proxy URL input.
@@ -138,8 +147,14 @@ impl SettingsView {
             st.set_value(General::get(cx).convert.ffmpeg, window, cx);
             st
         });
+        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск по настройкам")));
         let view = cx.entity().downgrade();
         let subs = vec![
+            cx.subscribe(&query_input, |_, _, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&ffmpeg_input, |_, input, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     let text = input.read(cx).value().to_string();
@@ -220,7 +235,7 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let (st, cfg, mft) = cx
                 .background_spawn(async {
-                    (crate::index::status(), crate::index::config(), crate::mft_daemon::status())
+                    (crate::index::status(), crate::index::config(), crate::mft_build::state())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -242,6 +257,10 @@ impl SettingsView {
             default_fm: None,
             default_note: None,
             filter,
+            query_input,
+            found: Default::default(),
+            found_tab: Default::default(),
+            found_query: Default::default(),
             terminal_input,
             mirror_input,
             ffmpeg_input,
@@ -333,6 +352,18 @@ impl SettingsView {
     }
 }
 
+/// Section names by tab, as in the side bar.
+const SECTION_TITLES: [&str; 8] = [
+    "Общие",
+    "Внешний вид",
+    "Интерфейс и модули",
+    "Система и интеграция",
+    "Предпросмотр",
+    "Поиск и индекс",
+    "Горячие клавиши",
+    "О программе",
+];
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -393,10 +424,12 @@ impl Render for SettingsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(muted)
                     .child(tr("Настройки")),
-            );
+            )
+            .child(div().pb_2().child(Input::new(&self.query_input).small().cleanable(true)));
 
+        let searching = !self.query_input.read(cx).value().trim().is_empty();
         for (ix, label, icon) in nav_items {
-            let active = self.tab == ix;
+            let active = self.tab == ix && !searching;
             nav = nav.child(
                 h_flex()
                     .id(("set-nav", ix))
@@ -415,7 +448,8 @@ impl Render for SettingsView {
                     .text_color(if active { fg } else { muted })
                     .child(icon)
                     .child(div().truncate().child(label))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
                         this.tab = ix;
                         this.capture = None;
                         if ix == 7 && this.about_tools.is_empty() && !this.about_loading {
@@ -435,7 +469,11 @@ impl Render for SettingsView {
             );
         }
 
-        let (page_title, content): (&'static str, AnyElement) = match self.tab {
+        let query = self.query_input.read(cx).value().trim().to_lowercase();
+        let (page_title, content): (&'static str, AnyElement) = if !query.is_empty() {
+            (tr("Поиск по настройкам"), self.render_search_results(&query, window, cx))
+        } else {
+            match self.tab {
             0 => (tr("Общие"), self.render_general_section(cx).into_any_element()),
             1 => (tr("Внешний вид"), self.render_appearance(window, cx).into_any_element()),
             2 => (tr("Интерфейс и модули"), self.render_interface_section(cx).into_any_element()),
@@ -444,12 +482,16 @@ impl Render for SettingsView {
             5 => (tr("Поиск и индекс"), self.render_search_section(cx).into_any_element()),
             6 => (tr("Горячие клавиши"), self.render_keys(cx).into_any_element()),
             _ => (tr("О программе"), crate::about::render(&self.about_tools, cx).into_any_element()),
+            }
         };
 
         h_flex()
             .size_full()
             .bg(bg)
             .text_color(fg)
+            // A click anywhere first takes the focus out of the text fields;
+            // a click into a field focuses it again right after.
+            .capture_any_mouse_down(|_, window, cx| window.blur(cx))
             .child(nav)
             .child(
                 div()
@@ -1075,7 +1117,7 @@ impl SettingsView {
 
     fn settings_card(&self, title: &'static str, body: Div, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        v_flex()
+        let card = v_flex()
             .w_full()
             .p_4()
             .gap_3()
@@ -1084,7 +1126,91 @@ impl SettingsView {
             .border_1()
             .border_color(theme.border)
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr(title)))
-            .child(body)
+            .child(body);
+        if self.found.borrow().is_some() && self.query_matches(title, None) {
+            if let Some(found) = self.found.borrow_mut().as_mut() {
+                found.push((self.found_tab.get(), card.into_any_element()));
+            }
+            return div();
+        }
+        card
+    }
+
+    /// While collecting search results: whether `label` or `hint` (in the
+    /// interface language or in the original) contains the query.
+    fn query_matches(&self, label: &'static str, hint: Option<&'static str>) -> bool {
+        let q = self.found_query.borrow();
+        let has = |t: &str| t.to_lowercase().contains(q.as_str());
+        has(tr(label)) || has(label) || hint.is_some_and(|h| has(tr(h)) || has(h))
+    }
+
+    /// Search results: every matching option row and every card whose title
+    /// matches, grouped by section, plus matching keyboard commands.
+    fn render_search_results(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        *self.found_query.borrow_mut() = query.to_string();
+        *self.found.borrow_mut() = Some(Vec::new());
+        for tab in 0..6 {
+            self.found_tab.set(tab);
+            // The section's own tree is dropped: only the matches handed over count.
+            let _ = match tab {
+                0 => self.render_general_section(cx).into_any_element(),
+                1 => self.render_appearance(window, cx).into_any_element(),
+                2 => self.render_interface_section(cx).into_any_element(),
+                3 => self.render_system_section(cx).into_any_element(),
+                4 => self.render_preview(cx).into_any_element(),
+                _ => self.render_search_section(cx).into_any_element(),
+            };
+        }
+        let mut hits = self.found.borrow_mut().take().unwrap_or_default();
+        let keys = keymap::rows(cx).iter().filter(|r| r.1.to_lowercase().contains(query)).count();
+        let mut list = v_flex().w_full().gap_3();
+        if hits.is_empty() && keys == 0 {
+            return div().text_sm().text_color(muted).child(tr("Ничего не найдено")).into_any_element();
+        }
+        for tab in 0..6 {
+            let items: Vec<AnyElement> = hits.extract_if(.., |(t, _)| *t == tab).map(|(_, e)| e).collect();
+            if items.is_empty() {
+                continue;
+            }
+            list = list.child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(("set-found-tab", tab))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .child(tr(SECTION_TITLES[tab]))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                this.tab = tab;
+                                cx.notify();
+                            })),
+                    )
+                    .children(items),
+            );
+        }
+        if keys > 0 {
+            let q = query.to_string();
+            list = list.child(
+                v_flex().gap_1().child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(tr("Горячие клавиши"))).child(
+                    Button::new("set-found-keys")
+                        .ghost()
+                        .small()
+                        .label(trf("Команд найдено: {}", &[&keys.to_string()]))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.filter.update(cx, |i, cx| i.set_value(q.clone(), window, cx));
+                            this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
+                            this.tab = 6;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        list.into_any_element()
     }
 
     fn toggle_row(
@@ -1095,10 +1221,10 @@ impl SettingsView {
         hint: Option<&'static str>,
         on_toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let theme = cx.theme();
         let (accent, muted) = (theme.accent, theme.muted_foreground);
-        h_flex()
+        let row = h_flex()
             .id(id)
             .gap_3()
             .px_2()
@@ -1116,6 +1242,14 @@ impl SettingsView {
                     .when_some(hint, |d, h| d.child(div().text_xs().text_color(muted).child(tr(h)))),
             )
             .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
+            .into_any_element();
+        if self.found.borrow().is_some() && self.query_matches(label, hint) {
+            if let Some(found) = self.found.borrow_mut().as_mut() {
+                found.push((self.found_tab.get(), row));
+            }
+            return div().into_any_element();
+        }
+        row
     }
 
     fn render_general_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1166,7 +1300,7 @@ impl SettingsView {
         let scrollbar_on = general.list_scrollbar;
         let autoscroll_on = general.middle_autoscroll;
         let smooth_on = general.smooth_zoom;
-        let uri_list_on = general.clipboard_uri_list;
+        let uri_list_on = general.clipboard_files;
         let gestures_on = general.mouse_gestures;
         let layouts_path = crate::util::config_dir().map(|d| d.join("layouts.json"));
         let date_groups_on = layouts_path
@@ -1278,11 +1412,11 @@ impl SettingsView {
                 body.child(self.toggle_row(
                     "clipboard-uri-list",
                     uri_list_on,
-                    "Копировать файлы и как ссылки file://",
-                    Some("Добавляет в буфер text/uri-list: нужно Dolphin, диалогам Qt и загрузке в браузере. Тогда в текстовые поля некоторых программ вставится file:// вместо пути."),
+                    "Вставлять скопированные файлы как файлы",
+                    Some("Как в Thunar: скопированные в буфер обмена файлы мессенджеры, браузер и другие программы вставят как файлы, а текстовые поля — как путь. Выключите, если какая-то программа вставляет file:// вместо пути."),
                     move |_, cx| {
                         let mut g = General::get(cx);
-                        g.clipboard_uri_list = !g.clipboard_uri_list;
+                        g.clipboard_files = !g.clipboard_files;
                         set_general(g, cx);
                     },
                     cx,
@@ -1613,7 +1747,13 @@ impl SettingsView {
                     .child(feat!("feat-recycle", feat_recycle, "Корзина в боковой панели"))
                     .child(feat!("feat-quicklook", feat_quicklook, "Быстрый просмотр (DirectLook)"))
                     .when(cfg!(windows), |d| d.child(feat!("feat-wsl", feat_wsl, "Дистрибутивы WSL в боковой панели")))
-                    .child(feat!("feat-convert", feat_convert, "Конвертация файлов (контекстное меню)")),
+                    .child(feat!("feat-convert", feat_convert, "Конвертация файлов (контекстное меню)"))
+                    .child(feat!("feat-new-file", feat_new_file, "Создание файлов (контекстное меню)"))
+                    .child(feat!("feat-open-location", feat_open_location, "«Расположение файла» в контекстном меню"))
+                    .when(cfg!(windows), |d| {
+                        d.child(feat!("feat-run-as-admin", feat_run_as_admin, "«Запуск от имени администратора» в контекстном меню"))
+                            .child(feat!("feat-pin-start", feat_pin_start, "«Закрепить в меню «Пуск»» в контекстном меню"))
+                    }),
             );
 
         v_flex()
@@ -1917,7 +2057,7 @@ impl SettingsView {
             .gap_2()
             .child(row)
             .child(div().text_xs().text_color(muted).child(
-                tr("«Авто»: сначала живой MFT+USN FolderFox (если запущен), затем Everything (Windows) или locate (Linux), затем встроенный живой индекс FolderFox, иначе fzf или обход папки."),
+                tr("«Авто»: сначала индекс FolderFox (если построен), затем Everything (Windows) или locate (Linux), иначе fzf или обход папки."),
             ));
         let idx_body = v_flex().child(self.render_index(cx));
 
@@ -1927,12 +2067,12 @@ impl SettingsView {
             .child(self.settings_card("Индекс FolderFox (встроенный аналог Everything)", idx_body, cx))
     }
 
-    /// Refreshes cached `index::status()` / `index::config()` / `mft_daemon::status()` asynchronously.
+    /// Refreshes cached `index::status()` / `index::config()` / `mft_build::state()` asynchronously.
     fn refresh_index_state(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let (st, cfg, mft) = cx
                 .background_spawn(async {
-                    (crate::index::status(), crate::index::config(), crate::mft_daemon::status())
+                    (crate::index::status(), crate::index::config(), crate::mft_build::state())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1945,18 +2085,17 @@ impl SettingsView {
         .detach();
     }
 
-    /// Polls MFT + snapshot index status briefly after user triggers start / rebuild / autostart.
+    /// Polls the index status while a build (own or the elevated MFT one) runs.
     fn poll_index_briefly(&mut self, cx: &mut Context<Self>) {
         self._index_poll = Some(cx.spawn(async move |this, cx| {
             for _ in 0..30 {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                 let (st, cfg, mft) = cx
                     .background_spawn(async {
-                        (crate::index::status(), crate::index::config(), crate::mft_daemon::status())
+                        (crate::index::status(), crate::index::config(), crate::mft_build::state())
                     })
                     .await;
-                let busy = st.building.is_some() || mft.building;
-                let keep_waiting = busy || (cfg.mode == crate::index::IndexMode::NtfsMft && !mft.running);
+                let keep_waiting = st.building.is_some() || mft.running;
                 if this
                     .update(cx, |this, cx| {
                         this.index_status = Some(st);
@@ -1979,16 +2118,15 @@ impl SettingsView {
         }));
     }
 
-    /// "Индекс FolderFox": mode selector (Live Watcher vs NTFS MFT+USN), live status, controls, exclusions.
+    /// "Индекс FolderFox": status, live tracking, build buttons, exclusions.
     fn render_index(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
-        let border = cx.theme().border;
         let st = self.index_status.clone().unwrap_or_default();
         let cfg = self.index_config.clone().unwrap_or_default();
         let mft = self.mft_status.clone().unwrap_or_default();
         // Redraw twice a second while a build runs.
-        if (st.building.is_some() || mft.building) && self._index_poll.is_none() {
+        if (st.building.is_some() || mft.running) && self._index_poll.is_none() {
             self.poll_index_briefly(cx);
         }
         let line = match (&st.building, st.records) {
@@ -1999,14 +2137,18 @@ impl SettingsView {
             ),
             (None, None) => tr("Индекс не построен").to_string(),
         };
-        let live_line = if st.watcher_roots > 0 {
-            trf(
-                "Живой вотчер активен: корней {} · в памяти +{} / -{}",
-                &[&st.watcher_roots, &st.delta_added, &st.delta_removed],
-            )
+        let live_line = if st.watched > 0 {
+            if cfg!(windows) {
+                trf("Изменения отслеживаются: дисков {}", &[&st.watched])
+            } else {
+                trf("Изменения отслеживаются: папок {}", &[&st.watched])
+            }
         } else {
-            tr("Живой вотчер остановлен").to_string()
+            tr("Изменения не отслеживаются").to_string()
         };
+        let changed_line = (st.changed_dirs > 0).then(|| {
+            trf("С момента постройки изменилось папок: {} (записей в них: {})", &[&st.changed_dirs, &st.changed_entries])
+        });
         let building = st.building.is_some();
         let report = |r: Result<(), String>, window: &mut Window, cx: &mut App| {
             if let Err(e) = r {
@@ -2030,135 +2172,22 @@ impl SettingsView {
             );
         }
 
-        let is_mft = cfg.mode == crate::index::IndexMode::NtfsMft;
-        let mft_status_line = if mft.running && mft.building {
-            tr("MFT-индекс строится…").to_string()
-        } else if mft.running {
-            trf("MFT + USN активен · путей: {} · NTFS-томов: {}", &[&mft.records, &mft.volumes])
-        } else {
-            tr("MFT-движок не запущен — нажмите «Запустить (UAC)»").to_string()
-        };
+        let building = building || mft.running;
 
         v_flex()
             .gap_2()
-            // Mode selector: Option 1 (Live Watcher) vs Option 2 (NTFS MFT + USN)
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(muted).child(tr("Режим встроенного индекса:")))
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .child(
-                                Button::new("idx-mode-live")
-                                    .small()
-                                    .label(tr("Живой вотчер (без прав админа)"))
-                                    .selected(!is_mft)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        report(crate::index::set_mode(crate::index::IndexMode::LiveWatcher), window, cx);
-                                        this.refresh_index_state(cx);
-                                    })),
-                            )
-                            .when(cfg!(windows), |row| {
-                                row.child(
-                                    Button::new("idx-mode-mft")
-                                        .small()
-                                        .label(tr("NTFS MFT + USN (как Everything)"))
-                                        .selected(is_mft)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            report(crate::index::set_mode(crate::index::IndexMode::NtfsMft), window, cx);
-                                            this.refresh_index_state(cx);
-                                        })),
-                                )
-                            }),
-                    ),
-            )
-            // Option 2 panel (Windows NTFS MFT + USN Journal)
-            .when(cfg!(windows) && is_mft, |box_el| {
-                let autostart = mft.autostart;
-                let can_autostart = crate::mft_daemon::autostart_allowed();
-                box_el.child(
-                    v_flex()
-                        .gap_1p5()
-                        .p_2p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(border)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(if mft.running { primary } else { muted })
-                                .child(mft_status_line),
-                        )
-                        .when_some(mft.error.clone(), |d, e| {
-                            d.child(div().text_xs().text_color(cx.theme().danger).child(e))
-                        })
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .flex_wrap()
-                                .when(!mft.running, |r| {
-                                    r.child(
-                                        Button::new("mft-start")
-                                            .small()
-                                            .primary()
-                                            .label(tr("Запустить (UAC)"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                report(crate::mft_daemon::start_elevated(), window, cx);
-                                                this.poll_index_briefly(cx);
-                                            })),
-                                    )
-                                })
-                                .when(mft.running, |r| {
-                                    r.child(
-                                        Button::new("mft-rebuild")
-                                            .small()
-                                            .label(tr("Пересканировать MFT"))
-                                            .disabled(mft.building)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                report(crate::mft_daemon::rebuild(), window, cx);
-                                                this.poll_index_briefly(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("mft-stop")
-                                            .small()
-                                            .label(tr("Остановить"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                report(crate::mft_daemon::stop(), window, cx);
-                                                this.refresh_index_state(cx);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("mft-autostart")
-                                        .small()
-                                        .selected(autostart)
-                                        // Enabling is refused for user-writable installs; turning off stays possible.
-                                        .disabled(!autostart && !can_autostart)
-                                        .label(if autostart {
-                                            tr("Автозапуск при входе: вкл")
-                                        } else {
-                                            tr("Автозапуск при входе: выкл")
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            report(crate::mft_daemon::set_autostart(!autostart), window, cx);
-                                            this.poll_index_briefly(cx);
-                                        })),
-                                ),
-                        )
-                        .when(!autostart && !can_autostart, |d| {
-                            d.child(div().text_xs().text_color(muted).child(tr(crate::mft_daemon::AUTOSTART_DENIED)))
-                        })
-                        .child(div().text_xs().text_color(muted).child(tr(
-                            "Читает NTFS MFT за 1–3 секунды и отслеживает журнал USN в реальном времени через лёгкий фоновый процесс (folderfox --mft-daemon). Сам FolderFox работает без прав администратора.",
-                        ))),
-                )
-            })
-            // Option 1 panel (Trigram snapshot + Live Watcher delta — always available / fallback)
             .child(div().text_xs().text_color(muted).child(line))
-            .child(div().text_xs().text_color(if st.watcher_roots > 0 { primary } else { muted }).child(live_line))
+            .child(div().text_xs().text_color(if st.watched > 0 { primary } else { muted }).child(live_line))
+            .when_some(changed_line, |d, l| d.child(div().text_xs().text_color(muted).child(l)))
+            .when(st.watch_limit, |d| {
+                d.child(div().text_xs().text_color(cx.theme().warning).child(tr(
+                    "Достигнут лимит inotify: часть папок не отслеживается сразу, их изменения подхватываются раз в 30 минут. Лимит поднимается через sysctl fs.inotify.max_user_watches.",
+                )))
+            })
+            .when(mft.running, |d| d.child(div().text_xs().text_color(primary).child(tr("Индекс строится через MFT…"))))
+            .when_some(mft.error.clone(), |d, e| {
+                d.child(div().text_xs().text_color(cx.theme().danger).child(trf("Постройка через MFT не удалась: {}", &[&e])))
+            })
             .when_some(st.error, |d, e| d.child(div().text_xs().text_color(cx.theme().danger).child(e)))
             .child(
                 h_flex()
@@ -2173,6 +2202,18 @@ impl SettingsView {
                                 this.poll_index_briefly(cx);
                             })),
                     )
+                    .when(cfg!(windows), |r| {
+                        r.child(
+                            Button::new("index-mft")
+                                .small()
+                                .label(tr("Быстро через MFT (UAC)"))
+                                .disabled(building)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    report(crate::mft_build::start_elevated(), window, cx);
+                                    this.poll_index_briefly(cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("index-reset")
                             .small()
@@ -2185,7 +2226,7 @@ impl SettingsView {
                     ),
             )
             .child(div().text_xs().text_color(muted).child(tr(
-                "Триграммный индекс (как plocate) + живой вотчер файловой системы в памяти: новые и переименованные файлы появляются в поиске сразу, пока запущен FolderFox. Папку можно исключить в её «Свойствах» (Alt+Enter).",
+                "Индекс лежит на диске и почти не занимает память. Пока FolderFox запущен, новые, удалённые и переименованные файлы попадают в поиск за долю секунды; то, что изменилось, пока он был закрыт, подхватывается при запуске (на Windows — из журнала NTFS). «Быстро через MFT» один раз строит индекс за секунды с правами администратора и сразу завершается. Папку можно исключить в её «Свойствах» (Alt+Enter).",
             )))
             .when(has_excluded, |d| {
                 d.child(div().text_xs().text_color(muted).child(tr("Не индексируются:"))).child(excluded)

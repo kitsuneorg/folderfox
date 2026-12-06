@@ -1121,32 +1121,9 @@ FolderFox обновлён до v{}	FolderFox updated to v{}
 Найдено: {}	Found: {}
 Новая папка (Ctrl+Shift+N)	New folder (Ctrl+Shift+N)
 Выбрано: {}	Selected: {}
-На полку	Add to shelf
-Стиль интерфейса	Interface style
-Классический	Classic
-Canvas-First (минималистичный)	Canvas-First (minimal)
 индекс FolderFox ещё не построен (Настройки → Поиск)	FolderFox index is not built yet (Settings → Search)
-MFT-движок не запущен	MFT engine is not running
-ошибка MFT-поиска	MFT search error
-ошибка обновления MFT	MFT rebuild error
 Не удалось запустить с правами администратора (UAC отменён)	Could not launch elevated (UAC cancelled)
-«Авто»: сначала живой MFT+USN FolderFox (если запущен), затем Everything (Windows) или locate (Linux), затем встроенный живой индекс FolderFox, иначе fzf или обход папки.	"Auto": uses live FolderFox MFT+USN first (if running), then Everything (Windows) or locate (Linux), then FolderFox's live watcher index, else fzf or folder walk.
 Индекс FolderFox (встроенный аналог Everything)	FolderFox Index (built-in Everything alternative)
-Живой вотчер активен: корней {} · в памяти +{} / -{}	Live watcher active: {} roots · in memory +{} / -{}
-Живой вотчер остановлен	Live watcher stopped
-MFT-индекс строится…	Building MFT index…
-MFT + USN активен · путей: {} · NTFS-томов: {}	MFT + USN active · {} paths · {} NTFS volumes
-MFT-движок не запущен — нажмите «Запустить (UAC)»	MFT engine not running — click "Start (UAC)"
-Режим встроенного индекса:	Built-in index mode:
-Живой вотчер (без прав админа)	Live Watcher (no admin rights)
-NTFS MFT + USN (как Everything)	NTFS MFT + USN (like Everything)
-Запустить (UAC)	Start (UAC)
-Пересканировать MFT	Rescan MFT
-Остановить	Stop
-Автозапуск при входе: вкл	Autostart on logon: on
-Автозапуск при входе: выкл	Autostart on logon: off
-Читает NTFS MFT за 1–3 секунды и отслеживает журнал USN в реальном времени через лёгкий фоновый процесс (folderfox --mft-daemon). Сам FolderFox работает без прав администратора.	Reads the NTFS MFT in 1–3 seconds and tracks the USN Journal in real time via a lightweight background helper (folderfox --mft-daemon). FolderFox itself stays unprivileged.
-Триграммный индекс (как plocate) + живой вотчер файловой системы в памяти: новые и переименованные файлы появляются в поиске сразу, пока запущен FolderFox. Папку можно исключить в её «Свойствах» (Alt+Enter).	Trigram index (like plocate) + live in-memory filesystem watcher: newly created and renamed files appear in search immediately while FolderFox is running. Exclude folders in their Properties (Alt+Enter).
 Доверять этому репозиторию	Trust this repository
 Разрешить хуки и фильтры репозитория и автоматический статус git в списке файлов	Allow repository hooks and filters and automatic git status in the file list
 Применение…	Applying…
@@ -1229,8 +1206,8 @@ rar завершился с кодом {}	rar exited with code {}
 Готово, но: {}{}	Done, but: {}{}
 Не удалось сохранить список облаков: {}	Could not save the list of clouds: {}
 нет папки настроек	no settings folder
-Копировать файлы и как ссылки file://	Also copy files as file:// links
-Добавляет в буфер text/uri-list: нужно Dolphin, диалогам Qt и загрузке в браузере. Тогда в текстовые поля некоторых программ вставится file:// вместо пути.	Adds text/uri-list to the clipboard: needed by Dolphin, Qt dialogs and browser uploads. Some apps will then paste file:// instead of a path into text fields.
+Вставлять скопированные файлы как файлы	Paste copied files as files
+Как в Thunar: скопированные в буфер обмена файлы мессенджеры, браузер и другие программы вставят как файлы, а текстовые поля — как путь. Выключите, если какая-то программа вставляет file:// вместо пути.	Like Thunar: files copied to the clipboard paste as files into messengers, the browser and other apps that take files, and as the path into text fields. Turn off if an app pastes file:// instead of the path.
 «{}»: элемент не найден в списке, обновите папку	"{}": the item is not in the listing, refresh the folder
 «{}» изменился на сервере, обновите папку	"{}" changed on the server, refresh the folder
 SFTP: файл приватного ключа (необязательно)	SFTP: private key file (optional)
@@ -1353,3 +1330,48 @@ ffmpeg не найден — аудио и видео конвертироват
 Сохранить в	Save to
 Папка…	Folder…
 Рядом с исходными	Next to sources
+Поиск по настройкам	Search settings
+Ничего не найдено	Nothing found
+Команд найдено: {}	Commands found: {}
+Изменения отслеживаются: дисков {}	Changes are tracked: {} drives
+Изменения отслеживаются: папок {}	Changes are tracked: {} folders
+Изменения не отслеживаются	Changes are not tracked
+С момента постройки изменилось папок: {} (записей в них: {})	Folders changed since the build: {} ({} entries in them)
+Достигнут лимит inotify: часть папок не отслеживается сразу, их изменения подхватываются раз в 30 минут. Лимит поднимается через sysctl fs.inotify.max_user_watches.	The inotify limit is reached: some folders are not tracked live, their changes are picked up every 30 minutes. Raise the limit with sysctl fs.inotify.max_user_watches.
+Индекс строится через MFT…	Building the index from the MFT…
+Постройка через MFT не удалась: {}	MFT build failed: {}
+Быстро через MFT (UAC)	Fast via MFT (UAC)
+Индекс лежит на диске и почти не занимает память. Пока FolderFox запущен, новые, удалённые и переименованные файлы попадают в поиск за долю секунды; то, что изменилось, пока он был закрыт, подхватывается при запуске (на Windows — из журнала NTFS). «Быстро через MFT» один раз строит индекс за секунды с правами администратора и сразу завершается. Папку можно исключить в её «Свойствах» (Alt+Enter).	The index lives on disk and takes almost no memory. While FolderFox runs, new, deleted and renamed files show up in search within a fraction of a second; what changed while it was closed is picked up at start (on Windows, from the NTFS journal). "Fast via MFT" builds the index once in seconds with admin rights and exits right away. A folder can be excluded in its Properties (Alt+Enter).
+«Авто»: сначала индекс FolderFox (если построен), затем Everything (Windows) или locate (Linux), иначе fzf или обход папки.	"Auto": FolderFox's index first (if built), then Everything (Windows) or locate (Linux), else fzf or folder walk.
+Новый файл	New file
+Создан файл: {}	Created file: {}
+Файл уже изменён	The file has already been changed
+Файл не найден	File not found
+Удалён новый файл: {}	Removed new file: {}
+Здесь нельзя создать файл	Files cannot be created here
+Создание файлов (контекстное меню)	New files (context menu)
+Текстовый документ	Text document
+HTML-страница	HTML page
+Python-скрипт	Python script
+Скрипт PowerShell	PowerShell script
+Командный файл	Batch file
+Shell-скрипт	Shell script
+Пустой файл	Empty file
+Новый текстовый документ.txt	New text document.txt
+Новый документ.md	New document.md
+Новый файл.json	New file.json
+Новая страница.html	New page.html
+Новый скрипт.py	New script.py
+Новый скрипт.ps1	New script.ps1
+Новый скрипт.bat	New script.bat
+Новый скрипт.sh	New script.sh
+Показать дополнительные параметры	Show more options
+Запуск от имени администратора	Run as administrator
+Расположение файла	Open file location
+Закрепить в меню «Пуск»	Pin to Start
+Объект, на который указывает ярлык, не найден	The item this shortcut points to was not found
+«Расположение файла» в контекстном меню	"Open file location" in the context menu
+«Запуск от имени администратора» в контекстном меню	"Run as administrator" in the context menu
+«Закрепить в меню «Пуск»» в контекстном меню	"Pin to Start" in the context menu
+Переим.	Rename
+Копир.	Copy

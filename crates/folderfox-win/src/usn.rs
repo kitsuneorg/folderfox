@@ -97,6 +97,52 @@ pub fn file_id(path: &Path) -> Option<u64> {
     Some(((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64)
 }
 
+/// The current path of the file or folder with reference number `frn` on
+/// the volume of `volume_path` (no admin rights; `None` when it is gone or
+/// not accessible).
+pub fn path_of_id(volume_path: &Path, frn: u64) -> Option<std::path::PathBuf> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_NAME_NORMALIZED, FileIdType, GetFinalPathNameByHandleW,
+        OpenFileById,
+    };
+    let hint = open_attr_handle(volume_path)?;
+    let desc = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: frn as i64 },
+    };
+    let h = unsafe {
+        OpenFileById(
+            hint.0,
+            &desc,
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    }
+    .ok()
+    .map(OwnedHandle)?;
+    let mut buf = vec![0u16; 1024];
+    let mut n = unsafe { GetFinalPathNameByHandleW(h.0, &mut buf, FILE_NAME_NORMALIZED) } as usize;
+    if n >= buf.len() {
+        buf = vec![0u16; n + 1];
+        n = unsafe { GetFinalPathNameByHandleW(h.0, &mut buf, FILE_NAME_NORMALIZED) } as usize;
+    }
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buf[..n]);
+    // "\\?\C:\dir" -> "C:\dir"; other forms (UNC, volumes without a
+    // letter: "\\?\Volume{...}") are left out.
+    let plain = text.strip_prefix(r"\\?\")?;
+    let b = plain.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    Some(std::path::PathBuf::from(plain))
+}
+
 /// Returns `(changed_parent_frns, new_next_usn)` since `(journal_id, from_usn)`.
 pub fn changed_folders(
     path: &Path,
@@ -189,6 +235,8 @@ mod tests {
         assert!(next >= j.next);
         if let Some(fid) = file_id(&dir) {
             assert!(folders.contains(&fid));
+            let back = path_of_id(&dir, fid).expect("path of the folder id");
+            assert!(back.to_string_lossy().eq_ignore_ascii_case(&dir.canonicalize().unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string()), "{back:?}");
         }
         assert_eq!(changed_folders(&dir, j.id ^ 1, j.next, 10), Err(JournalGap::Lost));
         let _ = std::fs::remove_dir_all(&dir);

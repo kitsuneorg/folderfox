@@ -274,6 +274,14 @@ pub struct UiConfig {
     pub feat_wsl: bool,
     /// "Convert to" in the file context menu.
     pub feat_convert: bool,
+    /// "New file" (text, Markdown, templates...) in the folder context menu.
+    pub feat_new_file: bool,
+    /// "Open file location" for shortcuts, links and search hits.
+    pub feat_open_location: bool,
+    /// "Run as administrator" in the context menu (Windows).
+    pub feat_run_as_admin: bool,
+    /// "Pin to Start" in the context menu (Windows).
+    pub feat_pin_start: bool,
 }
 
 
@@ -310,6 +318,10 @@ impl UiConfig {
             feat_quicklook: true,
             feat_wsl: true,
             feat_convert: true,
+            feat_new_file: true,
+            feat_open_location: true,
+            feat_run_as_admin: true,
+            feat_pin_start: true,
         }
     }
 
@@ -339,6 +351,10 @@ impl UiConfig {
             feat_quicklook: true,
             feat_wsl: true,
             feat_convert: true,
+            feat_new_file: true,
+            feat_open_location: true,
+            feat_run_as_admin: true,
+            feat_pin_start: true,
         }
     }
 
@@ -368,6 +384,10 @@ impl UiConfig {
             feat_quicklook: true,
             feat_wsl: true,
             feat_convert: true,
+            feat_new_file: true,
+            feat_open_location: true,
+            feat_run_as_admin: true,
+            feat_pin_start: true,
         }
     }
 }
@@ -416,10 +436,11 @@ pub struct General {
     pub auto_update: bool,
     /// Optional mirror / proxy base URL for release checks (empty = GitHub Releases directly).
     pub update_mirror: String,
-    /// Linux: also put `text/uri-list` on the clipboard when copying files.
-    /// Off = Thunar-like (text fields get plain paths); on helps apps that
-    /// only read uri-list (Dolphin, Qt dialogs, browser uploads).
-    pub clipboard_uri_list: bool,
+    /// Linux: also put `text/uri-list` on the clipboard when copying files
+    /// (on by default, as Thunar does): apps that take files (messengers,
+    /// browser uploads, Qt and Electron apps) paste the file, text fields
+    /// still get the plain path. Off only for an app that pastes file://.
+    pub clipboard_files: bool,
     /// Right-button mouse gestures in file panes (see `gesture.rs`).
     pub mouse_gestures: bool,
     /// Scrollbar over the right edge of the file list.
@@ -456,7 +477,7 @@ impl Default for General {
             disk_queue_max_per_disk: 1,
             auto_update: true,
             update_mirror: String::new(),
-            clipboard_uri_list: false,
+            clipboard_files: true,
             mouse_gestures: true,
             list_scrollbar: true,
             middle_autoscroll: true,
@@ -514,7 +535,7 @@ pub fn init_general(cx: &mut App) {
         saved.disk_queue_max_per_disk,
     );
     #[cfg(target_os = "linux")]
-    crate::clipboard_serve::set_offer_uri_list(saved.clipboard_uri_list);
+    crate::clipboard_serve::set_offer_uri_list(saved.clipboard_files);
     #[cfg(windows)]
     apply_explorer_catch(saved.catch_explorer);
     cx.set_global(saved);
@@ -546,7 +567,7 @@ pub fn set_general(g: General, cx: &mut App) {
         g.disk_queue_max_per_disk,
     );
     #[cfg(target_os = "linux")]
-    crate::clipboard_serve::set_offer_uri_list(g.clipboard_uri_list);
+    crate::clipboard_serve::set_offer_uri_list(g.clipboard_files);
     #[cfg(windows)]
     apply_explorer_catch(g.catch_explorer);
     if let Some(path) = general_file() {

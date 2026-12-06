@@ -16,6 +16,8 @@ pub enum UndoEntry {
     Rename { from: PathBuf, to: PathBuf },
     BatchRename(Vec<(PathBuf, PathBuf)>),
     NewFolder(PathBuf),
+    /// A file created from the menu with these contents.
+    NewFile { path: PathBuf, bytes: Vec<u8> },
     Move(Vec<(PathBuf, PathBuf)>),
     Copy(Vec<PathBuf>),
 }
@@ -163,6 +165,29 @@ fn apply_inverse(entry: &UndoEntry, is_redo: bool) -> Result<(Option<UndoEntry>,
                     Some(UndoEntry::NewFolder(path.clone())),
                     UndoResult { message: trf("Удалена новая папка: {}", &[&crate::fs::display_name(path)]), affected_dirs: dirs },
                 ))
+            }
+        }
+        UndoEntry::NewFile { path, bytes } => {
+            let name = crate::fs::display_name(path);
+            let entry = Some(UndoEntry::NewFile { path: path.clone(), bytes: bytes.clone() });
+            let dirs = collect_dirs([path.clone()].into_iter());
+            if is_redo {
+                crate::new_file::write_new(path, bytes).map_err(|e| e.to_string())?;
+                Ok((entry, UndoResult { message: trf("Создан файл: {}", &[&name]), affected_dirs: dirs }))
+            } else {
+                // Only a file nobody has written to yet is removed.
+                match std::fs::metadata(path) {
+                    Ok(m) if m.len() != bytes.len() as u64 => return Err(tr("Файл уже изменён").to_string()),
+                    Ok(_) => {}
+                    Err(_) => return Err(tr("Файл не найден").to_string()),
+                }
+                match std::fs::read(path) {
+                    Ok(now) if now == *bytes => {}
+                    Ok(_) => return Err(tr("Файл уже изменён").to_string()),
+                    Err(_) => return Err(tr("Файл не найден").to_string()),
+                }
+                std::fs::remove_file(path).map_err(|e| e.to_string())?;
+                Ok((entry, UndoResult { message: trf("Удалён новый файл: {}", &[&name]), affected_dirs: dirs }))
             }
         }
         UndoEntry::Move(pairs) => {

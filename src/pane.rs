@@ -567,7 +567,17 @@ fn valid_item_name(name: &str) -> bool {
         return false;
     }
     if cfg!(windows) {
-        !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        // Device names (CON, NUL, COM1...) and a trailing dot or space are
+        // not real file names there.
+        let stem = trimmed.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4
+                && stem[3..].chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c)));
+        !device
+            && !name.ends_with(['.', ' '])
+            && !name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+            && !name.chars().any(|c| (c as u32) < 32)
     } else {
         !name.contains(['/', '\0'])
     }
@@ -885,6 +895,8 @@ enum NameMode {
     /// Full path of the item being renamed.
     Rename(PathBuf),
     NewFolder,
+    /// A new file of this kind in the current folder.
+    NewFile(crate::new_file::Kind),
     /// Packing these items into a new archive in the current folder.
     Archive(Vec<PathBuf>),
 }
@@ -3188,6 +3200,15 @@ impl FilePane {
         self.open_name_dialog(NameMode::NewFolder, window, cx);
     }
 
+    /// "New file" from the folder menu: asks for the name, then creates it.
+    pub fn new_file(&mut self, kind: crate::new_file::Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() || !on_disk(&self.path) {
+            window.push_notification(tr("Здесь нельзя создать файл"), cx);
+            return;
+        }
+        self.open_name_dialog(NameMode::NewFile(kind), window, cx);
+    }
+
     /// Selected archive files on disk, `None` (with a notice) otherwise.
     fn selected_archives(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Vec<PathBuf>> {
         let paths = self.selected_paths();
@@ -3431,6 +3452,7 @@ impl FilePane {
         let (title, initial) = match &mode {
             NameMode::Rename(path) => (tr("Переименовать"), fs::display_name(path)),
             NameMode::NewFolder => (tr("Новая папка"), tr("Новая папка").to_string()),
+            NameMode::NewFile(kind) => (tr("Новый файл"), crate::new_file::default_name(kind)),
             NameMode::Archive(paths) => {
                 // One item: its name; several: the folder's name.
                 let base = match paths.as_slice() {
@@ -3622,6 +3644,14 @@ impl FilePane {
                 }
                 res
             }
+            NameMode::NewFile(kind) => {
+                let path = self.path.join(&name);
+                crate::new_file::create(&self.path, &name, kind).map(|bytes| {
+                    if let Some(bytes) = bytes {
+                        crate::history::record(crate::history::UndoEntry::NewFile { path, bytes });
+                    }
+                })
+            }
             NameMode::Archive(_) => unreachable!("handled above"),
         };
         match result {
@@ -3738,6 +3768,7 @@ impl FilePane {
         let selection = if background { Vec::new() } else { self.selected_paths() };
         let dir = self.path.clone();
         let show_hidden = self.listing.show_hidden;
+        let in_search = self.search.is_some();
         // An archive file itself is a plain file here; only items inside one are not.
         let plain = |p: &PathBuf| on_disk(p);
         cx.spawn_in(window, async move |this, cx| {
@@ -3766,7 +3797,10 @@ impl FilePane {
                 };
                 #[cfg(not(windows))]
                 let editors = Vec::new();
-                menu::Spec { selection, apps: app_list, editors, links, show_hidden, pack: ok, archives }
+                // Background menu in a folder on disk: files can be created here.
+                let new_files = selection.is_empty() && on_disk(&dir) && !fs::is_home(&dir);
+                let templates = if new_files { crate::new_file::templates() } else { Vec::new() };
+                menu::Spec { selection, apps: app_list, editors, links, show_hidden, pack: ok, archives, new_files, templates, in_search }
             });
             let spec = work.await;
             let _ = this.update_in(cx, |this, window, cx| this.open_own_menu(spec, at, window, cx));
@@ -3836,6 +3870,35 @@ impl FilePane {
         }
         #[cfg(not(windows))]
         let _ = path;
+    }
+
+    /// "Open file location": the folder of a shortcut's or link's target (or
+    /// of a search hit), with the item selected.
+    pub(crate) fn open_location(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let found = cx.background_spawn(async move { ops::location_of(&path) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match found {
+                Some((dir, name)) if dir.is_dir() => {
+                    this.navigate(dir, window, cx);
+                    this.pending_select = Some(name);
+                    this.reveal = true;
+                    this.focus(window, cx);
+                }
+                _ => window.push_notification(tr("Объект, на который указывает ярлык, не найден"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a shell verb (run as administrator, pin to Start) off the UI thread.
+    pub(crate) fn shell_verb(&mut self, path: PathBuf, verb: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |_, cx| {
+            let res = cx.background_spawn(async move { ops::shell_verb(&path, verb) }).await;
+            if let Err(e) = res {
+                let _ = cx.update(|window, cx| window.push_notification(trf("Ошибка: {}", &[&e]), cx));
+            }
+        })
+        .detach();
     }
 
     /// Copies the paths as text, one per line.

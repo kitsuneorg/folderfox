@@ -5,7 +5,7 @@
 //! incremental `FSCTL_READ_USN_JOURNAL` polling (the exact mechanism used by Everything).
 //!
 //! Opening `\\.\X:` requires Administrator privileges (satisfied either by running the
-//! lightweight `folderfox --mft-daemon` helper via UAC/Task Scheduler or running elevated).
+//! one-shot `folderfox --mft-build` run through UAC).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -333,6 +333,67 @@ impl MftVolume {
 
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// Drive letter (upper case) of this volume.
+    pub fn drive(&self) -> char {
+        self.drive
+    }
+
+    /// USN journal id and next USN as of the enumeration.
+    pub fn journal(&self) -> (u64, i64) {
+        (self.journal_id, self.next_usn)
+    }
+
+    /// Calls `f(path, is_dir)` for every record with a full path (`X:\a\b`),
+    /// skipping NTFS metadata and orphans. Folder paths are resolved once and
+    /// cached, so this stays linear in the number of records.
+    pub fn for_each_path(&self, mut f: impl FnMut(&str, bool)) {
+        let root = format!("{}:\\", self.drive);
+        // FRN -> full path of a folder (None: orphan or metadata).
+        let mut dirs: HashMap<u64, Option<String>> = HashMap::new();
+        dirs.insert(NTFS_ROOT_MFT_INDEX, Some(root.trim_end_matches('\\').to_string()));
+        let mut chain: Vec<u64> = Vec::new();
+        for (&frn, node) in &self.nodes {
+            if frn == NTFS_ROOT_MFT_INDEX {
+                continue;
+            }
+            // Resolve the parent folder path, walking up until a cached one.
+            let mut cur = node.parent_frn;
+            chain.clear();
+            let base = loop {
+                if let Some(known) = dirs.get(&cur) {
+                    break known.clone();
+                }
+                if chain.len() > 256 || chain.contains(&cur) {
+                    break None;
+                }
+                match self.nodes.get(&cur) {
+                    Some(n) => {
+                        chain.push(cur);
+                        cur = n.parent_frn;
+                    }
+                    None => break None,
+                }
+            };
+            // Fill the cache for the folders walked through, top down.
+            let mut acc = base;
+            for &d in chain.iter().rev() {
+                acc = match (acc, self.nodes.get(&d)) {
+                    (Some(p), Some(n)) if !(n.name.starts_with('$') && n.parent_frn == NTFS_ROOT_MFT_INDEX) => {
+                        Some(format!("{p}\\{}", n.name))
+                    }
+                    _ => None,
+                };
+                dirs.insert(d, acc.clone());
+            }
+            let Some(parent) = acc else { continue };
+            if node.name.starts_with('$') && node.parent_frn == NTFS_ROOT_MFT_INDEX {
+                continue;
+            }
+            let path = format!("{parent}\\{}", node.name);
+            f(&path, node.is_dir);
+        }
     }
 
     /// Reconstructs `X:\dir\sub\file.ext` by walking `parent_frn` up to the NTFS root.

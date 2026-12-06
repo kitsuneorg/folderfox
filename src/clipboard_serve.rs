@@ -4,11 +4,10 @@
 //! paste as `file:///...` text. This helper takes clipboard ownership and
 //! offers every target at once, like Thunar does:
 //! `x-special/gnome-copied-files` (copy/cut flag + URIs) for file managers and
-//! plain absolute paths (one per line) under the usual text targets. By
-//! default no `text/uri-list`: browsers, Electron and Qt apps prefer it over
-//! text and would paste `file:///...` into a text field. The setting
-//! `clipboard_uri_list` adds it back for apps that only read that type
-//! (Dolphin, Qt file dialogs, browser uploads).
+//! plain absolute paths (one per line) under the usual text targets, plus
+//! `text/uri-list` so apps that accept files paste the file itself. The
+//! setting `clipboard_files` (on by default) drops uri-list for the rare
+//! app that would paste `file:///...` into a text field.
 //! It runs until another app takes the clipboard, then exits.
 //!
 //! Protocol: the parent writes the request to stdin (see `encode_request`),
@@ -20,8 +19,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Also offer `text/uri-list` (setting `General::clipboard_uri_list`).
-static OFFER_URI_LIST: AtomicBool = AtomicBool::new(false);
+/// Also offer `text/uri-list` (setting `General::clipboard_files`).
+static OFFER_URI_LIST: AtomicBool = AtomicBool::new(true);
 
 pub fn set_offer_uri_list(on: bool) {
     OFFER_URI_LIST.store(on, Ordering::Relaxed);
