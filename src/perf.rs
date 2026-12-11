@@ -160,20 +160,22 @@ pub fn badge() -> String {
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     STATE.with_borrow(|s| {
         let (avg, max) = frame_stats(s);
-        let mut text = format!(
-            "{} к/с · кадр {:.1} мс (макс {:.1}) · дерево {:.1} мс · list_dir {:.0}/с",
-            s.frames.len(),
-            avg,
-            max,
-            ms(s.build),
-            s.rate
+        let mut text = crate::i18n::trf(
+            "{} к/с · кадр {} мс (макс {}) · дерево {} мс · list_dir {}/с",
+            &[
+                &s.frames.len() as &dyn std::fmt::Display,
+                &format!("{avg:.1}"),
+                &format!("{max:.1}"),
+                &format!("{:.1}", ms(s.build)),
+                &format!("{:.0}", s.rate),
+            ],
         );
         if let Some(bytes) = memory() {
             text.push_str(&format!(" · {}", crate::fs::format_size(bytes)));
         }
         let (stalls, worst_ms) = crate::ui_stall::stats();
         if stalls > 0 {
-            text.push_str(&format!(" · лаги {stalls} ({worst_ms:.0} мс)"));
+            text.push_str(&crate::i18n::trf(" · лаги {} ({} мс)", &[&stalls as &dyn std::fmt::Display, &format!("{worst_ms:.0}")]));
         }
         text
     })

@@ -42,10 +42,50 @@ pub fn trash_root() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".local/share/Trash"))
 }
 
+/// Local file systems that can hold a trash of their own (as in /proc/mounts).
+const TRASH_FS: &[&str] =
+    &["ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "bcachefs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk"];
+
+/// The home trash, then those of the other mounted drives
+/// (`$topdir/.Trash/$uid` and `$topdir/.Trash-$uid`).
+pub fn trash_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = trash_root().into_iter().collect();
+    let Ok(uid) = std::fs::metadata("/proc/self").map(|m| m.uid()) else { return roots };
+    for line in std::fs::read_to_string("/proc/mounts").unwrap_or_default().lines() {
+        let mut f = line.split(' ').skip(1);
+        let (Some(top), Some(kind)) = (f.next(), f.next()) else { continue };
+        if !TRASH_FS.contains(&kind) {
+            continue;
+        }
+        let top = PathBuf::from(top.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\"));
+        for root in [top.join(".Trash").join(uid.to_string()), top.join(format!(".Trash-{uid}"))] {
+            let ours = std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir() && m.uid() == uid);
+            if ours && !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    roots
+}
+
 pub fn list_trash() -> Result<(Vec<TrashItem>, TrashSummary), String> {
-    let Some(root) = trash_root() else {
-        return Ok((Vec::new(), TrashSummary::default()));
-    };
+    let (mut items, mut sum) = (Vec::new(), TrashSummary::default());
+    for (n, root) in trash_roots().iter().enumerate() {
+        let (more, s) = match list_trash_at(root) {
+            Ok(list) => list,
+            // One unreadable drive must not hide the rest.
+            Err(_) if n > 0 => continue,
+            Err(e) => return Err(e),
+        };
+        items.extend(more);
+        sum.items += s.items;
+        sum.bytes = sum.bytes.saturating_add(s.bytes);
+    }
+    items.sort_by_key(|a: &TrashItem| a.name.to_lowercase());
+    Ok((items, sum))
+}
+
+fn list_trash_at(root: &Path) -> Result<(Vec<TrashItem>, TrashSummary), String> {
     let files_dir = root.join("files");
     let info_dir = root.join("info");
     if !files_dir.is_dir() {
@@ -60,7 +100,7 @@ pub fn list_trash() -> Result<(Vec<TrashItem>, TrashSummary), String> {
         let info_file = info_dir.join(format!("{file_name}.trashinfo"));
         let parsed = std::fs::read_to_string(&info_file)
             .ok()
-            .and_then(|s| parse_trashinfo(&s, &root));
+            .and_then(|s| parse_trashinfo(&s, root));
         let original_path = parsed
             .as_ref()
             .map(|p| p.original_path.clone())
@@ -90,7 +130,6 @@ pub fn list_trash() -> Result<(Vec<TrashItem>, TrashSummary), String> {
             is_dir,
         });
     }
-    items.sort_by_key(|a| a.name.to_lowercase());
     let summary = TrashSummary {
         items: items.len() as u64,
         bytes: total_bytes,
@@ -125,29 +164,28 @@ fn dir_size_shallow(root: &Path) -> u64 {
 /// Free target for restoring `item`: its original name, else "name (2)" ...
 fn restore_target(item: &TrashItem) -> Result<PathBuf, String> {
     if item.original_dir.is_empty() {
-        return Err("Неизвестный исходный путь элемента".into());
+        return Err(crate::i18n::tr("Неизвестный исходный путь элемента").into());
     }
     let dest_dir = PathBuf::from(&item.original_dir);
     std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
-    let mut target = dest_dir.join(&item.name);
-    if std::fs::symlink_metadata(&target).is_ok() {
-        for n in 2..1000u32 {
-            let cand = dest_dir.join(folderfox_core::transfer::numbered_name(&item.name, item.is_dir, n));
-            if std::fs::symlink_metadata(&cand).is_err() {
-                target = cand;
-                break;
-            }
-        }
-    }
-    Ok(target)
+    let names = std::iter::once(item.name.clone())
+        .chain((2..1000u32).map(|n| folderfox_core::transfer::numbered_name(&item.name, item.is_dir, n)));
+    let free = names.map(|n| dest_dir.join(n)).find(|p| std::fs::symlink_metadata(p).is_err());
+    free.ok_or_else(|| crate::i18n::trf("«{}» уже существует", &[&item.name]))
 }
 
 /// Restores a trashed item. A rename is instant; when the original place is
 /// on another device the item is copied as a job of the progress panel
 /// (bytes, pause, cancel), so this blocks only a background thread.
 pub fn restore_trash_item(item: &TrashItem) -> Result<(), String> {
-    let target = restore_target(item)?;
-    match std::fs::rename(&item.trash_file, &target) {
+    let mut target = restore_target(item)?;
+    let mut moved = folderfox_core::fsmove::rename_no_replace(&item.trash_file, &target);
+    // The name was taken a moment ago: look for another one.
+    while moved.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+        target = restore_target(item)?;
+        moved = folderfox_core::fsmove::rename_no_replace(&item.trash_file, &target);
+    }
+    match moved {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
             let (src, dst) = (item.trash_file.clone(), target.clone());
@@ -254,6 +292,9 @@ fn copy_tree_progress(src: &Path, dst: &Path, job: &crate::ops::Job) -> Result<(
             w.write_all(&buf[..n]).map_err(|e| err(dst, e))?;
             job.done_bytes.fetch_add(n as u64, Relaxed);
         }
+        if let Ok(t) = meta.modified() {
+            let _ = w.set_modified(t);
+        }
         drop(w);
         let _ = std::fs::set_permissions(dst, meta.permissions());
         job.done_files.fetch_add(1, Relaxed);
@@ -264,11 +305,11 @@ fn copy_tree_progress(src: &Path, dst: &Path, job: &crate::ops::Job) -> Result<(
 /// Empties the user's trash as a job: counts `files/` and `info/` first,
 /// then deletes with per-item progress, pause and cancel.
 pub fn empty_trash_job(job: &crate::ops::Job) -> Result<(), String> {
-    let Some(root) = trash_root() else {
-        return Ok(());
-    };
     *job.current.lock().unwrap_or_else(|e| e.into_inner()) = crate::i18n::tr("подсчёт…").to_string();
-    empty_trash_at(&root, &|| !job.proceed(), Some(&job.total_files), Some(&job.done_files))
+    for root in trash_roots() {
+        empty_trash_at(&root, &|| !job.proceed(), Some(&job.total_files), Some(&job.done_files))?;
+    }
+    Ok(())
 }
 
 /// Deletes everything in `<root>/files` and `<root>/info` (the trash folder
@@ -361,9 +402,18 @@ pub fn fast_delete_many(roots: &[PathBuf], cancel: &AtomicBool) -> Result<(), St
     fast_delete_progress(roots, &|| cancel.load(Ordering::Relaxed), None, None)
 }
 
+/// Something already deleted (by another program, or twice in the selection)
+/// is what was wanted.
+fn gone(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 /// `fast_delete_many` with a `stop` check (true = abort; may block while a job
-/// is paused) and progress counters: `total` gets the number of files and
-/// folders once they are counted, `done` is bumped per removed entry.
+/// is paused) and progress counters: the number of files and folders is added
+/// to `total` once they are counted, `done` is bumped per removed entry.
 pub fn fast_delete_progress(
     roots: &[PathBuf],
     stop: &(dyn Fn() -> bool + Sync),
@@ -405,7 +455,7 @@ pub fn fast_delete_progress(
         }
     }
     if let Some(t) = total {
-        t.store((files.len() + dirs.len()) as u64, Ordering::Relaxed);
+        t.fetch_add((files.len() + dirs.len()) as u64, Ordering::Relaxed);
     }
 
     let workers = std::thread::available_parallelism()
@@ -425,16 +475,16 @@ pub fn fast_delete_progress(
                     stopped.store(true, Ordering::Relaxed);
                     break;
                 }
-                let next = { q.lock().unwrap().pop_front() };
+                let next = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
                 let Some(p) = next else { break };
-                match std::fs::remove_file(&p) {
+                match gone(std::fs::remove_file(&p)) {
                     Ok(()) => {
                         if let Some(d) = done {
                             d.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     Err(e) => {
-                        let mut g = err_slot.lock().unwrap();
+                        let mut g = err_slot.lock().unwrap_or_else(|e| e.into_inner());
                         if g.is_none() {
                             *g = Some(format!("{}: {e}", p.display()));
                         }
@@ -444,7 +494,7 @@ pub fn fast_delete_progress(
         }
     });
 
-    if let Some(e) = first_err.lock().unwrap().take() {
+    if let Some(e) = first_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return Err(e);
     }
     if stopped.load(Ordering::Relaxed) {
@@ -457,7 +507,7 @@ pub fn fast_delete_progress(
         if stop() {
             return Err("Отменено".into());
         }
-        std::fs::remove_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        gone(std::fs::remove_dir(&d)).map_err(|e| format!("{}: {e}", d.display()))?;
         if let Some(c) = done {
             c.fetch_add(1, Ordering::Relaxed);
         }
@@ -479,13 +529,13 @@ pub fn fast_copy_batch(jobs: Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
             let q = queue.clone();
             let err_slot = first_err.clone();
             s.spawn(move || loop {
-                let next = { q.lock().unwrap().pop_front() };
+                let next = { q.lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
                 let Some((src, dst)) = next else { break };
                 if let Some(parent) = dst.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 if let Err(e) = std::fs::copy(&src, &dst) {
-                    let mut g = err_slot.lock().unwrap();
+                    let mut g = err_slot.lock().unwrap_or_else(|e| e.into_inner());
                     if g.is_none() {
                         *g = Some(format!("{}: {e}", src.display()));
                     }
@@ -494,7 +544,7 @@ pub fn fast_copy_batch(jobs: Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
         }
     });
 
-    if let Some(e) = first_err.lock().unwrap().take() {
+    if let Some(e) = first_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return Err(e);
     }
     Ok(())
@@ -548,6 +598,8 @@ pub enum TrayEvent {
 type TrayHandler = Box<dyn Fn(TrayEvent) + Send + Sync>;
 
 static TRAY_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Dropped to end the tray thread.
+static TRAY_STOP: Mutex<Option<futures::channel::oneshot::Sender<()>>> = Mutex::new(None);
 static TRAY_HANDLER: OnceLock<Mutex<Option<TrayHandler>>> = OnceLock::new();
 
 struct FolderFoxSni;
@@ -580,14 +632,14 @@ impl FolderFoxSni {
     }
     fn activate(&self, _x: i32, _y: i32) {
         if let Some(cell) = TRAY_HANDLER.get()
-            && let Some(cb) = cell.lock().unwrap().as_ref()
+            && let Some(cb) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         {
             cb(TrayEvent::OpenWindow);
         }
     }
     fn secondary_activate(&self, _x: i32, _y: i32) {
         if let Some(cell) = TRAY_HANDLER.get()
-            && let Some(cb) = cell.lock().unwrap().as_ref()
+            && let Some(cb) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         {
             cb(TrayEvent::QuitApp);
         }
@@ -597,18 +649,20 @@ impl FolderFoxSni {
 /// Registers a StatusNotifierItem tray icon on the session D-Bus (KDE, GNOME AppIndicator, Waybar, XFCE).
 pub fn start_tray(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) {
     let cell = TRAY_HANDLER.get_or_init(|| Mutex::new(None));
-    *cell.lock().unwrap() = Some(Box::new(on_event));
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_event));
     if TRAY_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let (stop, stopped) = futures::channel::oneshot::channel();
+    *TRAY_STOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
     let _ = std::thread::Builder::new()
         .name("folderfox-linux-tray".into())
-        .spawn(|| {
+        .spawn(move || {
             let service = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
             let _ = zbus::block_on(async {
-                let conn = zbus::connection::Builder::session()?
-                    .name(service.as_str())?
-                    .serve_at("/StatusNotifierItem", FolderFoxSni)?
+                let conn = zbus::connection::Builder::session()
+                    .name(service.as_str())
+                    .serve_at("/StatusNotifierItem", FolderFoxSni)
                     .build()
                     .await?;
                 let _ = conn
@@ -620,9 +674,8 @@ pub fn start_tray(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) {
                         &(service.as_str(),),
                     )
                     .await;
-                while TRAY_RUNNING.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                }
+                // Never block here: this thread also answers the calls.
+                let _ = stopped.await;
                 Ok::<(), zbus::Error>(())
             });
         });
@@ -630,6 +683,7 @@ pub fn start_tray(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) {
 
 pub fn stop_tray() {
     TRAY_RUNNING.store(false, Ordering::SeqCst);
+    TRAY_STOP.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
 #[cfg(test)]
@@ -685,6 +739,34 @@ mod trash_job_tests {
         assert!(res.is_err());
         assert!(root.join("files").exists());
         assert!(done.load(Ordering::Relaxed) < 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_of_a_folder_is_listed_and_restored() {
+        let root = scratch("bin");
+        let (bin, home) = (root.join("Trash"), root.join("docs"));
+        std::fs::create_dir_all(bin.join("files/old")).unwrap();
+        std::fs::create_dir_all(bin.join("info")).unwrap();
+        std::fs::write(bin.join("files/old/a.txt"), "12345").unwrap();
+        let info = format!("[Trash Info]\nPath={}\nDeletionDate=2026-01-02T03:04:05\n", home.join("old").display());
+        std::fs::write(bin.join("info/old.trashinfo"), info).unwrap();
+        let (items, sum) = list_trash_at(&bin).unwrap();
+        assert_eq!((items.len(), sum.items, items[0].size), (1, 1, 5));
+        assert!(items[0].is_dir && Path::new(&items[0].original_dir) == home);
+        restore_trash_item(&items[0]).unwrap();
+        assert_eq!(std::fs::read_to_string(home.join("old/a.txt")).unwrap(), "12345");
+        assert!(list_trash_at(&bin).unwrap().0.is_empty() && !bin.join("info/old.trashinfo").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleting_a_folder_and_a_file_in_it_works() {
+        let root = std::env::temp_dir().join(format!("folderfox-del-twice-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("t")).unwrap();
+        std::fs::write(root.join("t/a"), "a").unwrap();
+        fast_delete_progress(&[root.join("t"), root.join("t/a"), root.join("t")], &|| false, None, None).unwrap();
+        assert!(!root.join("t").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

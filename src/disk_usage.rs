@@ -1,629 +1,1580 @@
-//! WinDirStat-style Disk Usage Analyzer with Squarified Cushion Treemap.
+//! The disk analyzer: a page in a tab (`disk:///<folder>`) with a map or rings
+//! of what takes the space, a list of the folder, a filter and suggestions.
 //!
-//! Layout:
-//! - Top-left: directory tree / largest children with fill bars & drill-down.
-//! - Top-right: color-coded file extension legend (click to highlight on map).
-//! - Bottom: van Wijk Cushion Treemap rasterized into a GPUI `RenderImage`
-//!   with click-to-inspect, drill-down, open in FolderFox, and send to Trash.
+//! `DiskView` belongs to the pane that shows the page and uses its focus
+//! handle and key context, so the keys of a file list work here too. Going
+//! into a folder is a navigation of the pane: back, forward and the address
+//! bar behave as everywhere. The tree itself is in `disk_tree.rs`; pictures
+//! are drawn off the UI thread.
 
-use crate::ui::CenteredDialog as _;
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime};
 
-use folderfox_core::treemap::{self, CushionStyle, PlacedLeaf, TreeNode};
+use folderfox_core::treemap;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::disk_tree::{self, Changed, Filter, Hint, Kind, Progress, Tree};
+use crate::fs;
 use crate::i18n::{tr, trf};
-use crate::{fs, ops};
+use crate::pane::{self, FilePane};
+use crate::ui::{s, sf};
 
-#[derive(Clone)]
-struct FsNode {
-    path: PathBuf,
-    name: String,
-    #[allow(dead_code)]
-    ext: String,
-    is_dir: bool,
-    size: u64,
-    file_count: u64,
-    parent: Option<usize>,
-    children: Vec<usize>,
-    color_rgb: u32,
+/// The page with all drives; a folder follows for its analysis.
+pub const URI: &str = "disk:///";
+
+pub fn is_page(path: &Path) -> bool {
+    path.to_str().is_some_and(|p| p.starts_with(URI) || p == "disk:" || p == "disk:/" || p == "disk://")
 }
 
-#[derive(Clone)]
-struct ExtStat {
-    ext: String,
-    color_rgb: u32,
-    bytes: u64,
-    #[allow(dead_code)]
-    count: u64,
+/// The page that analyzes `dir`.
+pub fn page(dir: &Path) -> PathBuf {
+    let dir = dir.to_string_lossy();
+    PathBuf::from(format!("{URI}{}", if cfg!(windows) { &dir } else { dir.trim_start_matches('/') }))
 }
 
-#[derive(Default)]
-struct ScanState {
-    nodes: Vec<FsNode>,
-    exts: Vec<ExtStat>,
-    done: bool,
-    scanned_files: u64,
-    scanned_bytes: u64,
-}
-
-struct StopOnDrop(Arc<AtomicBool>);
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+/// The folder a page is about; `None` for the one with all drives.
+pub fn target(page: &Path) -> Option<PathBuf> {
+    let rest = page.to_str()?.strip_prefix(URI)?;
+    // The root of a Linux system is told from the drives page by a dot.
+    match rest {
+        "" => None,
+        _ if cfg!(windows) => Some(PathBuf::from(rest)),
+        "." => Some(PathBuf::from("/")),
+        _ => Some(PathBuf::from(format!("/{rest}"))),
     }
 }
 
-pub struct DiskUsageModal {
-    root_path: PathBuf,
-    state: Arc<Mutex<ScanState>>,
-    cancel: Arc<AtomicBool>,
-    _stop: StopOnDrop,
-    current_node: usize,
-    selected_node: Option<usize>,
-    highlight_color: Option<u32>,
-    leaves: Vec<PlacedLeaf>,
-    map_image: Option<Arc<RenderImage>>,
-    map_size: (u32, u32),
-    map_origin: Rc<std::cell::Cell<Point<Pixels>>>,
-    on_reveal: RevealCallback,
-    _poll: Task<()>,
+pub fn title(page: &Path) -> String {
+    match target(page) {
+        Some(dir) => trf("Анализ: {}", &[&fs::display_name(&dir)]),
+        None => tr("Анализ диска").to_string(),
+    }
 }
 
-type RevealCallback = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
-
-/// Opens the WinDirStat-style Disk Usage modal for `root`.
-pub fn open(
-    root: PathBuf,
-    on_reveal: RevealCallback,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let title: SharedString = trf("Анализ диска (WinDirStat): {}", &[&root.display()]).into();
-    let view = cx.new(|cx| DiskUsageModal::new(root, on_reveal, cx));
-    window.open_centered(cx, move |dialog, _, _| {
-        dialog.title(title.clone()).w(crate::ui::s(960.)).child(view.clone())
-    });
+/// The page one level up.
+pub fn up(path: &Path) -> Option<PathBuf> {
+    let dir = target(path)?;
+    Some(match dir.parent() {
+        Some(p) => page_of_root(p),
+        None => PathBuf::from(URI),
+    })
 }
 
-impl DiskUsageModal {
-    fn new(
-        root_path: PathBuf,
-        on_reveal: RevealCallback,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let state = Arc::new(Mutex::new(ScanState::default()));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let files_counter = Arc::new(AtomicU64::new(0));
-        let bytes_counter = Arc::new(AtomicU64::new(0));
+pub fn page_of_root(dir: &Path) -> PathBuf {
+    if !cfg!(windows) && dir == Path::new("/") { PathBuf::from(format!("{URI}.")) } else { page(dir) }
+}
 
-        {
-            let root = root_path.clone();
-            let st = state.clone();
-            let cancel = cancel.clone();
-            let fc = files_counter.clone();
-            let bc = bytes_counter.clone();
-            std::thread::Builder::new()
-                .name("folderfox-diskusage".into())
-                .spawn(move || {
-                    let (nodes, exts) = scan_tree(&root, &cancel, &fc, &bc);
-                    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
-                    g.nodes = nodes;
-                    g.exts = exts;
-                    g.scanned_files = fc.load(Ordering::Relaxed);
-                    g.scanned_bytes = bc.load(Ordering::Relaxed);
-                    g.done = true;
-                })
-                .ok();
+/// A saved tree younger than this is not refreshed by itself when nothing can
+/// tell what changed (seconds).
+const FRESH_FOR: u32 = 10 * 60;
+/// How long the offer to undo a deletion stays.
+const UNDO_FOR: Duration = Duration::from_secs(10);
+/// Rings shown at once.
+const RING_LEVELS: usize = 6;
+/// Duplicates are looked for among files of this size and bigger.
+const DUPLICATES_FROM: u64 = 1 << 20;
+
+/// Ages of the last change: up to so many days.
+const AGES: [(u32, &str, u32); 5] = [
+    (30, "Месяц", 0xD9713C),
+    (182, "Полгода", 0xD2A03E),
+    (365, "Год", 0x8FA84C),
+    (730, "Два года", 0x4F9A94),
+    (u32::MAX, "Дольше", 0x5873A8),
+];
+
+fn age_of(newest: u32, now: u32) -> usize {
+    let days = now.saturating_sub(newest) / 86_400;
+    if newest == 0 { AGES.len() - 1 } else { AGES.iter().position(|a| days <= a.0).unwrap_or(AGES.len() - 1) }
+}
+
+fn kind_look(k: Kind) -> (&'static str, u32) {
+    match k {
+        Kind::Games => ("Игры", 0x8A70CC),
+        Kind::Video => ("Видео", 0x4C8BD0),
+        Kind::Photo => ("Фото", 0x3FA796),
+        Kind::Audio => ("Музыка", 0xC97A9E),
+        Kind::Documents => ("Документы", 0xCFA046),
+        Kind::Archives => ("Архивы", 0xBF6C43),
+        Kind::Backups => ("Резервные копии", 0x96865F),
+        Kind::Projects => ("Проекты", 0x6CA650),
+        Kind::Programs => ("Программы", 0x5C70BE),
+        Kind::System => ("Система", 0x74808F),
+        Kind::Other => ("Остальное", 0x656C76),
+    }
+}
+
+fn hint_look(h: Hint) -> &'static str {
+    match h {
+        Hint::NodeModules => "Папки node_modules",
+        Hint::Caches => "Кэши программ",
+        Hint::Temp => "Временные файлы",
+        Hint::WindowsOld => "Прошлая версия Windows",
+        Hint::Huge => "Файлы больше 1 ГБ",
+        Hint::Untouched => "Не менялись два года",
+        Hint::Images => "Архивы и образы дисков",
+        Hint::Duplicates => "Одинаковые файлы",
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Map,
+    Rings,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tint {
+    Kind,
+    Age,
+}
+
+/// What stands out in the picture; the rest is faint.
+#[derive(Clone, PartialEq)]
+enum Lit {
+    All,
+    Nodes(Arc<Vec<usize>>),
+    Kind(Kind),
+    Age(usize),
+}
+
+enum Drawn {
+    Map(treemap::Map),
+    Rings(treemap::Rings),
+}
+
+struct Picture {
+    image: Arc<RenderImage>,
+    drawn: Drawn,
+    /// Device pixels per layout pixel it was drawn with.
+    scale: f32,
+    /// The folder and the tree it shows.
+    at: usize,
+    tree: Arc<Tree>,
+}
+
+/// Bytes by kind and by age of the folder on screen.
+#[derive(Default, Clone)]
+struct Facts {
+    kinds: Vec<(Kind, u64)>,
+    ages: [u64; AGES.len()],
+}
+
+/// What the picture was asked to look like; another wish makes a new one.
+#[derive(Clone, PartialEq)]
+struct Wish {
+    tree: usize,
+    at: usize,
+    size: (u32, u32),
+    shape: Shape,
+    tint: Tint,
+    lit: Lit,
+    /// Rings have no outlines: the selection is part of the picture.
+    selected: Vec<usize>,
+    ground: u32,
+}
+
+struct Scan {
+    progress: Arc<Progress>,
+    _task: Task<()>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.progress.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A place offered on the first page besides the drives.
+struct Spot {
+    name: String,
+    /// A folder to analyze, or a disk image to show in its folder.
+    path: PathBuf,
+    image: Option<u64>,
+}
+
+pub struct DiskView {
+    pane: WeakEntity<FilePane>,
+    focus: FocusHandle,
+    /// The folder on screen; `None` for the drives.
+    dir: Option<PathBuf>,
+    tree: Option<Arc<Tree>>,
+    at: usize,
+    scan: Option<Scan>,
+    /// Folders that changed during a scan: looked at after it.
+    late: HashSet<PathBuf>,
+    failed: bool,
+    shape: Shape,
+    tint: Tint,
+    filter: Option<Entity<InputState>>,
+    query: Filter,
+    /// What the filter or a suggestion found, the biggest first.
+    found: Option<Arc<Vec<usize>>>,
+    hint: Option<Hint>,
+    hints: Vec<(Hint, Vec<usize>, u64)>,
+    duplicates: Option<Vec<Vec<usize>>>,
+    hashing: Option<Scan>,
+    lit: Lit,
+    /// Row of the list the keys move from.
+    cursor: Option<usize>,
+    selected: Vec<usize>,
+    hover: Option<usize>,
+    picture: Option<Picture>,
+    facts: Facts,
+    wish: Option<Wish>,
+    _draw: Option<Task<()>>,
+    /// The picture area in the window.
+    area: Rc<Cell<Bounds<Pixels>>>,
+    scroll: UniformListScrollHandle,
+    smooth: crate::motion::SmoothScroll,
+    /// What was moved to the Recycle Bin a moment ago.
+    undo: Option<(Vec<PathBuf>, SystemTime, u64, Task<()>)>,
+    drives: Vec<fs::DriveInfo>,
+    spots: Vec<Spot>,
+    _subs: Vec<Subscription>,
+}
+
+impl DiskView {
+    pub fn new(pane: WeakEntity<FilePane>, focus: FocusHandle, path: &Path, cx: &mut Context<Self>) -> Self {
+        let ui = crate::settings::General::get(cx).ui;
+        let mut view = Self {
+            pane,
+            focus,
+            dir: None,
+            tree: None,
+            at: 0,
+            scan: None,
+            late: HashSet::new(),
+            failed: false,
+            shape: if ui.disk_rings { Shape::Rings } else { Shape::Map },
+            tint: if ui.disk_by_age { Tint::Age } else { Tint::Kind },
+            filter: None,
+            query: Filter::default(),
+            found: None,
+            hint: None,
+            hints: Vec::new(),
+            duplicates: None,
+            hashing: None,
+            lit: Lit::All,
+            cursor: None,
+            selected: Vec::new(),
+            hover: None,
+            picture: None,
+            facts: Facts::default(),
+            wish: None,
+            _draw: None,
+            area: Default::default(),
+            scroll: UniformListScrollHandle::new(),
+            smooth: Default::default(),
+            undo: None,
+            drives: Vec::new(),
+            spots: Vec::new(),
+            _subs: Vec::new(),
+        };
+        view.show(path, cx);
+        view
+    }
+
+    /// The pane went to another page.
+    pub fn show(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.dir = target(path);
+        self.selected.clear();
+        self.cursor = None;
+        self.hover = None;
+        let Some(dir) = self.dir.clone() else {
+            self.scan = None;
+            self.load_places(cx);
+            cx.notify();
+            return;
+        };
+        let known = self.tree.as_ref().filter(|t| dir.starts_with(&t.root)).map(|t| (t.nearest(&dir), t.clone()));
+        match known {
+            Some((at, tree)) if tree.path(at) == dir && tree.node(at).is_dir() => {
+                self.at = at;
+                self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            // Inside the known tree, but newer than it.
+            Some((at, tree)) => {
+                self.at = at;
+                self.start(tree.root.clone(), Some((tree.clone(), Changed::Under(tree.path(at)))), cx);
+            }
+            None => self.open(dir, cx),
         }
+        cx.notify();
+    }
 
-        let fc_poll = files_counter;
-        let bc_poll = bytes_counter;
-        let poll = cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(180)).await;
-            let Ok(done) = this.update(cx, |view, cx| {
-                let is_done = {
-                    let mut g = view.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !g.done {
-                        g.scanned_files = fc_poll.load(Ordering::Relaxed);
-                        g.scanned_bytes = bc_poll.load(Ordering::Relaxed);
+    /// Opens a folder: the saved tree at once, then what changed since.
+    fn open(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.forget_tree();
+        self.scan = None;
+        let progress = Arc::new(Progress::default());
+        let task = cx.spawn({
+            let dir = dir;
+            async move |this, cx| {
+                let wanted = dir.clone();
+                let saved = cx
+                    .background_spawn(async move {
+                        // The tree of a drive also answers for its folders.
+                        let tree = dir.ancestors().find_map(Tree::load)?;
+                        let at = tree.nearest(&dir);
+                        (tree.path(at) == dir).then(|| {
+                            let changed = tree.changed_since();
+                            (tree, changed)
+                        })
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| match saved {
+                    Some((tree, changed)) => {
+                        let tree = Arc::new(tree);
+                        let old = disk_tree::now().saturating_sub(tree.at) > FRESH_FOR;
+                        v.take_tree(tree.clone(), cx);
+                        let refresh = match &changed {
+                            Changed::Folders(f) => !f.is_empty(),
+                            _ => old,
+                        };
+                        v.scan = None;
+                        if refresh {
+                            v.start(tree.root.clone(), Some((tree, changed)), cx);
+                        }
                     }
-                    g.done
-                };
-                if is_done && view.map_image.is_none() {
-                    view.rebuild_map();
-                }
-                cx.notify();
-                is_done
-            }) else {
-                return;
-            };
-            if done {
-                return;
+                    None => v.start(wanted, None, cx),
+                });
             }
         });
-
-        Self {
-            root_path,
-            state,
-            cancel: cancel.clone(),
-            _stop: StopOnDrop(cancel),
-            current_node: 0,
-            selected_node: None,
-            highlight_color: None,
-            leaves: Vec::new(),
-            map_image: None,
-            map_size: (900, 260),
-            map_origin: Rc::new(std::cell::Cell::new(point(px(0.), px(0.)))),
-            on_reveal,
-            _poll: poll,
-        }
+        self.scan = Some(Scan { progress, _task: task });
     }
 
-    fn rebuild_map(&mut self) {
-        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.nodes.is_empty() || self.current_node >= g.nodes.len() {
-            self.leaves.clear();
-            self.map_image = None;
+    fn forget_tree(&mut self) {
+        self.tree = None;
+        self.at = 0;
+        self.failed = false;
+        self.picture = None;
+        self.wish = None;
+        self.hints.clear();
+        self.duplicates = None;
+        self.hashing = None;
+        self.clear_found();
+    }
+
+    fn clear_found(&mut self) {
+        self.found = None;
+        self.hint = None;
+        self.lit = Lit::All;
+    }
+
+    fn start(&mut self, root: PathBuf, old: Option<(Arc<Tree>, Changed)>, cx: &mut Context<Self>) {
+        let progress = Arc::new(Progress::default());
+        self.failed = false;
+        let shared = progress.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let work = cx.background_spawn(async move {
+                let skip = crate::index::unsized_paths();
+                let tree = disk_tree::scan(&root, old.as_ref().map(|(t, c)| (&**t, c)), &skip, &shared)?;
+                tree.save();
+                Some(Arc::new(tree))
+            });
+            let mut work = std::pin::pin!(work);
+            let tree = loop {
+                // The counters on screen move while it runs.
+                let tick = cx.background_executor().timer(Duration::from_millis(200));
+                match futures::future::select(work.as_mut(), std::pin::pin!(tick)).await {
+                    futures::future::Either::Left((tree, _)) => break tree,
+                    futures::future::Either::Right(_) => {
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            };
+            let _ = this.update(cx, |v, cx| {
+                v.scan = None;
+                match tree {
+                    Some(tree) => v.take_tree(tree, cx),
+                    None => v.failed = v.tree.is_none(),
+                }
+                let late = std::mem::take(&mut v.late);
+                if !late.is_empty() {
+                    v.changed(late.into_iter().collect(), cx);
+                }
+                cx.notify();
+            });
+        });
+        self.scan = Some(Scan { progress, _task: task });
+    }
+
+    /// Shows a new tree, keeping the place and the selection.
+    fn take_tree(&mut self, tree: Arc<Tree>, cx: &mut Context<Self>) {
+        let same = |id: &usize, old: &Tree| {
+            let path = old.path(*id);
+            let new = tree.nearest(&path);
+            (!old.node(*id).is_small() && tree.path(new) == path).then_some(new)
+        };
+        if let Some(old) = &self.tree {
+            self.selected = self.selected.iter().filter_map(|id| same(id, old)).collect();
+        }
+        self.at = self.dir.as_ref().map_or(0, |d| tree.nearest(d));
+        while !tree.node(self.at).is_dir() {
+            self.at = tree.parent(self.at).unwrap_or(0);
+        }
+        self.hover = None;
+        self.cursor = None;
+        self.duplicates = None;
+        self.hashing = None;
+        self.hints = disk_tree::hints(&tree, disk_tree::now());
+        self.tree = Some(tree);
+        match self.hint {
+            Some(h) if h != Hint::Duplicates => self.pick_hint(h, cx),
+            _ => self.apply_filter(cx),
+        }
+        cx.notify();
+    }
+
+    /// Folders changed by an operation of FolderFox.
+    pub fn changed(&mut self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.clone() else { return };
+        let mine: HashSet<PathBuf> = dirs.into_iter().filter(|d| d.starts_with(&tree.root)).collect();
+        if mine.is_empty() {
             return;
         }
-        let tree_nodes: Vec<TreeNode> = g
-            .nodes
-            .iter()
-            .map(|n| TreeNode {
-                size: n.size,
-                is_dir: n.is_dir,
-                color_rgb: n.color_rgb,
-                children: n.children.clone(),
-            })
-            .collect();
-        let (w, h) = self.map_size;
-        let style = CushionStyle::default();
-        self.leaves = treemap::layout(&tree_nodes, self.current_node, w as f32, h as f32, style);
-        let bgra = treemap::render_bgra(
-            &self.leaves,
-            w,
-            h,
-            style,
-            self.selected_node,
-            self.highlight_color,
-        );
-        if let Some(img) = image::RgbaImage::from_raw(w, h, bgra) {
-            let frame = image::Frame::new(img);
-            self.map_image = Some(Arc::new(RenderImage::new(vec![frame])));
+        if self.scan.is_some() {
+            self.late.extend(mine);
+            return;
         }
+        self.start(tree.root.clone(), Some((tree, Changed::Folders(mine))), cx);
     }
 
-    fn drill_into(&mut self, node_id: usize, cx: &mut Context<Self>) {
-        let valid = {
-            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.nodes.get(node_id).is_some_and(|n| n.is_dir)
+    /// F5: reads the folder on screen again with everything inside.
+    pub fn rescan(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.dir.clone() else {
+            self.load_places(cx);
+            return;
         };
-        if valid {
-            self.current_node = node_id;
-            self.selected_node = None;
-            self.rebuild_map();
+        match self.tree.clone() {
+            Some(tree) => self.start(tree.root.clone(), Some((tree, Changed::Under(dir))), cx),
+            None => self.start(dir, None, cx),
+        }
+        cx.notify();
+    }
+
+    fn load_places(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (drives, spots) = cx.background_spawn(async { (fs::all_drives(), spots()) }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.drives = drives;
+                v.spots = spots;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------ what is found
+
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.clone() else { return };
+        if self.query.is_empty() {
+            self.clear_found();
             cx.notify();
+            return;
+        }
+        if self.query.duplicates && self.duplicates.is_none() {
+            self.find_duplicates(cx);
+        }
+        let same: HashSet<usize> = self.duplicates.iter().flatten().flatten().copied().collect();
+        self.hint = None;
+        self.set_found(self.query.find(&tree, &same, disk_tree::now()));
+        cx.notify();
+    }
+
+    fn set_found(&mut self, ids: Vec<usize>) {
+        let ids = Arc::new(ids);
+        self.lit = Lit::Nodes(ids.clone());
+        self.found = Some(ids);
+        self.cursor = None;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn pick_hint(&mut self, hint: Hint, cx: &mut Context<Self>) {
+        let ids = match (hint, &self.duplicates) {
+            (Hint::Duplicates, None) => {
+                self.find_duplicates(cx);
+                Vec::new()
+            }
+            (Hint::Duplicates, Some(groups)) => groups.concat(),
+            _ => self.hints.iter().find(|h| h.0 == hint).map(|h| h.1.clone()).unwrap_or_default(),
+        };
+        self.set_found(ids);
+        self.hint = Some(hint);
+        cx.notify();
+    }
+
+    fn find_duplicates(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.clone().filter(|_| self.hashing.is_none()) else { return };
+        let progress = Arc::new(Progress::default());
+        let shared = progress.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let groups = cx
+                .background_spawn(async move { disk_tree::duplicates(&tree, DUPLICATES_FROM, &shared.stop) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.duplicates = Some(groups);
+                v.hashing = None;
+                if v.hint == Some(Hint::Duplicates) {
+                    v.pick_hint(Hint::Duplicates, cx);
+                } else if v.query.duplicates {
+                    v.apply_filter(cx);
+                }
+                cx.notify();
+            });
+        });
+        self.hashing = Some(Scan { progress, _task: task });
+    }
+
+    /// The rows of the list: what was found, or the folder.
+    fn rows(&self) -> Arc<Vec<usize>> {
+        match (&self.found, &self.tree) {
+            (Some(f), _) => f.clone(),
+            (None, Some(t)) => Arc::new(t.children(self.at).collect()),
+            _ => Arc::default(),
         }
     }
-}
 
-impl Render for DiskUsageModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The cushion map is drawn in logical pixels: follow the UI scale.
-        let want = (crate::ui::sf(900.).round() as u32, crate::ui::sf(260.).round() as u32);
-        if self.map_size != want {
-            self.map_size = want;
-            self.rebuild_map();
+    // --------------------------------------------------------------- the picture
+
+    fn draw(&mut self, window: &Window, ground: u32, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.clone() else { return };
+        let scale = window.scale_factor();
+        let area = self.area.get().size;
+        let mut size = (f32::from(area.width) * scale, f32::from(area.height) * scale);
+        if size.0 < 8. || size.1 < 8. {
+            return;
         }
+        if self.shape == Shape::Rings {
+            let side = size.0.min(size.1);
+            size = (side, side);
+        }
+        let wish = Wish {
+            tree: Arc::as_ptr(&tree) as usize,
+            at: self.at,
+            size: (size.0 as u32, size.1 as u32),
+            shape: self.shape,
+            tint: self.tint,
+            lit: self.lit.clone(),
+            selected: if self.shape == Shape::Rings { self.selected.clone() } else { Vec::new() },
+            ground,
+        };
+        if self.wish.as_ref() == Some(&wish) {
+            return;
+        }
+        self.wish = Some(wish.clone());
+        let strip = (sf(20.) * scale).round();
+        self._draw = Some(cx.spawn_in(window, async move |this, cx| {
+            let (shown, at) = (tree.clone(), wish.at);
+            let (drawn, pixels, facts) = cx.background_spawn(async move { picture(&tree, &wish, strip) }).await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.facts = facts;
+                let (w, h) = match &drawn {
+                    Drawn::Map(_) => (size.0 as u32, size.1 as u32),
+                    Drawn::Rings(r) => (r.size as u32, r.size as u32),
+                };
+                if let Some(img) = image::RgbaImage::from_raw(w, h, pixels) {
+                    let image = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
+                    if let Some(old) = v.picture.replace(Picture { image, drawn, scale, at, tree: shown }) {
+                        let _ = window.drop_image(old.image);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The node under a point of the window, if the picture is up to date.
+    fn node_at(&self, pos: Point<Pixels>) -> Option<usize> {
+        let p = self.picture.as_ref().filter(|p| self.is_current(p))?;
+        let area = self.area.get();
+        let (mut x, mut y) = (f32::from(pos.x - area.origin.x) * p.scale, f32::from(pos.y - area.origin.y) * p.scale);
+        match &p.drawn {
+            Drawn::Map(m) => m.hit(x, y),
+            Drawn::Rings(r) => {
+                x -= (f32::from(area.size.width) * p.scale - r.size) / 2.;
+                y -= (f32::from(area.size.height) * p.scale - r.size) / 2.;
+                r.hit(x, y)
+            }
+        }
+    }
+
+    fn is_current(&self, p: &Picture) -> bool {
+        p.at == self.at && self.tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, &p.tree))
+    }
+
+    /// Where a node is on the map (layout pixels): its own place, or the one
+    /// around everything inside it.
+    fn place_of(&self, id: usize) -> Option<[f32; 4]> {
+        let p = self.picture.as_ref().filter(|p| self.is_current(p))?;
+        let Drawn::Map(map) = &p.drawn else { return None };
+        let found = map.frames.iter().find(|f| f.id == id).map(|f| [f.x0, f.y0, f.x1, f.y1]).or_else(|| {
+            let inside = |mut b: usize| loop {
+                if b == id {
+                    return true;
+                }
+                match p.tree.parent(b) {
+                    // Numbers grow with depth: past it there is nothing to find.
+                    Some(up) if up >= id => b = up,
+                    _ => return false,
+                }
+            };
+            map.blocks.iter().filter(|b| inside(b.id)).fold(None, |all: Option<[f32; 4]>, b| {
+                let a = all.unwrap_or([b.x0, b.y0, b.x1, b.y1]);
+                Some([a[0].min(b.x0), a[1].min(b.y0), a[2].max(b.x1), a[3].max(b.y1)])
+            })
+        })?;
+        Some(found.map(|v| v / p.scale))
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    fn with_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut FilePane, &mut Window, &mut Context<FilePane>) + 'static,
+    ) {
+        // The pane calls this view back: after the current update.
+        let pane = self.pane.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = pane.update(cx, |p, cx| f(p, window, cx));
+        });
+    }
+
+    fn go(&self, to: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_pane(window, cx, move |p, window, cx| p.navigate(to, window, cx));
+    }
+
+    /// Into a folder of the picture; a file is shown in its folder.
+    fn enter(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else { return };
+        if tree.node(id).is_dir() {
+            let dir = tree.path(id);
+            if self.found.is_some() {
+                self.reset_filter(window, cx);
+            }
+            self.go(page_of_root(&dir), window, cx);
+        } else {
+            self.reveal(id, window, cx);
+        }
+    }
+
+    fn reveal(&self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else { return };
+        let path = tree.path(id);
+        if tree.node(id).is_small() {
+            self.go(path, window, cx);
+        } else if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            let (dir, name) = (dir.to_path_buf(), name.to_string_lossy().into_owned());
+            self.with_pane(window, cx, move |p, window, cx| p.navigate_to_item(dir, name, window, cx));
+        } else {
+            self.go(path, window, cx);
+        }
+    }
+
+    fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.filter.clone() {
+            f.update(cx, |f, cx| f.set_value("", window, cx));
+        }
+        self.query = Filter::default();
+        self.clear_found();
+        cx.notify();
+    }
+
+    fn select(&mut self, id: usize, add: bool, cx: &mut Context<Self>) {
+        let small = self.tree.as_ref().is_some_and(|t| t.node(id).is_small());
+        match self.selected.iter().position(|s| *s == id) {
+            Some(i) if add => drop(self.selected.remove(i)),
+            None if add && !small => self.selected.push(id),
+            _ if add => {}
+            _ => self.selected = vec![id],
+        }
+        let row = self.rows().iter().position(|r| *r == id);
+        if let Some(row) = row {
+            self.cursor = Some(row);
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn step(&mut self, by: isize, add: bool, cx: &mut Context<Self>) {
+        let rows = self.rows();
+        if rows.is_empty() {
+            return;
+        }
+        let last = rows.len() as isize - 1;
+        let to = self.cursor.map_or(if by < 0 { last } else { 0 }, |c| (c as isize + by).clamp(0, last)) as usize;
+        self.cursor = Some(to);
+        if add {
+            if !self.selected.contains(&rows[to]) {
+                self.select(rows[to], true, cx);
+            }
+        } else {
+            self.select(rows[to], false, cx);
+        }
+    }
+
+    /// The selected items without those inside other selected ones, and their
+    /// size. The small files of a folder are not items.
+    fn chosen(&self) -> (Vec<PathBuf>, u64) {
+        let Some(tree) = &self.tree else { return Default::default() };
+        let set: HashSet<usize> = self.selected.iter().copied().collect();
+        let (mut paths, mut size) = (Vec::new(), 0);
+        for &id in &self.selected {
+            let covered = std::iter::successors(tree.parent(id), |p| tree.parent(*p)).any(|p| set.contains(&p));
+            if !covered && !tree.node(id).is_small() {
+                paths.push(tree.path(id));
+                size += tree.node(id).size;
+            }
+        }
+        (paths, size)
+    }
+
+    fn delete(&mut self, forever: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (paths, size) = self.chosen();
+        if paths.is_empty() {
+            return;
+        }
+        // A whole drive or a home folder is never meant.
+        let home = dirs::home_dir();
+        if paths.iter().any(|p| p.parent().is_none() || Some(p) == home.as_ref()) {
+            window.push_notification(tr("Эту папку целиком удалить нельзя"), cx);
+            return;
+        }
+        self.undo = None;
+        let (gone, since) = (paths.clone(), SystemTime::now());
+        let view = cx.entity().downgrade();
+        self.with_pane(window, cx, move |p, window, cx| {
+            p.delete_paths(paths, forever, window, cx, move |cx| {
+                let _ = view.update(cx, |v, cx| v.offer_undo(gone.clone(), since, size, cx));
+            });
+        });
+    }
+
+    fn offer_undo(&mut self, gone: Vec<PathBuf>, since: SystemTime, size: u64, cx: &mut Context<Self>) {
+        self.selected.clear();
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_FOR).await;
+            let _ = this.update(cx, |v, cx| {
+                v.undo = None;
+                cx.notify();
+            });
+        });
+        self.undo = Some((gone, since, size, timer));
+        cx.notify();
+    }
+
+    fn look(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.hover.or(self.selected.last().copied()).unwrap_or(self.at);
+        if let Some(tree) = &self.tree {
+            pane::look_at(&tree.path(id), window, cx);
+        }
+    }
+
+    // ------------------------------------------------------------------- render
+
+    fn filter_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(f) = &self.filter {
+            return f.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Фильтр: *.mp4 >1GB >2y :duplicates")));
+        self._subs.push(cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => {
+                this.query = Filter::parse(&input.read(cx).value());
+                this.apply_filter(cx);
+            }
+            InputEvent::PressEnter { .. } => this.focus.focus(window, cx),
+            _ => {}
+        }));
+        self.filter = Some(input.clone());
+        input
+    }
+
+    fn render_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let input = self.filter_input(window, cx);
+        let border = cx.theme().border;
+        let ready = self.tree.is_some();
+        let choice = |id: &'static str, icon: Lucide, tip: &'static str, on: bool| {
+            Button::new(id).ghost().small().icon(icon).tooltip(tip).selected(on).disabled(!ready)
+        };
+        h_flex()
+            .h(s(36.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(choice("du-map", Lucide::LayoutDashboard, tr("Карта"), self.shape == Shape::Map).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.set_look(Shape::Map, this.tint, cx);
+                }),
+            ))
+            .child(choice("du-rings", Lucide::ChartPie, tr("Кольца"), self.shape == Shape::Rings).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.set_look(Shape::Rings, this.tint, cx);
+                }),
+            ))
+            .child(div().w(px(1.)).h(s(16.)).mx_1().bg(border))
+            .child(choice("du-kind", Lucide::Shapes, tr("Цвет по содержимому"), self.tint == Tint::Kind).on_click(
+                cx.listener(|this, _, _, cx| this.set_look(this.shape, Tint::Kind, cx)),
+            ))
+            .child(choice("du-age", Lucide::CalendarClock, tr("Цвет по возрасту"), self.tint == Tint::Age).on_click(
+                cx.listener(|this, _, _, cx| this.set_look(this.shape, Tint::Age, cx)),
+            ))
+            .child(div().flex_1())
+            .when(self.hashing.is_some(), |d| {
+                d.child(div().text_xs().text_color(cx.theme().muted_foreground).child(tr("Сравниваю файлы…")))
+            })
+            .child(div().w(s(290.)).child(Input::new(&input).small().cleanable(true).disabled(!ready)))
+    }
+
+    /// The choice is remembered for the next analysis.
+    fn set_look(&mut self, shape: Shape, tint: Tint, cx: &mut Context<Self>) {
+        (self.shape, self.tint) = (shape, tint);
+        let mut general = crate::settings::General::get(cx);
+        general.ui.disk_rings = shape == Shape::Rings;
+        general.ui.disk_by_age = tint == Tint::Age;
+        crate::settings::set_general(general, cx);
+        if matches!(self.lit, Lit::Kind(_) | Lit::Age(_)) {
+            self.lit = self.found.clone().map_or(Lit::All, Lit::Nodes);
+        }
+        cx.notify();
+    }
+
+    fn render_picture(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, border, panel, accent) = (
-            theme.muted_foreground,
-            theme.border,
-            theme.sidebar,
-            theme.accent,
-        );
-        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let done = g.done;
-        let scanned_files = g.scanned_files;
-        let scanned_bytes = g.scanned_bytes;
-
-        if !done {
-            drop(g);
-            return v_flex()
-                .gap_3()
-                .p_2()
-                .child(div().text_sm().child(trf(
-                    "Сканирование {}… файлов: {}, объём: {}",
-                    &[&self.root_path.display(), &scanned_files, &fs::format_size(scanned_bytes)],
-                )))
-                .child(
-                    h_flex().justify_end().child(
-                        Button::new("du-cancel")
-                            .small()
-                            .label(tr("Отмена"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel.store(true, Ordering::Relaxed);
-                                window.close_dialog(cx);
-                            })),
-                    ),
-                )
-                .into_any_element();
-        }
-
-        let cur = g.nodes.get(self.current_node);
-        let cur_path = cur.map(|n| n.path.clone()).unwrap_or_else(|| self.root_path.clone());
-        let cur_size = cur.map_or(0, |n| n.size);
-        let cur_parent = cur.and_then(|n| n.parent);
-
-        let mut children: Vec<(usize, String, u64, u64, bool, u32)> = cur
-            .map(|c| {
-                c.children
-                    .iter()
-                    .filter_map(|&cid| {
-                        let n = g.nodes.get(cid)?;
-                        Some((cid, n.name.clone(), n.size, n.file_count, n.is_dir, n.color_rgb))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        children.sort_by_key(|a| std::cmp::Reverse(a.2));
-
-        let exts: Vec<ExtStat> = g.exts.iter().take(16).cloned().collect();
-        let sel_info = self
-            .selected_node
-            .and_then(|id| g.nodes.get(id))
-            .map(|n| (n.path.clone(), n.size, n.is_dir));
-        drop(g);
-
-        let mut tree_list = v_flex()
-            .id("du-tree")
-            .flex_1()
-            .h(crate::ui::s(230.))
-            .overflow_y_scroll()
-            .border_1()
-            .border_color(border)
-            .rounded_md()
-            .p_1()
-            .gap_1();
-
-        for (cid, name, sz, fcount, is_dir, color) in children.into_iter().take(120) {
-            let pct = if cur_size > 0 {
-                (sz as f32 / cur_size as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let is_sel = self.selected_node == Some(cid);
-            tree_list = tree_list.child(
-                h_flex()
-                    .id(("du-row", cid))
-                    .gap_2()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .when(is_sel, |d| d.bg(panel))
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                        if is_dir && ev.click_count() >= 2 {
-                            this.drill_into(cid, cx);
-                        } else {
-                            this.selected_node = Some(cid);
-                            this.rebuild_map();
-                            cx.notify();
-                        }
-                    }))
-                    .child(div().w(crate::ui::s(10.)).h(crate::ui::s(10.)).rounded_xs().bg(gpui_kit::rgb(color)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .child(if is_dir { format!("{name}/") } else { name }),
-                    )
-                    .child(
-                        div()
-                            .w(crate::ui::s(76.))
-                            .h(crate::ui::s(8.))
-                            .bg(panel)
-                            .rounded_xs()
-                            .overflow_hidden()
-                            .child(div().h_full().w(crate::ui::s(76. * pct)).bg(accent)),
-                    )
-                    .child(
-                        div()
-                            .w(crate::ui::s(72.))
-                            .text_xs()
-                            .text_color(muted)
-                            .text_right()
-                            .child(fs::format_size(sz)),
-                    )
-                    .child(
-                        div()
-                            .w(crate::ui::s(44.))
-                            .text_xs()
-                            .text_color(muted)
-                            .text_right()
-                            .child(format!("{:.0}%", pct * 100.0)),
-                    )
-                    .when(is_dir, |d| {
-                        d.child(
-                            div()
-                                .w(crate::ui::s(48.))
-                                .text_xs()
-                                .text_color(muted)
-                                .text_right()
-                                .child(format!("{fcount} ф.")),
-                        )
-                    }),
-            );
-        }
-
-        let mut ext_list = v_flex()
-            .id("du-exts")
-            .w(crate::ui::s(230.))
-            .h(crate::ui::s(230.))
-            .overflow_y_scroll()
-            .border_1()
-            .border_color(border)
-            .rounded_md()
-            .p_1()
-            .gap_1();
-
-        for (i, ex) in exts.into_iter().enumerate() {
-            let active = self.highlight_color == Some(ex.color_rgb);
-            let col = ex.color_rgb;
-            let label = if ex.ext.is_empty() {
-                tr("(без расш.)").to_string()
-            } else {
-                format!(".{}", ex.ext)
-            };
-            ext_list = ext_list.child(
-                h_flex()
-                    .id(("du-ext", i))
-                    .gap_2()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(panel))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.highlight_color = if this.highlight_color == Some(col) {
-                            None
-                        } else {
-                            Some(col)
-                        };
-                        this.rebuild_map();
-                        cx.notify();
-                    }))
-                    .child(div().w(crate::ui::s(10.)).h(crate::ui::s(10.)).rounded_xs().bg(gpui_kit::rgb(col)))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().child(label))
-                    .child(div().text_xs().text_color(muted).child(fs::format_size(ex.bytes))),
-            );
-        }
-
-        let (mw, mh) = self.map_size;
-        let origin_tracker = self.map_origin.clone();
-        let map_box = div()
-            .id("du-cushion-map")
+        let (primary, fg, frame_bg) = (theme.primary, theme.foreground, theme.sidebar);
+        let muted = theme.muted_foreground;
+        let (area, view) = (self.area.clone(), cx.entity().downgrade());
+        let mut boxed = div()
+            .id("du-picture")
             .relative()
-            .w(px(mw as f32))
-            .h(px(mh as f32))
-            .border_1()
-            .border_color(border)
-            .rounded_md()
+            .flex_1()
+            .min_h_0()
             .overflow_hidden()
-            .cursor_pointer()
-            .when_some(self.map_image.clone(), |d, image| {
-                d.child(img(image).w(px(mw as f32)).h(px(mh as f32)))
-            })
             .child(
                 canvas(
-                    move |bounds, _, _| {
-                        origin_tracker.set(bounds.origin);
+                    move |bounds, window, cx| {
+                        if area.replace(bounds).size != bounds.size {
+                            let view = view;
+                            window.defer(cx, move |_, cx| drop(view.update(cx, |_, cx| cx.notify())));
+                        }
                     },
                     |_, _, _, _| {},
                 )
                 .absolute()
                 .inset_0(),
             )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let over = this.node_at(ev.position);
+                if over != this.hover {
+                    this.hover = over;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if !over && this.hover.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                    let origin = this.map_origin.get();
-                    let x = f32::from(ev.position.x - origin.x);
-                    let y = f32::from(ev.position.y - origin.y);
-                    if let Some(leaf) = treemap::hit_test(&this.leaves, x, y) {
-                        this.selected_node = Some(leaf.node_id);
-                        this.rebuild_map();
-                        cx.notify();
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    this.focus.focus(window, cx);
+                    match this.node_at(ev.position) {
+                        Some(id) if ev.click_count >= 2 => {
+                            // Not all the way down at once: into the folder of
+                            // this one that holds the place.
+                            let Some(tree) = this.tree.clone() else { return };
+                            let into = std::iter::successors(Some(id), |i| tree.parent(*i))
+                                .take_while(|i| *i != this.at)
+                                .last()
+                                .unwrap_or(id);
+                            this.enter(into, window, cx);
+                        }
+                        Some(id) => this.select(id, ev.modifiers.secondary(cx), cx),
+                        // The middle of the rings leads up.
+                        None if this.shape == Shape::Rings && ev.click_count >= 2 => {
+                            this.with_pane(window, cx, |p, window, cx| p.go_up(window, cx));
+                        }
+                        None => {
+                            this.selected.clear();
+                            cx.notify();
+                        }
                     }
                 }),
             );
+        let Some(p) = &self.picture else { return boxed };
+        let (tree, scale) = (&p.tree, p.scale);
+        let shown = p.image.size(0);
+        let (w, h) = (shown.width.0 as f32 / scale, shown.height.0 as f32 / scale);
+        let layer = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h));
+        match &p.drawn {
+            Drawn::Map(map) => {
+                boxed = boxed.child(img(p.image.clone()).absolute().top_0().left_0().w(px(w)).h(px(h)));
+                // Names of folders, then of the files that have the room.
+                for f in map.frames.iter().filter(|f| f.x1 - f.x0 > sf(56.) * scale).take(250) {
+                    let n = tree.node(f.id);
+                    let wide = (f.x1 - f.x0) / scale;
+                    boxed = boxed.child(
+                        layer(f.x0 / scale, f.y0 / scale, wide, f.strip / scale)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_1()
+                            .bg(frame_bg)
+                            .text_xs()
+                            .text_color(fg)
+                            .child(div().min_w_0().truncate().child(tree.name(f.id).to_string()))
+                            .when(wide > sf(130.), |d| {
+                                d.child(div().flex_shrink_0().text_color(muted).child(fs::format_size(n.size)))
+                            }),
+                    );
+                }
+                let roomy = |b: &&treemap::Block| b.x1 - b.x0 > sf(84.) * scale && b.y1 - b.y0 > sf(30.) * scale;
+                for b in map.blocks.iter().filter(roomy).take(160) {
+                    let n = tree.node(b.id);
+                    let name = if n.is_small() { trf("Мелкие файлы: {}", &[&n.files]) } else { tree.name(b.id).to_string() };
+                    boxed = boxed.child(
+                        layer(b.x0 / scale, b.y0 / scale, (b.x1 - b.x0) / scale, sf(20.))
+                            .px_1()
+                            .pt_0p5()
+                            .text_xs()
+                            .text_color(white().opacity(0.92))
+                            .truncate()
+                            .child(name),
+                    );
+                }
+                let outline = |id: usize, color: Hsla, wide: f32| {
+                    let [x0, y0, x1, y1] = self.place_of(id)?;
+                    Some(layer(x0, y0, x1 - x0, y1 - y0).border(px(wide)).border_color(color))
+                };
+                boxed
+                    .children(self.hover.and_then(|id| outline(id, white().opacity(0.7), 1.)))
+                    .children(self.selected.iter().take(300).filter_map(|id| outline(*id, primary, 2.)))
+            }
+            Drawn::Rings(r) => {
+                let area = self.area.get().size;
+                let (x, y) = ((f32::from(area.width) - w) / 2., (f32::from(area.height) - h) / 2.);
+                let hole = r.hole() / scale;
+                let n = tree.node(p.at);
+                boxed.child(img(p.image.clone()).absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h))).child(
+                    layer(x + w / 2. - hole, y + h / 2. - hole, hole * 2., hole * 2.)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .px_2()
+                        .child(div().max_w_full().truncate().text_sm().child(tree.name(p.at).to_string()))
+                        .child(div().text_xs().text_color(muted).child(fs::format_size(n.size))),
+                )
+            }
+        }
+    }
 
-        let reveal_cb = self.on_reveal.clone();
-        v_flex()
-            .gap_2()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .when_some(cur_parent, |d, parent_id| {
-                        d.child(
-                            Button::new("du-up")
-                                .small()
-                                .label(tr("↑ Вверх"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.drill_into(parent_id, cx);
-                                })),
-                        )
-                    })
+    fn render_rows(&mut self, range: std::ops::Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(tree) = self.tree.clone() else { return Vec::new() };
+        let theme = cx.theme();
+        let (muted, hover_bg, active_bg, track) = (theme.muted_foreground, theme.list_hover, theme.list_active, theme.border);
+        let (rows, now) = (self.rows(), disk_tree::now());
+        let whole = match &self.found {
+            Some(_) => rows.first().map_or(1, |r| tree.node(*r).size),
+            None => tree.node(self.at).size,
+        }
+        .max(1);
+        let mut out = Vec::new();
+        for i in range {
+            let Some(&id) = rows.get(i) else { continue };
+            let n = *tree.node(id);
+            let color = match self.tint {
+                Tint::Kind => kind_look(n.kind()).1,
+                Tint::Age => AGES[age_of(n.newest, now)].2,
+            };
+            let share = (n.size as f32 / whole as f32).clamp(0., 1.);
+            let name = if n.is_small() { trf("Мелкие файлы: {}", &[&n.files]) } else { tree.name(id).to_string() };
+            let on = self.selected.contains(&id);
+            let place = self.found.as_ref().map(|_| {
+                let path = tree.path(id);
+                let dir = path.parent().unwrap_or(&path);
+                dir.strip_prefix(&tree.root).unwrap_or(dir).display().to_string()
+            });
+            out.push(
+                v_flex()
+                    .id(("du-row", id))
+                    .w_full()
+                    .h(s(34.))
+                    .px_2()
+                    .justify_center()
+                    .gap_1()
+                    .when(on, |d| d.bg(active_bg))
+                    .when(!on, |d| d.hover(|d| d.bg(hover_bg)))
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        let next = if *over { Some(id) } else { this.hover.filter(|h| *h != id) };
+                        if next != this.hover {
+                            this.hover = next;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        this.focus.focus(window, cx);
+                        if ev.click_count() >= 2 {
+                            this.enter(id, window, cx);
+                        } else {
+                            this.select(id, ev.modifiers().secondary(cx), cx);
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .text_sm()
+                            .child(
+                                Icon::new(if n.is_dir() { Lucide::Folder } else { Lucide::File })
+                                    .size(s(14.))
+                                    .text_color(rgb(color)),
+                            )
+                            .child(div().min_w_0().truncate().child(name))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .children(place.filter(|p| !p.is_empty())),
+                            )
+                            .child(div().flex_shrink_0().text_xs().text_color(muted).child(fs::format_size(n.size))),
+                    )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!(
-                                "{} · {} ({} файлов)",
-                                cur_path.display(),
-                                fs::format_size(cur_size),
-                                scanned_files
-                            )),
+                            .h(s(3.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(track)
+                            .child(div().h_full().rounded_full().w(relative(share.max(0.004))).bg(rgb(color))),
                     )
-                    .when(self.highlight_color.is_some(), |d| {
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn render_legend(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, hover_bg, active_bg) = (theme.muted_foreground, theme.list_hover, theme.list_active);
+        let items: Vec<(&'static str, u32, u64, Lit)> = match self.tint {
+            Tint::Kind => self.facts.kinds.iter().map(|(k, n)| (kind_look(*k).0, kind_look(*k).1, *n, Lit::Kind(*k))).collect(),
+            Tint::Age => {
+                AGES.iter().zip(self.facts.ages).enumerate().map(|(i, (a, n))| (a.1, a.2, n, Lit::Age(i))).collect()
+            }
+        };
+        h_flex().flex_wrap().children(items.into_iter().filter(|i| i.2 > 0).enumerate().map(|(i, (name, color, size, lit))| {
+            let on = self.lit == lit;
+            h_flex()
+                .id(("du-legend", i))
+                .w_1_2()
+                .h(s(24.))
+                .px_2()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .when(on, |d| d.bg(active_bg))
+                .when(!on, |d| d.hover(|d| d.bg(hover_bg)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.lit = if this.lit == lit {
+                        this.found.clone().map_or(Lit::All, Lit::Nodes)
+                    } else {
+                        lit.clone()
+                    };
+                    cx.notify();
+                }))
+                .child(div().size(s(9.)).flex_shrink_0().rounded_sm().bg(rgb(color)))
+                .child(div().flex_1().min_w_0().truncate().child(tr(name)))
+                .child(div().text_color(muted).child(fs::format_size(size)))
+        }))
+    }
+
+    fn render_hints(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, hover_bg, active_bg) = (theme.muted_foreground, theme.list_hover, theme.list_active);
+        // What could be freed: one copy of every file stays.
+        let spare = self.duplicates.as_ref().zip(self.tree.as_ref()).map(|(groups, tree)| {
+            groups.iter().map(|g| tree.node(g[0]).size * (g.len() as u64 - 1)).sum::<u64>()
+        });
+        let same = match spare {
+            Some(n) => fs::format_size(n),
+            None if self.hashing.is_some() => "…".to_string(),
+            None => tr("найти").to_string(),
+        };
+        let rows = self.hints.iter().map(|h| (h.0, fs::format_size(h.2))).chain([(Hint::Duplicates, same)]);
+        v_flex().children(rows.enumerate().map(|(i, (hint, size))| {
+            let on = self.hint == Some(hint);
+            h_flex()
+                .id(("du-hint", i))
+                .h(s(24.))
+                .px_2()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .when(on, |d| d.bg(active_bg))
+                .when(!on, |d| d.hover(|d| d.bg(hover_bg)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.hint == Some(hint) {
+                        this.reset_filter(window, cx);
+                    } else {
+                        this.pick_hint(hint, cx);
+                    }
+                }))
+                .child(div().flex_1().min_w_0().truncate().child(tr(hint_look(hint))))
+                .child(div().text_color(muted).child(size))
+        }))
+    }
+
+    fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let head = |text: String| div().px_2().pt_2().pb_1().text_xs().text_color(muted).child(text);
+        let rows = self.rows();
+        let title = match (&self.found, &self.tree) {
+            (Some(f), Some(t)) => {
+                let size = f.iter().map(|id| t.node(*id).size).sum::<u64>();
+                trf("Найдено: {}, {}", &[&f.len(), &fs::format_size(size)])
+            }
+            (_, Some(t)) => {
+                let n = t.node(self.at);
+                trf("{} в файлах: {}", &[&fs::format_size(n.size), &n.files])
+            }
+            _ => String::new(),
+        };
+        v_flex()
+            .w(s(310.))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(border)
+            .child(
+                h_flex().items_center().child(div().flex_1().min_w_0().child(head(title))).when(self.found.is_some(), |d| {
+                    d.child(
+                        Button::new("du-clear").ghost().xsmall().icon(Lucide::X).tooltip(tr("Показать всё")).on_click(
+                            cx.listener(|this, _, window, cx| this.reset_filter(window, cx)),
+                        ),
+                    )
+                    .pr_1()
+                }),
+            )
+            .child(
+                div().relative().flex_1().min_h_0().child(self.smooth.layer(&self.scroll.0.borrow().base_handle)).child(
+                    uniform_list("du-rows", rows.len(), cx.processor(Self::render_rows))
+                        .track_scroll(&self.scroll)
+                        .size_full(),
+                ),
+            )
+            .child(div().border_t_1().border_color(border).pb_1().child(head(
+                if self.tint == Tint::Kind { tr("Содержимое") } else { tr("Последнее изменение") }.to_string(),
+            )).child(self.render_legend(cx)))
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(border)
+                    .pb_1()
+                    .child(head(tr("Что можно удалить").to_string()))
+                    .child(self.render_hints(cx)),
+            )
+    }
+
+    /// The line under the picture: the selection with its buttons, the undo
+    /// offer, or what is under the mouse.
+    fn render_foot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let foot = h_flex().h(s(34.)).flex_shrink_0().px_2().gap_2().items_center().border_t_1().border_color(border).text_xs();
+        let text = |t: String| div().flex_1().min_w_0().truncate().child(t);
+        if let Some((gone, _, size, _)) = &self.undo {
+            let offer = h_flex().size_full().gap_2().items_center();
+            let offer = offer.child(text(trf("В корзину перемещено: {}, {}", &[&gone.len(), &fs::format_size(*size)]))).child(
+                Button::new("du-undo").small().icon(Lucide::Undo2).label(tr("Отменить")).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        let Some((gone, since, ..)) = this.undo.take() else { return };
+                        let back = crate::trash::undelete(gone, since);
+                        cx.spawn_in(window, async move |_, cx| {
+                            if let Ok(Err(e)) = back.await {
+                                let _ = cx.update(|window, cx| window.push_notification(crate::i18n::say(&e), cx));
+                            }
+                        })
+                        .detach();
+                        cx.notify();
+                    },
+                )),
+            );
+            return foot.child(crate::motion::fade("du-undo-in", offer));
+        }
+        let about = |id: usize| {
+            let tree = self.tree.as_ref()?;
+            let n = tree.node(id);
+            let changed = (n.newest > 0)
+                .then(|| fs::format_time(Some(std::time::UNIX_EPOCH + Duration::from_secs(n.newest as u64))));
+            let files = (n.is_dir() || n.is_small()).then(|| trf("файлов: {}", &[&n.files]));
+            let denied = (n.flags & disk_tree::DENIED != 0).then(|| tr("нет доступа").to_string());
+            let parts = [Some(tree.path(id).display().to_string()), Some(fs::format_size(n.size)), files, changed, denied];
+            Some(parts.into_iter().flatten().collect::<Vec<_>>().join("  ·  "))
+        };
+        let (paths, size) = self.chosen();
+        let over = self.hover.filter(|h| !self.selected.contains(h)).and_then(about);
+        if paths.is_empty() {
+            let line = over.or_else(|| self.selected.first().and_then(|id| about(*id))).or_else(|| about(self.at));
+            return foot.text_color(muted).child(text(line.unwrap_or_default()));
+        }
+        let line = over.unwrap_or_else(|| match paths.len() {
+            1 => about(*self.selected.last().unwrap_or(&self.at)).unwrap_or_default(),
+            n => trf("Выбрано: {}, {}", &[&n, &fs::format_size(size)]),
+        });
+        foot.child(text(line))
+            .when(self.selected.len() == 1, |d| {
+                d.child(Button::new("du-show").small().ghost().label(tr("Показать в папке")).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if let Some(id) = this.selected.first() {
+                            this.reveal(*id, window, cx);
+                        }
+                    },
+                )))
+            })
+            .child(
+                Button::new("du-trash")
+                    .small()
+                    .icon(Lucide::Trash)
+                    .label(tr("В корзину"))
+                    .on_click(cx.listener(|this, _, window, cx| this.delete(false, window, cx))),
+            )
+    }
+
+    /// The first page: drives, WSL and disk images of virtual machines.
+    fn render_places(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted, hover_bg, track, bar) =
+            (theme.border, theme.muted_foreground, theme.list_hover, theme.border, theme.primary);
+        let row = |id: ElementId, icon: Lucide, name: String, note: String| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .rounded_md()
+                .hover(|d| d.bg(hover_bg))
+                .child(Icon::new(icon).size(s(18.)).text_color(muted))
+                .child(div().flex_1().min_w_0().truncate().child(name))
+                .child(div().text_sm().text_color(muted).child(note))
+        };
+        let drives = self.drives.iter().filter(|d| d.mounted).enumerate().map(|(i, d)| {
+            let note = d.space.map_or(String::new(), |(free, total)| {
+                trf("занято {} из {}", &[&fs::format_size(total.saturating_sub(free)), &fs::format_size(total)])
+            });
+            let used = d.space.filter(|s| s.1 > 0).map(|(free, total)| 1. - free as f32 / total as f32);
+            let to = page_of_root(&d.path);
+            row(("du-drive", i).into(), Lucide::HardDrive, d.title(), note)
+                .when_some(used, |r, used| {
+                    r.child(
+                        div()
+                            .w(s(180.))
+                            .h(s(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(track)
+                            .child(div().h_full().rounded_full().w(relative(used.clamp(0., 1.))).bg(bar)),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| this.go(to.clone(), window, cx)))
+        });
+        let spots = self.spots.iter().enumerate().map(|(i, spot)| {
+            let (icon, note) = match spot.image {
+                Some(size) => (Lucide::Disc3, fs::format_size(size)),
+                None => (Lucide::Terminal, String::new()),
+            };
+            let (path, image) = (spot.path.clone(), spot.image.is_some());
+            row(("du-spot", i).into(), icon, spot.name.clone(), note).on_click(cx.listener(move |this, _, window, cx| {
+                let Some((dir, name)) = path.parent().zip(path.file_name()).filter(|_| image) else {
+                    return this.go(page_of_root(&path), window, cx);
+                };
+                let (dir, name) = (dir.to_path_buf(), name.to_string_lossy().into_owned());
+                this.with_pane(window, cx, move |p, window, cx| p.navigate_to_item(dir, name, window, cx));
+            }))
+        });
+        let has_spots = !self.spots.is_empty();
+        div()
+            .id("du-places")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(s(760.))
+                    .mx_auto()
+                    .p_4()
+                    .gap_1()
+                    .child(div().px_3().pb_2().text_lg().child(tr("Что занимает место")))
+                    .children(drives)
+                    .when(has_spots, |d| {
                         d.child(
-                            Button::new("du-clear-hl")
-                                .small()
-                                .label(tr("Сбросить фильтр"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.highlight_color = None;
-                                    this.rebuild_map();
-                                    cx.notify();
-                                })),
+                            div()
+                                .mt_3()
+                                .pt_3()
+                                .px_3()
+                                .pb_1()
+                                .border_t_1()
+                                .border_color(border)
+                                .text_sm()
+                                .text_color(muted)
+                                .child(tr("WSL и диски виртуальных машин")),
                         )
+                        .children(spots)
                     }),
             )
-            .child(h_flex().gap_2().child(tree_list).child(ext_list))
-            .child(map_box)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(
-                        match &sel_info {
-                            Some((p, sz, _)) => format!("{} — {}", p.display(), fs::format_size(*sz)),
-                            None => tr("Двойной клик по папке углубляется в карту; клик по расширению справа подсвечивает тип.").to_string(),
-                        },
-                    ))
-                    .when_some(sel_info.clone(), |d, (p, _, is_dir)| {
-                        let open_target = if is_dir { p.clone() } else { p.parent().unwrap_or(&p).to_path_buf() };
-                        let rev = reveal_cb.clone();
-                        let del_p = p.clone();
-                        d.child(
-                            Button::new("du-open")
-                                .small()
-                                .label(tr("Открыть"))
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    rev(open_target.clone(), window, cx);
-                                }),
-                        )
-                        .child(
-                            Button::new("du-trash")
-                                .small()
-                                .label(tr("В корзину"))
-                                .on_click(move |_, window, cx| {
-                                    drop(ops::run(ops::FileOp::Recycle, vec![del_p.clone()], None));
-                                    window.push_notification(tr("Отправлено в корзину"), cx);
-                                }),
-                        )
-                    })
-                    .child(
-                        Button::new("du-close")
-                            .small()
-                            .primary()
-                            .label(tr("Закрыть"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-            )
+            .into_any_element()
+    }
+
+    fn render_waiting(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let body = v_flex().size_full().items_center().justify_center().gap_2();
+        if self.failed {
+            return body.text_color(muted).child(tr("Папку не удалось прочитать")).into_any_element();
+        }
+        let (files, bytes) = self.scan.as_ref().map_or((0, 0), |s| {
+            (s.progress.files.load(Ordering::Relaxed), s.progress.bytes.load(Ordering::Relaxed))
+        });
+        body.child(div().text_lg().child(fs::format_size(bytes)))
+            .child(div().text_sm().text_color(muted).child(trf("Просмотрено файлов: {}", &[&files])))
             .into_any_element()
     }
 }
 
-fn scan_tree(
-    root: &Path,
-    cancel: &AtomicBool,
-    files_counter: &AtomicU64,
-    bytes_counter: &AtomicU64,
-) -> (Vec<FsNode>, Vec<ExtStat>) {
-    let mut nodes = vec![FsNode {
-        path: root.to_path_buf(),
-        name: fs::display_name(root),
-        ext: String::new(),
-        is_dir: true,
-        size: 0,
-        file_count: 0,
-        parent: None,
-        children: Vec::new(),
-        color_rgb: 0x64748B,
-    }];
-    let mut ext_map: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut stack = vec![0usize];
-    const MAX_NODES: usize = 350_000;
-
-    while let Some(dir_id) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) || nodes.len() >= MAX_NODES {
-            break;
-        }
-        let dir_path = nodes[dir_id].path.clone();
-        let Ok(entries) = fs::list_dir(&dir_path) else {
+/// Everything slow about a picture.
+fn picture(tree: &Tree, wish: &Wish, strip: f32) -> (Drawn, Vec<u8>, Facts) {
+    let now = disk_tree::now();
+    // The folder on screen and what is inside, by number: parents come first.
+    let mut inside = vec![false; tree.len()];
+    let mut kinds = [0u64; Kind::ALL.len()];
+    let mut facts = Facts::default();
+    inside[wish.at] = true;
+    for id in wish.at + 1..tree.len() {
+        if !tree.parent(id).is_some_and(|p| inside[p]) {
             continue;
+        }
+        inside[id] = true;
+        let n = tree.node(id);
+        if !n.is_dir() {
+            kinds[n.kind() as usize] += n.size;
+            facts.ages[age_of(n.newest, now)] += n.size;
+        }
+    }
+    facts.kinds = Kind::ALL.into_iter().zip(kinds).filter(|k| k.1 > 0).collect();
+    facts.kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
+
+    let mut lit = vec![matches!(wish.lit, Lit::All); tree.len()];
+    match &wish.lit {
+        Lit::All => {}
+        Lit::Nodes(ids) => {
+            ids.iter().for_each(|id| lit[*id] = true);
+            for id in 1..lit.len() {
+                lit[id] |= tree.parent(id).is_some_and(|p| lit[p]);
+            }
+            for id in (1..lit.len()).rev() {
+                if let Some(p) = tree.parent(id).filter(|_| lit[id]) {
+                    lit[p] = true;
+                }
+            }
+        }
+        Lit::Kind(_) | Lit::Age(_) => {
+            for id in (0..lit.len()).rev() {
+                let n = tree.node(id);
+                lit[id] |= !n.is_dir()
+                    && match wish.lit {
+                        Lit::Kind(k) => n.kind() == k,
+                        Lit::Age(a) => age_of(n.newest, now) == a,
+                        _ => false,
+                    };
+                if let Some(p) = tree.parent(id).filter(|_| lit[id]) {
+                    lit[p] = true;
+                }
+            }
+        }
+    }
+    let paint = |id: usize| {
+        let n = tree.node(id);
+        let color = match wish.tint {
+            _ if wish.selected.contains(&id) => 0xFFFFFF,
+            Tint::Kind => kind_look(n.kind()).1,
+            Tint::Age => AGES[age_of(n.newest, now)].2,
         };
-        let mut child_ids = Vec::with_capacity(entries.len());
-        for e in entries {
-            if e.link || nodes.len() >= MAX_NODES {
-                continue;
-            }
-            let full = dir_path.join(&e.name);
-            let color_rgb = if e.is_dir {
-                0x64748B
-            } else {
-                treemap::extension_color(&e.ext)
-            };
-            let id = nodes.len();
-            nodes.push(FsNode {
-                path: full,
-                name: e.name,
-                ext: e.ext.clone(),
-                is_dir: e.is_dir,
-                size: if e.is_dir { 0 } else { e.size },
-                file_count: if e.is_dir { 0 } else { 1 },
-                parent: Some(dir_id),
-                children: Vec::new(),
-                color_rgb,
-            });
-            child_ids.push(id);
-            if e.is_dir {
-                stack.push(id);
-            } else {
-                files_counter.fetch_add(1, Ordering::Relaxed);
-                bytes_counter.fetch_add(e.size, Ordering::Relaxed);
-                let stat = ext_map.entry(e.ext).or_insert((0, 0));
-                stat.0 = stat.0.saturating_add(e.size);
-                stat.1 = stat.1.saturating_add(1);
-            }
+        (color, !lit[id])
+    };
+    struct Sizes<'a>(&'a Tree);
+    impl treemap::Source for Sizes<'_> {
+        fn size(&self, id: usize) -> u64 {
+            self.0.node(id).size
         }
-        nodes[dir_id].children = child_ids;
-    }
-
-    // Bottom-up size & file_count accumulation.
-    for id in (1..nodes.len()).rev() {
-        let (sz, fc, parent) = (nodes[id].size, nodes[id].file_count, nodes[id].parent);
-        if let Some(p) = parent {
-            nodes[p].size = nodes[p].size.saturating_add(sz);
-            nodes[p].file_count = nodes[p].file_count.saturating_add(fc);
+        fn children(&self, id: usize) -> std::ops::Range<usize> {
+            self.0.children(id)
         }
     }
+    let (w, h) = wish.size;
+    match wish.shape {
+        Shape::Map => {
+            let map = treemap::layout(&Sizes(tree), wish.at, w as f32, h as f32, strip);
+            let px = treemap::paint_map(&map, w, h, wish.ground, &paint);
+            (Drawn::Map(map), px, facts)
+        }
+        Shape::Rings => {
+            let rings = treemap::rings(&Sizes(tree), wish.at, w as f32, RING_LEVELS);
+            let px = treemap::paint_rings(&rings, wish.ground, &paint);
+            (Drawn::Rings(rings), px, facts)
+        }
+    }
+}
 
-    let mut exts: Vec<ExtStat> = ext_map
+/// WSL distributions and the disk images of virtual machines (Windows).
+fn spots() -> Vec<Spot> {
+    let mut out: Vec<Spot> = crate::wsl::distros()
         .into_iter()
-        .map(|(ext, (bytes, count))| ExtStat {
-            color_rgb: treemap::extension_color(&ext),
-            ext,
-            bytes,
-            count,
-        })
+        .map(|name| Spot { path: crate::wsl::root_of(&name), name: format!("WSL: {name}"), image: None })
         .collect();
-    exts.sort_by_key(|a| std::cmp::Reverse(a.bytes));
-    (nodes, exts)
+    if cfg!(windows)
+        && let Some(local) = dirs::data_local_dir()
+    {
+        let mut places = vec![local.join("Docker").join("wsl")];
+        for base in [local.join("Packages"), local.join("wsl")] {
+            places.extend(std::fs::read_dir(base).into_iter().flatten().flatten().map(|e| e.path()));
+        }
+        let mut images = Vec::new();
+        for p in places {
+            for dir in [p.join("LocalState"), p.join("disk"), p.join("main"), p.join("data"), p] {
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let path = e.path();
+                    if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("vhdx"))
+                        && let Ok(m) = e.metadata()
+                    {
+                        images.push(Spot { name: path.display().to_string(), path, image: Some(m.len()) });
+                    }
+                }
+            }
+        }
+        images.sort_by_key(|i| std::cmp::Reverse(i.image));
+        out.extend(images);
+    }
+    out
+}
+
+impl Render for DiskView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = crate::glass::canvas(cx);
+        let c = Rgba::from(bg);
+        let part = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+        self.draw(window, part(c.r) << 16 | part(c.g) << 8 | part(c.b), cx);
+        let body = if self.dir.is_none() {
+            self.render_places(cx)
+        } else if self.tree.is_none() {
+            self.render_waiting(cx)
+        } else {
+            h_flex()
+                .size_full()
+                .child(
+                    v_flex().flex_1().min_w_0().h_full().child(self.render_picture(cx)).child(self.render_foot(cx)),
+                )
+                .child(self.render_panel(cx))
+                .into_any_element()
+        };
+        let bar = self.dir.is_some().then(|| self.render_bar(window, cx).into_any_element());
+        v_flex()
+            .id("disk-view")
+            .size_full()
+            .overflow_hidden()
+            .bg(bg)
+            .track_focus(&self.focus)
+            .key_context(pane::CONTEXT)
+            .on_action(cx.listener(|this, _: &pane::Open, window, cx| {
+                if let Some(id) = this.selected.last().copied() {
+                    this.enter(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &pane::GoUp, window, cx| {
+                this.with_pane(window, cx, |p, window, cx| p.go_up(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &pane::GoBack, window, cx| {
+                this.with_pane(window, cx, |p, window, cx| p.go_back(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &pane::GoForward, window, cx| {
+                this.with_pane(window, cx, |p, window, cx| p.go_forward(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &pane::Refresh, _, cx| this.rescan(cx)))
+            .on_action(cx.listener(|this, _: &crate::workspace::CopyOrRefresh, _, cx| this.rescan(cx)))
+            .on_action(cx.listener(|this, _: &pane::DeleteToTrash, window, cx| this.delete(false, window, cx)))
+            .on_action(cx.listener(|this, _: &pane::DeletePermanently, window, cx| this.delete(true, window, cx)))
+            .on_action(cx.listener(|this, _: &pane::QuickLook, window, cx| this.look(window, cx)))
+            .on_action(cx.listener(|this, _: &pane::SelectPrev, _, cx| this.step(-1, false, cx)))
+            .on_action(cx.listener(|this, _: &pane::SelectNext, _, cx| this.step(1, false, cx)))
+            .on_action(cx.listener(|this, _: &pane::ExtendPrev, _, cx| this.step(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &pane::ExtendNext, _, cx| this.step(1, true, cx)))
+            .on_action(cx.listener(|this, _: &pane::ClearSelection, window, cx| {
+                if this.selected.is_empty() {
+                    this.reset_filter(window, cx);
+                }
+                this.selected.clear();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &pane::CopyPath, window, cx| {
+                let (paths, _) = this.chosen();
+                if !paths.is_empty() {
+                    this.with_pane(window, cx, move |p, window, cx| p.copy_paths(paths, window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::workspace::FocusFilter, window, cx| {
+                if let Some(f) = &this.filter {
+                    f.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            }))
+            .children(bar)
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_page, page, page_of_root, target, up};
+    use core::prelude::v1::test;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn pages_and_folders() {
+        let dir = if cfg!(windows) { r"C:\Users\me" } else { "/home/me" };
+        let p = page(Path::new(dir));
+        assert!(is_page(&p) && is_page(Path::new("disk:///")) && !is_page(Path::new(dir)));
+        assert_eq!(target(&p), Some(PathBuf::from(dir)));
+        assert_eq!(target(Path::new("disk:///")), None);
+        // Up to the root of the drive, then to all drives.
+        let mut at = p;
+        for _ in 0..2 {
+            at = up(&at).unwrap();
+        }
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        assert_eq!(target(&at), Some(PathBuf::from(root)));
+        assert_eq!(at, page_of_root(Path::new(root)));
+        assert_eq!(target(&up(&at).unwrap()), None);
+        assert_eq!(up(Path::new("disk:///")), None);
+    }
 }

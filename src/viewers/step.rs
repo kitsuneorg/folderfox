@@ -236,10 +236,10 @@ fn data_info(src: &str, info: &mut Info) {
 }
 
 fn read_text(path: &Path, limit: u64) -> Result<(String, u64), String> {
-    let f = std::fs::File::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&e]))?;
+    let f = std::fs::File::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&crate::i18n::say(&e)]))?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut buf = Vec::new();
-    f.take(limit).read_to_end(&mut buf).map_err(|e| trf("Ошибка чтения: {}", &[&e]))?;
+    f.take(limit).read_to_end(&mut buf).map_err(|e| trf("Ошибка чтения: {}", &[&crate::i18n::say(&e)]))?;
     Ok((String::from_utf8_lossy(&buf).into_owned(), len))
 }
 
@@ -260,8 +260,8 @@ pub fn load(path: &Path) -> (Info, Result<Mesh, String>) {
         return (info, Err(tr("3D-вид для этого STEP не получился: файл слишком большой").into()));
     }
     let mesh = match crate::preview_client::step_tessellate(path) {
-        Ok(tris) => Mesh::new(tris).map_err(|e| trf("3D-вид для этого STEP не получился: {}", &[&e])),
-        Err(e) => Err(trf("3D-вид для этого STEP не получился: {}", &[&e])),
+        Ok(tris) => Mesh::new(tris).map_err(|e| trf("3D-вид для этого STEP не получился: {}", &[&crate::i18n::say(&e)])),
+        Err(e) => Err(trf("3D-вид для этого STEP не получился: {}", &[&crate::i18n::say(&e)])),
     };
     (info, mesh)
 }

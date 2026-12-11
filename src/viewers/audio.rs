@@ -20,7 +20,7 @@ fn hms(secs: u64) -> String {
 }
 
 pub fn load(path: &Path) -> Result<(Info, Option<Bgra>), String> {
-    let file = lofty::read_from_path(path).map_err(|e| trf("Не удалось прочитать аудиофайл: {}", &[&e]))?;
+    let file = lofty::read_from_path(path).map_err(|e| trf("Не удалось прочитать аудиофайл: {}", &[&crate::i18n::say(&e)]))?;
     let mut info = Info::new();
     let p = file.properties();
     let secs = p.duration().as_secs();

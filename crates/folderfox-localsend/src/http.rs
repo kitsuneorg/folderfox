@@ -172,7 +172,7 @@ fn handle_connection<S: Read + Write>(
             if st.pin_guard.blocked(peer_addr.ip(), now) {
                 return write_response(reader.get_mut(), 429, "Too Many Requests", b"{\"message\":\"Too many attempts\"}");
             }
-            if let Some(req_pin) = st.pin.lock().unwrap().as_deref()
+            if let Some(req_pin) = st.pin.lock().unwrap_or_else(|e| e.into_inner()).as_deref()
                 && !req_pin.is_empty()
             {
                 match qparams.get("pin") {

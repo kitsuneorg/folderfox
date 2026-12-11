@@ -13,7 +13,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -86,7 +86,7 @@ impl PropChooserModal {
                     .spawn(async move { folderfox_win::propcols::list_viewable_properties() })
                     .await;
                 if !all.is_empty() {
-                    let mut g = cat.lock().unwrap();
+                    let mut g = cat.lock().unwrap_or_else(|e| e.into_inner());
                     for p in all {
                         if !g.iter().any(|(c, _)| c == &p.canonical) {
                             g.push((p.canonical, p.display_name));
@@ -109,8 +109,7 @@ impl Render for PropChooserModal {
         let chosen = active_columns(cx);
         let items: Vec<(String, String)> = self
             .catalog
-            .lock()
-            .unwrap()
+            .lock().unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(c, d)| q.is_empty() || d.to_lowercase().contains(&q) || c.to_lowercase().contains(&q))
             .take(150)
@@ -138,7 +137,7 @@ impl Render for PropChooserModal {
                     .items_center()
                     .cursor_pointer()
                     .child(Checkbox::new(("pc-chk", i)).checked(is_on))
-                    .child(div().flex_1().text_sm().child(label))
+                    .child(div().flex_1().text_sm().child(crate::i18n::label(&label).to_string()))
                     .child(div().text_xs().text_color(muted).child(canon))
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let g = cx.default_global::<PropColsGlobal>();
@@ -162,11 +161,7 @@ impl Render for PropChooserModal {
         v_flex()
             .gap_3()
             .child(Input::new(&self.filter).small())
-            .child(div().text_xs().text_color(muted).child(format!(
-                "Выбрано: {} / {}",
-                chosen.len(),
-                MAX_PROPERTY_COLUMNS
-            )))
+            .child(div().text_xs().text_color(muted).child(trf("Выбрано: {} / {}", &[&chosen.len(), &MAX_PROPERTY_COLUMNS])))
             .child(list)
             .child(
                 h_flex().justify_end().child(

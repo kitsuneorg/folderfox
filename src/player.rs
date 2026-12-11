@@ -88,8 +88,13 @@ fn candidates() -> Vec<PathBuf> {
         if let Some(home) = dirs::home_dir() {
             dirs.push(home.join("scoop").join("apps").join("mpv").join("current"));
         }
-        for dir in dirs {
+        for (i, dir) in dirs.into_iter().enumerate() {
             names.extend(files.iter().map(|f| dir.join(f)));
+            if i == 0 {
+                // The one downloaded here is checked, so it goes before
+                // whatever lies in other folders.
+                names.extend(crate::deps::path(files[0]));
+            }
         }
         // Then the folders of PATH, by full path: a bare name would also
         // be looked for in the current folder.
@@ -104,10 +109,24 @@ fn candidates() -> Vec<PathBuf> {
     names
 }
 
+static API: OnceLock<Api> = OnceLock::new();
+/// Looked for and not found; asked on every redraw.
+static MISSING: AtomicBool = AtomicBool::new(false);
+
+/// A library was downloaded: the next question looks for it. One already
+/// loaded stays until the program ends.
+pub fn look_again() {
+    MISSING.store(false, Ordering::Relaxed);
+}
+
 fn api() -> Option<&'static Api> {
-    static API: OnceLock<Option<Api>> = OnceLock::new();
-    API.get_or_init(|| {
-        candidates().into_iter().find_map(|name| unsafe {
+    if let Some(api) = API.get() {
+        return Some(api);
+    }
+    if MISSING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let found = candidates().into_iter().find_map(|name| unsafe {
             let lib = libloading::Library::new(&name).ok()?;
             macro_rules! sym {
                 ($name:literal) => {
@@ -131,9 +150,14 @@ fn api() -> Option<&'static Api> {
                 render_free: sym!("mpv_render_context_free"),
                 _lib: lib,
             })
-        })
-    })
-    .as_ref()
+        });
+    match found {
+        Some(api) => Some(API.get_or_init(|| api)),
+        None => {
+            MISSING.store(true, Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 /// Whether libmpv was found.
@@ -149,6 +173,8 @@ pub struct State {
     pub paused: bool,
     pub volume: f64,
     pub muted: bool,
+    /// Picture size as shown (rotation and pixel shape applied); 0 until known.
+    pub video: (u32, u32),
 }
 
 enum Cmd {
@@ -198,7 +224,7 @@ impl Drop for Player {
 impl Player {
     /// Opens `path`; without `video` only the sound plays (no frames).
     pub fn open(path: &Path, volume: f64, video: bool) -> Result<Player, String> {
-        let api = api().ok_or_else(|| crate::i18n::tr("Нужен mpv (libmpv) — см. Настройки → Предпросмотр").to_string())?;
+        let api = api().ok_or_else(|| crate::i18n::tr("Нужен mpv (libmpv) — см. Настройки → Программы").to_string())?;
         let shared = Arc::new(Shared {
             commands: Mutex::new(VecDeque::new()),
             size: Mutex::new((640, 360)),
@@ -396,6 +422,7 @@ unsafe fn run(api: &Api, file: &CStr, volume: f64, video: bool, shared: &Arc<Sha
         let (p_pause, p_pos, p_dur, p_vol, p_mute) =
             (prop("pause"), prop("time-pos"), prop("duration"), prop("volume"), prop("mute"));
         let p_eof = prop("eof-reached");
+        let (p_dw, p_dh) = (prop("dwidth"), prop("dheight"));
         let get_f = |p: &CString| {
             let mut v = 0f64;
             ((api.get_property)(mpv, p.as_ptr(), FORMAT_DOUBLE, &mut v as *mut f64 as *mut c_void) >= 0).then_some(v)
@@ -496,6 +523,9 @@ unsafe fn run(api: &Api, file: &CStr, volume: f64, video: bool, shared: &Arc<Sha
                 s.duration = get_f(&p_dur).unwrap_or(s.duration);
                 s.volume = get_f(&p_vol).unwrap_or(s.volume);
                 s.muted = get_b(&p_mute).unwrap_or(s.muted);
+                if video && let (Some(w), Some(h)) = (get_f(&p_dw), get_f(&p_dh)) {
+                    s.video = (w as u32, h as u32);
+                }
             }
             let guard = shared.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !shared.redraw.load(Ordering::Relaxed)

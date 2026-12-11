@@ -98,7 +98,7 @@ pub fn plan_batch_rename(
     case_insensitive: bool,
 ) -> Result<RenamePlan, String> {
     let re = if rule.use_regex && !rule.find.is_empty() {
-        Some(regex::Regex::new(&rule.find).map_err(|e| format!("invalid regex: {e}"))?)
+        Some(regex::Regex::new(&rule.find).map_err(|e| format!("invalid regular expression: {e}"))?)
     } else {
         None
     };

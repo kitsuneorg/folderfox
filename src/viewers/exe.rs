@@ -80,7 +80,7 @@ macro_rules! facts {
 }
 
 pub fn info(path: &Path) -> Result<Info, String> {
-    let map = FileMap::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&e]))?;
+    let map = FileMap::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&crate::i18n::say(&e)]))?;
     let bytes: &[u8] = map.as_ref();
     let pe = PeFile::from_bytes(bytes).map_err(|_| tr("Это не исполняемый файл PE или он повреждён").to_string())?;
     let facts = match pe {

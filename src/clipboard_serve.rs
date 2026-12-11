@@ -101,7 +101,7 @@ pub fn run() -> i32 {
         return report(false);
     }
     let Some((paths, cut, uri_list)) = decode_request(&data) else { return report(false) };
-    let payloads = Payloads::build(&paths, cut, uri_list, |p| crate::ops::uri_encode(p));
+    let payloads = Payloads::build(&paths, cut, uri_list, crate::ops::uri_encode);
     let set = |v: &str| std::env::var_os(v).is_some_and(|x| !x.is_empty());
     if set("WAYLAND_DISPLAY") && serve_wayland(&payloads) {
         return 0;

@@ -83,7 +83,7 @@ impl ThemeStudioModal {
                 cx.refresh_windows();
                 self.status = trf("Тема «{}» применена", &[&name]);
             }
-            Err(e) => self.status = e,
+            Err(e) => self.status = crate::i18n::say(&e),
         }
         cx.notify();
     }
@@ -104,11 +104,11 @@ impl ThemeStudioModal {
                             let _ = themes::scan_user();
                             self.status = trf("Сохранено: {}", &[&path.display()]);
                         }
-                        Err(e) => self.status = e.to_string(),
+                        Err(e) => self.status = crate::i18n::say(&e),
                     }
                 }
             }
-            Err(e) => self.status = e,
+            Err(e) => self.status = crate::i18n::say(&e),
         }
         cx.notify();
     }
@@ -136,7 +136,7 @@ impl Render for ThemeStudioModal {
                 contrast_ratio(t.text, t.canvas),
                 contrast_ratio(t.text, t.surface)
             ),
-            Err(e) => format!("Ошибка: {e}"),
+            Err(e) => trf("Ошибка: {}", &[&crate::i18n::say(e)]),
         };
 
         let row = |label: &'static str, input: &Entity<InputState>| {

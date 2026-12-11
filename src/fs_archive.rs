@@ -39,7 +39,13 @@ pub fn is_archive_name(lower: &str) -> bool {
         || lower.ends_with(".rar")
         || lower.ends_with(".iso")
         || lower.ends_with(".udf")
+        || is_split_name(lower)
         || stream_of(lower).is_some()
+}
+
+/// The first part of a split archive; the others are found from it.
+fn is_split_name(lower: &str) -> bool {
+    lower.ends_with(".7z.001") || lower.ends_with(".zip.001")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +80,7 @@ fn holds_tar(arc: &Path, comp: Comp) -> bool {
 
 fn kind_of(arc: &Path) -> Kind {
     let lower = arc.to_string_lossy().to_lowercase();
+    let lower = if is_split_name(&lower) { lower.trim_end_matches(".001") } else { lower.as_str() };
     if lower.ends_with(".zip") {
         Kind::Zip
     } else if lower.ends_with(".7z") {
@@ -83,7 +90,7 @@ fn kind_of(arc: &Path) -> Kind {
     } else if lower.ends_with(".iso") || lower.ends_with(".udf") {
         Kind::Iso
     } else {
-        match stream_of(&lower) {
+        match stream_of(lower) {
             Some((_, comp, true)) => Kind::Tar(comp),
             Some((_, comp, false)) if holds_tar(arc, comp) => Kind::Tar(comp),
             Some((_, comp, false)) => Kind::Single(comp),
@@ -348,6 +355,14 @@ pub fn extract_limited(arc: &Path, inner: &str, dest: &Path, limit: u64) -> Resu
     extract_limited_observed(arc, inner, dest, limit, &NoObserver)
 }
 
+/// Whether unpacking would strew several items over a folder.
+pub fn many_tops(arc: &Path) -> bool {
+    let Ok(items) = index(arc) else { return false };
+    let mut tops = items.iter().filter_map(|i| i.path.split('/').find(|p| !p.is_empty() && *p != "."));
+    let first = tops.next();
+    tops.any(|t| Some(t) != first)
+}
+
 /// (unpacked bytes, file count) of `inner` (a file or a folder) in the archive.
 pub fn inner_totals(arc: &Path, inner: &str) -> Option<(u64, u64)> {
     let prefix = format!("{inner}/");
@@ -401,7 +416,7 @@ fn extract_limited_observed(
 pub fn stem(arc: &Path) -> String {
     let name = arc.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let lower = name.to_lowercase();
-    let cut = [".zip", ".7z", ".rar", ".iso", ".udf"]
+    let cut = [".zip", ".7z", ".zip.001", ".7z.001", ".rar", ".iso", ".udf"]
         .iter()
         .find(|s| lower.ends_with(*s))
         .map(|s| s.len())
@@ -652,7 +667,8 @@ fn unpack_with_password(
         })
         .map_err(|msg| {
             if is_password_error(&msg) {
-                format!("{PASSWORD_REQUIRED_PREFIX} {msg}")
+                let what = if password.is_some() { tr("неверный пароль") } else { tr("архив защищён паролем") };
+                format!("{PASSWORD_REQUIRED_PREFIX} {what}")
             } else {
                 msg
             }
@@ -679,7 +695,7 @@ fn unpack_with_password(
 
 /// Files can be added to zip and tar archives (plain or gz/bz2/xz/zst).
 pub fn writable(arc: &Path) -> bool {
-    matches!(kind_of(arc), Kind::Zip | Kind::Tar(_))
+    matches!(kind_of(arc), Kind::Zip | Kind::Tar(_)) && !is_split_name(&arc.to_string_lossy().to_lowercase())
 }
 
 /// Adds `sources` (files or folders on disk) into the folder `inner_dir`
@@ -711,7 +727,7 @@ pub fn tree_totals(sources: &[PathBuf]) -> (u64, u64) {
 }
 
 /// How hard new archive entries are compressed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Level {
     /// Stored as is (zip "stored", xz preset 0, zstd uncompressed).
     Store,
@@ -754,6 +770,22 @@ impl Level {
     }
 }
 
+/// What goes into an archive: (file on disk, name inside); names ending in '/'
+/// are folders. `taken` are the names in use, with the new ones added.
+fn plan_of(taken: &mut BTreeSet<String>, base: &str, sources: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut plan: Vec<(PathBuf, String)> = Vec::new();
+    for src in sources {
+        let name = src.file_name().ok_or_else(|| tr("не архив").to_string())?.to_string_lossy().into_owned();
+        let target = free_inner(taken, base, &name);
+        let first = plan.len();
+        collect(src, &target, &mut plan, 0)?;
+        for (_, n) in &plan[first..] {
+            taken.insert(n.trim_end_matches('/').to_string());
+        }
+    }
+    Ok(plan)
+}
+
 fn add_with(
     arc: &Path,
     inner_dir: &str,
@@ -763,7 +795,7 @@ fn add_with(
     obs: &dyn Observer,
 ) -> Result<(), String> {
     let kind = kind_of(arc);
-    if !matches!(kind, Kind::Zip | Kind::Tar(_)) {
+    if !writable(arc) {
         return Err(tr("в архив этого формата добавлять нельзя: только zip и tar").into());
     }
     // A link to the archive is followed: the real file is rewritten, the link stays.
@@ -775,18 +807,7 @@ fn add_with(
     // A missing archive is a new, empty one (see `create`).
     let mut taken: BTreeSet<String> =
         if arc.exists() { index(arc)?.iter().map(|i| i.path.clone()).collect() } else { BTreeSet::new() };
-    let base = clean(inner_dir);
-    // (file on disk, name in the archive); names ending in '/' are folders.
-    let mut plan: Vec<(PathBuf, String)> = Vec::new();
-    for src in sources {
-        let name = src.file_name().ok_or_else(|| tr("не архив").to_string())?.to_string_lossy().into_owned();
-        let target = free_inner(&taken, &base, &name);
-        let first = plan.len();
-        collect(src, &target, &mut plan, 0)?;
-        for (_, n) in &plan[first..] {
-            taken.insert(n.trim_end_matches('/').to_string());
-        }
-    }
+    let plan = plan_of(&mut taken, &clean(inner_dir), sources)?;
     let tmp = part_of(arc, "part");
     let result = match kind {
         Kind::Zip => add_zip(arc, &tmp, &plan, level, password, obs),
@@ -902,7 +923,7 @@ pub fn remove_totals(arc: &Path, inners: &[String]) -> (u64, u64) {
 /// archive untouched and removes the temp file.
 fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn Observer) -> Result<(), String> {
     let kind = kind_of(arc);
-    if !matches!(kind, Kind::Zip | Kind::Tar(_)) {
+    if !writable(arc) {
         return Err(read_only_error());
     }
     if obs.cancelled() {
@@ -992,20 +1013,22 @@ pub fn rename_inner(arc: &Path, inner: &str, new_name: &str, obs: &dyn Observer)
     Ok(to)
 }
 
-/// A name a new archive can get: zip or tar (plain or gz/bz2/xz/zst), and rar
+/// A name a new archive can get: zip, 7z or tar (plain or gz/bz2/xz/zst), and rar
 /// when the external `rar` program is installed.
 pub fn creatable(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".zip")
+        || lower.ends_with(".7z")
         || stream_of(&lower).is_some_and(|(_, _, tar)| tar)
         || (lower.ends_with(".rar") && rar_binary().is_some())
 }
 
 /// True when a new archive of this name can be protected by a password
-/// (zip: AES-256; rar: `-hp`). Tar formats have no encryption.
+/// (zip and 7z: AES-256; rar: `-hp`). Tar formats have no encryption. The same
+/// formats can be split into parts.
 pub fn supports_password(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.ends_with(".zip") || (lower.ends_with(".rar") && rar_binary().is_some())
+    lower.ends_with(".zip") || lower.ends_with(".7z") || (lower.ends_with(".rar") && rar_binary().is_some())
 }
 
 /// The first `names` file that exists (and is executable on Unix) in `dirs`.
@@ -1052,10 +1075,13 @@ pub fn rar_binary() -> Option<&'static Path> {
 
 /// Command line (without the program) that packs `sources` into `arc`.
 /// The password is passed as `-hp<password>` (it also encrypts file names).
-fn rar_args(arc: &Path, sources: &[PathBuf], level: Level, password: Option<&str>) -> Vec<std::ffi::OsString> {
+fn rar_args(arc: &Path, sources: &[PathBuf], how: &Packing) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec!["a".into(), "-ep1".into(), "-idq".into(), "-r".into()];
-    args.push(format!("-m{}", level.rar_method()).into());
-    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+    args.push(format!("-m{}", how.level.rar_method()).into());
+    if let Some(size) = how.volume {
+        args.push(format!("-v{size}b").into());
+    }
+    if let Some(pw) = how.password() {
         args.push(format!("-hp{pw}").into());
     }
     args.push("--".into());
@@ -1064,31 +1090,38 @@ fn rar_args(arc: &Path, sources: &[PathBuf], level: Level, password: Option<&str
     args
 }
 
+/// The parts `<name>.part1.rar`, `<name>.part2.rar`... of the rar `arc`.
+fn rar_parts(arc: &Path) -> Vec<PathBuf> {
+    let base = format!("{}.part", crate::util::name_key(&stem(arc)));
+    let is_part = |p: &PathBuf| {
+        let name = crate::util::name_key(&p.file_name().unwrap_or_default().to_string_lossy());
+        name.strip_prefix(&base)
+            .and_then(|n| n.strip_suffix(".rar").or_else(|| n.strip_suffix(".RAR")))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let dir = arc.parent().unwrap_or(Path::new(""));
+    let mut parts: Vec<PathBuf> =
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(is_part).collect();
+    parts.sort_by_key(|p| (p.as_os_str().len(), p.clone()));
+    parts
+}
+
 /// Packs `sources` into the new rar archive `arc` with the external `rar`.
 /// Progress is the growth of the archive file against the size of the
 /// sources. On cancel or failure the partial archive is removed.
-fn create_rar(
-    arc: &Path,
-    sources: &[PathBuf],
-    level: Level,
-    password: Option<&str>,
-    obs: &dyn Observer,
-) -> Result<(), String> {
+fn create_rar(arc: &Path, sources: &[PathBuf], how: &Packing, obs: &dyn Observer) -> Result<PathBuf, String> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
     let bin = rar_binary().ok_or_else(|| tr("не найден rar: установите WinRAR или rar").to_string())?;
-    let mut plan = Vec::new();
-    for s in sources {
-        let name = s.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        collect(s, &name, &mut plan, 0)?;
+    if let Some(taken) = rar_parts(arc).first().filter(|_| how.volume.is_some()) {
+        return Err(trf("«{}» уже существует", &[&taken.file_name().unwrap_or_default().to_string_lossy()]));
     }
-    let total: u64 = plan.iter().filter(|(_, n)| !n.ends_with('/')).filter_map(|(p, _)| p.metadata().ok()).map(|m| m.len()).sum();
-    obs.set_total(total, 1);
+    obs.set_total(tree_totals(sources).0, 1);
     // Absolute paths: a name can then never read as a switch or "@listfile".
     let abs: Vec<PathBuf> = sources.iter().map(|s| std::path::absolute(s).unwrap_or_else(|_| s.clone())).collect();
     let arc_abs = std::path::absolute(arc).unwrap_or_else(|_| arc.to_path_buf());
     let mut cmd = Command::new(bin);
-    cmd.args(rar_args(&arc_abs, &abs, level, password))
+    cmd.args(rar_args(&arc_abs, &abs, how))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -1118,12 +1151,11 @@ fn create_rar(
             Ok(None) => {}
             Err(e) => break Err(e.to_string()),
         }
-        if let Ok(m) = std::fs::metadata(&arc_abs) {
-            let len = m.len();
-            if len > seen {
-                obs.bytes(len - seen);
-                seen = len;
-            }
+        let written = if how.volume.is_some() { rar_parts(&arc_abs) } else { vec![arc_abs.clone()] };
+        let len: u64 = written.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+        if len > seen {
+            obs.bytes(len - seen);
+            seen = len;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -1139,46 +1171,85 @@ fn create_rar(
         }
         Err(e) => Err(e),
     };
+    let parts = if how.volume.is_some() { rar_parts(&arc_abs) } else { Vec::new() };
     if result.is_err() {
-        let _ = std::fs::remove_file(&arc_abs);
+        for p in parts.iter().chain([&arc_abs]) {
+            let _ = std::fs::remove_file(p);
+        }
     }
-    result
+    result.map(|()| parts.into_iter().next().unwrap_or(arc_abs))
+}
+
+/// How a new archive is packed.
+#[derive(Clone, Debug, Default)]
+pub struct Packing {
+    pub level: Level,
+    /// zip, 7z and rar only; an empty one is none.
+    pub password: Option<String>,
+    /// Dictionary of a 7z in bytes; `None` goes by the level.
+    pub dict: Option<u32>,
+    /// Size of one part in bytes when the archive is split (zip, 7z, rar).
+    pub volume: Option<u64>,
+}
+
+impl Packing {
+    fn password(&self) -> Option<&str> {
+        self.password.as_deref().filter(|p| !p.is_empty())
+    }
 }
 
 /// Packs `sources` into the new archive `arc`; its format comes from the
 /// name (`creatable`).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn create(arc: &Path, sources: &[PathBuf], level: Level) -> Result<(), String> {
-    create_with(arc, sources, level, None, &NoObserver)
+    create_with(arc, sources, &Packing { level, ..Default::default() }, &NoObserver).map(|_| ())
 }
 
-/// `create` with an optional password (zip AES-256, rar) and cancel support
-/// (rar only: it runs the external program).
-pub fn create_with(
-    arc: &Path,
-    sources: &[PathBuf],
-    level: Level,
-    password: Option<&str>,
-    obs: &dyn Observer,
-) -> Result<(), String> {
+/// `create` with a password, parts, progress and cancel. Returns the file to
+/// open: `arc`, or its first part.
+pub fn create_with(arc: &Path, sources: &[PathBuf], how: &Packing, obs: &dyn Observer) -> Result<PathBuf, String> {
     let name = arc.file_name().unwrap_or_default().to_string_lossy();
     if !creatable(&name) {
-        return Err(tr("формат архива: .zip, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2").into());
+        return Err(tr("формат архива: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2").into());
     }
-    let password = password.filter(|p| !p.is_empty());
-    if password.is_some() && !supports_password(&name) {
+    if how.password().is_some() && !supports_password(&name) {
         return Err(tr("Этот формат не поддерживает пароль").into());
     }
-    if std::fs::symlink_metadata(arc).is_ok() {
-        return Err(trf("«{}» уже существует", &[&name]));
+    if how.volume.is_some() && !supports_password(&name) {
+        return Err(tr("Этот формат не делится на части").into());
+    }
+    let first = folderfox_archive::volume::part_path(arc, 1);
+    for taken in [Some(arc), how.volume.is_some().then_some(first.as_path())].into_iter().flatten() {
+        if std::fs::symlink_metadata(taken).is_ok() {
+            return Err(trf("«{}» уже существует", &[&taken.file_name().unwrap_or_default().to_string_lossy()]));
+        }
     }
     if sources.iter().any(|s| crate::util::path_starts_with(arc, s)) {
         return Err(tr("нельзя добавить архив в самого себя").into());
     }
-    if name.to_lowercase().ends_with(".rar") {
-        return create_rar(arc, sources, level, password, obs);
+    let lower = name.to_lowercase();
+    if lower.ends_with(".rar") {
+        return create_rar(arc, sources, how, obs);
     }
-    add_with(arc, "", sources, level, password, obs)
+    let (bytes, files) = tree_totals(sources);
+    obs.set_total(bytes, files);
+    if lower.ends_with(".7z") {
+        let plan = plan_of(&mut BTreeSet::new(), "", sources)?;
+        let tmp = part_of(arc, "part");
+        let packing = folderfox_archive::sevenz::Packing {
+            level: how.level.number(),
+            dict: how.dict,
+            password: how.password(),
+        };
+        let result = folderfox_archive::sevenz::create_observed(&tmp, &plan, packing, obs);
+        replace_archive(arc, &tmp, result)?;
+    } else {
+        add_with(arc, "", sources, how.level, how.password(), obs)?;
+    }
+    match how.volume {
+        Some(size) => folderfox_archive::volume::split_file(arc, size, obs),
+        None => Ok(arc.to_path_buf()),
+    }
 }
 
 /// "archive.zip" → ".archive.zip.<pid>.<seq>.<tag>" next to it.
@@ -1202,7 +1273,7 @@ fn free_inner(taken: &BTreeSet<String>, base: &str, name: &str) -> String {
     };
     (1..)
         .map(|n| {
-            let suffix = if n == 1 { " (копия)".to_string() } else { format!(" (копия {n})") };
+            let suffix = crate::i18n::copy_suffix(n);
             join(&format!("{stem}{suffix}{ext}"))
         })
         .find(|c| !taken.contains(c))
@@ -1374,7 +1445,7 @@ mod tests {
             assert!(create(&arc, &sources, Level::Store).is_err(), "{name}: overwrote");
         }
         for (i, level) in Level::ALL.into_iter().enumerate() {
-            for ext in ["zip", "tar.gz", "tar.xz", "tar.bz2", "tar.zst"] {
+            for ext in ["zip", "7z", "tar.gz", "tar.xz", "tar.bz2", "tar.zst"] {
                 let arc = dir.join(format!("l{i}.{ext}"));
                 create(&arc, &sources, level).unwrap();
                 let out = dir.join(format!("out-l{i}-{ext}"));
@@ -1383,7 +1454,6 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(out.join("sub/b.txt")).unwrap(), "B", "{level:?} {ext}");
             }
         }
-        assert!(create(&dir.join("n.7z"), &sources, Level::Normal).is_err());
         assert!(create(&dir.join("n.gz"), &sources, Level::Normal).is_err());
         assert!(create(&dir.join("src/sub/in.zip"), &[dir.join("src")], Level::Normal).is_err());
         assert!(creatable("A.TGZ") && !creatable("a.txt"));
@@ -1555,7 +1625,8 @@ mod tests {
         std::fs::write(dir.join("src/sub/b.txt"), "B").unwrap();
         let sources = [dir.join("src/a.txt"), dir.join("src/sub")];
         let arc = dir.join("p.zip");
-        create_with(&arc, &sources, Level::Normal, Some("pw-7"), &NoObserver).unwrap();
+        let secret = Packing { password: Some("pw-7".into()), ..Default::default() };
+        create_with(&arc, &sources, &secret, &NoObserver).unwrap();
         let out = dir.join("o1");
         std::fs::create_dir_all(&out).unwrap();
         assert!(is_password_error(&extract_all(&arc, &out, false).unwrap_err()));
@@ -1565,7 +1636,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(out.join("sub/b.txt")).unwrap(), "B");
         // Tar has no encryption: refused, nothing written.
         let tgz = dir.join("p.tar.gz");
-        assert!(create_with(&tgz, &sources, Level::Normal, Some("x"), &NoObserver).is_err());
+        assert!(create_with(&tgz, &sources, &secret, &NoObserver).is_err());
         assert!(!tgz.exists());
         assert!(supports_password("a.ZIP") && !supports_password("a.tar.gz"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1579,6 +1650,85 @@ mod tests {
         fn file_done(&self) {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// Text that packs, and bytes that do not.
+    fn pack_samples(dir: &Path) -> Vec<PathBuf> {
+        std::fs::create_dir_all(dir.join("src/пусто")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "строка\n".repeat(50_000)).unwrap();
+        std::fs::write(dir.join("src/b.txt"), "").unwrap();
+        let mut x = 1u64;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 56) as u8
+        })
+        .take(2_500_000)
+        .collect();
+        std::fs::write(dir.join("src/n.bin"), noise).unwrap();
+        vec![dir.join("src")]
+    }
+
+    fn assert_same(dir: &Path, out: &Path) {
+        for f in ["a.txt", "b.txt", "n.bin"] {
+            assert!(std::fs::read(dir.join("src").join(f)).unwrap() == std::fs::read(out.join("src").join(f)).unwrap(), "{f}");
+        }
+        assert!(out.join("src/пусто").is_dir());
+    }
+
+    #[test]
+    fn sevenz_with_a_dictionary_and_a_password() {
+        let dir = scratch("7z-new");
+        let sources = pack_samples(&dir);
+        let arc = dir.join("a.7z");
+        let how = Packing { password: Some("pw".into()), dict: Some(16 << 20), level: Level::Max, volume: None };
+        assert_eq!(create_with(&arc, &sources, &how, &NoObserver).unwrap(), arc);
+        assert!(list(&arc, "src").unwrap().iter().any(|e| e.name == "a.txt"));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        for wrong in [None, Some("no")] {
+            let err = extract_all_with_password(&arc, &out, false, wrong).unwrap_err();
+            assert!(is_password_error(&err), "{err}");
+        }
+        let out = dir.join("out2");
+        std::fs::create_dir_all(&out).unwrap();
+        extract_all_with_password(&arc, &out, false, Some("pw")).unwrap();
+        assert_same(&dir, &out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_archive_in_parts_is_made_and_read() {
+        let dir = scratch("parts");
+        let sources = pack_samples(&dir);
+        for ext in ["7z", "zip"] {
+            let arc = dir.join(format!("a.{ext}"));
+            let how = Packing { volume: Some(1 << 20), ..Default::default() };
+            let first = create_with(&arc, &sources, &how, &NoObserver).unwrap();
+            assert_eq!(first, dir.join(format!("a.{ext}.001")));
+            assert!(!arc.exists() && dir.join(format!("a.{ext}.003")).is_file());
+            assert!(!writable(&first) && is_archive_name(&format!("a.{ext}.001")));
+            let out = dir.join(format!("out-{ext}"));
+            std::fs::create_dir_all(&out).unwrap();
+            extract_all(&first, &out, false).unwrap();
+            assert_same(&dir, &out);
+            // Never over the parts of another archive.
+            assert!(create_with(&arc, &sources, &how, &NoObserver).is_err());
+        }
+        // A small one stays whole; tar has no parts.
+        let how = Packing { volume: Some(1 << 30), ..Default::default() };
+        assert_eq!(create_with(&dir.join("s.7z"), &sources, &how, &NoObserver).unwrap(), dir.join("s.7z"));
+        assert!(create_with(&dir.join("s.tar.gz"), &sources, &how, &NoObserver).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_7z_leaves_nothing() {
+        let dir = scratch("7z-cancel");
+        let sources = pack_samples(&dir);
+        let err = create_with(&dir.join("c.7z"), &sources, &Packing::default(), &CancelAfterFiles(0.into(), 1)).unwrap_err();
+        assert!(folderfox_archive::is_cancelled(&err), "{err}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1641,13 +1791,13 @@ mod tests {
 
     #[test]
     fn rar_command_line_has_no_shell_and_levels_map() {
-        let args = rar_args(Path::new("/o/a.rar"), &[PathBuf::from("/s/x y"), PathBuf::from("/s/-z")], Level::Max, Some("p w"));
+        let args = rar_args(Path::new("/o/a.rar"), &[PathBuf::from("/s/x y"), PathBuf::from("/s/-z")], &Packing { level: Level::Max, password: Some("p w".into()), ..Default::default() });
         let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[..3], ["a", "-ep1", "-idq"]);
         assert!(args.contains(&"-m5".to_string()) && args.contains(&"-hpp w".to_string()));
         let dashes = args.iter().position(|a| a == "--").unwrap();
         assert_eq!(args[dashes + 1..], ["/o/a.rar", "/s/x y", "/s/-z"]);
-        let plain = rar_args(Path::new("a.rar"), &[], Level::Store, Some(""));
+        let plain = rar_args(Path::new("a.rar"), &[], &Packing { level: Level::Store, password: Some(String::new()), volume: Some(5_000_000), ..Default::default() });
         assert!(plain.iter().any(|a| a == "-m0") && !plain.iter().any(|a| a.to_string_lossy().starts_with("-hp")));
     }
 
@@ -1737,7 +1887,7 @@ mod tests {
         folderfox_archive::zip_arc::write_memory_entries(&zip, &[("a.bin", &blob), ("b.txt", b"b")]).unwrap();
         let raw = |p: &Path, name: &str| {
             let mut z = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
-            let at = (0..z.len()).find(|&i| z.by_index_raw(i).unwrap().name() == name).unwrap();
+            let at = (0..z.len()).find(|&i| z.by_index_raw(i).unwrap().name().unwrap() == name).unwrap();
             let mut e = z.by_index_raw(at).unwrap();
             let mut v = Vec::new();
             io::Read::read_to_end(&mut e, &mut v).unwrap();

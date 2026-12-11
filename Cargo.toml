@@ -11,11 +11,13 @@ members = [
     "crates/folderfox-preview-protocol",
     "crates/folderfox-preview-worker",
     "crates/folderfox-setup",
+    "crates/folderfox-plugin",
+    "plugins/downloader",
 ]
 
 [package]
 name = "folderfox"
-version = "0.1.1"
+version = "0.3.0"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"
@@ -50,39 +52,40 @@ craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft
 craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
 folderfox-localsend = { path = "crates/folderfox-localsend" }
 folderfox-preview-protocol = { path = "crates/folderfox-preview-protocol" }
-libloading = "0.8"
-gpui-kit = "0.11.0"
-notify = "8"
+folderfox-plugin = { path = "crates/folderfox-plugin" }
+libloading = "0.9"
+gpui-kit = "0.13.0"
+notify = "9"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-dirs = "6"
+dirs = "7"
 regex = "1"
 # 3D model preview.
-stl_io = "0.8"
+stl_io = "0.11"
 tobj = "4"
 gltf = { version = "1", default-features = false, features = ["import", "utils"] }
-quick-xml = "0.37"
+quick-xml = "0.42"
 # Same major as GPUI's, for RenderImage frames.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "exr", "hdr", "dds", "tga", "qoi", "pnm"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
-minisign-verify = "0.2"
+minisign-verify = "0.3"
 # Linux self-update: reads the signed .tar.gz release package in memory.
 tar = "0.4.46"
 flate2 = "1.1.11"
 # Reads signed update packages (already in the tree via folderfox-archive).
-zip = { version = "2", default-features = false, features = ["deflate"] }
-sha2 = "0.10"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+sha2 = "0.11"
 # Preview: SVG (heavy PDF/Office/Figma/PSD/STEP/syntect decoders live in folderfox-preview-worker).
-resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 # Lightweight format readers (src/viewers).
 pelite = "0.10"
-lofty = "0.25"
+lofty = "0.26"
 ab_glyph = "0.2"
 ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
-ruzstd = "0.8"
-md-5 = "0.10"
+ruzstd = "0.9.1"
+md-5 = "0.11"
 png = "0.18"
 # Optional: profiling (Tracy) and heap profiling (dhat); see docs/DEVELOPING.md.
 profiling = { version = "1", optional = true }
@@ -96,15 +99,23 @@ profile = ["dep:profiling", "profiling/profile-with-tracy"]
 # Heap profile written to dhat-heap.json on exit.
 dhat-heap = ["dep:dhat"]
 
+# Simulated windows and clicks for UI tests; never part of a release build.
+[dev-dependencies]
+# Signing packages in the tests of the plugins.
+base64 = "0.22"
+blake2 = "0.11"
+ed25519-dalek = "3"
+gpui = { package = "gpui-pre", version = "0.3.16", default-features = false, features = ["test-support"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # xdg-desktop-portal FileChooser backend (`folderfox --portal`), Linux only.
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = "5"
+zbus = "6"
 # Clipboard owner serving several MIME types at once (`folderfox --clipboard-serve`).
 wl-clipboard-rs = "0.9"
-x11rb = "0.13"
+x11rb = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 folderfox-win = { path = "crates/folderfox-win" }
@@ -112,8 +123,8 @@ folderfox-dialog = { path = "crates/folderfox-dialog" }
 # The GPUI window's HWND, to parent Explorer preview handlers to it.
 raw-window-handle = "0.6"
 # The `implement` macro (own COM objects: the OLE drop source) refers to it by name.
-windows-core = "0.62"
-windows = { version = "0.62", features = [
+windows-core = "0.101"
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",

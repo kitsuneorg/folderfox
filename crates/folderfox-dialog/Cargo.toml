@@ -1,6 +1,6 @@
 [package]
 name = "folderfox-dialog"
-version = "0.1.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "FolderFox as Windows Open/Save File Dialog: per-user HKCU COM server DLL"
@@ -12,11 +12,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 [target.'cfg(windows)'.dependencies]
-windows-core = "0.62"
-windows = { version = "0.62", features = [
+windows-core = "0.101"
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",

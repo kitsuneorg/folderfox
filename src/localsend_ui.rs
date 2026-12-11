@@ -151,7 +151,7 @@ fn start_offer_poller(cx: &mut App) {
 /// Ensures the LocalSend v2 listener/announcer is running. Receiving needs a
 /// random PIN from the sender and a per-offer confirmation from the user.
 pub fn ensure_started(cx: &mut App) -> Result<Arc<LocalSendNode>, String> {
-    let mut guard = node_cell().lock().unwrap();
+    let mut guard = node_cell().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(n) = guard.as_ref() {
         return Ok(n.clone());
     }
@@ -167,7 +167,7 @@ pub fn ensure_started(cx: &mut App) -> Result<Arc<LocalSendNode>, String> {
             return None;
         }
         if let Ok(mut log) = received_log().lock() {
-            log.push(format!("← {} ({} ф.)", alias, offer.files.len()));
+            log.push(trf("← {} ({} ф.)", &[&alias, &offer.files.len()]));
             if log.len() > 20 {
                 log.remove(0);
             }
@@ -225,7 +225,7 @@ impl LocalSendModal {
             return;
         };
         if self.files.is_empty() {
-            *self.status.lock().unwrap() = tr("Сначала выделите файлы для отправки.").into();
+            *self.status.lock().unwrap_or_else(|e| e.into_inner()) = tr("Сначала выделите файлы для отправки.").into();
             return;
         }
         let files = self.files.clone();
@@ -233,7 +233,7 @@ impl LocalSendModal {
         let status = self.status.clone();
         let cancel = self.cancel.clone();
         cancel.store(false, Ordering::Relaxed);
-        *status.lock().unwrap() = trf("Отправка на {}…", &[&peer.info.alias]);
+        *status.lock().unwrap_or_else(|e| e.into_inner()) = trf("Отправка на {}…", &[&peer.info.alias]);
         std::thread::Builder::new()
             .name("folderfox-localsend-send".into())
             .spawn(move || {
@@ -243,9 +243,9 @@ impl LocalSendModal {
                     let pct = (p.done_bytes * 100)
                         .checked_div(p.total_bytes)
                         .map_or(100, |v| v.min(100));
-                    *st_prog.lock().unwrap() = format!("{} — {pct}%", p.file_name);
+                    *st_prog.lock().unwrap_or_else(|e| e.into_inner()) = format!("{} — {pct}%", p.file_name);
                 });
-                *status.lock().unwrap() = match res {
+                *status.lock().unwrap_or_else(|e| e.into_inner()) = match res {
                     Ok(()) => trf("Отправлено на {}!", &[&peer.info.alias]),
                     Err(e) => e,
                 };
@@ -258,8 +258,8 @@ impl Render for LocalSendModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
-        let status = self.status.lock().unwrap().clone();
-        let recent_in = received_log().lock().unwrap().clone();
+        let status = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let recent_in = received_log().lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         let (header, peers) = match &self.node {
             Ok(n) => (
@@ -269,7 +269,7 @@ impl Render for LocalSendModal {
                 ),
                 n.peers(),
             ),
-            Err(e) => (format!("Не удалось запустить LocalSend: {e}"), Vec::new()),
+            Err(e) => (trf("Не удалось запустить LocalSend: {}", &[&crate::i18n::say(e)]), Vec::new()),
         };
         let recv_pin = self.node.as_ref().ok().and_then(|n| n.pin.clone());
 
@@ -303,7 +303,7 @@ impl Render for LocalSendModal {
                         .child(
                             v_flex()
                                 .flex_1()
-                                .child(div().text_sm().child(peer.info.alias.clone()))
+                                .child(div().text_sm().child(peer.info.alias))
                                 .child(div().text_xs().text_color(muted).child(sub)),
                         )
                         .child(
@@ -340,7 +340,7 @@ impl Render for LocalSendModal {
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!("Принято (в Загрузки): {}", recent_in.join(" · "))),
+                        .child(trf("Принято (в Загрузки): {}", &[&recent_in.join(" · ")])),
                 )
             })
             .when(!status.is_empty(), |d| d.child(div().text_xs().child(status)))

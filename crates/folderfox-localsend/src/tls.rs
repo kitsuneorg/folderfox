@@ -22,7 +22,7 @@ pub fn generate_identity() -> Result<Identity, String> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "folderfox.local".into()])
         .map_err(|e| format!("TLS cert generation failed: {e}"))?;
     let der = cert.cert.der().to_vec();
-    let key_der = cert.key_pair.serialize_der();
+    let key_der = cert.signing_key.serialize_der();
     let fingerprint = sha256_hex(&der);
 
     let server_config = ServerConfig::builder()

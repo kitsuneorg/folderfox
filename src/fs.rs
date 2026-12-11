@@ -19,9 +19,14 @@ pub struct EntryExtra {
     /// Symlink target as stored (Unix only; None elsewhere).
     pub target: Option<PathBuf>,
     /// Shell parsing path of an item that has no file system path (a file on
-    /// a phone over MTP).
+    /// a phone over MTP), or a file whose name is not UTF-8.
     pub full: Option<PathBuf>,
+    /// Name Windows shows instead of the real one (`desktop.ini`).
+    pub label: Option<String>,
 }
+
+/// Show the folder names Windows localizes ("Загрузки" for `Downloads`).
+pub static LOCALIZED_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -30,6 +35,8 @@ pub struct Entry {
     pub ext: String,
     pub is_dir: bool,
     pub hidden: bool,
+    /// Protected system file (hidden + system on Windows, like desktop.ini).
+    pub system: bool,
     /// Symlink, junction or other reparse point: not followed when walking.
     pub link: bool,
     /// Symlink whose target does not exist.
@@ -93,6 +100,12 @@ pub fn parent_of(path: &Path) -> Option<PathBuf> {
     }
     if crate::cloud_vfs::is_cloud(path) {
         return crate::cloud_vfs::parent(path);
+    }
+    if crate::trash::is_trash(path) {
+        return None;
+    }
+    if crate::disk_usage::is_page(path) {
+        return crate::disk_usage::up(path);
     }
     if crate::gvfs::is_uri(path) {
         // smb://nas → none (its parent "smb:" is no place).
@@ -245,6 +258,44 @@ impl Entry {
         self.extra.as_deref().and_then(|x| x.full.as_ref())
     }
 
+    pub fn label(&self) -> Option<&str> {
+        self.extra.as_deref().and_then(|x| x.label.as_deref())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_label(&mut self, label: String) {
+        self.extra.get_or_insert_with(Default::default).label = Some(label);
+    }
+
+    /// The name on screen: the localized one, else the real one, without its
+    /// extension when `extensions` is off.
+    pub fn shown(&self, extensions: bool) -> &str {
+        if let Some(label) = self.label() {
+            return label;
+        }
+        if !extensions
+            && !self.is_dir
+            && !self.ext.is_empty()
+            && let Some(i) = self.name.rfind('.')
+        {
+            return &self.name[..i];
+        }
+        &self.name
+    }
+
+    /// What sorting by name compares, in lower case.
+    pub fn sort_name(&self) -> std::borrow::Cow<'_, str> {
+        match self.label() {
+            Some(l) => std::borrow::Cow::Owned(l.to_lowercase()),
+            None => std::borrow::Cow::Borrowed(&self.name_lower),
+        }
+    }
+
+    /// The real or the localized name starts with `low` (lower case).
+    pub fn starts_with(&self, low: &str) -> bool {
+        self.name_lower.starts_with(low) || self.label().is_some_and(|l| l.to_lowercase().starts_with(low))
+    }
+
     #[allow(dead_code)]
     pub fn into_full(self) -> Option<PathBuf> {
         self.extra.and_then(|x| x.full)
@@ -279,6 +330,10 @@ impl Entry {
     /// keyed by their full path, build a string).
     pub fn key_ref(&self) -> std::borrow::Cow<'_, str> {
         match self.dir() {
+            // The Recycle Bin: two items may have had the same path.
+            Some(_) if self.full().is_some() => {
+                std::borrow::Cow::Owned(self.full().unwrap().to_string_lossy().into_owned())
+            }
             Some(dir) => std::borrow::Cow::Owned(dir.join(&self.name).to_string_lossy().into_owned()),
             None => std::borrow::Cow::Borrowed(&self.name),
         }
@@ -294,7 +349,7 @@ impl Entry {
                 _ => String::new(),
             }
         };
-        Self { name, name_lower, ext, is_dir, hidden, link: false, broken: false, size, modified, extra: None }
+        Self { name, name_lower, ext, is_dir, hidden, system: false, link: false, broken: false, size, modified, extra: None }
     }
 
     pub fn type_label(&self) -> String {
@@ -311,8 +366,11 @@ impl Entry {
 pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
     prof_scope!("fs::list_dir");
     crate::perf::count_list_dir();
-    if is_home(path) {
+    if is_home(path) || crate::disk_usage::is_page(path) {
         return Ok(Vec::new());
+    }
+    if crate::trash::is_trash(path) {
+        return crate::trash::list();
     }
     if cfg!(target_os = "linux") && crate::recent_files::is_recent(path) {
         return crate::recent_files::list();
@@ -487,6 +545,7 @@ mod imp {
 
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_NO_MORE_FILES: u32 = 18;
+    const ATTR_READONLY: u32 = 0x1;
     const ATTR_HIDDEN: u32 = 0x2;
     const ATTR_SYSTEM: u32 = 0x4;
     const ATTR_DIRECTORY: u32 = 0x10;
@@ -798,9 +857,18 @@ mod imp {
             Err(e) => return Err(io::Error::from_raw_os_error(win32_code(&e) as i32)),
         };
 
+        // Windows marks folders that have a desktop.ini as read-only or system.
+        let labels = super::LOCALIZED_NAMES.load(std::sync::atomic::Ordering::Relaxed) && !is_network(path);
         let mut out = Vec::with_capacity(256);
         let result = loop {
-            if let Some(entry) = convert(&data) {
+            if let Some(mut entry) = convert(&data) {
+                if labels
+                    && entry.is_dir
+                    && data.dwFileAttributes & (ATTR_READONLY | ATTR_SYSTEM) != 0
+                    && let Some(label) = folderfox_win::localized::folder_label(&path.join(&entry.name))
+                {
+                    entry.set_label(label);
+                }
                 out.push(entry);
             }
             if let Err(e) = unsafe { FindNextFileW(handle, &mut data) } {
@@ -859,6 +927,7 @@ mod imp {
             | d.ftLastWriteTime.dwLowDateTime as u64;
         let modified = super::filetime_to_system(ft);
         let mut entry = Entry::new(name, is_dir, hidden, if is_dir { 0 } else { size }, modified);
+        entry.system = attrs & ATTR_HIDDEN != 0 && attrs & ATTR_SYSTEM != 0;
         entry.link = attrs & 0x400 != 0; // FILE_ATTRIBUTE_REPARSE_POINT
         Some(entry)
     }
@@ -897,6 +966,8 @@ mod imp {
     }
 
     fn make_entry(path: &Path, name: std::ffi::OsString, link: bool, lmeta: Option<std::fs::Metadata>) -> Entry {
+        // A name in an old encoding: shown as it can be, opened by its path.
+        let odd = name.to_str().is_none().then(|| path.to_path_buf());
         let name = name.to_string_lossy().into_owned();
         // The metadata does not follow links: stat the target of a link (one
         // extra syscall per link) so folders behave as folders.
@@ -918,6 +989,7 @@ mod imp {
             entry.broken = broken;
             entry.set_target(std::fs::read_link(path).ok());
         }
+        entry.set_full(odd);
         entry
     }
 
@@ -1340,7 +1412,7 @@ mod imp {
         let Some(disk) = disk.filter(|d| d.starts_with("/dev/")) else { return Ok(false) };
         // Other partitions of the same disk must go too, or the power-off fails.
         for b in lsblk().into_iter().filter(|b| b.disk == disk && b.path != dev && !b.mounts.is_empty()) {
-            unmount(&b.path).map_err(|e| crate::i18n::trf("Раздел {} не отмонтирован: {}", &[&b.path, &e]))?;
+            unmount(&b.path).map_err(|e| crate::i18n::trf("Раздел {} не отмонтирован: {}", &[&b.path, &crate::i18n::say(&e)]))?;
         }
         let powered = matches!(
             run_limited("udisksctl", &["power-off", "-b", disk, "--no-user-interaction"], 15),
@@ -1433,20 +1505,47 @@ pub fn format_size(bytes: u64) -> String {
         unit += 1;
     }
     if value < 10.0 {
-        format!("{value:.1} {}", tr(UNITS[unit]))
+        format!("{} {}", decimal(value, 1), tr(UNITS[unit]))
     } else {
         format!("{value:.0} {}", tr(UNITS[unit]))
     }
+}
+
+/// "1,5" / "1.5": a number with the decimal sign of the language.
+pub fn decimal(value: f64, digits: usize) -> String {
+    format!("{value:.digits$}").replace('.', tr(","))
 }
 
 pub fn format_time(t: Option<SystemTime>) -> String {
     match t {
         Some(t) => {
             let dt: chrono::DateTime<chrono::Local> = t.into();
-            dt.format("%d.%m.%Y %H:%M").to_string()
+            let mut out = String::new();
+            use std::fmt::Write as _;
+            // A language file may hold a format that does not exist.
+            if write!(out, "{}", dt.format(tr("%d.%m.%Y %H:%M"))).is_err() {
+                out = dt.format("%Y-%m-%d %H:%M").to_string();
+            }
+            out
         }
         None => String::new(),
     }
+}
+
+/// `display_name` for titles and the address bar: with the name Windows shows
+/// for the folder. Never use it to build a path.
+pub fn shown_name(path: &Path) -> String {
+    #[cfg(windows)]
+    if LOCALIZED_NAMES.load(std::sync::atomic::Ordering::Relaxed)
+        && !is_home(path)
+        && !crate::gvfs::is_uri(path)
+        && path.parent().is_some()
+        && !is_network(path)
+        && let Some(label) = folderfox_win::localized::folder_label(path)
+    {
+        return label;
+    }
+    display_name(path)
 }
 
 /// Short title for a tab: the folder name, or the path itself for a root.
@@ -1456,6 +1555,9 @@ pub fn display_name(path: &Path) -> String {
     }
     if crate::cloud_vfs::is_cloud(path) {
         return crate::cloud_vfs::display_name(path);
+    }
+    if crate::disk_usage::is_page(path) {
+        return crate::disk_usage::title(path);
     }
     if crate::gvfs::is_uri(path) {
         let text = path.to_string_lossy();
@@ -1471,12 +1573,14 @@ pub fn display_name(path: &Path) -> String {
         // Friendly names are looked up once per path.
         static NAMES: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, String>>> =
             std::sync::Mutex::new(None);
-        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-        let names = names.get_or_insert_with(Default::default);
-        if let Some(n) = names.get(path) {
+        let lock = || NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = lock().get_or_insert_default().get(path) {
             return n.clone();
         }
+        // Asks the device: not under the lock.
         let n = imp::shell_name(path).unwrap_or_else(|| tr("Устройство").into());
+        let mut names = lock();
+        let names = names.get_or_insert_default();
         if names.len() >= 50_000 {
             names.clear();
         }
@@ -1507,7 +1611,7 @@ mod tests {
     #[test]
     fn sizes() {
         assert_eq!(format_size(512), "512 Б");
-        assert_eq!(format_size(1536), "1.5 КБ");
+        assert_eq!(format_size(1536), "1,5 КБ");
         assert_eq!(format_size(50 * 1024 * 1024), "50 МБ");
     }
 

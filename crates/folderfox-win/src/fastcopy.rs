@@ -184,8 +184,7 @@ pub fn execute_batch(
                 };
                 if let Err(e) = run_one(job, verify, ctrl_ref, made_ref, started) {
                     failed_ref
-                        .lock()
-                        .unwrap()
+                        .lock().unwrap_or_else(|e| e.into_inner())
                         .push((job.src.clone(), job.dst.clone(), e));
                 } else {
                     ctrl_ref.files_done.fetch_add(1, Ordering::Relaxed);
@@ -266,10 +265,10 @@ fn run_one(
         return Ok(());
     }
     if let Some(parent) = job.dst.parent() {
-        let need = !made_dirs.lock().unwrap().contains(parent);
+        let need = !made_dirs.lock().unwrap_or_else(|e| e.into_inner()).contains(parent);
         if need {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            made_dirs.lock().unwrap().insert(parent.to_path_buf());
+            made_dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(parent.to_path_buf());
         }
     }
 

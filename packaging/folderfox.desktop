@@ -2,7 +2,9 @@
 Type=Application
 Name=FolderFox
 GenericName=File Manager
+GenericName[ru]=Файловый менеджер
 Comment=Fast file manager
+Comment[ru]=Быстрый файловый менеджер
 Exec=folderfox %F
 Icon=folderfox
 StartupWMClass=folderfox

@@ -145,6 +145,12 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
     parse_multistatus(&xml, rel_path, &url_path(&url))
 }
 
+/// `&amp;`, `&#39;` and the like as text; an unknown one stays as written.
+pub(crate) fn xml_ref(r: &quick_xml::events::BytesRef) -> String {
+    let whole = format!("&{};", &**r);
+    quick_xml::escape::unescape(&whole).map(|s| s.into_owned()).unwrap_or(whole)
+}
+
 /// Reads a `PROPFIND` answer. `self_path` is the URL path that was asked
 /// for: the response with that href is the folder itself and is left out. If
 /// none matches (a server that rewrites hrefs), only a leading folder
@@ -160,6 +166,8 @@ pub fn parse_multistatus(xml: &str, rel_path: &str, self_path: &str) -> Result<V
     let mut raws: Vec<Raw> = Vec::new();
     let mut in_response = false;
     let mut cur_tag = String::new();
+    // The text of an element comes in pieces: `a &amp; b` is three events.
+    let mut text = String::new();
     let mut cur = Raw { href: String::new(), is_dir: false, size: 0, modified: None };
 
     loop {
@@ -174,6 +182,7 @@ pub fn parse_multistatus(xml: &str, rel_path: &str, self_path: &str) -> Result<V
                         cur.is_dir = true;
                     }
                     cur_tag = local;
+                    text.clear();
                 }
             }
             Ok(Event::Empty(e)) => {
@@ -181,17 +190,19 @@ pub fn parse_multistatus(xml: &str, rel_path: &str, self_path: &str) -> Result<V
                     cur.is_dir = true;
                 }
             }
-            Ok(Event::Text(t)) if in_response => {
-                let txt = t.unescape().unwrap_or_default().trim().to_string();
+            Ok(Event::Text(t)) if in_response => text.push_str(&t.xml10_content()),
+            Ok(Event::CData(t)) if in_response => text.push_str(&t.xml10_content()),
+            Ok(Event::GeneralRef(r)) if in_response => text.push_str(&xml_ref(&r)),
+            Ok(Event::End(e)) => {
+                let txt = text.trim();
                 if cur_tag.eq_ignore_ascii_case("href") {
-                    cur.href.push_str(&txt);
+                    cur.href.push_str(txt);
                 } else if cur_tag.eq_ignore_ascii_case("getcontentlength") {
                     cur.size = txt.parse().unwrap_or(0);
                 } else if cur_tag.eq_ignore_ascii_case("getlastmodified") {
-                    cur.modified = crate::parse_http_date(&txt);
+                    cur.modified = crate::parse_http_date(txt);
                 }
-            }
-            Ok(Event::End(e)) => {
+                text.clear();
                 let local = local_name(e.name().as_ref());
                 if local.eq_ignore_ascii_case("response") && in_response {
                     in_response = false;
@@ -231,14 +242,14 @@ pub fn parse_multistatus(xml: &str, rel_path: &str, self_path: &str) -> Result<V
             remote_id: None,
             thumbnail_url: None,
             parent_id: None,
+            media: None,
         });
     }
     Ok(entries)
 }
 
-fn local_name(raw: &[u8]) -> String {
-    let s = String::from_utf8_lossy(raw);
-    s.rsplit(':').next().unwrap_or(&s).to_string()
+fn local_name(raw: &str) -> String {
+    raw.rsplit(':').next().unwrap_or(raw).to_string()
 }
 
 pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Progress) -> Result<(), String> {
@@ -384,6 +395,7 @@ mod tests {
             root_path: "root".into(),
             insecure_tls: false,
             key_file: String::new(),
+            jumps: Vec::new(),
         }
     }
 
@@ -454,6 +466,13 @@ mod tests {
           <d:response><d:href>/other/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
           <d:response><d:href>/other/a.txt</d:href><d:propstat><d:prop/></d:propstat></d:response></d:multistatus>"#;
         assert_eq!(parse_multistatus(rewritten, "", "dav/x").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn names_with_entities_stay_whole() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Q&amp;A%20&#39;24.txt</d:href><d:propstat><d:prop><d:getcontentlength> 7 </d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let items = parse_multistatus(xml, "", "dav").unwrap();
+        assert_eq!((items[0].name.as_str(), items[0].size), ("Q&A '24.txt", 7));
     }
 
     #[test]

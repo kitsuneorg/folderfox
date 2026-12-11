@@ -154,6 +154,24 @@ pub fn allows(path: &Path, op: Op) -> bool {
     account(&acc).is_none_or(|a| folderfox_cloud::supports(a.kind, op, &rel))
 }
 
+/// A folder of an Immich account that shows the library by time.
+pub fn is_photo_feed(path: &Path) -> bool {
+    parse(path).is_some_and(|(acc, rel)| {
+        matches!(rel.trim_matches('/'), folderfox_cloud::immich::ALL_PHOTOS | "Recent")
+            && account(&acc).is_some_and(|a| a.kind == CloudKind::Immich)
+    })
+}
+
+/// A folder of an Immich account that holds photos: the feeds, the favourites
+/// and every album.
+pub fn is_photo_folder(path: &Path) -> bool {
+    parse(path).is_some_and(|(acc, rel)| {
+        let rel = rel.trim_matches('/');
+        (matches!(rel, folderfox_cloud::immich::ALL_PHOTOS | "Recent" | "Favorites") || rel.starts_with("Albums/"))
+            && account(&acc).is_some_and(|a| a.kind == CloudKind::Immich)
+    })
+}
+
 /// Full profile with its secret (reads the keychain: call off the UI thread).
 fn profile(key: &str) -> Result<CloudProfile, String> {
     if let Some(p) = adhoc_find(key) {
@@ -185,16 +203,14 @@ fn usable(p: CloudProfile) -> Result<CloudProfile, String> {
 // -------------------------------------------------------------------- sftp
 
 /// Fills an SFTP account's server, port, user and key from a `~/.ssh/config`
-/// alias when its server text is one (values typed in the account win). An
-/// alias that needs ProxyJump / ProxyCommand is refused: connecting to its
-/// HostName directly would reach the wrong place or nothing.
+/// alias when its server text is one (values typed in the account win), with
+/// the servers its ProxyJump names. An alias with a ProxyCommand is refused:
+/// connecting to its HostName directly would reach the wrong place or nothing.
 pub fn apply_ssh_alias(mut p: CloudProfile, hosts: &[crate::sshconfig::SshHost]) -> Result<CloudProfile, String> {
     let (host, port) = folderfox_cloud::sftp::parse_endpoint(&p.endpoint);
     let explicit_port = p.endpoint.trim().rsplit_once(':').is_some_and(|(_, t)| t.parse::<u16>().is_ok());
     let Some(h) = hosts.iter().find(|h| h.alias.eq_ignore_ascii_case(&host)) else { return Ok(p) };
-    if h.needs_proxy {
-        return Err(trf("Для хоста «{}» нужен ProxyJump/ProxyCommand — не поддерживается", &[&h.alias]));
-    }
+    p.jumps = jumps(h, hosts, 0)?;
     let port = if explicit_port { port } else { h.port.unwrap_or(22) };
     p.endpoint = format!("{}:{port}", h.hostname);
     if p.username.is_empty() {
@@ -203,12 +219,52 @@ pub fn apply_ssh_alias(mut p: CloudProfile, hosts: &[crate::sshconfig::SshHost])
     if p.key_file.is_empty()
         && let Some(f) = &h.identity_file
     {
-        p.key_file = match f.strip_prefix("~/") {
-            Some(rest) => dirs::home_dir().map(|d| d.join(rest).to_string_lossy().into_owned()).unwrap_or_else(|| f.clone()),
-            None => f.clone(),
-        };
+        p.key_file = key_path(f);
     }
     Ok(p)
+}
+
+fn key_path(f: &str) -> String {
+    let home = f.strip_prefix("~/").and_then(|rest| Some(dirs::home_dir()?.join(rest).to_string_lossy().into_owned()));
+    home.unwrap_or_else(|| f.to_string())
+}
+
+/// The servers on the way to `h`, the first one to connect to first.
+fn jumps(
+    h: &crate::sshconfig::SshHost,
+    hosts: &[crate::sshconfig::SshHost],
+    depth: usize,
+) -> Result<Vec<folderfox_cloud::Jump>, String> {
+    if !h.needs_proxy {
+        return Ok(Vec::new());
+    }
+    let Some(list) = h.jump.as_ref().filter(|_| depth < 8) else {
+        return Err(trf("Для хоста «{}» нужен ProxyCommand — не поддерживается", &[&h.alias]));
+    };
+    let mut out = Vec::new();
+    for (i, hop) in list.split(',').map(str::trim).filter(|s| !s.is_empty()).enumerate() {
+        let hop = hop.strip_prefix("ssh://").unwrap_or(hop);
+        let (user, server) = hop.rsplit_once('@').unwrap_or(("", hop));
+        let (host, port) = folderfox_cloud::sftp::parse_endpoint(server);
+        let explicit = server.rsplit_once(':').is_some_and(|(_, t)| t.parse::<u16>().is_ok());
+        let alias = hosts.iter().find(|a| a.alias.eq_ignore_ascii_case(&host));
+        // The way to the first one may itself lead through others.
+        if i == 0
+            && let Some(a) = alias
+        {
+            out = jumps(a, hosts, depth + 1)?;
+        }
+        let port = if explicit { port } else { alias.and_then(|a| a.port).unwrap_or(22) };
+        let name = alias.map_or(host.as_str(), |a| a.hostname.as_str());
+        // An IPv6 address needs its brackets back.
+        let name = if name.contains(':') { format!("[{name}]") } else { name.to_string() };
+        out.push(folderfox_cloud::Jump {
+            endpoint: format!("{name}:{port}"),
+            username: if user.is_empty() { alias.and_then(|a| a.user.clone()).unwrap_or_default() } else { user.into() },
+            key_file: alias.and_then(|a| a.identity_file.as_deref()).map(key_path).unwrap_or_default(),
+        });
+    }
+    Ok(out)
 }
 
 /// A question about an unknown SFTP server waiting for the user.
@@ -265,12 +321,13 @@ pub fn adhoc_sftp(text: &str) -> Option<PathBuf> {
                     id: id.clone(),
                     name,
                     kind: CloudKind::Sftp,
-                    endpoint: endpoint.clone(),
+                    endpoint: endpoint,
                     username: u.user.clone(),
                     secret: u.password.clone(),
                     root_path: String::new(),
                     insecure_tls: false,
                     key_file: String::new(),
+                    jumps: Vec::new(),
                 });
                 break;
             }
@@ -292,7 +349,7 @@ pub fn describe_err(e: &str) -> String {
     } else if folderfox_cloud::is_cancelled(e) {
         tr("отменено").into()
     } else {
-        e.to_string()
+        crate::i18n::say(e)
     }
 }
 
@@ -349,7 +406,40 @@ fn dest_id(prof: &CloudProfile, rel: &str) -> Option<String> {
     if prof.kind == CloudKind::Immich { seen_id(&prof.id, rel.trim_matches('/')) } else { None }
 }
 
+type Media = std::sync::Arc<HashMap<String, folderfox_cloud::MediaInfo>>;
+/// Shapes, lengths and times of the photos in the folders listed last.
+static MEDIA: Mutex<Vec<(ListedKey, Media)>> = Mutex::new(Vec::new());
+const MEDIA_KEEP: usize = 8;
+
+fn remember_media(key: &ListedKey, entries: &[RemoteEntry]) {
+    let map: HashMap<String, _> = entries.iter().filter_map(|e| Some((e.name.clone(), e.media?))).collect();
+    if map.is_empty() {
+        return;
+    }
+    let mut g = MEDIA.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(k, _)| k != key);
+    if g.len() >= MEDIA_KEEP {
+        g.remove(0);
+    }
+    g.push((key.clone(), map.into()));
+}
+
+/// What the service told about the photos in the folder `dir`, by name, when
+/// it was last listed. No network access.
+pub fn media_of(dir: &Path) -> Option<Media> {
+    let (acc, rel) = parse(dir)?;
+    let rel = rel.trim_matches('/');
+    let g = MEDIA.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter().find(|(k, _)| k.0 == acc && k.1 == rel).map(|(_, m)| m.clone())
+}
+
+/// Whether the service makes small previews itself, also of videos.
+pub fn has_previews(path: &Path) -> bool {
+    parse(path).and_then(|(acc, _)| account(&acc)).is_some_and(|a| a.kind == CloudKind::Immich)
+}
+
 fn remember(account: &str, dir_rel: &str, entries: &[RemoteEntry]) {
+    remember_media(&(account.to_string(), dir_rel.trim_matches('/').to_string()), entries);
     remember_ids(&(account.to_string(), dir_rel.trim_matches('/').to_string()), entries);
     let mut g = LISTED.lock().unwrap_or_else(|e| e.into_inner());
     let key = (account.to_string(), dir_rel.trim_matches('/').to_string());
@@ -591,7 +681,7 @@ fn prune_cache_once() {
 /// Files larger than this are never downloaded just to draw a thumbnail.
 pub const THUMB_MAX_BYTES: u64 = 20 << 20;
 /// At most this many thumbnail downloads run at the same time.
-const THUMB_PARALLEL: usize = 3;
+const THUMB_PARALLEL: usize = 6;
 
 /// Whether a file of `size` bytes may be fetched for a thumbnail (an unknown
 /// size, 0, is refused: it could be anything).
@@ -636,7 +726,7 @@ static THUMB_GATE: Gate = Gate::new(THUMB_PARALLEL);
 /// Immich = the server's small preview, other services = the file itself
 /// (only up to [`THUMB_MAX_BYTES`]), kept in the cache cloud files are opened
 /// from, so opening it later reuses the copy. None on any failure. Blocks;
-/// at most three run at once.
+/// at most six run at once.
 pub fn thumbnail_source(path: &Path) -> Option<PathBuf> {
     let (key, rel) = parse(path)?;
     let _slot = THUMB_GATE.enter();
@@ -1014,11 +1104,10 @@ impl Ctx<'_> {
         if !self.names.contains_key(&key) {
             let prof = self.prof(acc)?;
             let mut map = HashMap::new();
-            if prof.kind != CloudKind::Immich || rel == "Albums" {
-                if let Some(list) = folderfox_cloud::list_existing(&prof, rel).map_err(|e| describe_err(&e))? {
+            if (prof.kind != CloudKind::Immich || rel == "Albums")
+                && let Some(list) = folderfox_cloud::list_existing(&prof, rel).map_err(|e| describe_err(&e))? {
                     map.extend(list.into_iter().map(|e| (e.name.to_lowercase(), e.is_dir)));
                 }
-            }
             self.names.insert(key.clone(), map);
         }
         Ok(self.names.get_mut(&key).expect("just inserted"))
@@ -1427,6 +1516,7 @@ mod tests {
             remote_id: Some(id.into()),
             thumbnail_url: None,
             parent_id: None,
+            media: None,
         };
         let list = vec![e("a.jpg", "1"), e("a (2).jpg", "2")];
         assert_eq!(pick_by_id(&list, "a (2).jpg", "2").unwrap().remote_id.as_deref(), Some("2"));
@@ -1446,6 +1536,7 @@ mod tests {
             identity_file: Some("/keys/id".into()),
             has_extra: false,
             needs_proxy: false,
+            jump: None,
         }];
         let base = |endpoint: &str, user: &str| CloudProfile {
             id: "a".into(),
@@ -1457,6 +1548,7 @@ mod tests {
             root_path: String::new(),
             insecure_tls: false,
             key_file: String::new(),
+            jumps: Vec::new(),
         };
         let p = apply_ssh_alias(base("NAS", ""), &hosts).unwrap();
         assert_eq!((p.endpoint.as_str(), p.username.as_str(), p.key_file.as_str()), ("10.0.0.7:2222", "bob", "/keys/id"));
@@ -1465,10 +1557,30 @@ mod tests {
         assert_eq!((p.endpoint.as_str(), p.username.as_str()), ("10.0.0.7:2200", "al"));
         // Not an alias: untouched.
         assert_eq!(apply_ssh_alias(base("other.example", ""), &hosts).unwrap().endpoint, "other.example");
-        // A proxied alias is refused, not connected to directly.
+        // A ProxyCommand is refused, not connected to directly.
         let mut proxied = hosts.clone();
         proxied[0].needs_proxy = true;
-        assert!(apply_ssh_alias(base("nas", ""), &proxied).unwrap_err().contains("ProxyJump"));
+        assert!(apply_ssh_alias(base("nas", ""), &proxied).unwrap_err().contains("ProxyCommand"));
+        // A ProxyJump becomes the servers to go through, aliases resolved.
+        proxied[0].jump = Some("al@gate:2200, inner".into());
+        let host = |alias: &str, hostname: &str, jump: Option<&str>| SshHost {
+            alias: alias.into(),
+            hostname: hostname.into(),
+            user: Some("carl".into()),
+            port: None,
+            identity_file: None,
+            has_extra: false,
+            needs_proxy: jump.is_some(),
+            jump: jump.map(str::to_string),
+        };
+        proxied.push(host("gate", "gate.example", Some("outer.example")));
+        proxied.push(host("inner", "fd00::1", None));
+        let p = apply_ssh_alias(base("nas", ""), &proxied).unwrap();
+        let way: Vec<(&str, &str)> = p.jumps.iter().map(|j| (j.endpoint.as_str(), j.username.as_str())).collect();
+        assert_eq!(way, [("outer.example:22", ""), ("gate.example:2200", "al"), ("[fd00::1]:22", "carl")]);
+        // Hosts that lead to each other do not hang it.
+        proxied[1].jump = Some("gate".into());
+        assert!(apply_ssh_alias(base("nas", ""), &proxied).is_err());
     }
 
     #[test]

@@ -52,21 +52,96 @@ pub fn run(
     sources: Vec<PathBuf>,
     dest: Option<PathBuf>,
 ) -> futures::channel::oneshot::Receiver<Result<(), String>> {
-    if std::env::var_os("FOLDERFOX_DEBUG").is_none() {
-        return run_inner(op, sources, dest);
-    }
     // Debug trace on stderr: the operation, its paths and the outcome.
-    let desc = format!("{op:?} {sources:?} -> {dest:?}");
-    crate::debug_log!("op start: {desc}");
+    let desc = std::env::var_os("FOLDERFOX_DEBUG").map(|_| format!("{op:?} {sources:?} -> {dest:?}"));
+    if let Some(desc) = &desc {
+        crate::debug_log!("op start: {desc}");
+    }
+    let count = sources.len();
+    let touched = Touched::of(op, &sources, dest.as_deref());
     let inner = run_inner(op, sources, dest);
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
-        if let Ok(result) = futures::executor::block_on(inner) {
-            crate::debug_log!("op done: {desc}: {result:?}");
+        let result = futures::executor::block_on(inner);
+        // Also after an error or a cancel: part of the work may be done.
+        note_touched(touched.clone());
+        if let Ok(result) = result {
+            if let Some(desc) = &desc {
+                crate::debug_log!("op done: {desc}: {result:?}");
+            }
+            crate::report::note(format!("{op:?}, {count} items: {}", result.as_ref().err().map_or("done".into(), |e| crate::report::cause(e))));
             let _ = tx.send(result);
         }
+        crate::folder_sizes::after_operation(&touched.dirs, &touched.trees);
     });
     rx
+}
+
+/// What a finished operation changed, so that every pane showing it can read
+/// it again: folder watchers do not see archives and are unreliable on
+/// network drives.
+#[derive(Clone, Debug, Default)]
+pub struct Touched {
+    /// Folders (also inside archives) whose direct items changed.
+    dirs: Vec<PathBuf>,
+    /// Items written into the destination: folders may have been merged.
+    trees: Vec<PathBuf>,
+}
+
+impl Touched {
+    fn of(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Self {
+        let mut t = Touched::default();
+        if op != FileOp::Copy {
+            for p in sources.iter().filter_map(|s| s.parent()) {
+                if !t.dirs.iter().any(|d| d == p) {
+                    t.dirs.push(p.to_path_buf());
+                }
+            }
+        }
+        if let Some(d) = dest {
+            t.dirs.push(d.to_path_buf());
+            t.trees.extend(sources.iter().filter_map(|s| s.file_name()).map(|n| d.join(n)));
+        }
+        t
+    }
+
+    /// Every folder whose contents changed.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        self.dirs.iter().chain(&self.trees).cloned().collect()
+    }
+
+    /// Whether a pane showing `dir` has to be read again.
+    pub fn affects(&self, dir: &Path) -> bool {
+        self.dirs.iter().any(|d| crate::util::path_eq(d, dir))
+            || self.trees.iter().any(|t| crate::util::path_starts_with(dir, t))
+    }
+}
+
+/// Finished operations by number; each window remembers the last one it saw.
+static TOUCHED: std::sync::Mutex<(u64, std::collections::VecDeque<(u64, Touched)>)> =
+    std::sync::Mutex::new((0, std::collections::VecDeque::new()));
+const TOUCHED_KEEP: usize = 64;
+
+/// Folders changed by something else than `run` (the Recycle Bin).
+pub fn note_changed_dirs(dirs: Vec<PathBuf>) {
+    note_touched(Touched { dirs, trees: Vec::new() });
+}
+
+fn note_touched(t: Touched) {
+    let mut log = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    log.0 += 1;
+    let n = log.0;
+    log.1.push_back((n, t));
+    if log.1.len() > TOUCHED_KEEP {
+        log.1.pop_front();
+    }
+}
+
+/// Operations finished after number `seen`, which is moved to the newest.
+pub fn touched_since(seen: &mut u64) -> Vec<Touched> {
+    let log = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let from = std::mem::replace(seen, log.0);
+    log.1.iter().filter(|(n, _)| *n > from).map(|(_, t)| t.clone()).collect()
 }
 
 fn run_inner(
@@ -174,7 +249,7 @@ fn run_inner(
             imp::file_op(op, &sources, dest.as_deref())
         };
         if let Err(e) = &result {
-            crate::debug_log!("file operation {op:?} failed: {e}");
+            crate::debug_log!("file operation {op:?} failed: {e:?}");
         }
         let _ = tx.send(result);
     });
@@ -199,7 +274,7 @@ fn unique_sibling(path: &Path) -> PathBuf {
     };
     (1..)
         .map(|n| {
-            let suffix = if n == 1 { " (копия)".to_string() } else { format!(" (копия {n})") };
+            let suffix = crate::i18n::copy_suffix(n);
             dir.join(format!("{stem}{suffix}{ext}"))
         })
         .find(|p| std::fs::symlink_metadata(p).is_err())
@@ -239,6 +314,19 @@ pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
             Err(_) => false,
         }
     };
+    if let Some(preset) = custom.and_then(|c| c.strip_prefix("preset:")) {
+        // Programs that take the folder from where they are started.
+        let mut c = Command::new(preset);
+        if preset.to_ascii_lowercase().starts_with("powershell") || preset.to_ascii_lowercase().starts_with("pwsh") {
+            c.arg("-NoExit");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
+        }
+        return if spawn(c) { Ok(()) } else { Err(crate::i18n::trf("не удалось запустить: {}", &[&preset])) };
+    }
     if let Some(custom) = custom.map(str::trim).filter(|c| !c.is_empty()) {
         let parts = split_command(custom);
         let dir_s = dir.to_string_lossy().into_owned();
@@ -307,7 +395,7 @@ pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
 }
 
 /// Splits a command line on spaces, honouring double quotes.
-fn split_command(s: &str) -> Vec<String> {
+pub(crate) fn split_command(s: &str) -> Vec<String> {
     let (mut out, mut cur, mut quoted, mut any) = (Vec::new(), String::new(), false, false);
     for ch in s.chars() {
         match ch {
@@ -489,6 +577,14 @@ pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
     imp::resolve_shortcut(path)
 }
 
+/// The share window of Windows for one file.
+pub fn share(files: &[PathBuf]) -> Result<(), String> {
+    match files {
+        [one] if one.is_file() => shell_verb(one, "Windows.ModernShare"),
+        _ => Err(tr("Окно Windows принимает один файл за раз").to_string()),
+    }
+}
+
 /// Runs a context menu verb of the shell on `path` ("runas" = run as
 /// administrator, "pintostartscreen" = pin to Start). Windows only; blocks
 /// until the shell took the request (a UAC prompt is shown by the system).
@@ -608,22 +704,23 @@ pub fn clipboard_get() -> Option<(Vec<PathBuf>, bool)> {
 
 /// Pastes virtual clipboard files (Outlook, WinZip, RDP) or clipboard text/image
 /// directly into `dest` when no regular `CF_HDROP` files are on the clipboard.
-pub fn paste_virtual_or_content(dest: &Path) -> Result<Vec<PathBuf>, String> {
+/// Gives what was written and an error per file that was not.
+pub fn paste_virtual_or_content(dest: &Path) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     // Text and images are not uploaded to a cloud from the clipboard.
     if crate::cloud_vfs::is_cloud(dest) {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     #[cfg(windows)]
     {
         if folderfox_win::vfiles::has_virtual_files() {
             return folderfox_win::vfiles::paste_virtual_files(dest);
         }
-        folderfox_win::vfiles::paste_text_or_image_as_file(dest)
-            .map(|opt| opt.into_iter().collect())
+        folderfox_win::vfiles::paste_text_or_image_as_file(dest, tr("Изображение из буфера"), tr("Текст из буфера"))
+            .map(|opt| (opt.into_iter().collect(), Vec::new()))
     }
     #[cfg(not(windows))]
     {
-        imp::paste_content_as_file(dest)
+        imp::paste_content_as_file(dest).map(|written| (written, Vec::new()))
     }
 }
 
@@ -633,7 +730,9 @@ pub fn paste_virtual_or_content(dest: &Path) -> Result<Vec<PathBuf>, String> {
 mod queue;
 #[path = "ops_mv.rs"]
 mod mv;
-pub use queue::{Conflict, ExtractOutcome, JOBS, Job, JobKind, configure_queue, empty_trash_job, has_active_jobs, run_task_job};
+pub use queue::{Conflict, ExtractOutcome, JOBS, Job, JobKind, configure_queue, empty_trash_job, finish_plugin_job, has_active_jobs, plugin_job, run_task_job};
+#[cfg(windows)]
+pub(crate) use queue::bin_item_paths;
 use queue::{start_archive_job, start_fetch_job, start_job};
 
 /// Downloads a cloud file into the cache as a progress-panel job; the
@@ -645,14 +744,17 @@ pub fn cloud_fetch_job(path: PathBuf) -> futures::channel::oneshot::Receiver<Res
 }
 
 /// Unpacks `archives` into `dest` as a progress-panel job with pause and cancel.
+/// `subfolder`: each into a folder of its own; `tidy`: only those with several
+/// items at the top.
 pub fn extract_job(
     archives: Vec<PathBuf>,
     dest: PathBuf,
     subfolder: bool,
+    tidy: bool,
     password: Option<String>,
 ) -> futures::channel::oneshot::Receiver<ExtractOutcome> {
     let (tx, rx) = futures::channel::oneshot::channel();
-    queue::start_extract_job(archives, dest, subfolder, password, tx);
+    queue::start_extract_job(archives, dest, subfolder, tidy, password, tx);
     rx
 }
 
@@ -660,11 +762,10 @@ pub fn extract_job(
 pub fn pack_job(
     arc: PathBuf,
     sources: Vec<PathBuf>,
-    level: crate::fs::archive::Level,
-    password: Option<String>,
-) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    how: crate::fs::archive::Packing,
+) -> futures::channel::oneshot::Receiver<Result<PathBuf, String>> {
     let (tx, rx) = futures::channel::oneshot::channel();
-    queue::start_pack_job(arc, sources, level, password, tx);
+    queue::start_pack_job(arc, sources, how, tx);
     rx
 }
 #[cfg(windows)]
@@ -1218,7 +1319,7 @@ mod imp {
         };
         (1..)
             .map(|n| {
-                let suffix = if n == 1 { " (копия)".to_string() } else { format!(" (копия {n})") };
+                let suffix = crate::i18n::copy_suffix(n);
                 dest.join(format!("{stem}{suffix}{ext}"))
             })
             .find(|p| std::fs::symlink_metadata(p).is_err())
@@ -1296,7 +1397,7 @@ mod imp {
     }
 
     pub fn clipboard_set(paths: &[PathBuf], cut: bool) -> Result<(), String> {
-        *CLIPBOARD.lock().unwrap() = Some((paths.to_vec(), cut));
+        *CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = Some((paths.to_vec(), cut));
         #[cfg(target_os = "linux")]
         if spawn_clipboard_helper(paths, cut) {
             return Ok(());
@@ -1328,11 +1429,11 @@ mod imp {
     }
 
     pub fn clipboard_forget() {
-        *CLIPBOARD.lock().unwrap() = None;
+        *CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn clipboard_get() -> Option<(Vec<PathBuf>, bool)> {
-        let own = CLIPBOARD.lock().unwrap().clone();
+        let own = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(tool) = tool() else { return own };
         let wl = matches!(tool, Tool::Wayland);
         let list_cmd = if wl {
@@ -1805,6 +1906,30 @@ mod imp {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn finished_operations_name_the_folders_to_read_again() {
+        let (src, arc) = (PathBuf::from("/a/src"), PathBuf::from("/a/box.zip/in"));
+        let t = Touched::of(FileOp::Copy, &[src.join("x"), src.join("dir")], Some(&arc));
+        assert!(t.affects(&arc) && t.affects(&arc.join("dir/deep")));
+        assert!(!t.affects(&src), "a copy leaves the source folder alone");
+        assert!(!t.affects(Path::new("/a/box.zip")));
+        let t = Touched::of(FileOp::Move, &[src.join("x")], Some(Path::new("/b")));
+        assert!(t.affects(&src) && t.affects(Path::new("/b")));
+        let t = Touched::of(FileOp::DeletePermanently, &[arc.join("x")], None);
+        assert!(t.affects(&arc) && !t.affects(&src));
+    }
+
+    #[test]
+    fn a_failed_operation_is_reported_to_every_window_once() {
+        let dir = std::env::temp_dir().join(format!("folderfox-touched-{}", std::process::id()));
+        let (mut one, mut two) = (u64::MAX, 0);
+        touched_since(&mut one);
+        let _ = futures::executor::block_on(run(FileOp::Copy, vec![dir.join("missing")], Some(dir.clone())));
+        assert!(touched_since(&mut one).iter().any(|t| t.affects(&dir)));
+        assert!(!touched_since(&mut one).iter().any(|t| t.affects(&dir)));
+        assert!(touched_since(&mut two).iter().any(|t| t.affects(&dir)));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -3,6 +3,52 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.3.0] - 2026-12-11
+
+- **Context menu icons work again**: the cut, copy, paste, rename and delete icons at the top of the menu did nothing when clicked.
+- **Folders refresh after copying**: every pane and tab that shows a changed folder is read again when an operation ends, including archives and network folders.
+- **Paste into archives**: Ctrl+V adds files to an open zip or tar.
+- **Details view on wide windows**: date, type and size stand next to the name instead of at the far edge. Every column, the name included, can be resized; double-click an edge for the normal width, drag a header to reorder. The columns are remembered. The old look: Settings, "Table columns next to the name".
+- **Folder sizes in the list**, like those of files. They are counted in the background and remembered, so they are there at once the next time; after that only changed folders are counted again. Can be turned off in Settings.
+- **Immich "All photos"**: the whole library, newest first, including photos that are in no album.
+- The search and filter fields have a × button; clearing the search returns to the folder.
+- Saving a file from another program: the file type is chosen from a list, and the extension in the name follows it.
+- The outline on the active sidebar item is gone.
+- **Command bar** over the files instead of the folder title: New, cut, copy, paste, rename, share, delete, Sort, View and "…" for the rest. It acts on the active pane.
+- **View menu**: table, list, cards, grid and columns, the size, and switches for hidden files, name extensions, folder sizes, the second pane, the preview and the shelf. List and Columns (parent folders side by side) are new. Optionally folders of photos and videos open as a grid.
+- **File operations behind a button** next to the address, with the overall progress on it. Finished operations stay in the list until cleared, errors included.
+- **The Recycle Bin opens as a folder** in a tab: where each item was and when it was deleted, sorting, search by name, restore, delete for good, empty. Files dropped on it are moved to the bin. On Linux it also shows the trash of other drives.
+- **Name extensions can be hidden** everywhere in the list. On Windows, system files such as desktop.ini have their own switch, and folders show their localized names as in Explorer.
+- **Ultrawide windows** (21:9 and wider): the preview opens by itself; a second pane can be opened too.
+- **Photo timeline**: photos by day in rows that keep their shape, "N years ago" on top, the years along the right edge (drag to jump), the length on videos. Immich photo folders and albums open this way; any folder with photos can, from the View menu, by the date in the photo itself. Ctrl+wheel changes the size.
+- **Quick look fits the file**: the window takes the shape of the picture or video without black bars, can be moved, plays videos and music at once, and shows the details behind a button. Icons of programs are no longer huge.
+- **"Open with" lists the programs for the file type** with their icons; any other program is one step further.
+- **Archives**: new 7z archives with the choice of dictionary size, splitting zip, 7z and rar into parts, a password for 7z. The format follows the typed extension. Creating any archive shows its progress and can be cancelled. Split zip and 7z archives open as folders. A wrong password for a 7z is asked for again instead of showing an error.
+- **New disk analyzer** in a tab of its own: a map with folder names or rings, coloured by contents or by age; double-click goes into a folder, back and the address bar work as usual. A filter (`*.mp4|*.mkv >1GB >2y :duplicates`), suggestions of what could go (caches, node_modules, temporary files, big and long untouched files, identical files), several items deleted at once with 10 seconds to undo. The result is kept: the next time it is there at once, and on NTFS only changed folders are read again. A start page with all drives, WSL and virtual machine disks.
+- **Glass and metal**: the window can be see-through, with eleven looks from clear glass to brushed aluminium, plus your own tint, opacity, blur and shine. Text stays readable over any desktop. Off by default: Settings → Appearance.
+- **Short animations** for menus, tabs, pages and folders, and smooth scrolling with the mouse wheel. They follow the system's "reduce motion" setting and can be turned off.
+- **Report a problem**: Settings → About makes a zip with the version, a short log and the settings, without file names, addresses or logins. Nothing is sent by itself.
+- **Settings in one file**: export and import under Settings → System & integration. Accounts, servers and passwords are left out; the settings replaced by an import are kept.
+- **Portable mode** is a switch: the settings live next to the program.
+- The chosen theme and accent now also colour buttons, check boxes and dialogs; the selected button of a group is easy to tell. The two densest list sizes no longer cut the text.
+- When a file cannot be deleted or moved on Windows, the message names the programs that use it.
+- **Plugins**: programs of their own that add commands, options and downloads to FolderFox. They are installed in Settings → Plugins, with one click or from a file, and started only when used. Only packages signed with the key of FolderFox are installed, also from a file, and the files are compared with the signed package before every start: a replaced program or an added library is not run. Before installing you see what the plugin does.
+- **Programs** (Settings → Programs): which optional programs FolderFox found and what they are for. On Windows libmpv, ffmpeg and fzf are downloaded with one click; their versions and checksums are fixed in FolderFox, so a replaced file is refused. On Linux the page gives the command that installs the missing packages.
+- The context menu opens at once: the programs for a file type are looked up while the pointer rests on a file (can be turned off).
+- **Downloader**, the first plugin: files, videos, sound, pictures and torrents by link, into the open folder or into folders by type. Downloads are in the operations list, can be paused, and go on after a restart. It uses yt-dlp, gallery-dl and aria2 and fetches them when they are needed. An extension for Chrome, Edge and Firefox sends links from the browser.
+- **Git window, made anew**: the whole history with a branch graph and a search by message, author, file or contents of a change; changes side by side, with single parts of a file staged on their own; the history of a file and the authors of its lines from the context menu; revert, cherry-pick, a branch or tag from any commit, amending the last one; lists of stashes, tags and worktrees; conflicts resolved in place by taking the current side, the incoming one or both.
+- **Private Git repositories**: when Git or SSH needs a login, a token, the passphrase of a key or a yes to a new server, FolderFox asks in a window. The answer goes to Git only and is not saved by FolderFox. Can be turned off in Settings.
+- **Untrusted Git repositories**: more settings that can start programs are recognised (merge drivers, credential helpers and others), and Git cannot slip into another repository above the open folder. Such a repository asks once for "Trust this repository".
+- **S3 storage** (Amazon, MinIO, Cloudflare R2, Backblaze B2 and others) opens as a folder, like the other clouds.
+- **SFTP through other servers**: `ProxyJump` from `~/.ssh/config` works on Windows and Linux, and the hosts of that file are one click away in the account form.
+- **Settings in order**: fewer, clearer pages, rare options behind "More", a search over all of them, and links to the settings that belong together. The context menu can be arranged row by row: shown, under "More" or hidden.
+- Each of these can be turned off in Settings; the previous title, toolbar and progress row come back.
+- **One language everywhere**: errors of archives, clouds, network transfers and the system, names of date groups and tags, the tray menu, the Git buttons and the installer follow the language of the program. Dates and decimal signs do too.
+- **Fixed**: the "Save as" window closed when an existing file was double-clicked; pasted screenshots were shifted by three pixels; a paste that failed said nothing; copying a folder with a named pipe hung; links that cannot be copied on Windows are now named; deleting a folder another program was cleaning stopped half-way; on Linux, files with names in old encodings can be opened, copied and deleted; a file restored from the bin of another drive keeps its date.
+- Text in SVG files without a font name is shown on Linux.
+- Removing a cloud account asks first. If the settings cannot be saved, the settings page says why.
+- Updated the libraries that read zip, zstd, XML and JSON and talk FTP and SSH, with the security fixes of their authors.
+
 ## [0.1.1] - 2026-12-06
 
 - **Clearer context menu**, laid out like the one in Windows 11: cut, copy, paste, rename and delete as icons on top, then short groups with an icon on every row.

@@ -194,3 +194,66 @@ pub fn update_jumplist(pinned: Vec<PathBuf>) {
 pub fn sta_ping() -> bool {
     crate::sta::call(Duration::from_secs(1), Duration::from_secs(1), |_| true).unwrap_or(false)
 }
+
+/// "Animation effects" switched off in the Windows settings.
+pub fn animations_off() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut on = windows::core::BOOL(1);
+    // SAFETY: the call writes one BOOL into `on`.
+    let asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    asked.is_ok() && !on.as_bool()
+}
+
+/// The build number of Windows (22621 = Windows 11 22H2); 0 when unknown.
+pub fn windows_build() -> u32 {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let value = wide("CurrentBuildNumber");
+    let mut buf = [0u16; 16];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: `size` is the size of `buf` in bytes; the strings end in 0.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() { 0 } else { from_wide(&buf).parse().unwrap_or(0) }
+}
+
+/// Takes the Mica material off a window.
+pub fn clear_backdrop(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
+    let none = DWMSBT_NONE;
+    // SAFETY: the attribute is one i32; an unknown one is an error we ignore.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw const none).cast(),
+            std::mem::size_of_val(&none) as u32,
+        )
+    };
+}
+
+#[cfg(test)]
+mod system_tests {
+    #[test]
+    fn build_number_is_known() {
+        assert!(super::windows_build() >= 10240, "{}", super::windows_build());
+    }
+}

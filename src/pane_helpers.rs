@@ -106,27 +106,6 @@ pub(super) fn git_status(dir: &std::path::Path) -> HashMap<String, char> {
     git_status_and_branch(dir).0
 }
 
-/// Recursive size of a folder, not following links; stops when cancelled.
-pub(super) fn dir_size(root: &std::path::Path, cancel: &std::sync::atomic::AtomicBool) -> u64 {
-    let mut total = 0;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return total;
-        }
-        for e in fs::list_dir(&dir).unwrap_or_default() {
-            if e.is_dir {
-                if !e.link {
-                    stack.push(dir.join(&e.name));
-                }
-            } else {
-                total = total.saturating_add(e.size);
-            }
-        }
-    }
-    total
-}
-
 /// Sets the flag when dropped (stops a background job).
 pub(super) struct StopOnDrop(pub(super) std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl Drop for StopOnDrop {
@@ -265,7 +244,7 @@ impl BatchRename {
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (plan, error) = self.plan(cx);
         if let Some(e) = error {
-            window.push_notification(e, cx);
+            window.push_notification(crate::i18n::say(&e), cx);
             return;
         }
         let todo: Vec<(PathBuf, String)> =
@@ -337,7 +316,7 @@ impl Render for BatchRename {
                         ))
                     })),
             )
-            .children(error.clone().map(|e| div().text_xs().text_color(danger).child(e)))
+            .children(error.clone().map(|e| div().text_xs().text_color(danger).child(crate::i18n::say(&e))))
             .child(
                 v_flex()
                     .id("rename-preview")
@@ -377,12 +356,11 @@ pub(super) enum Line {
     /// Display indices start..end.
     Items(usize, usize),
 }
-pub(super) const COL_NAME: usize = 0;
-pub(super) const COL_MODIFIED: usize = 1;
-pub(super) const COL_TYPE: usize = 2;
-pub(super) const COL_SIZE: usize = 3;
+pub(crate) const COL_NAME: usize = 0;
+pub(crate) const COL_MODIFIED: usize = 1;
+pub(crate) const COL_TYPE: usize = 2;
+pub(crate) const COL_SIZE: usize = 3;
 pub(crate) const COLUMNS: [&str; 4] = ["Имя", "Изменён", "Тип", "Размер"];
-pub(super) const MIN_COL_W: f32 = 50.;
 
 
 /// Size filter for files (folders are hidden while one is set).

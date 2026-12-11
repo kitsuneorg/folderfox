@@ -262,21 +262,21 @@ fn load_3mf(path: &Path) -> Result<Vec<[V3; 3]>, String> {
             Event::Eof => break,
             Event::Start(e) | Event::Empty(e) => {
                 let local = e.local_name();
-                let attr = |key: &[u8]| -> Option<String> {
+                let attr = |key: &str| -> Option<String> {
                     e.attributes().flatten().find(|a| a.key.local_name().as_ref() == key).map(|a| {
-                        String::from_utf8_lossy(&a.value).into_owned()
+                        a.value.to_string()
                     })
                 };
                 match local.as_ref() {
                     // A new mesh starts a new vertex list.
-                    b"mesh" => verts.clear(),
-                    b"vertex" => {
-                        let f = |k: &[u8]| attr(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.);
-                        verts.push([f(b"x"), f(b"y"), f(b"z")]);
+                    "mesh" => verts.clear(),
+                    "vertex" => {
+                        let f = |k: &str| attr(k).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.);
+                        verts.push([f("x"), f("y"), f("z")]);
                     }
-                    b"triangle" => {
-                        let i = |k: &[u8]| attr(k).and_then(|v| v.parse::<usize>().ok());
-                        if let (Some(a), Some(b), Some(c)) = (i(b"v1"), i(b"v2"), i(b"v3"))
+                    "triangle" => {
+                        let i = |k: &str| attr(k).and_then(|v| v.parse::<usize>().ok());
+                        if let (Some(a), Some(b), Some(c)) = (i("v1"), i("v2"), i("v3"))
                             && let (Some(a), Some(b), Some(c)) = (verts.get(a), verts.get(b), verts.get(c))
                         {
                             tris.push([*a, *b, *c]);

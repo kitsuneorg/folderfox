@@ -93,8 +93,9 @@ pub fn has_virtual_files() -> bool {
 }
 
 /// Pastes virtual clipboard files into `dest_dir`. Never overwrites existing files.
+/// Also gives an error per file that could not be written.
 /// Blocking + OLE: call on a worker thread.
-pub fn paste_virtual_files(dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn paste_virtual_files(dest_dir: &Path) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     unsafe {
         let ole = OleInitialize(None).is_ok();
         let res = paste_virtual_inner(dest_dir);
@@ -105,7 +106,7 @@ pub fn paste_virtual_files(dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
 }
 
-unsafe fn paste_virtual_inner(dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
+unsafe fn paste_virtual_inner(dest_dir: &Path) -> Result<(Vec<PathBuf>, Vec<String>), String> {
     let fmt_desc = unsafe { RegisterClipboardFormatW(w!("FileGroupDescriptorW")) };
     let fmt_contents = unsafe { RegisterClipboardFormatW(w!("FileContents")) };
     if fmt_desc == 0 || fmt_contents == 0 {
@@ -136,13 +137,15 @@ unsafe fn paste_virtual_inner(dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
     };
     unsafe { ReleaseStgMedium(&mut med) };
 
-    let mut created = Vec::new();
+    let (mut created, mut failed) = (Vec::new(), Vec::new());
     for (idx, item) in items.iter().enumerate() {
         let Some(rel) = safe_rel(&item.name) else { continue };
         let target = free_path(&dest_dir.join(rel), item.is_dir);
         if item.is_dir {
-            let _ = std::fs::create_dir_all(&target);
-            created.push(target);
+            match std::fs::create_dir_all(&target) {
+                Ok(()) => created.push(target),
+                Err(e) => failed.push(format!("{}: {e}", item.name)),
+            }
             continue;
         }
         if let Some(p) = target.parent() {
@@ -155,18 +158,24 @@ unsafe fn paste_virtual_inner(dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
             lindex: idx as i32,
             tymed: (TYMED_ISTREAM.0 | TYMED_HGLOBAL.0) as u32,
         };
-        let Ok(mut cmed) = (unsafe { dobj.GetData(&fe_c) }) else {
-            continue;
+        let mut cmed = match unsafe { dobj.GetData(&fe_c) } {
+            Ok(m) => m,
+            Err(e) => {
+                failed.push(format!("{}: {e}", item.name));
+                continue;
+            }
         };
         let wrote = write_medium(&cmed, &target);
         unsafe { ReleaseStgMedium(&mut cmed) };
-        if wrote.is_ok() {
-            created.push(target);
-        } else {
-            let _ = std::fs::remove_file(&target);
+        match wrote {
+            Ok(()) => created.push(target),
+            Err(e) => {
+                let _ = std::fs::remove_file(&target);
+                failed.push(format!("{}: {e}", item.name));
+            }
         }
     }
-    Ok(created)
+    Ok((created, failed))
 }
 
 fn write_medium(med: &STGMEDIUM, target: &Path) -> Result<(), String> {
@@ -206,9 +215,27 @@ fn write_medium(med: &STGMEDIUM, target: &Path) -> Result<(), String> {
     Err("unsupported TYMED".into())
 }
 
+/// Where the pixels start in a packed DIB of at least 40 bytes.
+fn pixels_at(dib: &[u8]) -> usize {
+    let at = |o: usize| u32::from_le_bytes([dib[o], dib[o + 1], dib[o + 2], dib[o + 3]]) as usize;
+    let (header, bpp, compression, colors) = (at(0), u16::from_le_bytes([dib[14], dib[15]]), at(16), at(32));
+    // Only the oldest header keeps the channel masks after itself
+    // (BI_BITFIELDS, BI_ALPHABITFIELDS): most 32-bit screenshots.
+    let masks = match (header, compression) {
+        (40, 3) => 12,
+        (40, 6) => 16,
+        _ => 0,
+    };
+    let palette = match (colors, bpp) {
+        (0, 1..=8) => 4 << bpp,
+        (n, _) => n * 4,
+    };
+    header + masks + palette
+}
+
 /// Pastes a clipboard image (`CF_DIB` -> `.bmp`) or text (`CF_UNICODETEXT` -> `.txt`)
 /// into `dest_dir` as a new file. Returns `Ok(Some(path))` if created, `Ok(None)` if neither format exists.
-pub fn paste_text_or_image_as_file(dest_dir: &Path) -> Result<Option<PathBuf>, String> {
+pub fn paste_text_or_image_as_file(dest_dir: &Path, image_name: &str, text_name: &str) -> Result<Option<PathBuf>, String> {
     unsafe {
         if OpenClipboard(None).is_err() {
             return Ok(None);
@@ -223,17 +250,7 @@ pub fn paste_text_or_image_as_file(dest_dir: &Path) -> Result<Option<PathBuf>, S
                 let sz = GlobalSize(hg);
                 if !ptr.is_null() && sz >= 40 {
                     let dib = std::slice::from_raw_parts(ptr, sz);
-                    let header_sz = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
-                    let bpp = u16::from_le_bytes([dib[14], dib[15]]);
-                    let colors = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
-                    let palette = if colors > 0 {
-                        colors * 4
-                    } else if bpp <= 8 {
-                        (1usize << bpp) * 4
-                    } else {
-                        0
-                    };
-                    let offset = (14 + header_sz + palette) as u32;
+                    let offset = (14 + pixels_at(dib)) as u32;
                     let file_size = (14 + sz) as u32;
                     let mut bmp = Vec::with_capacity(14 + sz);
                     bmp.extend_from_slice(b"BM");
@@ -242,7 +259,7 @@ pub fn paste_text_or_image_as_file(dest_dir: &Path) -> Result<Option<PathBuf>, S
                     bmp.extend_from_slice(&offset.to_le_bytes());
                     bmp.extend_from_slice(dib);
                     let _ = GlobalUnlock(hg);
-                    let dst = free_path(&dest_dir.join("Изображение из буфера.bmp"), false);
+                    let dst = free_path(&dest_dir.join(format!("{image_name}.bmp")), false);
                     std::fs::write(&dst, &bmp).map_err(|e| e.to_string())?;
                     return Ok(Some(dst));
                 }
@@ -262,7 +279,7 @@ pub fn paste_text_or_image_as_file(dest_dir: &Path) -> Result<Option<PathBuf>, S
                     let text = String::from_utf16_lossy(&slice[..len]);
                     let _ = GlobalUnlock(hg);
                     if !text.is_empty() {
-                        let dst = free_path(&dest_dir.join("Текст из буфера.txt"), false);
+                        let dst = free_path(&dest_dir.join(format!("{text_name}.txt")), false);
                         std::fs::write(&dst, text.as_bytes()).map_err(|e| e.to_string())?;
                         return Ok(Some(dst));
                     }
@@ -290,4 +307,26 @@ fn free_path(wanted: &Path, is_dir: bool) -> PathBuf {
         }
     }
     wanted.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixels_start_after_masks_and_palette() {
+        let dib = |header: u32, bpp: u16, compression: u32, colors: u32| {
+            let mut d = vec![0u8; 40];
+            d[0..4].copy_from_slice(&header.to_le_bytes());
+            d[14..16].copy_from_slice(&bpp.to_le_bytes());
+            d[16..20].copy_from_slice(&compression.to_le_bytes());
+            d[32..36].copy_from_slice(&colors.to_le_bytes());
+            pixels_at(&d)
+        };
+        assert_eq!(dib(40, 32, 0, 0), 40);
+        assert_eq!(dib(40, 32, 3, 0), 52);
+        assert_eq!(dib(124, 32, 3, 0), 124);
+        assert_eq!(dib(40, 8, 0, 0), 40 + 1024);
+        assert_eq!(dib(40, 8, 0, 16), 40 + 64);
+    }
 }

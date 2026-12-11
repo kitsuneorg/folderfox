@@ -176,14 +176,16 @@ pub fn file_uri(path: &Path) -> String {
     out
 }
 
-/// Searches `PATH` for an executable file named `name`.
+/// Searches `PATH` for an executable file named `name`, then the programs
+/// downloaded from the settings.
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
+        // A relative folder would mean the current one.
+        if !dir.is_absolute() {
             continue;
         }
         let candidate = dir.join(name);
@@ -198,7 +200,7 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
             }
         }
     }
-    None
+    crate::deps::path(&format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 pub fn is_executable(path: &Path) -> bool {

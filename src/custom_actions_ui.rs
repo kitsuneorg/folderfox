@@ -95,9 +95,9 @@ impl CustomActionsModal {
         match act.resolve_argv(target) {
             Ok((prog, argv)) => match std::process::Command::new(&prog).args(&argv).spawn() {
                 Ok(_) => self.status = trf("Запущено: {}", &[&prog]),
-                Err(e) => self.status = e.to_string(),
+                Err(e) => self.status = crate::i18n::say(&e),
             },
-            Err(e) => self.status = e,
+            Err(e) => self.status = crate::i18n::say(&e),
         }
         cx.notify();
     }

@@ -1,0 +1,144 @@
+{
+  "api": 1,
+  "id": "downloader",
+  "version": "0.3.0",
+  "name": { "en": "Downloader", "ru": "Загрузчик" },
+  "about": {
+    "en": "Downloads files in several connections with resume, torrents, videos and galleries from sites. Takes links from a browser.",
+    "ru": "Скачивает файлы в несколько потоков с докачкой, торренты, видео и галереи с сайтов. Принимает ссылки из браузера."
+  },
+  "program": "folderfox-plugin-downloader",
+  "permissions": ["network", "files", "programs", "browser"],
+  "actions": [
+    {
+      "id": "links",
+      "title": { "en": "Download by link…", "ru": "Скачать по ссылке…" },
+      "places": ["background", "settings"],
+      "form": [
+        {
+          "id": "links", "type": "lines", "links": true,
+          "title": { "en": "Links", "ru": "Ссылки" },
+          "hint": {
+            "en": "One per line: files, videos, galleries, magnet links, FTP. Links from the clipboard are already here.",
+            "ru": "По одной в строке: файлы, видео, галереи, magnet-ссылки, FTP. Ссылки из буфера обмена уже здесь."
+          }
+        },
+        {
+          "id": "kind", "type": "choice", "default": "auto",
+          "title": { "en": "What to take", "ru": "Что взять" },
+          "options": [
+            { "id": "auto", "title": { "en": "Decide by the link", "ru": "Определить по ссылке" } },
+            { "id": "video", "title": { "en": "Video", "ru": "Видео" } },
+            { "id": "audio", "title": { "en": "Only the sound", "ru": "Только звук" } },
+            { "id": "pictures", "title": { "en": "Pictures", "ru": "Картинки" } },
+            { "id": "file", "title": { "en": "The file itself", "ru": "Сам файл" } }
+          ]
+        },
+        {
+          "id": "playlist", "type": "toggle",
+          "title": { "en": "The whole playlist", "ru": "Весь плейлист" },
+          "hint": { "en": "When the link is a video out of a playlist.", "ru": "Если ссылка ведёт на видео из плейлиста." }
+        },
+        {
+          "id": "dir", "type": "folder",
+          "title": { "en": "Folder", "ru": "Папка" }
+        }
+      ]
+    },
+    {
+      "id": "torrent",
+      "title": { "en": "Download the torrent here", "ru": "Скачать торрент сюда" },
+      "places": ["files"],
+      "ext": ["torrent"]
+    },
+    {
+      "id": "update",
+      "title": { "en": "Download or update yt-dlp, gallery-dl and Deno", "ru": "Скачать или обновить yt-dlp, gallery-dl и Deno" },
+      "places": ["settings"]
+    },
+    {
+      "id": "browser",
+      "title": { "en": "Connect a browser", "ru": "Подключить браузер" },
+      "places": ["settings"]
+    }
+  ],
+  "settings": [
+    {
+      "id": "folder", "type": "folder",
+      "title": { "en": "Where to save", "ru": "Куда сохранять" },
+      "hint": {
+        "en": "For links from the browser and from this page. Links from the menu of a folder go where the menu was opened.",
+        "ru": "Для ссылок из браузера и с этой страницы. Ссылки из меню папки сохраняются туда, где открыто меню."
+      }
+    },
+    {
+      "id": "sort", "type": "toggle",
+      "title": { "en": "Folders by type", "ru": "Раскладывать по типам" },
+      "hint": { "en": "Video, Music, Pictures, Documents, Archives, Programs, Torrents.", "ru": "Видео, Музыка, Картинки, Документы, Архивы, Программы, Торренты." }
+    },
+    {
+      "id": "rules", "type": "lines",
+      "title": { "en": "Folders for sites", "ru": "Папки для сайтов" },
+      "hint": {
+        "en": "One rule per line: example.com = Folder. A name is a folder inside the one above, a full path also works.",
+        "ru": "По правилу в строке: example.com = Папка. Имя — папка внутри выбранной выше, можно и полный путь."
+      }
+    },
+    {
+      "id": "quality", "type": "choice", "default": "best",
+      "title": { "en": "Video quality", "ru": "Качество видео" },
+      "options": [
+        { "id": "best", "title": { "en": "Best", "ru": "Лучшее" } },
+        { "id": "2160", "title": { "en": "Up to 4K", "ru": "До 4K" } },
+        { "id": "1440", "title": { "en": "Up to 1440p", "ru": "До 1440p" } },
+        { "id": "1080", "title": { "en": "Up to 1080p", "ru": "До 1080p" } },
+        { "id": "720", "title": { "en": "Up to 720p", "ru": "До 720p" } },
+        { "id": "audio", "title": { "en": "Only the sound", "ru": "Только звук" } }
+      ]
+    },
+    {
+      "id": "parallel", "type": "choice", "default": "3",
+      "title": { "en": "Downloads at once", "ru": "Загрузок одновременно" },
+      "options": [
+        { "id": "1", "title": { "en": "1", "ru": "1" } },
+        { "id": "2", "title": { "en": "2", "ru": "2" } },
+        { "id": "3", "title": { "en": "3", "ru": "3" } },
+        { "id": "5", "title": { "en": "5", "ru": "5" } },
+        { "id": "10", "title": { "en": "10", "ru": "10" } }
+      ]
+    },
+    {
+      "id": "connections", "type": "choice", "default": "8",
+      "title": { "en": "Connections per file", "ru": "Потоков на файл" },
+      "options": [
+        { "id": "1", "title": { "en": "1", "ru": "1" } },
+        { "id": "4", "title": { "en": "4", "ru": "4" } },
+        { "id": "8", "title": { "en": "8", "ru": "8" } },
+        { "id": "16", "title": { "en": "16", "ru": "16" } }
+      ]
+    },
+    {
+      "id": "limit", "type": "text",
+      "title": { "en": "Speed limit, MB/s", "ru": "Ограничение скорости, МБ/с" },
+      "hint": { "en": "Empty = no limit.", "ru": "Пусто — без ограничения." }
+    },
+    {
+      "id": "proxy", "type": "text",
+      "title": { "en": "Proxy", "ru": "Прокси" },
+      "hint": { "en": "For example http://127.0.0.1:8080 or socks5://127.0.0.1:1080. Torrents connect to other people directly, not through the proxy.", "ru": "Например, http://127.0.0.1:8080 или socks5://127.0.0.1:1080. Торренты соединяются с другими участниками напрямую, минуя прокси." }
+    },
+    {
+      "id": "seed", "type": "toggle",
+      "title": { "en": "Share torrents after the download", "ru": "Раздавать торренты после загрузки" },
+      "hint": { "en": "Until as much is sent as was received.", "ru": "Пока не отдано столько же, сколько получено." }
+    },
+    {
+      "id": "cookies", "type": "toggle",
+      "title": { "en": "Accept cookies from the browser", "ru": "Принимать cookies из браузера" },
+      "hint": {
+        "en": "For files behind a sign-in. Kept in memory until the download ends. Also has to be switched on in the extension.",
+        "ru": "Для файлов, доступных после входа. Хранятся в памяти до конца загрузки. Включается ещё и в самом расширении."
+      }
+    }
+  ]
+}

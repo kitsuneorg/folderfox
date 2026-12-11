@@ -176,7 +176,7 @@ fn fzf(query: String, root: std::path::PathBuf, reply: futures::channel::oneshot
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = reply.send(Err(crate::i18n::trf("fzf не запустился: {}", &[&e])));
+                    let _ = reply.send(Err(crate::i18n::trf("fzf не запустился: {}", &[&crate::i18n::say(&e)])));
                     return;
                 }
             };

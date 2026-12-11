@@ -35,7 +35,7 @@ use windows::Win32::UI::Shell::{
     ShellExecuteExW, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-use windows::core::{HRESULT, Interface as _, PCWSTR, PWSTR, w};
+use windows::core::{Interface as _, PCWSTR, PWSTR, w};
 
 use crate::engine::Platform;
 use crate::options::Existing;
@@ -130,7 +130,7 @@ pub fn elevated_run(args: &[String]) -> Result<u32, String> {
     };
     unsafe {
         if let Err(e) = ShellExecuteExW(&mut info) {
-            return Err(if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            return Err(if e.code() == ERROR_CANCELLED.to_hresult() {
                 "administrator rights were declined (the UAC prompt was cancelled)".to_string()
             } else {
                 format!("could not start the administrator step: {}", e.message())

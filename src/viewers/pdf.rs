@@ -1,31 +1,11 @@
 //! PDF pages delegated out-of-process to `folderfox-preview-worker` (`hayro`, `FEN-011`).
 //! Adobe Illustrator files saved with PDF compatibility open too.
 
-use crate::i18n::tr;
 use std::path::Path;
 
 use super::{Bgra, Info};
 
 pub const EXTS: &[&str] = &["pdf", "ai"];
-
-fn translate_info(raw: Vec<(String, String)>) -> Info {
-    raw.into_iter()
-        .map(|(k, v)| {
-            let k = match k.as_str() {
-                "Страниц" => tr("Страниц").into(),
-                "Формат страницы" => tr("Формат страницы").into(),
-                "Название" => tr("Название").into(),
-                "Автор" => tr("Автор").into(),
-                "Тема" => tr("Тема").into(),
-                "Создан в" => tr("Создан в").into(),
-                "PDF из" => tr("PDF из").into(),
-                "Дата" => tr("Дата").into(),
-                _ => k,
-            };
-            (k, v)
-        })
-        .collect()
-}
 
 pub fn clear_cache() {
     crate::preview_client::pdf_clear_cache();
@@ -33,8 +13,7 @@ pub fn clear_cache() {
 
 /// Page count and document properties.
 pub fn info(path: &Path) -> Result<(usize, Info), String> {
-    let (pages, info) = crate::preview_client::pdf_info(path)?;
-    Ok((pages, translate_info(info)))
+    crate::preview_client::pdf_info(path)
 }
 
 /// Page count only, on the lightweight metadata worker slot.

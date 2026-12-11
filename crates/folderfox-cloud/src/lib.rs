@@ -5,12 +5,14 @@
 //! - **Immich** (REST API with `x-api-key`: Albums, Favorites, thumbnails, downloads)
 //! - **Cloudreve** (REST API v3/v4 + WebDAV bridge)
 //! - **SFTP** (`russh` + `russh-sftp`, pure Rust; host keys checked against `known_hosts`)
+//! - **S3** (Amazon S3, MinIO, R2, B2, ...; Signature Version 4)
 //! - **FTP** (`ftp://` plain, `ftps://` explicit TLS with certificate verification, via `suppaftp`)
 
 pub mod cloudreve;
 pub mod ftp;
 pub mod immich;
 pub mod known_hosts;
+pub mod s3;
 pub mod sftp;
 pub mod webdav;
 
@@ -26,6 +28,7 @@ pub enum CloudKind {
     Cloudreve,
     Ftp,
     Sftp,
+    S3,
 }
 
 impl CloudKind {
@@ -37,6 +40,7 @@ impl CloudKind {
             CloudKind::Cloudreve => "Cloudreve",
             CloudKind::Ftp => "FTP",
             CloudKind::Sftp => "SFTP",
+            CloudKind::S3 => "S3",
         }
     }
 }
@@ -62,6 +66,20 @@ pub struct CloudProfile {
     /// SFTP: private key file (the `secret` is then its passphrase).
     #[serde(default)]
     pub key_file: String,
+    /// SFTP: hosts to go through, the first one first. Taken from
+    /// `~/.ssh/config` at every connection, never saved.
+    #[serde(skip)]
+    pub jumps: Vec<Jump>,
+}
+
+/// A host on the way to an SFTP server (`ProxyJump`). It is logged in to with
+/// the agent or a key, never with the password of the account.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Jump {
+    /// `host:port`
+    pub endpoint: String,
+    pub username: String,
+    pub key_file: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +97,26 @@ pub struct RemoteEntry {
     /// Immich: the album an asset was listed in (its id), so that taking it
     /// out of the album never goes through the album's display name.
     pub parent_id: Option<String>,
+    /// Immich: shape, length and local time of a photo or video.
+    pub media: Option<MediaInfo>,
+}
+
+/// What a photo service knows about a picture or a video.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaInfo {
+    /// Pixels as shown (after rotation).
+    pub width: u32,
+    pub height: u32,
+    /// Length of a video.
+    pub secs: Option<u32>,
+    /// Wall clock time where it was taken, as if it were UTC.
+    pub local_unix: Option<i64>,
+}
+
+impl MediaInfo {
+    pub fn aspect(&self) -> Option<f32> {
+        (self.width > 0 && self.height > 0).then(|| self.width as f32 / self.height as f32)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -213,6 +251,7 @@ pub fn list(profile: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, 
         CloudKind::Cloudreve => cloudreve::list(profile, rel_path),
         CloudKind::Ftp => ftp::list(profile, rel_path),
         CloudKind::Sftp => sftp::list(profile, rel_path),
+        CloudKind::S3 => s3::list(profile, rel_path),
     }
 }
 
@@ -312,6 +351,7 @@ pub fn download_with(
         CloudKind::Cloudreve => cloudreve::download(profile, entry, local_dest, progress),
         CloudKind::Ftp => ftp::download(profile, &entry.rel_path, local_dest, progress),
         CloudKind::Sftp => sftp::download(profile, &entry.rel_path, local_dest, progress),
+        CloudKind::S3 => s3::download(profile, &entry.rel_path, local_dest, progress),
     }
 }
 
@@ -355,6 +395,7 @@ pub fn put_to(
         CloudKind::Cloudreve => cloudreve::put(profile, local_src, remote_dir, remote_name, overwrite, progress),
         CloudKind::Ftp => ftp::put(profile, local_src, remote_dir, remote_name, overwrite, progress),
         CloudKind::Sftp => sftp::put(profile, local_src, remote_dir, remote_name, overwrite, progress),
+        CloudKind::S3 => s3::put(profile, local_src, remote_dir, remote_name, overwrite, progress),
     }
 }
 
@@ -369,6 +410,7 @@ pub fn mkdir(profile: &CloudProfile, parent_rel: &str, name: &str) -> Result<(),
         CloudKind::Cloudreve => cloudreve::mkdir(profile, parent_rel, name),
         CloudKind::Ftp => ftp::mkdir(profile, parent_rel, name),
         CloudKind::Sftp => sftp::mkdir(profile, parent_rel, name),
+        CloudKind::S3 => s3::mkdir(profile, parent_rel, name),
     }
 }
 
@@ -383,6 +425,7 @@ pub fn rename(profile: &CloudProfile, entry: &RemoteEntry, new_name: &str) -> Re
         CloudKind::Cloudreve => cloudreve::rename(profile, entry, new_name),
         CloudKind::Ftp => ftp::rename(profile, &entry.rel_path, new_name),
         CloudKind::Sftp => sftp::rename(profile, &entry.rel_path, new_name),
+        CloudKind::S3 => s3::rename(profile, &entry.rel_path, new_name),
     }
 }
 
@@ -397,6 +440,7 @@ pub fn delete(profile: &CloudProfile, entry: &RemoteEntry) -> Result<(), String>
         CloudKind::Cloudreve => cloudreve::delete(profile, entry),
         CloudKind::Ftp => ftp::delete(profile, &entry.rel_path, entry.is_dir),
         CloudKind::Sftp => sftp::delete(profile, &entry.rel_path, entry.is_dir),
+        CloudKind::S3 => s3::delete(profile, &entry.rel_path, entry.is_dir),
     }
 }
 
@@ -418,6 +462,7 @@ pub fn move_within(profile: &CloudProfile, entry: &RemoteEntry, dest_dir: &str, 
         CloudKind::Cloudreve => cloudreve::move_to(profile, entry, dest_dir, new_name),
         CloudKind::Ftp => ftp::move_to(profile, &entry.rel_path, dest_dir, new_name),
         CloudKind::Sftp => sftp::move_to(profile, &entry.rel_path, dest_dir, new_name),
+        CloudKind::S3 => s3::move_to(profile, &entry.rel_path, dest_dir, new_name),
         CloudKind::Immich => Err(unsupported(profile.kind)),
     }
 }

@@ -219,6 +219,14 @@ pub struct Workspace {
     /// WSL distribution names (Windows).
     wsl: Vec<String>,
     preview: Option<Entity<Preview>>,
+    /// Ultrawide window, and the two settings about it, as last applied.
+    wide: (bool, bool, bool),
+    /// The preview was opened by `sync_wide`.
+    wide_preview_open: bool,
+    /// The user closed the preview on an ultrawide window.
+    wide_preview_off: bool,
+    /// The window material this window was last set to (`glass::sync`).
+    glass_seen: Option<(bool, WindowBackgroundAppearance)>,
     /// The filter and grouping bar under the toolbar.
     show_filters: bool,
     /// Focus Mode (`FEN-021.1`): temporarily hides chrome (sidebar, command bar, status bar, preview)
@@ -325,6 +333,13 @@ fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
     if crate::cloud_vfs::is_cloud(path) {
         return crate::cloud_vfs::crumbs(path);
     }
+    if crate::disk_usage::is_page(path) {
+        let mut parts = vec![(tr("Анализ диска").to_string(), PathBuf::from(crate::disk_usage::URI))];
+        if let Some(dir) = crate::disk_usage::target(path) {
+            parts.extend(breadcrumbs(&dir).into_iter().map(|(name, p)| (name, crate::disk_usage::page_of_root(&p))));
+        }
+        return parts;
+    }
     if crate::gvfs::is_uri(path) || fs::is_shell_path(path) {
         return vec![(fs::display_name(path), path.to_path_buf())];
     }
@@ -348,7 +363,7 @@ fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
             }
             Component::Normal(s) => {
                 cur.push(s);
-                parts.push((s.to_string_lossy().into_owned(), cur.clone()));
+                parts.push((fs::shown_name(&cur), cur.clone()));
             }
             Component::CurDir | Component::ParentDir => {
                 cur.push(comp.as_os_str());
@@ -384,7 +399,10 @@ impl Workspace {
             }),
             // Auto UI scale follows the display the window is on.
             cx.observe_window_display(window, |this, window, cx| this.sync_auto_scale(window, cx)),
-            cx.observe_window_bounds(window, |this, window, cx| this.sync_auto_scale(window, cx)),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.sync_auto_scale(window, cx);
+                this.sync_wide(window, cx);
+            }),
             // "As in the system": follow the OS switching light/dark at once,
             // with the palette and own colours of the new mode.
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -398,6 +416,7 @@ impl Workspace {
                 this.address.update(cx, |a, cx| a.set_placeholder(tr("Путь"), window, cx));
                 this.search.update(cx, |s, cx| s.set_placeholder(tr("Поиск"), window, cx));
                 this.places = places();
+                this.sync_wide(window, cx);
                 cx.notify();
             }),
             cx.subscribe_in(&address, window, Self::on_address_event),
@@ -406,6 +425,12 @@ impl Workspace {
                     let query = input.read(cx).value().to_string();
                     let pane = this.pane().clone();
                     pane.update(cx, |pane, cx| pane.search(query, window, cx));
+                }
+                // Emptied (the × button): back from the results to the folder.
+                if let InputEvent::Change = ev
+                    && input.read(cx).value().is_empty()
+                {
+                    this.pane().clone().update(cx, |pane, cx| pane.leave_search(cx));
                 }
                 // A field brought up by Ctrl+E hides again once left empty.
                 if let InputEvent::Blur = ev
@@ -487,6 +512,10 @@ impl Workspace {
             split: 0.5,
             dragging: None,
             preview_bottom: false,
+            wide: (false, false, false),
+            wide_preview_open: false,
+            wide_preview_off: false,
+            glass_seen: None,
             preview_h: PREVIEW_H,
             last_bounds: None,
             last_maximized: false,
@@ -509,6 +538,7 @@ impl Workspace {
             _subs: subs,
         };
         this.restore(initial, window, cx);
+        this.sync_wide(window, cx);
         Mains::register(window.window_handle(), cx.weak_entity(), cx);
         this.watch_drives(cx);
         this.watch_jobs(window, cx);
@@ -633,7 +663,7 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(path) => pane.update(cx, |p, cx| p.navigate(path, window, cx)),
-                    Err(e) => window.push_notification(trf("Не удалось подключить: {}", &[&e]), cx),
+                    Err(e) => window.push_notification(trf("Не удалось подключить: {}", &[&crate::i18n::say(&e)]), cx),
                 }
                 this.reload_drives(cx);
             });
@@ -662,7 +692,7 @@ impl Workspace {
                 pane.update(cx, |p, cx| p.navigate(PathBuf::from(fs::HOME), window, cx));
             }
         }
-        let disk = drive.disk.clone();
+        let disk = drive.disk;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { fs::eject_device(&dev, disk.as_deref()) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -670,7 +700,7 @@ impl Workspace {
                     Ok(true) => window.push_notification(tr("Можно извлечь"), cx),
                     Ok(false) => window.push_notification(tr("Отключено, но питание не снято"), cx),
                     Err(e) => {
-                        let mut msg = trf("Не удалось извлечь: {}", &[&e]);
+                        let mut msg = trf("Не удалось извлечь: {}", &[&crate::i18n::say(&e)]);
                         if moved {
                             msg.push_str(&format!(" ({})", tr("панели переведены на главную")));
                         }
@@ -728,8 +758,11 @@ impl Workspace {
 
     fn restore_saved(&mut self, saved: Session, window: &mut Window, cx: &mut Context<Self>) {
         // Folders that are gone (unplugged drive, deleted) fall back to home.
-        let existing = |p: PathBuf| if p.is_dir() || fs::is_home(&p) { p } else { start_path() };
+        let existing = |p: PathBuf| {
+            if p.is_dir() || fs::is_home(&p) || crate::trash::is_trash(&p) || crate::disk_usage::is_page(&p) { p } else { start_path() }
+        };
         self.preview_bottom = saved.preview_bottom;
+        self.wide_preview_off = saved.wide_preview_off;
         self.preview_h = saved.preview_h.unwrap_or(PREVIEW_H).clamp(120., 1200.);
         self.sidebar_tree = saved.sidebar_tree;
         self.rail_collapsed = saved.rail_collapsed;
@@ -753,13 +786,24 @@ impl Workspace {
         }
         for tab in saved.tabs.clone() {
             let (zoom, sort_col, sort_desc) = (tab.zoom_level(), tab.sort_col, tab.sort_desc);
+            let view = match tab.view.as_deref() {
+                Some("list") => Some(crate::pane::ViewMode::List),
+                Some("columns") => Some(crate::pane::ViewMode::Columns),
+                Some(v) if v.starts_with("timeline") => Some(crate::pane::ViewMode::Timeline),
+                _ => None,
+            };
             self.add_tab(existing(tab.left), window, cx);
             let ix = self.tabs.len() - 1;
             let apply_view = |pane: &Entity<FilePane>, cx: &mut Context<Self>| {
-                if zoom.is_some() || sort_col.is_some() {
+                if zoom.is_some() || sort_col.is_some() || view.is_some() {
                     pane.update(cx, |p, cx| {
                         if let Some(z) = zoom {
                             p.set_zoom(z, cx);
+                        }
+                        if view == Some(crate::pane::ViewMode::Timeline) {
+                            p.restore_timeline(tab.view.as_deref().unwrap_or_default(), cx);
+                        } else if let Some(v) = view {
+                            p.set_view_mode(v, cx);
                         }
                         if let Some(col) = sort_col {
                             p.set_sort_state(col, sort_desc.unwrap_or(false), cx);
@@ -917,7 +961,7 @@ impl Workspace {
         };
         let custom = crate::settings::General::get(cx).terminal;
         if let Err(e) = ops::open_terminal(&dir, Some(&custom)) {
-            window.push_notification(trf("Терминал: {}", &[&e]), cx);
+            window.push_notification(trf("Терминал: {}", &[&crate::i18n::say(&e)]), cx);
         }
     }
 
@@ -955,15 +999,52 @@ impl Workspace {
         }
     }
 
+    /// Panes of every tab, also those not shown now.
+    fn all_panes(&self) -> Vec<Entity<FilePane>> {
+        let mut panes: Vec<Entity<FilePane>> = Vec::new();
+        for t in &self.tabs {
+            panes.push(t.left.clone());
+            panes.extend(t.right.clone());
+        }
+        for side in &self.side_tabs {
+            panes.extend(side.iter().cloned());
+        }
+        panes
+    }
+
+    /// Reads again every pane that shows something a finished operation changed.
+    fn reload_touched_panes(&self, done: &[ops::Touched], cx: &mut Context<Self>) {
+        self.tell_disk_views(done.iter().flat_map(|t| t.folders()).collect(), cx);
+        for p in self.all_panes() {
+            let cur = p.read(cx).path.clone();
+            // Clouds have their own signal (`cloud_vfs::take_dirty`).
+            // The Recycle Bin has no watcher: any operation may have filled it.
+            let bin = crate::trash::is_trash(&cur);
+            if !crate::cloud_vfs::is_cloud(&cur) && (bin || done.iter().any(|t| t.affects(&cur))) {
+                p.update(cx, |pane, cx| pane.reload(cx));
+            }
+        }
+    }
+
+    /// The open disk analyzers look at these folders again.
+    fn tell_disk_views(&self, dirs: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for p in self.all_panes() {
+            if let Some(view) = p.read(cx).disk_view().cloned() {
+                view.update(cx, |v, cx| v.changed(dirs.clone(), cx));
+            }
+        }
+    }
+
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let res = cx.background_spawn(async { crate::history::undo() }).await;
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(done) => {
                     this.reload_affected_panes(&done.affected_dirs, cx);
+                    this.tell_disk_views(done.affected_dirs.to_vec(), cx);
                     window.push_notification(done.message, cx);
                 }
-                Err(e) => window.push_notification(e, cx),
+                Err(e) => window.push_notification(crate::i18n::say(&e), cx),
             });
         })
         .detach();
@@ -975,9 +1056,10 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(done) => {
                     this.reload_affected_panes(&done.affected_dirs, cx);
+                    this.tell_disk_views(done.affected_dirs.to_vec(), cx);
                     window.push_notification(done.message, cx);
                 }
-                Err(e) => window.push_notification(e, cx),
+                Err(e) => window.push_notification(crate::i18n::say(&e), cx),
             });
         })
         .detach();
@@ -1094,6 +1176,15 @@ impl Workspace {
     }
 
     fn on_toggle_preview(&mut self, _: &TogglePreview, window: &mut Window, cx: &mut Context<Self>) {
+        self.flip_preview(window, cx);
+        // Chosen by hand: `sync_wide` keeps to it.
+        self.wide_preview_open = false;
+        if self.wide.0 {
+            self.wide_preview_off = self.preview.is_none();
+        }
+    }
+
+    fn flip_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview = match self.preview.take() {
             Some(prev) => {
                 prev.update(cx, |p, _| p.dispose(window));
@@ -1130,10 +1221,18 @@ impl Workspace {
                         zoom_f: Some(p.zoom()),
                         sort_col: Some(sort_col),
                         sort_desc: Some(sort_desc),
+                        view: match p.view_mode() {
+                            crate::pane::ViewMode::List => Some("list".into()),
+                            crate::pane::ViewMode::Columns => Some("columns".into()),
+                            crate::pane::ViewMode::Timeline => Some(p.timeline_state()),
+                            _ => None,
+                        },
                     }
                 })
                 .collect(),
-            preview: self.preview.is_some(),
+            // One opened for the ultrawide window comes back by itself.
+            preview: self.preview.is_some() && !self.wide_preview_open,
+            wide_preview_off: self.wide_preview_off,
             sidebar_w: Some(self.sidebar_w),
             preview_w: Some(self.preview_w),
             split: Some(self.split),
@@ -1200,9 +1299,43 @@ impl Workspace {
             return;
         }
         let pane = self.pane().clone();
+        let workspace = cx.entity().downgrade();
         window.defer(cx, move |window, cx| match what.as_str() {
             "connect" => crate::connect::ask_server(pane, window, cx),
             "cloud" => crate::cloud_ui::open(Rc::new(|_, _, _| {}), window, cx),
+            // "git:history": the Git window of the folder shown, on that tab.
+            git if git.starts_with("git:") => {
+                let dir = pane.read(cx).path.clone();
+                crate::git_ui::debug_open(dir, git[4..].to_string(), window, cx);
+            }
+            page if page.starts_with("settings") => {
+                // "settings1:600": the second page, scrolled down by 600.
+                let (tab, scrolled) = page.trim_start_matches("settings").split_once(':').unwrap_or((&page[8..], "0"));
+                let (tab, scrolled) = (tab.parse().unwrap_or(0), scrolled.parse().unwrap_or(0.));
+                let _ = workspace.update(cx, |ws, cx| {
+                    ws.on_open_settings(&OpenSettings, window, cx);
+                    if let Some(view) = &ws.settings_view {
+                        view.update(cx, |v, cx| v.show_tab(tab, scrolled, cx));
+                    }
+                });
+            }
+            // Two operations that do nothing: one ends, one stops half-way.
+            "ops" => {
+                for share in [100u64, 42] {
+                    let dest = dirs::home_dir().unwrap_or_default();
+                    let _ = ops::run_task_job(ops::JobKind::Transfer, ops::FileOp::Copy, dest, move |job| {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        job.total_bytes.store(5 << 30, Relaxed);
+                        job.done_bytes.store((5 << 30) / 100 * share, Relaxed);
+                        job.total_files.store(100, Relaxed);
+                        job.done_files.store(share, Relaxed);
+                        while share < 100 && job.proceed() {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        Ok(())
+                    });
+                }
+            }
             _ => {}
         });
     }
@@ -1675,7 +1808,7 @@ impl Workspace {
                             window.push_notification(trf("Запущено: {}", &[&raw]), cx);
                         }
                         Err(e) => {
-                            window.push_notification(trf("Не удалось выполнить «{}»: {}", &[&raw, &e]), cx);
+                            window.push_notification(trf("Не удалось выполнить «{}»: {}", &[&raw, &crate::i18n::say(&e)]), cx);
                         }
                     }
                     self.force_sync_address(window, cx);
@@ -1694,7 +1827,7 @@ impl Workspace {
                         return;
                     }
                     if let Err(e) = ops::open(&path) {
-                        window.push_notification(trf("Не удалось открыть: {}", &[&e]), cx);
+                        window.push_notification(trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]), cx);
                     }
                     let pane = self.pane().clone();
                     pane.update(cx, |pane, cx| pane.focus(window, cx));
@@ -1730,20 +1863,13 @@ impl Workspace {
     fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.pane().read(cx).path.clone();
         self.add_tab(path, window, cx);
+        self.open_wide_dual(window, cx);
     }
 
     fn on_open_disk_usage(&mut self, _: &OpenDiskUsage, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.pane().read(cx).path.clone();
-        let root = if dir.is_dir() {
-            dir
-        } else {
-            dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-        };
-        let pane = self.pane().clone();
-        let on_reveal = Rc::new(move |target: PathBuf, window: &mut Window, cx: &mut App| {
-            pane.update(cx, |p, cx| p.navigate(target, window, cx));
-        });
-        crate::disk_usage::open(root, on_reveal, window, cx);
+        let page = if dir.is_dir() { crate::disk_usage::page_of_root(&dir) } else { PathBuf::from(crate::disk_usage::URI) };
+        self.add_tab(page, window, cx);
     }
 
     fn on_open_shelf(&mut self, _: &OpenShelf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1933,7 +2059,7 @@ impl Workspace {
                     this.navigate(dir, window, cx);
                     window.push_notification(tr("Тестовые данные созданы"), cx);
                 }
-                Err(e) => window.push_notification(trf("Тестовые данные: {}", &[&e]), cx),
+                Err(e) => window.push_notification(trf("Тестовые данные: {}", &[&crate::i18n::say(&e)]), cx),
             });
         })
         .detach();
@@ -2054,7 +2180,7 @@ impl Workspace {
     /// the full panel grow out of it (`render_sidebar_peek`).
     fn render_sidebar_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (bg, border) = (theme.sidebar, theme.border);
+        let (bg, border) = (crate::glass::panel(cx), theme.border);
         div()
             .id("sidebar-strip")
             .w(crate::ui::s(Self::STRIP_W))
@@ -2084,6 +2210,8 @@ impl Workspace {
             .w(full)
             .overflow_hidden()
             .occlude()
+            // It lies over the files, so it is solid on glass too.
+            .bg(cx.theme().sidebar)
             .shadow_lg()
             .on_hover(cx.listener(|this, over: &bool, window, cx| this.peek_hover(1, *over, window, cx)))
             .child(self.render_sidebar(cx))
@@ -2112,6 +2240,7 @@ impl Workspace {
         // below it; "pills": capsules centred in the title bar.
         let pills = crate::settings::General::get(cx).ui.tab_style == "pills";
         let chrome = chrome_bg(toolbar_bg);
+        let sheet = crate::glass::tab(cx);
         // The settings page opens inside the current tab, so it stays marked.
         let active_ix = Some(self.active);
         let mut row = h_flex()
@@ -2135,6 +2264,7 @@ impl Workspace {
             let is_search_tab = tab.active().read(cx).is_search();
             let tab_path = tab.active().read(cx).path.clone();
             let is_home = fs::is_home(&tab_path);
+            let is_analysis = crate::disk_usage::is_page(&tab_path);
             let dragged = DraggedTab { ix, title: title.clone().into() };
             let (drop_p1, drop_p2) = (tab_path.clone(), tab_path);
             let drop_bg = primary.opacity(0.22);
@@ -2162,9 +2292,10 @@ impl Workspace {
                             d.h(px(32.))
                                 .relative()
                                 .rounded_t_lg()
-                                .bg(if active { toolbar_bg } else { transparent_black() })
+                                .bg(if active { sheet.unwrap_or(toolbar_bg) } else { transparent_black() })
                                 // Inverted corners: the sheet flows into the toolbar.
-                                .when(active, |d| {
+                                // (Glass has nothing to cover the strip with.)
+                                .when(active && sheet.is_none(), |d| {
                                     let r = crate::ui::s(8.);
                                     let corner = |left: bool| {
                                         div()
@@ -2246,6 +2377,8 @@ impl Workspace {
                     .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| this.reorder_tab(d.ix, ix, cx)))
                     .child(if is_search_tab {
                         Icon::new(Lucide::Search).size_3p5().text_color(if active { primary } else { muted })
+                    } else if is_analysis {
+                        Icon::new(Lucide::ChartPie).size_3p5().text_color(if active { primary } else { muted })
                     } else if is_home {
                         Icon::new(Lucide::House).size_3p5().text_color(if active { primary } else { muted })
                     } else {
@@ -2273,6 +2406,16 @@ impl Workspace {
                                     this.close_tab(ix, window, cx);
                                 }),
                             ),
+                    )
+                    .with_animation(
+                        ("tab-in", tab.left.entity_id()),
+                        Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease),
+                        |d, t| {
+                            if t >= 1. {
+                                return d;
+                            }
+                            d.min_w(crate::ui::s(120.) * t).max_w(crate::ui::s(220.) * t).opacity(t)
+                        },
                     ),
             );
         }
@@ -2309,6 +2452,8 @@ impl Workspace {
         let _part = crate::perf::part("toolbar");
         let pane_ref = self.pane().read(cx);
         let (back, forward, up) = (pane_ref.can_go_back(), pane_ref.can_go_forward(), pane_ref.can_go_up());
+        let ui = crate::settings::General::get(cx).ui;
+        let (commands, ops_button) = (ui.command_bar, ui.ops_button);
         let filter = pane_ref.filter.clone();
         let filter_visible = pane_ref.filter_open || !filter.read(cx).value().is_empty() || crate::settings::General::get(cx).fields_open;
         let current_path = pane_ref.path.clone();
@@ -2322,7 +2467,7 @@ impl Workspace {
         let pane = self.pane().clone();
         let theme = cx.theme();
         let (bar_bg, border, muted, fg, accent) = (
-            theme.background,
+            crate::glass::canvas(cx),
             theme.border,
             theme.muted_foreground,
             theme.foreground,
@@ -2350,7 +2495,7 @@ impl Workspace {
             .child(nav("back", IconName::ArrowLeft, tr("Назад"), back, FilePane::go_back))
             .child(nav("forward", IconName::ArrowRight, tr("Вперёд"), forward, FilePane::go_forward))
             .child(nav("up", IconName::ArrowUp, tr("Вверх"), up, FilePane::go_up))
-            .child(nav("refresh", IconName::RefreshCw, tr("Обновить"), true, |pane, _, cx| pane.reload(cx)))
+            .child(nav("refresh", IconName::RefreshCw, tr("Обновить"), true, |pane, _, cx| pane.refresh(cx)))
             .child(div().w(px(1.)).h(crate::ui::s(16.)).mx_0p5().bg(border))
             .child({
                 let path = current_path;
@@ -2491,7 +2636,7 @@ impl Workspace {
                         )
                     })
             })
-            .child(
+            .when(!commands, |bar| bar.child(
                 Button::new("tb-palette")
                     .ghost()
                     .small()
@@ -2500,7 +2645,7 @@ impl Workspace {
                     .on_click(cx.listener(|_, _, window, cx| {
                         window.dispatch_action(Box::new(OpenPalette), cx);
                     })),
-            )
+            ))
             .child(
                 Button::new("tb-filter-btn")
                     .ghost()
@@ -2541,7 +2686,7 @@ impl Workspace {
                                 this.leave_input(window, cx);
                             }
                         }))
-                        .child(Input::new(&filter).small())
+                        .child(Input::new(&filter).small().cleanable(true))
                         .with_animation(
                             "tb-filter-in",
                             Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()),
@@ -2581,7 +2726,7 @@ impl Workspace {
                                 this.leave_input(window, cx);
                             }
                         }))
-                        .child(Input::new(&self.search).small())
+                        .child(Input::new(&self.search).small().cleanable(true))
                         .with_animation(
                             "tb-search-in",
                             Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()),
@@ -2589,7 +2734,11 @@ impl Workspace {
                         ),
                 )
             })
-            .child(div().w(px(1.)).h(crate::ui::s(18.)).mx_0p5().bg(border))
+            .map(|bar| {
+                if commands {
+                    return bar;
+                }
+                bar.child(div().w(px(1.)).h(crate::ui::s(18.)).mx_0p5().bg(border))
             .child(
                 Button::new("dual")
                     .ghost()
@@ -2670,6 +2819,8 @@ impl Workspace {
                         cx.notify();
                     })),
             )
+            })
+            .when(ops_button, |bar| bar.child(self.render_ops_button(cx)))
     }
 
     /// Completions under the address bar.
@@ -2778,115 +2929,14 @@ impl Workspace {
                     )
             });
         }
-        let theme = cx.theme();
-        let (border, muted, primary, danger) = (theme.border, theme.muted_foreground, theme.primary, theme.danger);
+        // The operations center shows them instead.
+        if crate::settings::General::get(cx).ui.ops_button {
+            return None;
+        }
+        let border = cx.theme().border;
         let mut panel = v_flex().gap_1().px_3().py_1().border_t_1().border_color(border);
         for job in jobs {
-            use std::sync::atomic::Ordering::Relaxed;
-            let (done, total) = (job.done_bytes.load(Relaxed), job.total_bytes.load(Relaxed));
-            let (fd, ft) = (job.done_files.load(Relaxed), job.total_files.load(Relaxed));
-            let secs = job.started.elapsed().as_secs_f64().max(0.001);
-            let speed = done as f64 / secs;
-            let eta = if speed > 0. && total > done { ((total - done) as f64 / speed) as u64 } else { 0 };
-            let finished = job.finished.load(Relaxed);
-            let error = job.error.lock().unwrap().clone();
-            let paused = job.paused.load(Relaxed);
-            let queued = job.queued.load(Relaxed);
-            let verb = match (job.kind, job.op) {
-                (ops::JobKind::Extract, _) => tr("Распаковка"),
-                (ops::JobKind::Pack, _) => tr("Архивация"),
-                (ops::JobKind::EmptyTrash, _) => tr("Очистка корзины"),
-                (ops::JobKind::Restore, _) => tr("Восстановление"),
-                (ops::JobKind::Rotate, _) => tr("Поворот"),
-                (ops::JobKind::Convert, _) => tr("Конвертация"),
-                (ops::JobKind::Delete, ops::FileOp::Recycle) => tr("Перенос в корзину"),
-                (_, ops::FileOp::Move) => tr("Перемещение"),
-                (_, ops::FileOp::Recycle | ops::FileOp::DeletePermanently) => tr("Удаление"),
-                _ => tr("Копирование"),
-            };
-            let cancelled = job.cancel.load(Relaxed);
-            let current = job.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let text = match (&error, finished, queued) {
-                (Some(e), _, _) => format!("{verb} → {}: {e}", fs::display_name(&job.dest)),
-                (None, true, _) if cancelled => trf("{} → {}: отменено", &[&verb, &fs::display_name(&job.dest)]),
-                (None, true, _) => trf("{} → {}: готово", &[&verb, &fs::display_name(&job.dest)]),
-                (None, false, true) => trf("{} → {}: в очереди диска…", &[&verb, &fs::display_name(&job.dest)]),
-                (None, false, false) if matches!(job.kind, ops::JobKind::Delete | ops::JobKind::EmptyTrash | ops::JobKind::Rotate | ops::JobKind::Convert) => trf(
-                    "{} · {}/{} · {}{}",
-                    &[&verb, &fd, &ft, &current, &if paused { tr(" · пауза") } else { "" }],
-                ),
-                (None, false, false) if job.kind != ops::JobKind::Transfer => trf(
-                    "{} → {} · {}/{} · {} из {} · {}{}",
-                    &[
-                        &verb,
-                        &fs::display_name(&job.dest),
-                        &fd,
-                        &ft,
-                        &fs::format_size(done),
-                        &fs::format_size(total),
-                        &current,
-                        &if paused { tr(" · пауза") } else { "" },
-                    ],
-                ),
-                (None, false, false) => trf("{} → {} · {}/{} · {} из {} · {}/с · ~{}:{}{}", &[&verb, &fs::display_name(&job.dest), &fd, &ft, &fs::format_size(done), &fs::format_size(total), &(fs::format_size(speed as u64)), &(eta / 60), &format!("{:02}", eta % 60), &if paused { tr(" · пауза") } else { "" }]),
-            };
-            let frac = if total > 0 {
-                done as f32 / total as f32
-            } else if ft > 0 {
-                (fd as f32 / ft as f32).min(1.)
-            } else if finished {
-                1.
-            } else {
-                0.
-            };
-            let (j1, j2, j3) = (job.clone(), job.clone(), job.clone());
-            panel = panel.child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().truncate().text_color(if error.is_some() { danger } else { muted }).child(text))
-                            .child(
-                                div().h(crate::ui::s(3.)).w_full().rounded_full().bg(border).child(
-                                    div().h_full().rounded_full().bg(if error.is_some() { danger } else { primary }).w(relative(frac)),
-                                ),
-                            ),
-                    )
-                    .when(!finished, |d| {
-                        d.child(
-                            Button::new(("job-pause", job.id as usize))
-                                .xsmall()
-                                .ghost()
-                                .icon(if paused { IconName::Play } else { IconName::Pause })
-                                .on_click(move |_, _, _| {
-                                    let p = j1.paused.load(Relaxed);
-                                    j1.set_paused(!p);
-                                }),
-                        )
-                        .child(
-                            Button::new(("job-cancel", job.id as usize))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .on_click(move |_, _, _| j2.request_cancel()),
-                        )
-                    })
-                    .when(finished, |d| {
-                        d.child(
-                            Button::new(("job-close", job.id as usize))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .on_click(move |_, _, _| {
-                                    ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != j3.id)
-                                }),
-                        )
-                    }),
-            );
+            panel = panel.child(commands::job_row(&job, false, cx));
         }
         Some(panel.into_any_element())
     }
@@ -2894,21 +2944,17 @@ impl Workspace {
     /// Redraws the jobs panel while jobs run; drops finished ones after a while.
     fn watch_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._jobs_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut seen = u64::MAX;
+            ops::touched_since(&mut seen);
+            let mut jobs_before = (false, 0);
+            let mut sizes = (crate::folder_sizes::revision(), std::time::Instant::now());
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
-                let busy = {
-                    let mut jobs = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner());
-                    jobs.retain(|j| {
-                        let ok = j.error.lock().unwrap_or_else(|e| e.into_inner()).is_none();
-                        let expired = j
-                            .finished_at
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(4));
-                        !(j.finished.load(std::sync::atomic::Ordering::Relaxed) && ok && expired)
-                    });
-                    !jobs.is_empty()
-                };
+                let Ok(center) = this.read_with(cx, |_, cx| crate::settings::General::get(cx).ui.ops_button) else { break };
+                let jobs = commands::tidy_jobs(center);
+                // A last redraw when the last operation ends or is forgotten.
+                let busy = jobs.0 || jobs != jobs_before || (!center && jobs.1 > 0);
+                jobs_before = jobs;
                 // Something on a cloud changed (a transfer ended, a delete...):
                 // clouds have no folder watcher, so reload their panes.
                 // An unknown SFTP server asks whether to trust its key.
@@ -2919,6 +2965,21 @@ impl Workspace {
                 }
                 if crate::cloud_vfs::take_dirty() && this.update(cx, |ws, cx| ws.reload_cloud_panes(cx)).is_err() {
                     break;
+                }
+                let done = ops::touched_since(&mut seen);
+                if !done.is_empty() && this.update(cx, |ws, cx| ws.reload_touched_panes(&done, cx)).is_err() {
+                    break;
+                }
+                if sizes.0 != crate::folder_sizes::revision() && sizes.1.elapsed() >= crate::folder_sizes::LOOK_EVERY {
+                    sizes = (crate::folder_sizes::revision(), std::time::Instant::now());
+                    let shown = this.update(cx, |ws, cx| {
+                        for p in ws.all_panes() {
+                            p.update(cx, |pane, cx| pane.look_at_sizes(cx));
+                        }
+                    });
+                    if shown.is_err() {
+                        break;
+                    }
                 }
                 if busy && this.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
@@ -2933,13 +2994,24 @@ impl Workspace {
         if fs::is_home(&p.path) && !p.is_search() {
             return self.render_home(pane, cx).into_any_element();
         }
+        if let Some(view) = p.disk_view() {
+            return cached_view(view.clone());
+        }
         // Cached: a frame caused by another view (hovering rows of the other
         // pane, the preview, the sidebar) reuses this pane's last layout and
         // paint instead of building it again.
-        if no_view_cache() {
-            return pane.clone().into_any_element();
-        }
-        pane.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+        let parents = p.parent_columns();
+        let list = if no_view_cache() {
+            pane.clone().into_any_element()
+        } else {
+            pane.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+        };
+        let Some(parents) = parents else { return list };
+        h_flex()
+            .size_full()
+            .child(parents)
+            .child(div().flex_1().min_w_0().h_full().child(list))
+            .into_any_element()
     }
 
     fn render_center(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2947,7 +3019,7 @@ impl Workspace {
         let tab = &self.tabs[self.active];
         let Some(right) = &tab.right else {
             let view = self.pane_view(&tab.left, cx);
-            return div().flex_1().min_w_0().h_full().overflow_hidden().child(view).into_any_element();
+            return div().flex_1().min_w_0().h_full().overflow_hidden().bg(crate::glass::files(cx)).child(view).into_any_element();
         };
         h_flex()
             .flex_1()
@@ -2977,7 +3049,7 @@ impl Workspace {
     fn render_side_tabs(&self, side: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (bar_bg, active_bg, hover_bg, border, fg, muted, primary) = (
-            theme.title_bar,
+            crate::glass::title(theme.title_bar, cx),
             theme.accent,
             theme.list_hover,
             theme.border,
@@ -3079,6 +3151,14 @@ impl Workspace {
         let (border, hover) = (theme.border, theme.primary);
         let active = self.dragging.is_some_and(|d| d.0 == which);
         let horizontal = which == Splitter::PreviewBottom;
+        // The side panel and the preview have an edge of their own.
+        let line = if active {
+            hover
+        } else if matches!(which, Splitter::Sidebar | Splitter::Preview) {
+            transparent_black()
+        } else {
+            border
+        };
         div()
             .id(match which {
                 Splitter::Sidebar => "split-sidebar",
@@ -3093,7 +3173,7 @@ impl Workspace {
                     .h_full()
                     .cursor_col_resize()
                     .justify_center()
-                    .child(div().w(px(1.)).h_full().bg(if active { hover } else { border }))
+                    .child(div().w(px(1.)).h_full().bg(line))
             })
             .when(horizontal, |d| {
                 d.h(crate::ui::s(SPLITTER_W))
@@ -3101,7 +3181,7 @@ impl Workspace {
                     .cursor_row_resize()
                     .flex_col()
                     .justify_center()
-                    .child(div().h(px(1.)).w_full().bg(if active { hover } else { border }))
+                    .child(div().h(px(1.)).w_full().bg(line))
             })
             .hover(move |s| s.bg(hover.opacity(0.25)))
             .on_mouse_down(
@@ -3170,7 +3250,7 @@ impl Workspace {
             theme.foreground,
             theme.muted_foreground,
             theme.primary,
-            theme.sidebar,
+            crate::glass::panel(cx),
         );
         let pane_ref = pane.read(cx);
         let path = if pane_ref.is_search() {
@@ -3211,6 +3291,8 @@ impl Workspace {
     }
 }
 
+#[path = "workspace_commands.rs"]
+mod commands;
 #[path = "workspace_sidebar.rs"]
 mod sidebar;
 
@@ -3224,6 +3306,7 @@ impl Render for Workspace {
         if crate::perf::spin().is_some_and(|v| v != "pane") {
             window.request_animation_frame();
         }
+        crate::glass::sync(&mut self.glass_seen, window, cx);
         #[cfg(debug_assertions)]
         self.debug_open(window, cx);
         let show_perf = crate::settings::General::get(cx).show_perf;
@@ -3248,14 +3331,9 @@ impl Render for Workspace {
             self.pane().read(cx).summary()
         };
         let theme = cx.theme();
-        let (bg, fg, border, muted, hover, status_bg) = (
-            theme.background,
-            theme.foreground,
-            theme.border,
-            theme.muted_foreground,
-            theme.list_hover,
-            theme.status_bar,
-        );
+        let (bg, fg, border, muted, hover) =
+            (crate::glass::canvas(cx), theme.foreground, theme.border, theme.muted_foreground, theme.list_hover);
+        let status_bg = crate::glass::status(cx);
 
         let tab_menu = self.tab_menu.as_ref().map(|m| {
             let win = window.bounds().size;
@@ -3266,7 +3344,7 @@ impl Render for Workspace {
                             .position(m.pos)
                             .snap_to_window_with_margin(crate::ui::s(8.))
                             .anchor(Anchor::TopLeft)
-                            .child(m.menu.clone()),
+                            .child(crate::motion::pop(("tab-menu-in", m.menu.entity_id()), div().child(m.menu.clone()))),
                     ),
                 ),
             )
@@ -3297,6 +3375,8 @@ impl Render for Workspace {
             .size_full()
             .bg(bg)
             .text_color(fg)
+            .relative()
+            .children(crate::glass::layer(window, cx))
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_new_window))
@@ -3399,8 +3479,8 @@ impl Render for Workspace {
                 crate::prop_chooser::open(window, cx);
             }))
             .on_action(cx.listener(Self::on_open_git))
-            .on_action(cx.listener(|_, _: &OpenRecycleBin, window, cx| {
-                crate::recycle_ui::open(window, cx);
+            .on_action(cx.listener(|this, _: &OpenRecycleBin, window, cx| {
+                this.navigate(PathBuf::from(crate::trash::URI), window, cx);
             }))
             .on_action(cx.listener(Self::on_open_clouds))
             .on_action(cx.listener(Self::on_open_localsend))
@@ -3455,7 +3535,7 @@ impl Render for Workspace {
                 let browser = crate::settings::General::get(cx).ui.tab_style != "pills";
                 let bar = if browser && !self.per_pane {
                     // Taller than the stock 34 px so the sheet has air above it.
-                    bar.h(px(40.)).bg(chrome_bg(cx.theme().background)).border_b_0()
+                    bar.h(px(40.)).bg(crate::glass::title(chrome_bg(cx.theme().background), cx)).border_b_0()
                 } else {
                     bar
                 };
@@ -3486,6 +3566,7 @@ impl Render for Workspace {
                     self._peek_task = None;
                 }
                 root.child(self.render_toolbar(cx))
+                    .when(ui.command_bar && !focus && !crate::disk_usage::is_page(&self.pane().read(cx).path), |d| d.child(self.render_command_bar(window, cx)))
                     .when(self.show_filters && !focus, |d| d.child(self.render_filter_bar(cx)))
                     .child(
                         h_flex()
@@ -3583,7 +3664,7 @@ impl Render for Workspace {
                                                         .ghost()
                                                         .small()
                                                         .icon(Lucide::ChartPie)
-                                                        .tooltip(tr("Анализ диска (Ctrl+Shift+U)"))
+                                                        .tooltip(trf("Анализ диска  {}", &[&keymap::shortcut("OpenDiskUsage", cx)]))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_disk_usage(&OpenDiskUsage, window, cx);
                                                         })),
@@ -3666,9 +3747,9 @@ impl Render for Workspace {
                             }),
                     )
                     .children(jobs)
-                    .when(crate::shelf::count(cx) > 0 || crate::ops::has_active_jobs(), |root| {
+                    .when(crate::shelf::count(cx) > 0 || (!ui.ops_button && crate::ops::has_active_jobs()), |root| {
                         let shelf_n = crate::shelf::count(cx);
-                        let ops_active = crate::ops::has_active_jobs();
+                        let ops_active = !ui.ops_button && crate::ops::has_active_jobs();
                         root.child(
                             h_flex()
                                 .id("shelf-dock-bar")
@@ -3752,6 +3833,7 @@ impl Render for Workspace {
                                     },
                                 )
                                 .when(show_perf, |d| d.child(div().flex_shrink_0().child(crate::perf::badge())))
+                                .when(!ui.command_bar, |d| d
                                 // Quick view-mode icons: Table vs Tiles
                                 .child({
                                     let grid = self.pane().read(cx).is_grid();
@@ -3815,7 +3897,7 @@ impl Render for Workspace {
                                             this.pane().clone().update(cx, |p, cx| p.set_zoom(crate::pane::DEFAULT_ZOOM, cx));
                                             cx.notify();
                                         })),
-                                ),
+                                )),
                         )
                     })
             })
@@ -4028,6 +4110,7 @@ fn window_options(cx: &App) -> WindowOptions {
     });
     WindowOptions {
         window_bounds: Some(window_bounds),
+        window_background: crate::glass::behind(cx),
         // Matches folderfox.desktop, so Linux docks show the icon.
         app_id: Some("folderfox".into()),
         // The workspace draws its own title bar with the tabs in it.
@@ -4042,24 +4125,56 @@ fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
+/// Windows asked for but not on the screen yet: the system opens them later.
+static OPENING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// No window is open and none is on its way.
+pub fn no_windows(cx: &App) -> bool {
+    OPENING.load(std::sync::atomic::Ordering::Relaxed) == 0 && cx.windows().is_empty()
+}
+
 /// The first window: restores the session.
-pub fn open_main_window(cx: &mut App) -> bool {
-    let options = window_options(cx);
-    gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::build(None, window, cx))).is_ok()
+pub fn open_main_window(cx: &mut App) {
+    open_workspace(None, cx);
 }
 
 /// Another window with one tab per path (no session restore or saving).
-pub fn open_window(paths: Vec<PathBuf>, cx: &mut App) -> bool {
-    open_window_tabs(paths.into_iter().map(TabSpec::folder).collect(), cx)
+pub fn open_window(paths: Vec<PathBuf>, cx: &mut App) {
+    open_window_tabs(paths.into_iter().map(TabSpec::folder).collect(), cx);
 }
 
-fn open_window_tabs(tabs: Vec<TabSpec>, cx: &mut App) -> bool {
+fn open_window_tabs(tabs: Vec<TabSpec>, cx: &mut App) {
+    open_workspace(Some(tabs), cx);
+}
+
+fn open_workspace(tabs: Option<Vec<TabSpec>>, cx: &mut App) {
+    use std::sync::atomic::Ordering::Relaxed;
     let options = window_options(cx);
-    gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::build(Some(tabs), window, cx))).is_ok()
+    OPENING.fetch_add(1, Relaxed);
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::build(tabs, window, cx)));
+    cx.spawn(async move |cx| {
+        let result = opened.await;
+        OPENING.fetch_sub(1, Relaxed);
+        if let Err(e) = result {
+            eprintln!("folderfox: cannot open the window: {e}");
+            crate::report::note(format!("cannot open the window: {e}"));
+            cx.update(|cx| {
+                if no_windows(cx) && !crate::settings::General::get(cx).keep_in_tray {
+                    cx.quit();
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// Applies the folders another launch handed over, as the setting says.
 fn handle_request(req: crate::instance::Request, cx: &mut App) {
+    if let Some(id) = &req.plugin {
+        // A link from the browser must not pull the window over the page.
+        crate::plugins::wake(id);
+        return;
+    }
     let specs: Vec<TabSpec> = req.paths.iter().filter_map(|p| resolve_target(p)).collect();
     let in_window = req.new_window || crate::settings::General::get(cx).folder_target == "window";
     let main = Mains::latest(cx);
@@ -4098,7 +4213,33 @@ fn handle_request(req: crate::instance::Request, cx: &mut App) {
 pub fn serve_requests(mut rx: futures::channel::mpsc::UnboundedReceiver<crate::instance::Request>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(req) = rx.next().await {
+            // The window the folders belong in may still be opening.
+            for _ in 0..100 {
+                if OPENING.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(30)).await;
+            }
             cx.update(|cx| handle_request(req, cx));
+        }
+    })
+    .detach();
+}
+
+/// Shows the messages of the plugins in the window used last.
+pub fn serve_plugins(cx: &mut App) {
+    let mut rx = crate::plugins::events();
+    cx.spawn(async move |cx| {
+        while let Some(event) = rx.next().await {
+            cx.update(|cx| {
+                let Some((handle, ws)) = Mains::latest(cx) else { return };
+                let _ = handle.update(cx, |_, window, cx| match event {
+                    crate::plugins::Event::Say(name, text) => window.push_notification(format!("{name}: {text}"), cx),
+                    crate::plugins::Event::Open(dir) => {
+                        let _ = ws.update(cx, |ws, cx| ws.open_tab(dir, window, cx));
+                    }
+                });
+            });
         }
     })
     .detach();
@@ -4256,7 +4397,7 @@ fn complete_path(text: &str) -> Vec<PathBuf> {
     let path = expand_home(text);
     let ends_with_sep = text.ends_with('/') || text.ends_with('\\');
     let (dir, prefix) = if ends_with_sep {
-        (path.clone(), String::new())
+        (path, String::new())
     } else {
         match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {

@@ -24,8 +24,9 @@ pub fn list(bytes: &[u8]) -> Result<Vec<(String, u64)>, String> {
     let mut out = Vec::new();
     for i in 0..zip.len() {
         let f = zip.by_index(i).map_err(|e| e.to_string())?;
-        if f.is_file() && is_flat_name(f.name()) {
-            out.push((f.name().to_string(), f.size()));
+        let name = f.name().map_err(|e| e.to_string())?.into_owned();
+        if f.is_file() && is_flat_name(&name) {
+            out.push((name, f.size()));
         }
     }
     Ok(out)
@@ -42,7 +43,7 @@ pub fn extract(
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-        let name = f.name().to_string();
+        let name = f.name().map_err(|e| e.to_string())?.into_owned();
         if !f.is_file() || !is_flat_name(&name) || !want(&name) {
             continue;
         }

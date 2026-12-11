@@ -179,7 +179,8 @@ fn base_child_dirs(idx: &mut Index, dir: &Path) -> HashSet<String> {
 
 /// Lists `dirs` again into the change layer; a full rebuild starts when the
 /// layer grew too big.
-fn refresh_dirs(dirs: impl IntoIterator<Item = PathBuf>) {
+fn refresh_dirs(dirs: Vec<PathBuf>) {
+    crate::folder_sizes::refresh(&dirs);
     let mut skip = skip_list();
     // FolderFox's own files change on every save: never a reason to list.
     skip.extend(index_dir());
@@ -216,6 +217,41 @@ fn queue_change(path: PathBuf) {
     }
 }
 
+/// Whether changes on disk are being reported right now.
+pub fn is_live() -> bool {
+    WATCHER_RUNNING.load(Ordering::SeqCst)
+}
+
+/// Folders whose contents have no real size (kernel and memory file
+/// systems) or would be counted over the network.
+pub fn unsized_paths() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out: Vec<PathBuf> = ["/proc", "/sys", "/dev"].iter().map(PathBuf::from).collect();
+        // Files in a tmpfs are real files, only kept in memory.
+        out.extend(pruned_mounts(&|fs| fs != "tmpfs" && fs != "ramfs"));
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Mount points of the `PRUNE_FS` types that `wanted` accepts.
+#[cfg(target_os = "linux")]
+fn pruned_mounts(wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    let text = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let mut it = line.split(' ').skip(1);
+            let (point, fstype) = (it.next()?, it.next()?);
+            (PRUNE_FS.contains(&fstype) && wanted(fstype)).then(|| PathBuf::from(point.replace("\\040", " ")))
+        })
+        .filter(|p| p != Path::new("/"))
+        .collect()
+}
+
 /// Starts the live watcher: `ReadDirectoryChangesW` on the fixed drives
 /// (Windows), `inotify` on the home folder without caches (Linux). Changed
 /// folders are listed again in batches; the journal (Windows) and a folder
@@ -239,10 +275,26 @@ pub fn start_live_watcher() {
         let mut last_batch = std::time::Instant::now();
         let mut last_save = std::time::Instant::now();
         let mut last_sweep = std::time::Instant::now();
+        // Folders where files only grew or shrank: nothing for the search,
+        // but their sizes changed.
+        let mut grown: HashSet<PathBuf> = HashSet::new();
+        let (mut last_sizes, mut last_sizes_save) = (std::time::Instant::now(), std::time::Instant::now());
         loop {
             match rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(Ok(ev)) => {
                     if !matches!(ev.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)) | EventKind::Any) {
+                        if matches!(ev.kind, EventKind::Modify(notify::event::ModifyKind::Data(_) | notify::event::ModifyKind::Any))
+                            && grown.len() < 10_000
+                        {
+                            let own = index_dir();
+                            grown.extend(
+                                ev.paths
+                                    .iter()
+                                    .filter_map(|p| p.parent())
+                                    .filter(|p| !own.as_ref().is_some_and(|d| crate::util::path_starts_with(p, d)))
+                                    .map(Path::to_path_buf),
+                            );
+                        }
                         continue;
                     }
                     for path in ev.paths {
@@ -266,6 +318,14 @@ pub fn start_live_watcher() {
                 if !batch.is_empty() {
                     refresh_dirs(batch);
                 }
+            }
+            if last_sizes.elapsed() >= Duration::from_secs(5) && !grown.is_empty() {
+                last_sizes = std::time::Instant::now();
+                crate::folder_sizes::refresh(&grown.drain().collect::<Vec<_>>());
+            }
+            if last_sizes_save.elapsed() >= Duration::from_secs(600) {
+                last_sizes_save = std::time::Instant::now();
+                crate::folder_sizes::save();
             }
             if last_save.elapsed() >= Duration::from_secs(10) {
                 last_save = std::time::Instant::now();
@@ -433,6 +493,7 @@ fn catch_up_offline() {
 
 /// Saves the change layer (on exit).
 pub fn flush() {
+    crate::folder_sizes::save();
     save_changes(&mut changes());
 }
 
@@ -542,18 +603,7 @@ fn pruned_paths() -> Vec<PathBuf> {
     {
         let mut out: Vec<PathBuf> =
             ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/cache", "/lost+found"].iter().map(PathBuf::from).collect();
-        if let Ok(text) = std::fs::read_to_string("/proc/mounts") {
-            for line in text.lines() {
-                let mut it = line.split(' ');
-                let (_, point, fstype) = (it.next(), it.next(), it.next());
-                if let (Some(point), Some(fstype)) = (point, fstype)
-                    && PRUNE_FS.contains(&fstype)
-                {
-                    out.push(PathBuf::from(point.replace("\\040", " ")));
-                }
-            }
-        }
-        out.retain(|p| p != Path::new("/"));
+        out.extend(pruned_mounts(&|_| true));
         out
     }
     #[cfg(not(target_os = "linux"))]
@@ -572,6 +622,19 @@ pub fn default_roots() -> Vec<PathBuf> {
     {
         vec![PathBuf::from("/")]
     }
+}
+
+/// Drives that can be left out of the index one by one: root and caption.
+pub fn drives() -> Vec<(PathBuf, String)> {
+    crate::fs::all_drives()
+        .into_iter()
+        .filter(|d| d.kind == crate::fs::DriveKind::Fixed && d.mounted && (cfg!(windows) || d.path != Path::new("/")))
+        .map(|d| {
+            let root = d.path.display().to_string();
+            let label = if d.label.is_empty() || d.label == root { root } else { format!("{} ({root})", d.label) };
+            (d.path, label)
+        })
+        .collect()
 }
 
 /// Windows folders no one searches in.

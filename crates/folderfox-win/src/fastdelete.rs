@@ -72,7 +72,7 @@ pub fn delete_many_with(
                             d.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    Err(e) => fail_ref.lock().unwrap().push((p.clone(), e.to_string())),
+                    Err(e) => fail_ref.lock().unwrap_or_else(|e| e.into_inner()).push((p.clone(), e.to_string())),
                 }
             });
         }
@@ -91,7 +91,7 @@ pub fn delete_many_with(
                     d.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            Err(e) => failed.lock().unwrap().push((d, e.to_string())),
+            Err(e) => failed.lock().unwrap_or_else(|e| e.into_inner()).push((d, e.to_string())),
         }
     }
 

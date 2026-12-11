@@ -48,7 +48,7 @@ impl Render for DesignGalleryModal {
         v_flex()
             .gap_3()
             .p_2()
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Carbon Design Tokens & WCAG AA"))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr("Цвета Carbon и контраст WCAG AA")))
             .child(
                 h_flex()
                     .flex_wrap()
@@ -68,15 +68,15 @@ impl Render for DesignGalleryModal {
                             .children(ratio.map(|r| div().text_xs().text_color(muted).child(r)))
                     })),
             )
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Component States"))
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr("Состояния кнопок")))
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(Button::new("gal-primary").primary().small().label("Primary"))
-                    .child(Button::new("gal-ghost").ghost().small().label("Ghost"))
-                    .child(Button::new("gal-danger").danger().small().label("Danger"))
-                    .child(Button::new("gal-disabled").small().disabled(true).label("Disabled")),
+                    .child(Button::new("gal-primary").primary().small().label(tr("Обычная")))
+                    .child(Button::new("gal-ghost").ghost().small().label(tr("Без фона")))
+                    .child(Button::new("gal-danger").danger().small().label(tr("Опасная")))
+                    .child(Button::new("gal-disabled").small().disabled(true).label(tr("Недоступная"))),
             )
     }
 }

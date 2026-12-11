@@ -51,7 +51,7 @@ fn state() -> &'static Mutex<State> {
 pub fn start(on_query_remove: impl Fn(char, mpsc::Sender<()>) + Send + 'static) {
     let cb = CALLBACK.get_or_init(|| Mutex::new(None));
     {
-        let mut g = cb.lock().unwrap();
+        let mut g = cb.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_some() {
             return;
         }
@@ -104,7 +104,7 @@ fn system_drive() -> char {
 fn sync_volumes(hwnd: HWND) {
     let mask = unsafe { GetLogicalDrives() };
     let sys = system_drive();
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     st.released
         .retain(|l, t| t.elapsed() < Duration::from_secs(20) && mask & (1 << (*l as u8 - b'A')) != 0);
     st.refused.retain(|l| mask & (1 << (*l as u8 - b'A')) != 0);
@@ -208,7 +208,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let bh = unsafe { &*(lp.0 as *const DEV_BROADCAST_HANDLE) };
                 let h_val = bh.dbch_handle.0 as isize;
                 let letter = {
-                    let mut st = state().lock().unwrap();
+                    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                     let found = st.regs.iter().find(|(_, r)| r.handle == h_val).map(|(l, _)| *l);
                     if let Some(l) = found {
                         if let Some(r) = st.regs.remove(&l) {
@@ -221,7 +221,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(l) = letter {
                     let (tx, rx) = mpsc::channel();
                     if let Some(cb) = CALLBACK.get()
-                        && let Some(f) = cb.lock().unwrap().as_ref()
+                        && let Some(f) = cb.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                     {
                         f(l, tx);
                         let _ = rx.recv_timeout(Duration::from_secs(2));

@@ -10,7 +10,7 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex
 use gpui_kit::*;
 
 use crate::fs;
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 
 #[derive(Clone, Debug, Default)]
 struct BenchResult {
@@ -41,7 +41,7 @@ impl SpeedTestModal {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         {
-            let mut g = self.state.lock().unwrap();
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if g.running {
                 return;
             }
@@ -59,7 +59,7 @@ impl SpeedTestModal {
             cx.background_executor().timer(Duration::from_millis(120)).await;
             let Ok(done) = this.update(cx, |m, cx| {
                 cx.notify();
-                !m.state.lock().unwrap().running
+                !m.state.lock().unwrap_or_else(|e| e.into_inner()).running
             }) else {
                 return;
             };
@@ -84,17 +84,17 @@ fn run_bench(st: Arc<Mutex<BenchResult>>) {
     }
 
     // 1. Directory listing benchmark
-    st.lock().unwrap().step = tr("Замер чтения папки (2 000 файлов)…").into();
+    st.lock().unwrap_or_else(|e| e.into_inner()).step = tr("Замер чтения папки (2 000 файлов)…").into();
     let t0 = Instant::now();
     let listed = fs::list_dir(&src).map(|v| v.len()).unwrap_or(0);
     let list_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    st.lock().unwrap().rows.push((
-        format!("Чтение папки ({listed} файлов)"),
-        format!("{list_ms:.2} мс"),
+    st.lock().unwrap_or_else(|e| e.into_inner()).rows.push((
+        trf("Чтение папки (файлов: {})", &[&listed]),
+        trf("{} мс", &[&format!("{list_ms:.2}")]),
     ));
 
     // 2. Copy engine benchmark
-    st.lock().unwrap().step = tr("Замер копирования (2 000 файлов)…").into();
+    st.lock().unwrap_or_else(|e| e.into_inner()).step = tr("Замер копирования (2 000 файлов)…").into();
     let t1 = Instant::now();
     #[cfg(windows)]
     {
@@ -132,13 +132,13 @@ fn run_bench(st: Arc<Mutex<BenchResult>>) {
     }
     let copy_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let rate = (N as f64 / (copy_ms / 1000.0).max(0.001)) as u64;
-    st.lock().unwrap().rows.push((
-        format!("Копирование ({N} файлов)"),
-        format!("{copy_ms:.1} мс ({rate} ф/с)"),
+    st.lock().unwrap_or_else(|e| e.into_inner()).rows.push((
+        trf("Копирование (файлов: {})", &[&N]),
+        trf("{} мс ({} ф/с)", &[&format!("{copy_ms:.1}"), &rate]),
     ));
 
     // 3. Permanent delete benchmark
-    st.lock().unwrap().step = tr("Замер параллельного удаления…").into();
+    st.lock().unwrap_or_else(|e| e.into_inner()).step = tr("Замер параллельного удаления…").into();
     let t2 = Instant::now();
     #[cfg(windows)]
     {
@@ -155,12 +155,12 @@ fn run_bench(st: Arc<Mutex<BenchResult>>) {
         let _ = std::fs::remove_dir_all(&root);
     }
     let del_ms = t2.elapsed().as_secs_f64() * 1000.0;
-    st.lock().unwrap().rows.push((
-        format!("Удаление ({} файлов)", N * 2),
-        format!("{del_ms:.1} мс"),
+    st.lock().unwrap_or_else(|e| e.into_inner()).rows.push((
+        trf("Удаление (файлов: {})", &[&(N * 2)]),
+        trf("{} мс", &[&format!("{del_ms:.1}")]),
     ));
 
-    let mut g = st.lock().unwrap();
+    let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
     g.step = tr("Готово").into();
     g.running = false;
 }
@@ -169,7 +169,7 @@ impl Render for SpeedTestModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
-        let snap = self.state.lock().unwrap().clone();
+        let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         let mut rows_box = v_flex()
             .gap_2()

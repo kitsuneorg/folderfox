@@ -161,12 +161,10 @@ impl Workspace {
                     .gap_2p5()
                     .items_center()
                     .rounded_sm()
-                    .border_l_2()
-                    .border_color(transparent_black())
                     .cursor_pointer()
-                    .hover(move |d| d.bg(accent).border_color(primary))
+                    .hover(move |d| d.bg(accent))
                     .on_click(open(pane, place.path.clone()))
-                    .child(Icon::new(place.icon.clone()).size_4().text_color(muted))
+                    .child(Icon::new(place.icon).size_4().text_color(muted))
                     .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(shown)),
             );
         }
@@ -188,10 +186,8 @@ impl Workspace {
                         .gap_2p5()
                         .items_center()
                         .rounded_sm()
-                        .border_l_2()
-                        .border_color(transparent_black())
                         .cursor_pointer()
-                        .hover(move |d| d.bg(accent).border_color(primary))
+                        .hover(move |d| d.bg(accent))
                         .on_click(open(pane, pin.clone()))
                         .child(Icon::new(Lucide::Pin).size_3p5().text_color(primary))
                         .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(shown)),
@@ -200,12 +196,12 @@ impl Workspace {
         }
         left_col = left_col.child(v_flex().child(section_hdr(tr("Закреплённые"))).child(pins_list));
 
-        let cloud_profiles = crate::cloud_ui::load_profiles().profiles;
+        let cloud_profiles = crate::cloud_ui::load_profiles_light().profiles;
         if !cloud_profiles.is_empty() || !self.sync_roots.is_empty() {
             let mut cloud_list = v_flex().gap_0p5();
             for (i, prof) in cloud_profiles.into_iter().enumerate() {
                 let id_open = prof.id.clone();
-                let id_del = prof.id.clone();
+                let (id_del, name_del) = (prof.id.clone(), prof.name.clone());
                 let kind_lbl = prof.kind.label();
                 cloud_list = cloud_list.child(
                     h_flex()
@@ -232,9 +228,7 @@ impl Workspace {
                                 .tooltip(tr("Отключить"))
                                 .on_click(cx.listener(move |_, _, window, cx| {
                                     cx.stop_propagation();
-                                    if let Err(e) = crate::cloud_ui::remove_profile(&id_del, cx) {
-                                        window.push_notification(trf("Не удалось сохранить список облаков: {}", &[&e]), cx);
-                                    }
+                                    crate::cloud_ui::remove_asking(id_del.clone(), &name_del, window, cx);
                                 })),
                         ),
                 );
@@ -277,10 +271,8 @@ impl Workspace {
                         .gap_2()
                         .items_center()
                         .rounded_sm()
-                        .border_l_2()
-                        .border_color(transparent_black())
                         .cursor_pointer()
-                        .hover(move |d| d.bg(accent).border_color(primary))
+                        .hover(move |d| d.bg(accent))
                         .on_click(open(pane, dir.clone()))
                         .child(Icon::new(IconName::Folder).size_4().text_color(muted))
                         .child(div().w(crate::ui::s(170.)).flex_shrink_0().truncate().text_sm().text_color(fg).child(fs::display_name(dir)))
@@ -507,7 +499,7 @@ impl Workspace {
             }));
         }
         let reset = {
-            let pane = pane.clone();
+            let pane = pane;
             Button::new("filters-reset").xsmall().ghost().label(tr("Сбросить")).on_click(move |_, _, cx| {
                 pane.update(cx, |p, cx| {
                     p.update_view(cx, |s, g| {
@@ -648,7 +640,7 @@ impl Workspace {
             theme.primary,
             theme.danger,
             theme.drag_border,
-            theme.sidebar,
+            crate::glass::panel(cx),
         );
 
         let heading = |text: &'static str| {
@@ -673,8 +665,6 @@ impl Workspace {
                 .py_1()
                 .rounded_md()
                 .cursor_pointer()
-                .border_l_2()
-                .border_color(if active { primary } else { gpui_kit::transparent_black() })
                 .hover(move |s| s.bg(accent))
                 .when(active, move |s| s.bg(accent).font_weight(FontWeight::MEDIUM))
                 .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
@@ -922,8 +912,8 @@ impl Workspace {
                             .xsmall()
                             .icon(Lucide::Trash)
                             .tooltip(tr("Корзина"))
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                crate::recycle_ui::open(window, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate(PathBuf::from(crate::trash::URI), window, cx);
                             })),
                     )
                 })
@@ -952,7 +942,7 @@ impl Workspace {
         for (i, place) in self.places.iter().enumerate() {
             let is_cur = place.path == current;
             let icon: AnyElement = {
-                Icon::new(place.icon.clone())
+                Icon::new(place.icon)
                     .size_4()
                     .text_color(if is_cur { primary } else { muted })
                     .into_any_element()
@@ -1010,7 +1000,7 @@ impl Workspace {
             let (alias_p, alias_def) = (pin.clone(), def_name);
             let (alias_p_btn, alias_def_btn) = (alias_p.clone(), alias_def.clone());
             list = list.child(
-                item(("pin", i).into(), pin.clone(), cx)
+                item(("pin", i).into(), pin, cx)
                     .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                         cx.stop_propagation();
                         crate::place_names::open_rename_dialog(alias_p.clone(), alias_def.clone(), window, cx);
@@ -1053,12 +1043,12 @@ impl Workspace {
         }
 
         // Cloud sync roots (OneDrive, Google Drive, Nextcloud Desktop, Dropbox...) + connected Cloud/FTP profiles
-        let cloud_profiles = crate::cloud_ui::load_profiles().profiles;
+        let cloud_profiles = crate::cloud_ui::load_profiles_light().profiles;
         if !self.sync_roots.is_empty() || !cloud_profiles.is_empty() {
             list = list.child(heading(tr("Облака и сеть")));
             for (i, prof) in cloud_profiles.into_iter().enumerate() {
                 let id_open = prof.id.clone();
-                let id_del = prof.id.clone();
+                let (id_del, name_del) = (prof.id.clone(), prof.name.clone());
                 list = list.child(
                     h_flex()
                         .id(("sb-cloud-prof", i))
@@ -1089,9 +1079,7 @@ impl Workspace {
                                 .tooltip(tr("Отключить"))
                                 .on_click(cx.listener(move |_, _, window, cx| {
                                     cx.stop_propagation();
-                                    if let Err(e) = crate::cloud_ui::remove_profile(&id_del, cx) {
-                                        window.push_notification(trf("Не удалось сохранить список облаков: {}", &[&e]), cx);
-                                    }
+                                    crate::cloud_ui::remove_asking(id_del.clone(), &name_del, window, cx);
                                 })),
                         ),
                 );
@@ -1200,7 +1188,7 @@ impl Workspace {
                                 let _ = this.update_in(cx, |this, window, cx| {
                                     match result {
                                         Ok(()) => this.drives.retain(|d| d.path != target),
-                                        Err(e) => window.push_notification(trf("Не удалось отключить: {}", &[&e]), cx),
+                                        Err(e) => window.push_notification(trf("Не удалось отключить: {}", &[&crate::i18n::say(&e)]), cx),
                                     }
                                     cx.notify();
                                 });

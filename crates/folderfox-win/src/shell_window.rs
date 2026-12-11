@@ -21,7 +21,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Ole::IOleWindow_Impl;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::System::Variant::{InitVariantFromBuffer, VARIANT};
+use windows::Win32::System::Variant::{InitVariantFromBuffer, VARIANT, VariantClear};
 use windows::Win32::UI::Controls::LPFNSVADDPROPSHEETPAGE;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -44,10 +44,17 @@ const WM_GOT_ITEM: u32 = WM_APP + 55;
 
 #[implement(IWebBrowserApp, IServiceProvider, IShellView)]
 struct ShellWindow {
-    hwnd: HWND,
+    /// The handle as a number: the object has to be sendable.
+    hwnd: isize,
     folder_pidl: Vec<u8>,
     name: String,
     picked: Arc<Mutex<Option<PathBuf>>>,
+}
+
+impl ShellWindow {
+    fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as *mut _)
+    }
 }
 
 fn not_impl<T>() -> Result<T> {
@@ -95,7 +102,7 @@ impl IWebBrowserApp_Impl for ShellWindow_Impl {
     fn PutProperty(&self, _: &BSTR, _: &VARIANT) -> Result<()> { not_impl() }
     fn GetProperty(&self, _: &BSTR) -> Result<VARIANT> { not_impl() }
     fn Name(&self) -> Result<BSTR> { Ok(BSTR::from("FolderFox")) }
-    fn HWND(&self) -> Result<SHANDLE_PTR> { Ok(SHANDLE_PTR(self.hwnd.0 as isize)) }
+    fn HWND(&self) -> Result<SHANDLE_PTR> { Ok(SHANDLE_PTR(self.hwnd().0 as isize)) }
     fn FullName(&self) -> Result<BSTR> { not_impl() }
     fn Path(&self) -> Result<BSTR> { not_impl() }
     fn Visible(&self) -> Result<VARIANT_BOOL> { Ok(VARIANT_TRUE) }
@@ -123,7 +130,7 @@ impl IServiceProvider_Impl for ShellWindow_Impl {
 }
 
 impl IOleWindow_Impl for ShellWindow_Impl {
-    fn GetWindow(&self) -> Result<HWND> { Ok(self.hwnd) }
+    fn GetWindow(&self) -> Result<HWND> { Ok(self.hwnd()) }
     fn ContextSensitiveHelp(&self, _: BOOL) -> Result<()> { Ok(()) }
 }
 
@@ -132,7 +139,7 @@ impl IShellView_Impl for ShellWindow_Impl {
     fn EnableModeless(&self, _: BOOL) -> Result<()> { Ok(()) }
     fn UIActivate(&self, _: u32) -> Result<()> { Ok(()) }
     fn Refresh(&self) -> Result<()> { Ok(()) }
-    fn CreateViewWindow(&self, _: Ref<'_, IShellView>, _: *const FOLDERSETTINGS, _: Ref<'_, IShellBrowser>, _: *const RECT) -> Result<HWND> { Ok(self.hwnd) }
+    fn CreateViewWindow(&self, _: Ref<'_, IShellView>, _: *const FOLDERSETTINGS, _: Ref<'_, IShellBrowser>, _: *const RECT) -> Result<HWND> { Ok(self.hwnd()) }
     fn DestroyViewWindow(&self) -> Result<()> { Ok(()) }
     fn GetCurrentInfo(&self) -> Result<FOLDERSETTINGS> { Ok(FOLDERSETTINGS::default()) }
     fn AddPropertySheetPages(&self, _: u32, _: LPFNSVADDPROPSHEETPAGE, _: LPARAM) -> Result<()> { Ok(()) }
@@ -149,13 +156,13 @@ impl IShellView_Impl for ShellWindow_Impl {
             if !full.is_null() {
                 if let Ok(pw) = SHGetNameFromIDList(full, SIGDN_FILESYSPATH) {
                     if let Ok(s) = pw.to_string() {
-                        *self.picked.lock().unwrap() = Some(PathBuf::from(s));
+                        *self.picked.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(s));
                     }
                     CoTaskMemFree(Some(pw.0 as *const _));
                 }
                 ILFree(Some(full));
             }
-            let _ = PostMessageW(Some(self.hwnd), WM_GOT_ITEM, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(self.hwnd()), WM_GOT_ITEM, WPARAM(0), LPARAM(0));
         }
         Ok(())
     }
@@ -206,7 +213,7 @@ unsafe fn wait_inner(dir: &Path, timeout: Duration) -> Option<PathBuf> {
 
     let picked = Arc::new(Mutex::new(None));
     let sw: IWebBrowserApp = ShellWindow {
-        hwnd,
+        hwnd: hwnd.0 as isize,
         folder_pidl: folder_pidl.clone(),
         name: dir
             .file_name()
@@ -219,7 +226,7 @@ unsafe fn wait_inner(dir: &Path, timeout: Duration) -> Option<PathBuf> {
 
     let windows_list: IShellWindows =
         unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.ok()?;
-    let pidl_var = unsafe { InitVariantFromBuffer(folder_pidl.as_ptr() as *const _, folder_pidl.len() as u32) }.ok()?;
+    let mut pidl_var = unsafe { InitVariantFromBuffer(folder_pidl.as_ptr() as *const _, folder_pidl.len() as u32) }.ok()?;
     let empty_var = VARIANT::default();
 
     let tid = unsafe { GetCurrentThreadId() };
@@ -245,6 +252,7 @@ unsafe fn wait_inner(dir: &Path, timeout: Duration) -> Option<PathBuf> {
         }
         let _ = windows_list.Revoke(pending_cookie);
         let _ = DestroyWindow(hwnd);
+        let _ = VariantClear(&mut pidl_var);
     }
-    picked.lock().unwrap().take()
+    picked.lock().unwrap_or_else(|e| e.into_inner()).take()
 }

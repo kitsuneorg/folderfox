@@ -1,0 +1,59 @@
+{
+  "name": {
+    "message": "FolderFox downloads"
+  },
+  "about": {
+    "message": "Sends links, video and pictures from the browser to the FolderFox file manager."
+  },
+  "menuLink": {
+    "message": "Download with FolderFox"
+  },
+  "menuMedia": {
+    "message": "Download with FolderFox"
+  },
+  "menuVideo": {
+    "message": "Download the video of this page"
+  },
+  "menuAudio": {
+    "message": "Download the sound of this page"
+  },
+  "menuPictures": {
+    "message": "Download the pictures of this page"
+  },
+  "page": {
+    "message": "From this page"
+  },
+  "video": {
+    "message": "Video"
+  },
+  "audio": {
+    "message": "Sound"
+  },
+  "pictures": {
+    "message": "Pictures"
+  },
+  "file": {
+    "message": "The page itself"
+  },
+  "sent": {
+    "message": "Sent to FolderFox"
+  },
+  "noPage": {
+    "message": "There is nothing to take from this page"
+  },
+  "noHost": {
+    "message": "FolderFox does not answer. Open its settings, Plugins, Downloader, and press “Connect a browser”."
+  },
+  "intercept": {
+    "message": "Hand the browser's downloads over to FolderFox"
+  },
+  "interceptHint": {
+    "message": "Files larger than this many megabytes:"
+  },
+  "cookies": {
+    "message": "Send the cookies of the site too"
+  },
+  "cookiesHint": {
+    "message": "Needed for files behind a sign-in. Also has to be allowed in the options of the plugin."
+  }
+}

@@ -67,13 +67,9 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<bool, String> {
     if std::fs::symlink_metadata(target).is_ok() {
         return Ok(false);
     }
-    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else { return Ok(false) };
-    let part = dir.join(format!(
-        ".{}.folderfox-part-{}-{}",
-        name.to_string_lossy(),
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    let Some(dir) = target.parent() else { return Ok(false) };
+    // Short: the name of the target may already be as long as names can be.
+    let part = dir.join(format!(".folderfox-{}-{}.mv-part", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     if std::fs::symlink_metadata(&part).is_ok() {
         return Ok(false);
     }

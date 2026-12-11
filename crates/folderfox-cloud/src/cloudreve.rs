@@ -179,6 +179,7 @@ fn parse_list(data: Value, parent_rel: &str) -> Result<(Vec<RemoteEntry>, Pagina
                 remote_id: if f.id.is_empty() { None } else { Some(f.id) },
                 thumbnail_url: None,
                 parent_id: None,
+                media: None,
             }
         })
         .collect();
@@ -312,7 +313,7 @@ fn bearer(agent: &ureq::Agent, p: &CloudProfile, force_new: bool) -> Result<Stri
         return Ok(secret.strip_prefix("Bearer ").unwrap_or(secret).trim().to_string());
     }
     let key = (site_base(p), user.to_string());
-    let cached = tokens().lock().unwrap().get(&key).cloned();
+    let cached = tokens().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
     if !force_new
         && let Some(t) = &cached
     {
@@ -322,7 +323,7 @@ fn bearer(agent: &ureq::Agent, p: &CloudProfile, force_new: bool) -> Result<Stri
         Some(old) if !old.refresh.is_empty() => refresh(agent, p, &old).or_else(|_| login(agent, p))?,
         _ => login(agent, p)?,
     };
-    tokens().lock().unwrap().insert(key, fresh.clone());
+    tokens().lock().unwrap_or_else(|e| e.into_inner()).insert(key, fresh.clone());
     Ok(fresh.access)
 }
 
@@ -359,7 +360,7 @@ fn api(
 /// Whether the server speaks API v4 (`/api/v4/site/ping`). Cached per site.
 fn is_v4(p: &CloudProfile) -> Result<bool, String> {
     let site = site_base(p);
-    if let Some(v) = v4_cache().lock().unwrap().get(&site) {
+    if let Some(v) = v4_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&site) {
         return Ok(*v);
     }
     let agent = api_agent();
@@ -372,7 +373,7 @@ fn is_v4(p: &CloudProfile) -> Result<bool, String> {
         Err(ureq::Error::StatusCode(404 | 405)) => false,
         Err(e) => return Err(format!("Cloudreve {site}: {e}")),
     };
-    v4_cache().lock().unwrap().insert(site, ok);
+    v4_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(site, ok);
     Ok(ok)
 }
 
@@ -642,6 +643,7 @@ mod tests {
             root_path: String::new(),
             insecure_tls: false,
             key_file: String::new(),
+            jumps: Vec::new(),
         }
     }
 

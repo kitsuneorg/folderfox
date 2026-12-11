@@ -49,6 +49,9 @@ pub struct Request {
     /// Open in a new window whatever the setting says.
     #[serde(default)]
     pub new_window: bool,
+    /// A plugin has something new in its data folder (`--wake-plugin=<id>`).
+    #[serde(default)]
+    pub plugin: Option<String>,
     /// Optional unified local JSON API payload (`folderfox --api '<json>'`).
     #[serde(default)]
     pub api: Option<String>,
@@ -80,7 +83,7 @@ fn flag(name: &str) -> bool {
 
 /// Command line other than the instance flags: FolderFox was started "with a task".
 pub fn has_start_args() -> bool {
-    std::env::args_os().skip(1).any(|a| a != "--new-instance" && a != "--new-window")
+    std::env::args_os().skip(1).any(|a| a != "--new-instance" && a != "--new-window" && !a.to_string_lossy().starts_with("--wake-plugin="))
 }
 
 /// Non-flag arguments as absolute paths (URIs like `sftp://` stay as typed).
@@ -210,6 +213,11 @@ fn enabled() -> bool {
         && !flag("--pick")
 }
 
+/// The plugin named by `--wake-plugin=<id>`.
+pub fn plugin_arg() -> Option<String> {
+    std::env::args_os().skip(1).find_map(|a| a.to_str()?.strip_prefix("--wake-plugin=").map(str::to_string))
+}
+
 /// Hands the command line to a running FolderFox, or becomes the primary.
 pub fn acquire() -> Role {
     if !enabled() {
@@ -221,6 +229,7 @@ pub fn acquire() -> Role {
         token: String::new(),
         paths: arg_paths(),
         new_window: flag("--new-window"),
+        plugin: plugin_arg(),
         api: None,
     };
     if hand_off(&file, &request) {
@@ -251,6 +260,7 @@ pub fn send_api(json: &str) -> Result<String, String> {
         token: info.token,
         paths: Vec::new(),
         new_window: false,
+        plugin: None,
         api: Some(json.to_string()),
     };
     let mut line = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
@@ -490,7 +500,7 @@ mod tests {
     fn handoff_delivers_paths() {
         let file = temp_file("ok");
         let mut rx = listen(&file).unwrap();
-        let req = Request { token: String::new(), paths: vec![PathBuf::from("/tmp"), PathBuf::from("/var")], new_window: true, api: None };
+        let req = Request { token: String::new(), paths: vec![PathBuf::from("/tmp"), PathBuf::from("/var")], new_window: true, plugin: None, api: None };
         assert!(hand_off(&file, &req));
         let got = rx.try_recv().unwrap();
         assert_eq!(got.paths, req.paths);

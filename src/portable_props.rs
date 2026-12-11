@@ -238,7 +238,7 @@ pub fn read_portable_properties(path: &Path, canonicals: &[String]) -> Vec<PropV
             "System.Audio.EncodingBitrate" => match audio_info.as_ref().and_then(|a| a.bitrate_kbps) {
                 Some(kbps) => PropValue::Unsigned {
                     raw: kbps as u64,
-                    display: format!("{kbps} кбит/с"),
+                    display: crate::i18n::trf("{} кбит/с", &[&kbps]),
                 },
                 None => PropValue::Empty,
             },

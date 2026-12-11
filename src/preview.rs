@@ -67,6 +67,8 @@ enum Content {
     Loading,
     /// A picture (image, drawing, page, cover, sample) above the details.
     Picture(Arc<RenderImage>),
+    /// The icon of a file without a picture of its own: shown small.
+    Icon(Arc<RenderImage>),
     Text {
         text: SharedString,
         truncated: bool,
@@ -95,7 +97,7 @@ impl Content {
     /// Images to free from the GPU atlas when this content goes away.
     fn images(&self) -> Vec<Arc<RenderImage>> {
         match self {
-            Content::Picture(i) => vec![i.clone()],
+            Content::Picture(i) | Content::Icon(i) => vec![i.clone()],
             Content::Model(m) => m.image.iter().cloned().collect(),
             Content::Pdf(p) => p.image.iter().cloned().collect(),
             Content::Video(v) => v.image.iter().chain(v.poster.iter()).cloned().collect(),
@@ -146,6 +148,27 @@ fn last_volume() -> f64 {
     LAST_VOLUME.load(Ordering::Relaxed) as f64
 }
 static LAST_VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(70);
+
+/// Height of the video controls in the quick look window (design px).
+pub const LOOK_BAR_H: f32 = 40.;
+
+/// What the quick look window should be sized for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LookSize {
+    /// A picture or video of this size. `grow`: it may be drawn larger (a page,
+    /// a picture whose full size is still to come). `bar`: controls below.
+    Media { w: f32, h: f32, grow: bool, bar: bool },
+    /// Text, tables, lists.
+    Page,
+    /// An icon and some details.
+    Card,
+}
+
+/// System icons are square with see-through corners; thumbnails are not.
+fn looks_like_icon(w: u32, h: u32, bgra: &[u8]) -> bool {
+    let at = |x: u32, y: u32| bgra.get((y as usize * w as usize + x as usize) * 4 + 3).copied();
+    w > 1 && w == h && [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)].iter().all(|&(x, y)| at(x, y) == Some(0))
+}
 
 /// An archive browsed in the preview: its totals and the folder open inside.
 struct ArchiveView {
@@ -475,6 +498,10 @@ pub struct Preview {
     _task: Option<Task<()>>,
     _walk: Option<Cancel>,
     _settings: Subscription,
+    /// Shown in the quick look window: no frame, no hints, media plays, the
+    /// details only with `quick_info`.
+    quick: bool,
+    pub quick_info: bool,
 }
 
 fn to_image((w, h, bgra): Bgra) -> Option<Arc<RenderImage>> {
@@ -551,6 +578,42 @@ impl Preview {
             _task: None,
             _walk: None,
             _settings: settings,
+            quick: false,
+            quick_info: false,
+        }
+    }
+
+    /// The preview of the quick look window (Space).
+    pub fn new_quick(cx: &mut Context<Self>) -> Self {
+        Self { quick: true, ..Self::new(cx) }
+    }
+
+    /// The size the window should take; None while loading.
+    pub fn look_size(&self) -> Option<LookSize> {
+        let media = |i: &Arc<RenderImage>, grow: bool| {
+            let s = i.size(0);
+            LookSize::Media { w: s.width.0.max(1) as f32, h: s.height.0.max(1) as f32, grow, bar: false }
+        };
+        Some(match &self.content {
+            Content::Empty | Content::Loading => return None,
+            Content::Picture(i) => media(i, self.sharp.is_some()),
+            Content::Pdf(p) => media(p.image.as_ref()?, true),
+            Content::Video(v) if v.audio => LookSize::Card,
+            Content::Video(v) => match v.player.state().video {
+                (0, _) | (_, 0) => return None,
+                (w, h) => LookSize::Media { w: w as f32, h: h as f32, grow: false, bar: true },
+            },
+            Content::Model(_) => LookSize::Media { w: 640., h: 640., grow: false, bar: false },
+            Content::Icon(_) | Content::Folder(_) | Content::Note(_) | Content::None => LookSize::Card,
+            _ => LookSize::Page,
+        })
+    }
+
+    /// The search field of a big text file has the keyboard.
+    pub fn typing(&self, window: &Window, cx: &App) -> bool {
+        match &self.content {
+            Content::Stream(s) => s.search_input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window)),
+            _ => false,
         }
     }
 
@@ -742,7 +805,7 @@ impl Preview {
 
     fn show_model(&mut self, mesh: crate::model3d::Mesh, cx: &mut Context<Self>) {
         let s = mesh.size();
-        let info = trf("Треугольников: {} · {} × {} × {}", &[&mesh.tris.len(), &format!("{:.1}", s[0]), &format!("{:.1}", s[1]), &format!("{:.1}", s[2])]);
+        let info = trf("Треугольников: {} · {} × {} × {}", &[&mesh.tris.len(), &fs::decimal(f64::from(s[0]), 1), &fs::decimal(f64::from(s[1]), 1), &fs::decimal(f64::from(s[2]), 1)]);
         self.set_content(Content::Model(ModelState {
             mesh: Arc::new(mesh),
             view: Default::default(),
@@ -821,6 +884,9 @@ impl Preview {
     /// Starts showing frames of `player`: a loop picks up new ones.
     fn show_video(&mut self, player: crate::player::Player, poster: Option<Option<Arc<RenderImage>>>, cx: &mut Context<Self>) {
         // `poster`: Some for music (with its cover, if any), None for video.
+        if self.quick && PreviewSettings::get(cx).look_autoplay {
+            player.toggle_pause();
+        }
         self.set_content(Content::Video(VideoState {
             player,
             audio: poster.is_some(),
@@ -857,9 +923,9 @@ impl Preview {
                     v.seen = frames;
                     if let Some(e) = v.player.error() {
                         let msg = if v.audio {
-                            trf("Аудио не воспроизводится: {}", &[&e])
+                            trf("Аудио не воспроизводится: {}", &[&crate::i18n::say(&e)])
                         } else {
-                            trf("Видео не воспроизводится: {}", &[&e])
+                            trf("Видео не воспроизводится: {}", &[&crate::i18n::say(&e)])
                         };
                         this.set_content(Content::Note(msg.into()));
                         cx.notify();
@@ -998,7 +1064,7 @@ impl Preview {
                     }
                     match file {
                         Ok(file) => this.show_kind(file, entry, kind, false, cx),
-                        Err(e) => this.set_content(Content::Note(trf("Не удалось распаковать: {}", &[&e]).into())),
+                        Err(e) => this.set_content(Content::Note(trf("Не удалось распаковать: {}", &[&crate::i18n::say(&e)]).into())),
                     }
                     cx.notify();
                 });
@@ -1014,7 +1080,7 @@ impl Preview {
     /// a virtual one when `virtual_path`).
     fn show_kind(&mut self, path: PathBuf, entry: Entry, kind: Kind, virtual_path: bool, cx: &mut Context<Self>) {
         let settings = PreviewSettings::get(cx);
-        let ext = entry.ext.clone();
+        let ext = entry.ext;
         let theme = cx.theme();
         let dark = theme.is_dark();
         let fg = rgb_of(theme.foreground);
@@ -1025,7 +1091,7 @@ impl Preview {
                 move || crate::model3d::load(&path, &ext),
                 |this, loaded, cx| match loaded {
                     Ok(mesh) => this.show_model(mesh, cx),
-                    Err(e) => this.set_content(Content::Note(trf("Модель не открылась: {}", &[&e]).into())),
+                    Err(e) => this.set_content(Content::Note(trf("Модель не открылась: {}", &[&crate::i18n::say(&e)]).into())),
                 },
                 cx,
             ),
@@ -1036,7 +1102,7 @@ impl Preview {
                     this.info = info;
                     match mesh {
                         Ok(mesh) => this.show_model(mesh, cx),
-                        Err(e) => this.set_content(Content::Note(e.into())),
+                        Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
                     }
                 },
                 cx,
@@ -1062,7 +1128,7 @@ impl Preview {
                         this.info = info;
                         this.set_content(Content::Note(tr("Пустой документ PDF").into()));
                     }
-                    Err(e) => this.set_content(Content::Note(e.into())),
+                    Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
                 },
                 cx,
             ),
@@ -1126,7 +1192,7 @@ impl Preview {
                             this.archive_enter(inner, cx);
                         }
                     }
-                    Err(e) => this.set_content(Content::Note(trf("Архив не открылся: {}", &[&e]).into())),
+                    Err(e) => this.set_content(Content::Note(trf("Архив не открылся: {}", &[&crate::i18n::say(&e)]).into())),
                 },
                 cx,
             ),
@@ -1165,7 +1231,7 @@ impl Preview {
                         if play {
                             match crate::player::Player::open(&file, last_volume(), false) {
                                 Ok(player) => return this.show_video(player, Some(cover), cx),
-                                Err(e) => this.info.push((tr("Плеер").into(), e)),
+                                Err(e) => this.info.push((tr("Плеер").into(), crate::i18n::say(&e))),
                             }
                         }
                         this.set_content(match cover {
@@ -1174,7 +1240,7 @@ impl Preview {
                         });
                         this.sharp = sharp;
                     }
-                    Err(e) => this.set_content(Content::Note(e.into())),
+                    Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
                 },
                 cx,
             )
@@ -1184,13 +1250,13 @@ impl Preview {
                 if settings.player && !virtual_path && crate::player::available() {
                     // Only where the cursor settles: each player is a whole mpv.
                     self.set_content(Content::Loading);
-                    let video = path.clone();
+                    let video = path;
                     self._task = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(150)).await;
                         let _ = this.update(cx, |this, cx| {
                             match crate::player::Player::open(&video, last_volume(), true) {
                                 Ok(player) => this.show_video(player, None, cx),
-                                Err(e) => this.set_content(Content::Note(e.into())),
+                                Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
                             }
                             cx.notify();
                         });
@@ -1237,7 +1303,7 @@ impl Preview {
                         }
                         match info {
                             Ok(info) => this.info = info,
-                            Err(e) => this.info = vec![(tr("Программа").into(), e)],
+                            Err(e) => this.info = vec![(tr("Программа").into(), crate::i18n::say(&e))],
                         }
                         cx.notify();
                     });
@@ -1302,7 +1368,7 @@ impl Preview {
                     this.set_content(to_image(bgra).map(Content::Picture).unwrap_or(Content::None));
                     this.sharp = sharp.or(own);
                 }
-                Err(e) => this.set_content(Content::Note(e.into())),
+                Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
             },
             cx,
         );
@@ -1325,7 +1391,7 @@ impl Preview {
                     this.set_content(to_image(bgra).map(Content::Picture).unwrap_or(Content::None));
                     this.sharp = sharp;
                 }
-                Err(e) => this.load_thumb(path, vec![(tr("Предпросмотр").into(), e)], cx),
+                Err(e) => this.load_thumb(path, vec![(tr("Предпросмотр").into(), crate::i18n::say(&e))], cx),
             },
             cx,
         );
@@ -1343,8 +1409,15 @@ impl Preview {
             };
             let _ = this.update(cx, |this, cx| {
                 let found = image.is_some();
-                this.set_content(image.map(Content::Picture).unwrap_or(Content::None));
-                if found && thumb_grows(&path) {
+                this.set_content(match image {
+                    Some(i) => {
+                        let s = i.size(0);
+                        let icon = i.as_bytes(0).is_some_and(|b| looks_like_icon(s.width.0 as u32, s.height.0 as u32, b));
+                        if icon { Content::Icon(i) } else { Content::Picture(i) }
+                    }
+                    None => Content::None,
+                });
+                if found && thumb_grows(&path) && matches!(this.content, Content::Picture(_)) {
                     this.sharp = Some(Sharp::Thumb(path));
                 }
                 cx.notify();
@@ -1579,7 +1652,7 @@ impl Preview {
                     this.set_content(Content::Document { doc, sheet: 0 });
                 }
                 // Legacy formats without a handler: at least the thumbnail.
-                Err(e) => this.load_thumb(thumb_path, vec![(tr("Документ").into(), e)], cx),
+                Err(e) => this.load_thumb(thumb_path, vec![(tr("Документ").into(), crate::i18n::say(&e))], cx),
             },
             cx,
         );
@@ -1732,7 +1805,7 @@ fn media_info(path: &Path) -> Info {
             let (a, b) = (a.parse::<f64>().ok()?, b.parse::<f64>().ok()?);
             (b > 0.).then(|| a / b)
         }) {
-            info.push((tr("Частота кадров").into(), trf("{} к/с", &[&format!("{fps:.2}")])));
+            info.push((tr("Частота кадров").into(), trf("{} к/с", &[&fs::decimal(fps, 2)])));
         }
         if let Some(c) = get("codec_name") {
             info.push((tr("Кодек").into(), c));
@@ -1747,24 +1820,48 @@ fn media_info(path: &Path) -> Info {
 /// Thumbnails for the tile and icon views, keyed by path and mtime. Evicted
 /// images are handed to a pane's render to free them from the GPU atlas.
 pub struct ThumbCache {
-    map: std::collections::HashMap<(PathBuf, Option<SystemTime>), Option<Arc<RenderImage>>>,
-    order: std::collections::VecDeque<(PathBuf, Option<SystemTime>)>,
-    pending: std::collections::HashSet<(PathBuf, Option<SystemTime>)>,
+    map: std::collections::HashMap<ThumbKey, Option<Arc<RenderImage>>>,
+    order: std::collections::VecDeque<ThumbKey>,
+    /// Memory of the pictures in `map`.
+    bytes: usize,
+    /// Asked for and not started; the last one goes first, as it is what the
+    /// user looks at.
+    queue: Vec<ThumbKey>,
+    running: std::collections::HashSet<ThumbKey>,
     retired: Vec<Arc<RenderImage>>,
+    /// Files without a thumbnail, and when that was found out.
+    failed: std::collections::HashMap<ThumbKey, std::time::Instant>,
 }
+
+type ThumbKey = (PathBuf, Option<SystemTime>);
 
 struct GlobalThumbs(Entity<ThumbCache>);
 impl Global for GlobalThumbs {}
 
-const THUMB_CACHE: usize = 300;
+/// The cache holds at most this many pictures and this much memory.
+const THUMB_CACHE: usize = 600;
+const THUMB_MEMORY: usize = 128 << 20;
+/// Loading at once; more waiting than this were scrolled past.
+const THUMB_RUN: usize = 8;
+const THUMB_WAIT: usize = 400;
+/// A file without a thumbnail is asked again after this time.
+const THUMB_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+const THUMB_FAILED: usize = 5000;
+
+fn thumb_bytes(image: &Option<Arc<RenderImage>>) -> usize {
+    image.as_ref().and_then(|i| i.as_bytes(0)).map_or(0, <[u8]>::len)
+}
 
 impl ThumbCache {
     pub fn init(cx: &mut App) {
         let cache = cx.new(|_| ThumbCache {
             map: Default::default(),
             order: Default::default(),
-            pending: Default::default(),
+            bytes: 0,
+            queue: Vec::new(),
+            running: Default::default(),
             retired: Vec::new(),
+            failed: Default::default(),
         });
         cx.set_global(GlobalThumbs(cache));
     }
@@ -1786,40 +1883,74 @@ impl ThumbCache {
     ) -> Option<Arc<RenderImage>> {
         let key = (path, modified);
         if let Some(hit) = self.map.get(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            if let Some(pos) = self.order.iter().rposition(|k| k == &key) {
                 self.order.remove(pos);
                 self.order.push_back(key.clone());
             }
             return hit.clone();
         }
-        if self.pending.insert(key.clone()) {
+        // Else every frame would start the decoder again.
+        if self.failed.get(&key).is_some_and(|t| t.elapsed() < THUMB_RETRY) {
+            return None;
+        }
+        if !self.running.contains(&key) {
+            if let Some(pos) = self.queue.iter().rposition(|k| k == &key) {
+                self.queue.remove(pos);
+            }
+            self.queue.push(key);
+            if self.queue.len() > THUMB_WAIT {
+                self.queue.remove(0);
+            }
+            self.start_next(cx);
+        }
+        None
+    }
+
+    fn start_next(&mut self, cx: &mut Context<Self>) {
+        while self.running.len() < THUMB_RUN
+            && let Some(key) = self.queue.pop()
+        {
+            self.running.insert(key.clone());
             cx.spawn(async move |this, cx| {
                 let image = thumbnail_any(key.0.clone()).await;
                 let _ = this.update(cx, |c, cx| {
-                    c.pending.remove(&key);
+                    c.running.remove(&key);
+                    c.start_next(cx);
                     // A failed cloud thumbnail is remembered (until evicted or
                     // the file changes), else every frame would retry it.
                     let failed_cloud = image.is_none() && crate::cloud_vfs::is_cloud(&key.0);
                     if image.is_some() || failed_cloud {
-                        c.map.insert(key.clone(), image);
-                        if let Some(pos) = c.order.iter().position(|k| k == &key) {
-                            c.order.remove(pos);
-                        }
-                        c.order.push_back(key);
-                        while c.order.len() > THUMB_CACHE {
-                            if let Some(old) = c.order.pop_front()
-                                && let Some(Some(image)) = c.map.remove(&old)
-                            {
-                                c.retired.push(image);
-                            }
-                        }
+                        c.keep(key, image);
                         cx.notify();
+                    } else {
+                        if c.failed.len() >= THUMB_FAILED {
+                            c.failed.clear();
+                        }
+                        c.failed.insert(key, std::time::Instant::now());
                     }
                 });
             })
             .detach();
         }
-        None
+    }
+
+    fn keep(&mut self, key: ThumbKey, image: Option<Arc<RenderImage>>) {
+        self.bytes += thumb_bytes(&image);
+        if let Some(old) = self.map.insert(key.clone(), image) {
+            self.bytes = self.bytes.saturating_sub(thumb_bytes(&old));
+            self.retired.extend(old);
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+        while self.order.len() > 1 && (self.order.len() > THUMB_CACHE || self.bytes > THUMB_MEMORY) {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(image) = self.map.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(thumb_bytes(&image));
+                self.retired.extend(image);
+            }
+        }
     }
 }
 
@@ -1858,6 +1989,12 @@ async fn cloud_thumbnail(path: PathBuf, size: u32) -> Option<Arc<RenderImage>> {
         let _ = tx.send(decoded);
     });
     to_image(rx.await.ok().flatten()?)
+}
+
+/// The shell's picture of `path`: the icon of a program. Needs a COM thread.
+#[cfg(windows)]
+pub fn shell_icon(path: &Path, size: u32) -> Option<Bgra> {
+    imp::thumbnail(path, size)
 }
 
 /// The system's thumbnail (Windows shell, freedesktop cache and
@@ -1903,7 +2040,8 @@ impl Render for Preview {
             self.ensure_stream_input(window, cx);
         }
         let settings = PreviewSettings::get(cx);
-        let hints = settings.hints;
+        let quick = self.quick;
+        let hints = settings.hints && !quick;
         // A dialog drawn over the pane would hide behind the handler's window.
         let covered = window.has_active_dialog(cx);
         let theme = cx.theme();
@@ -1927,6 +2065,12 @@ impl Render for Preview {
                 fills = true;
                 self.render_loupe(image, hints, cx)
             }
+            Content::Icon(image) => div()
+                .flex()
+                .justify_center()
+                .py_4()
+                .child(img(image.clone()).size(crate::ui::s(64.)).object_fit(ObjectFit::Contain))
+                .into_any_element(),
             Content::Text { text, truncated, spans } => {
                 let spans: Vec<_> = spans
                     .iter()
@@ -1969,7 +2113,7 @@ impl Render for Preview {
                 };
                 let digits = lines.to_string().len().max(3) as f32;
                 let gutter = crate::ui::s(digits * 7. + 10.);
-                let rows = stream.clone();
+                let rows = stream;
                 let match_line = view.current_match;
                 let accent = theme.accent;
                 let list = uniform_list("preview-stream", lines, move |range, _, _| {
@@ -2051,7 +2195,7 @@ impl Render for Preview {
                 .when(*truncated, |d| d.child(note(tr("… показано начало файла"))))
                 .into_any_element(),
             Content::Folder(stats) => {
-                let s = stats.lock().unwrap();
+                let s = stats.lock().unwrap_or_else(|e| e.into_inner());
                 let mut kinds: Vec<(Category, (u64, u64))> = s.by_kind.iter().map(|(k, v)| (*k, *v)).collect();
                 kinds.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(b.1.0.cmp(&a.1.0)));
                 let total = s.bytes.max(1);
@@ -2060,7 +2204,7 @@ impl Render for Preview {
                     .child(big_icon(IconName::Folder))
                     .child(div().text_sm().text_color(fg).child(trf("Папок: {} · файлов: {}", &[&s.dirs, &s.files])))
                     .child(div().text_sm().text_color(fg).child(trf("Вес: {}{}", &[&fs::format_size(s.bytes), &if s.done { "" } else { tr("  (считаю…)") }])))
-                    .child(note(&trf("Всего внутри: {} файлов, {} папок{}", &[&s.total_files, &s.total_dirs, &(if s.unreadable > 0 { trf(", без доступа: {}", &[&s.unreadable]) } else { String::new() })])))
+                    .child(note(&trf("Всего внутри: файлов {}, папок {}{}", &[&s.total_files, &s.total_dirs, &(if s.unreadable > 0 { trf(", без доступа: {}", &[&s.unreadable]) } else { String::new() })])))
                     .children(kinds.into_iter().map(|(kind, (count, bytes))| {
                         v_flex()
                             .gap_0p5()
@@ -2180,7 +2324,7 @@ impl Render for Preview {
                                             } else if is_dir {
                                                 this.archive_enter(child.clone(), cx);
                                             } else if let Err(e) = crate::ops::open(&open_path) {
-                                                window.push_notification(trf("Не удалось открыть: {}", &[&e]), cx);
+                                                window.push_notification(trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]), cx);
                                             }
                                             cx.notify();
                                         }),
@@ -2442,18 +2586,26 @@ impl Render for Preview {
                 }
             }))
             .size_full()
-            .p_3()
-            .gap_3()
-            .border_l_1()
-            .border_color(border)
+            .map(|d| match (quick, fills) {
+                // Edge to edge: the window has the shape of the file.
+                (true, true) => d.gap_2(),
+                (true, false) => d.p_3().gap_3(),
+                _ => d.p_3().gap_3().border_l_1().border_color(border),
+            })
             .children(back);
-        if fills {
-            // Pictures, pages and the handler's window take the free height;
-            // nothing scrolls.
-            root.overflow_hidden().child(body).children(info).children(details)
-        } else {
-            root.overflow_y_scroll().child(body).children(info).children(details)
+        // Next to an icon the details are all there is to see.
+        let about = !quick || self.quick_info || matches!(self.look_size(), Some(LookSize::Card));
+        let bare = info.is_none();
+        let (info, details) = (info.filter(|_| about), details.filter(|_| about && (bare || !quick || self.quick_info)));
+        if quick && fills {
+            let has = info.is_some() || details.is_some();
+            let below = v_flex().px_3().pb_2().gap_2().flex_shrink_0().children(info).children(details);
+            return crate::motion::fade("preview-in", root.overflow_hidden().child(body).when(has, |d| d.child(below)));
         }
+        // Pictures, pages and the handler's window take the free height;
+        // nothing scrolls.
+        let root = if fills { root.overflow_hidden() } else { root.overflow_y_scroll() };
+        crate::motion::fade("preview-in", root.child(body).children(info).children(details))
     }
 }
 
@@ -2498,7 +2650,7 @@ impl Preview {
                     .w_full()
                     .min_h(crate::ui::s(120.))
                     .when(!audio, |d| d.bg(gpui_kit::black()))
-                    .rounded_md()
+                    .when(!self.quick, |d| d.rounded_md())
                     .overflow_hidden()
                     .flex()
                     .items_center()
@@ -2530,6 +2682,7 @@ impl Preview {
                 h_flex()
                     .gap_2()
                     .items_center()
+                    .when(self.quick, |d| d.h(crate::ui::s(LOOK_BAR_H)).px_3())
                     .child(
                         // Plain buttons, not ghost: on the dark bar a ghost
                         // button looked transparent.
@@ -2778,7 +2931,7 @@ impl Preview {
             )
             .when(hints, |d| {
                 d.child(div().text_xs().text_color(muted).child(if l.zoomed() {
-                    trf("Увеличение ×{} · двойной клик — вписать", &[&format!("{:.1}", l.scale)])
+                    trf("Увеличение ×{} · двойной клик — вписать", &[&fs::decimal(f64::from(l.scale), 1)])
                 } else {
                     tr("Колесо — лупа · двойной клик — 1:1").to_string()
                 }))
@@ -3227,7 +3380,7 @@ mod imp {
                 if let Ok(r) = item.GetUInt32(&PKEY_Video_FrameRate)
                     && r > 0
                 {
-                    info.push((tr("Частота кадров").into(), trf("{} к/с", &[&format!("{:.2}", r as f64 / 1000.)])));
+                    info.push((tr("Частота кадров").into(), trf("{} к/с", &[&crate::fs::decimal(r as f64 / 1000., 2)])));
                 }
                 if let Ok(b) = item
                     .GetUInt32(&PKEY_Video_TotalBitrate)
@@ -3242,7 +3395,7 @@ mod imp {
         std::thread::spawn(run).join().unwrap_or_default()
     }
 
-    fn thumbnail(path: &std::path::Path, size: u32) -> Option<Bitmap> {
+    pub fn thumbnail(path: &std::path::Path, size: u32) -> Option<Bitmap> {
         unsafe {
             use windows::Win32::UI::Shell::SHCreateItemFromIDList;
             let pidl = crate::fs::shell_pidl(path).ok()?;

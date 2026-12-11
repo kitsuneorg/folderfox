@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; font: 14px/1.4 system-ui, sans-serif; }
+  body { width: 300px; margin: 0; padding: 14px; box-sizing: border-box; }
+  h1 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  button { padding: 7px 8px; border: 1px solid color-mix(in srgb, CanvasText 22%, Canvas); border-radius: 7px;
+    background: color-mix(in srgb, CanvasText 5%, Canvas); color: CanvasText; font: inherit; cursor: pointer; }
+  button:hover { background: color-mix(in srgb, CanvasText 11%, Canvas); }
+  #status { min-height: 1.4em; margin: 8px 0 0; }
+  label { display: flex; gap: 8px; margin-top: 10px; align-items: flex-start; }
+  input[type=checkbox] { margin: 3px 0 0; }
+  .hint { margin: 2px 0 0 22px; font-size: 12px; opacity: .72; }
+  #megabytes { width: 56px; font: inherit; }
+  hr { margin: 12px 0 0; border: 0; border-top: 1px solid color-mix(in srgb, CanvasText 15%, Canvas); }
+</style>
+</head>
+<body>
+<h1 data-text="page"></h1>
+<div class="row">
+  <button data-kind="video" data-text="video"></button>
+  <button data-kind="audio" data-text="audio"></button>
+  <button data-kind="pictures" data-text="pictures"></button>
+  <button data-kind="file" data-text="file"></button>
+</div>
+<p id="status" role="status"></p>
+<hr>
+<label><input type="checkbox" id="intercept"><span data-text="intercept"></span></label>
+<p class="hint"><span data-text="interceptHint"></span> <input type="number" id="megabytes" min="0" max="100000"></p>
+<label><input type="checkbox" id="cookies"><span data-text="cookies"></span></label>
+<p class="hint" data-text="cookiesHint"></p>
+<script src="popup.js"></script>
+</body>
+</html>

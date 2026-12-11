@@ -65,6 +65,18 @@ enum CallError {
     Transport(String),
 }
 
+/// The worker knows no languages: its rows come with Russian labels. Values
+/// are translated only where the worker words them, not where the document does.
+fn local_rows(rows: Vec<(String, String)>) -> Vec<(String, String)> {
+    const WORDED: [&str; 3] = ["Формат страницы", "Цветовой режим", "Превью"];
+    rows.into_iter()
+        .map(|(name, value)| {
+            let value = if WORDED.contains(&name.as_str()) { crate::i18n::say(&value) } else { value };
+            (crate::i18n::label(&name).to_string(), value)
+        })
+        .collect()
+}
+
 /// Why a preview call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -90,7 +102,7 @@ impl fmt::Display for PreviewError {
                 f.write_str(crate::i18n::tr("Предпросмотр недоступен для этого файла"))
             }
             Self::Stale => f.write_str("stale preview request"),
-            Self::Spawn(m) | Self::Worker(m) => f.write_str(m),
+            Self::Spawn(m) | Self::Worker(m) => f.write_str(&crate::i18n::say(m)),
         }
     }
 }
@@ -462,7 +474,7 @@ impl PreviewWorkerClient {
                 if rid != request_id || rgen != generation {
                     return Err(CallError::Transport("stale or mismatched worker response".into()));
                 }
-                Ok((page_count, info))
+                Ok((page_count, local_rows(info)))
             }
             Response::Error { message, .. } => Err(CallError::Domain(message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
@@ -506,7 +518,7 @@ impl PreviewWorkerClient {
                         payload.len()
                     )));
                 }
-                Ok(((width, height, payload), info))
+                Ok(((width, height, payload), local_rows(info)))
             }
             Response::Error { message, .. } => Err(CallError::Domain(message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),

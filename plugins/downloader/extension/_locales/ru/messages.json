@@ -1,0 +1,59 @@
+{
+  "name": {
+    "message": "Загрузки FolderFox"
+  },
+  "about": {
+    "message": "Отправляет ссылки, видео и картинки из браузера в файловый менеджер FolderFox."
+  },
+  "menuLink": {
+    "message": "Скачать через FolderFox"
+  },
+  "menuMedia": {
+    "message": "Скачать через FolderFox"
+  },
+  "menuVideo": {
+    "message": "Скачать видео с этой страницы"
+  },
+  "menuAudio": {
+    "message": "Скачать звук с этой страницы"
+  },
+  "menuPictures": {
+    "message": "Скачать картинки с этой страницы"
+  },
+  "page": {
+    "message": "С этой страницы"
+  },
+  "video": {
+    "message": "Видео"
+  },
+  "audio": {
+    "message": "Звук"
+  },
+  "pictures": {
+    "message": "Картинки"
+  },
+  "file": {
+    "message": "Саму страницу"
+  },
+  "sent": {
+    "message": "Отправлено в FolderFox"
+  },
+  "noPage": {
+    "message": "С этой страницы взять нечего"
+  },
+  "noHost": {
+    "message": "FolderFox не отвечает. Откройте его настройки, «Плагины», «Загрузчик» и нажмите «Подключить браузер»."
+  },
+  "intercept": {
+    "message": "Отдавать загрузки браузера в FolderFox"
+  },
+  "interceptHint": {
+    "message": "Файлы больше стольких мегабайт:"
+  },
+  "cookies": {
+    "message": "Передавать и cookies сайта"
+  },
+  "cookiesHint": {
+    "message": "Нужны для файлов, доступных после входа. Их приём надо разрешить и в настройках плагина."
+  }
+}

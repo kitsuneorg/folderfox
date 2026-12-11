@@ -289,7 +289,7 @@ impl DupesView {
                         (this.on_changed)(window, cx);
                         window.push_notification(trf("Копии отправлены в корзину ({})", &[&count]), cx);
                     }
-                    Err(e) => window.push_notification(e, cx),
+                    Err(e) => window.push_notification(crate::i18n::say(&e), cx),
                 }
                 cx.notify();
             });
@@ -313,7 +313,7 @@ impl Render for DupesView {
             match stage {
                 2 => trf("Этап 2/3 · быстрая проверка ({}/{})", &[&hashed, &cand]),
                 3 => trf("Этап 3/3 · SHA-256 ({}/{})", &[&hashed, &cand]),
-                _ => trf("Этап 1/3 · обход папок ({} папок, {} файлов)", &[&dirs, &files]),
+                _ => trf("Этап 1/3 · обход папок (папок {}, файлов {})", &[&dirs, &files]),
             }
         } else if groups.is_empty() {
             tr("Дубликаты не найдены").to_string()
@@ -385,7 +385,7 @@ impl Render for DupesView {
                                     .map(|r| r.display().to_string())
                                     .unwrap_or_else(|_| path.display().to_string());
                                 let p_chk = path.clone();
-                                let p_rev = path.clone();
+                                let p_rev = path;
                                 h_flex()
                                     .id(("dupe-file", gi * 10_000 + fi))
                                     .gap_2()

@@ -106,16 +106,16 @@ fn parse(xml: &str) -> Vec<Item> {
     let mut items = Vec::new();
     loop {
         match r.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"bookmark" => {
-                let get = |name: &[u8]| {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == "bookmark" => {
+                let get = |name: &str| {
                     e.attributes()
                         .flatten()
                         .find(|a| a.key.as_ref() == name)
-                        .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+                        .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok().map(|v| v.into_owned()))
                 };
-                let Some(path) = get(b"href").and_then(|h| uri_path(&h)) else { continue };
+                let Some(path) = get("href").and_then(|h| uri_path(&h)) else { continue };
                 // The newest of the times the entry carries.
-                let used = [get(b"visited"), get(b"modified"), get(b"added")]
+                let used = [get("visited"), get("modified"), get("added")]
                     .into_iter()
                     .flatten()
                     .filter_map(|t| parse_time(&t))

@@ -268,7 +268,7 @@ impl Render for ConvertForm {
         let current = self.current(cx);
         let preview = match convert::advanced_args(&current, &crate::settings::General::get(cx).convert) {
             Ok(r) => div().text_xs().text_color(muted).font_family(mono).child(convert::command_preview(&r)),
-            Err(e) => div().text_xs().text_color(danger).child(e),
+            Err(e) => div().text_xs().text_color(danger).child(crate::i18n::say(&e)),
         };
         body.child(div().pt_1().child(preview))
     }
@@ -318,7 +318,7 @@ pub fn open(files: Vec<PathBuf>, pane: WeakEntity<FilePane>, window: &mut Window
                             let recipe = match convert::advanced_args(&adv, &g.convert) {
                                 Ok(r) => r,
                                 Err(e) => {
-                                    window.push_notification(e, cx);
+                                    window.push_notification(crate::i18n::say(&e), cx);
                                     return;
                                 }
                             };

@@ -237,10 +237,10 @@ pub fn invoke(index: usize) -> bool {
     })
 }
 
-unsafe fn make_shell_array(items: &[PathBuf]) -> Option<IShellItemArray> {
+pub(crate) unsafe fn make_shell_array<P: AsRef<Path>>(items: &[P]) -> Option<IShellItemArray> {
     let mut pidls: Vec<*mut ITEMIDLIST> = Vec::new();
     for p in items {
-        let w = wide(p);
+        let w = wide(p.as_ref());
         let pidl = unsafe { ILCreateFromPathW(PCWSTR(w.as_ptr())) };
         if !pidl.is_null() {
             pidls.push(pidl);

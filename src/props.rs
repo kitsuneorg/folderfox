@@ -61,7 +61,7 @@ pub fn open(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
     }
     let title: SharedString = match paths.as_slice() {
         [one] => trf("Свойства: {}", &[&fs::display_name(one)]).into(),
-        many => trf("Свойства: {} объектов", &[&many.len()]).into(),
+        many => trf("Свойства: объектов {}", &[&many.len()]).into(),
     };
     let view = cx.new(|cx| Props::new(paths, window, cx));
     window.open_centered(cx, move |dialog, _, _| dialog.title(title.clone()).w(crate::ui::s(580.)).child(view.clone()));
@@ -192,7 +192,7 @@ impl Props {
             let dirs = s.total_dirs.saturating_add(if self.paths.len() > 1 { f.dirs.len() as u64 } else { 0 });
             let mut text = trf("файлов: {}, папок: {}", &[&files, &dirs]);
             if s.unreadable > 0 {
-                text.push_str(&trf(" (нет доступа к {} папкам)", &[&s.unreadable]));
+                text.push_str(&trf(" (нет доступа к папкам: {})", &[&s.unreadable]));
             }
             rows.push((tr("Содержит").to_string(), text));
             if self.paths.len() == 1 {
@@ -378,7 +378,7 @@ impl Props {
                         }),
                 );
         } else if let Some(Err(err)) = res {
-            box_el = box_el.child(div().text_xs().text_color(red).child(err));
+            box_el = box_el.child(div().text_xs().text_color(red).child(crate::i18n::say(&err)));
         }
 
         box_el.into_any_element()
@@ -396,7 +396,7 @@ fn read_index_info(dir: &Path) -> IndexInfo {
 fn index_controls(info: IndexInfo, muted: Hsla, cx: &mut Context<Props>) -> AnyElement {
     let report = |r: Result<(), String>, window: &mut Window, cx: &mut App| match r {
         Ok(()) => window.push_notification(tr("Индекс обновляется в фоне"), cx),
-        Err(e) => window.push_notification(e, cx),
+        Err(e) => window.push_notification(crate::i18n::say(&e), cx),
     };
     let note = if info.by_parent {
         tr("Не индексируется: исключена папка выше")
@@ -549,7 +549,7 @@ fn read_facts(paths: &[PathBuf]) -> Facts {
         }
     } else {
         let dirs = f.dirs.len();
-        f.rows.push(row("Выделено", trf("{} объектов: файлов {}, папок {}", &[&paths.len(), &f.files, &dirs])));
+        f.rows.push(row("Выделено", trf("Объектов: {} (файлов {}, папок {})", &[&paths.len(), &f.files, &dirs])));
         let parent = paths[0].parent();
         let same = paths.iter().all(|p| p.parent() == parent);
         let place = match parent {

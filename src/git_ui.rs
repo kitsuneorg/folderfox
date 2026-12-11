@@ -2,33 +2,31 @@
 //! branch management, stash, fetch/pull/push, and `git init`.
 
 use crate::ui::CenteredDialog as _;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::diff::{
+    Diff, DiffAnnotation, DiffFile, DiffLinePosition, DiffMode, DiffParseOptions, DiffSide, DiffState,
+};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::git_data;
 use crate::i18n::{tr, trf};
+
+mod more;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileChange {
     pub status: char,
     pub path: String,
     pub untracked: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommitEntry {
-    pub hash: String,
-    pub author: String,
-    pub when: String,
-    pub refs: String,
-    pub subject: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +45,6 @@ pub struct RepoSummary {
     pub dirty: usize,
     pub staged: Vec<FileChange>,
     pub unstaged: Vec<FileChange>,
-    pub commits: Vec<CommitEntry>,
     pub branches: Vec<BranchEntry>,
     pub remotes: Vec<String>,
     pub stash_count: usize,
@@ -125,11 +122,21 @@ fn remote_host_label(url: &str) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug)]
+/// The changes shown under a list.
+#[derive(Clone)]
 struct DiffView {
     title: String,
-    lines: Vec<String>,
-    truncated: bool,
+    /// Shown instead of the changes, or above them when a part is missing.
+    note: Option<String>,
+    files: Vec<DiffFile>,
+    /// Every hunk as a patch of its own, and the line its button stands under.
+    hunks: Vec<(Vec<u8>, DiffLinePosition)>,
+    /// The hunks are in the index already.
+    staged: bool,
+    /// The file the changes belong to, when they can be staged by hunk.
+    path: Option<String>,
+    /// The text of a file in conflict, as it was read.
+    conflict: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,21 +144,35 @@ enum Tab {
     Changes,
     History,
     Branches,
+    Stashes,
+    Tags,
+    Trees,
+    /// The authors of the lines of one file.
+    Blame,
     Output,
 }
 
 fn git_run(dir: &Path, args: &[&str], read_only: bool) -> Result<String, String> {
+    git_run_asking(dir, args, read_only, false)
+}
+
+/// With `ask`, git may open a window for a name, password or passphrase: only
+/// for commands the user started.
+fn git_run_asking(dir: &Path, args: &[&str], read_only: bool, ask: bool) -> Result<String, String> {
     // A repo whose own config can run programs (filters, sshCommand, includes)
     // gets no git at all, even from the panel, until the user trusts it.
     if !crate::gitcmd::auto_query_allowed(dir) {
         return Err(tr("Репозиторий не доверенный: его настройки могут запускать программы. Нажмите «Доверять этому репозиторию».").to_string());
     }
     let mut cmd = crate::gitcmd::git(dir);
+    if ask {
+        crate::askpass::offer(&mut cmd);
+    }
     if read_only {
         cmd.arg("--no-optional-locks");
     }
     cmd.args(args);
-    let out = cmd.output().map_err(|e| format!("git не найден: {e}"))?;
+    let out = cmd.output().map_err(|e| trf("git не найден: {}", &[&crate::i18n::say(&e)]))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if out.status.success() {
@@ -192,6 +213,10 @@ pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> (Vec<FileChange>, Vec<FileChang
         if x == '!' && y == '!' {
             continue;
         }
+        // In conflict: listed apart, since adding it would call it resolved.
+        if x == 'U' || y == 'U' || (x == y && matches!(x, 'A' | 'D')) {
+            continue;
+        }
         if x != ' ' && x != '?' {
             staged.push(FileChange { status: x, path: path.clone(), untracked: false });
         }
@@ -202,25 +227,6 @@ pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> (Vec<FileChange>, Vec<FileChang
     (staged, unstaged)
 }
 
-/// Parses `git log --format=%h%x1f%an%x1f%ar%x1f%D%x1f%s` output.
-pub(crate) fn parse_log(text: &str) -> Vec<CommitEntry> {
-    text.lines()
-        .filter_map(|line| {
-            let mut parts = line.split('\x1f');
-            let hash = parts.next()?.trim().to_string();
-            if hash.is_empty() {
-                return None;
-            }
-            let author = parts.next().unwrap_or_default().trim().to_string();
-            let when = parts.next().unwrap_or_default().trim().to_string();
-            let refs = parts.next().unwrap_or_default().trim().to_string();
-            let subject = parts.next().unwrap_or_default().trim().to_string();
-            Some(CommitEntry { hash, author, when, refs, subject })
-        })
-        .collect()
-}
-
-/// Reads full repository state for `dir` (`None` if not inside a Git repo).
 pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
     if !dir.ancestors().any(|a| a.join(".git").exists()) {
         return None;
@@ -248,14 +254,6 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
         .unwrap_or_default();
     let dirty = staged.len() + unstaged.len();
 
-    let commits = git_run(
-        &root,
-        &["log", "-n", "40", "--no-ext-diff", "--no-textconv", "--format=%h%x1f%an%x1f%ar%x1f%D%x1f%s"],
-        true,
-    )
-    .map(|s| parse_log(&s))
-    .unwrap_or_default();
-
     let branches = git_run(
         &root,
         &["branch", "--format=%(HEAD)%09%(refname:short)%09%(upstream:short)"],
@@ -267,7 +265,8 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
                 let mut p = l.split('\t');
                 let head = p.next()?.trim() == "*";
                 let name = p.next()?.trim().to_string();
-                if name.is_empty() {
+                // Made by hand: git would take such a name for an option.
+                if name.is_empty() || name.starts_with('-') {
                     return None;
                 }
                 let upstream = p.next().unwrap_or_default().trim().to_string();
@@ -281,7 +280,7 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
         .map(|s| {
             s.lines()
                 .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.ends_with("/HEAD"))
+                .filter(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with("/HEAD"))
                 .map(String::from)
                 .collect::<Vec<_>>()
         })
@@ -309,7 +308,6 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
         dirty,
         staged,
         unstaged,
-        commits,
         branches,
         remotes,
         stash_count,
@@ -317,70 +315,146 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
     })
 }
 
-const MAX_DIFF_LINES: usize = 350;
+impl DiffView {
+    fn note(title: String, note: String) -> Self {
+        Self { title, note: Some(note), files: Vec::new(), hunks: Vec::new(), staged: false, path: None, conflict: None }
+    }
 
-fn build_diff_view(title: String, raw: String) -> DiffView {
-    let mut lines: Vec<String> = Vec::new();
-    let mut truncated = false;
-    for (i, line) in raw.lines().enumerate() {
-        if i >= MAX_DIFF_LINES {
-            truncated = true;
-            break;
+    fn new(title: String, patch: Result<git_data::Patch, String>) -> Self {
+        let patch = match patch {
+            Ok(patch) if patch.data.is_empty() => return Self::note(title, tr("(нет текстовых различий)").into()),
+            Ok(patch) => patch,
+            Err(e) => return Self::note(title, e),
+        };
+        let options = DiffParseOptions::new().truncated_hunks(patch.cut);
+        match DiffFile::parse_with(&String::from_utf8_lossy(&patch.data), options) {
+            Ok(files) if files.iter().all(DiffFile::is_binary) => Self::note(title, tr("(бинарный файл)").into()),
+            Ok(files) => {
+                let note = patch.cut.then(|| tr("Изменений слишком много: показано только начало.").to_string());
+                Self { note, files, ..Self::note(title, String::new()) }
+            }
+            Err(e) => Self::note(title, e.to_string()),
         }
-        lines.push(line.to_string());
     }
-    if lines.is_empty() {
-        lines.push(tr("(нет текстовых различий)").into());
+
+    /// Offers the hunks of one file for the index, or out of it.
+    fn with_hunks(mut self, patch: &[u8], path: &str, staged: bool) -> Self {
+        if let [file] = &self.files[..] {
+            self.hunks = git_data::hunks(patch)
+                .into_iter()
+                .filter_map(|hunk| {
+                    let (side, line) = hunk_end(&hunk)?;
+                    Some((hunk, DiffLinePosition::new(file.path().clone(), side, line)))
+                })
+                .collect();
+            (self.staged, self.path) = (staged, Some(path.to_string()));
+        }
+        self
     }
-    DiffView { title, lines, truncated }
+}
+
+/// The last line of a hunk: on the new side, or the old one when all is deleted.
+fn hunk_end(hunk: &[u8]) -> Option<(DiffSide, usize)> {
+    let head = hunk.split(|b| *b == b'\n').find(|l| l.starts_with(b"@@ "))?;
+    let head = String::from_utf8_lossy(head);
+    let mut ranges = head.split(' ').skip(1);
+    let mut range = |sign: char| -> Option<(usize, usize)> {
+        let text = ranges.next()?.strip_prefix(sign)?;
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let (old, new) = (range('-')?, range('+')?);
+    Some(if new.1 > 0 { (DiffSide::Modified, new.0 + new.1 - 1) } else { (DiffSide::Original, (old.0 + old.1).max(2) - 1) })
+}
+
+/// The patch that adds a file git does not know yet.
+fn new_file_patch(root: &Path, path: &str) -> Result<git_data::Patch, String> {
+    const SHOWN: usize = 512 * 1024;
+    let mut data = Vec::new();
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(root.join(path)).map_err(|e| crate::i18n::say(&e))?;
+    if !meta.is_file() {
+        return Ok(git_data::Patch::default());
+    }
+    std::fs::File::open(root.join(path))
+        .and_then(|f| f.take(SHOWN as u64 + 1).read_to_end(&mut data))
+        .map_err(|e| trf("Ошибка чтения: {}", &[&crate::i18n::say(&e)]))?;
+    if data.is_empty() {
+        return Ok(git_data::Patch::default());
+    }
+    if data[..data.len().min(8192)].contains(&0) {
+        return Err(tr("(бинарный файл)").into());
+    }
+    let cut = data.len() > SHOWN;
+    data.truncate(SHOWN);
+    let text = String::from_utf8_lossy(&data);
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut patch = format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n", lines.len());
+    for line in &lines {
+        patch.push('+');
+        patch.push_str(line);
+    }
+    if !text.ends_with('\n') {
+        patch.push_str("\n\\ No newline at end of file\n");
+    }
+    Ok(git_data::Patch { data: patch.into_bytes(), cut })
 }
 
 fn load_file_diff(root: &Path, path: &str, staged: bool, untracked: bool) -> DiffView {
-    let label = if staged {
-        format!("{path} (staged)")
-    } else if untracked {
-        format!("{path} (новый)")
-    } else {
-        path.to_string()
-    };
     if untracked {
-        let full = root.join(path);
-        let raw = match std::fs::read(&full) {
-            Ok(bytes) => {
-                let sample = &bytes[..bytes.len().min(32 * 1024)];
-                if sample.contains(&0) {
-                    tr("(бинарный файл)").to_string()
-                } else {
-                    String::from_utf8_lossy(sample)
-                        .lines()
-                        .map(|l| format!("+{l}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-            }
-            Err(e) => format!("Ошибка чтения: {e}"),
-        };
-        return build_diff_view(label, raw);
+        return DiffView::new(trf("{} (новый)", &[&path]), new_file_patch(root, path));
     }
-    let args: Vec<&str> = if staged {
-        vec!["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--", path]
-    } else {
-        vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--", path]
-    };
-    let raw = git_run(root, &args, true).unwrap_or_else(|e| e);
-    build_diff_view(label, raw)
-}
-
-fn load_commit_diff(root: &Path, hash: &str) -> DiffView {
-    let raw = git_run(root, &["show", "--stat", "--patch", "--no-color", "--no-ext-diff", "--no-textconv", hash], true)
-        .unwrap_or_else(|e| e);
-    build_diff_view(format!("Commit {hash}"), raw)
+    let title = if staged { trf("{} (индексировано)", &[&path]) } else { path.to_string() };
+    let patch = git_data::file_patch(root, path, staged);
+    let whole = patch.as_ref().ok().filter(|p| !p.cut).map(|p| p.data.clone());
+    let view = DiffView::new(title, patch);
+    match whole {
+        Some(data) => view.with_hunks(&data, path, staged),
+        None => view,
+    }
 }
 
 pub fn open(dir: PathBuf, window: &mut Window, cx: &mut App) {
+    open_at(dir, None, window, cx);
+}
+
+/// Opens the history of one file, or the authors of its lines.
+pub fn open_file(path: &Path, blame: bool, window: &mut Window, cx: &mut App) {
+    let Some(root) = path.ancestors().skip(1).find(|a| a.join(".git").exists()) else { return };
+    let Ok(inside) = path.strip_prefix(root) else { return };
+    let inside = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    open_at(root.to_path_buf(), Some((inside, blame)), window, cx);
+}
+
+/// Debug builds: opens one tab with something picked in it, for screenshots.
+#[cfg(debug_assertions)]
+pub fn debug_open(dir: PathBuf, tab: String, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| GitModal::new(dir, window, cx));
+    let shown = view.clone();
     window.open_centered(cx, move |dialog, _, _| {
-        dialog.title(tr("Git-репозиторий")).w(crate::ui::s(760.)).child(view.clone())
+        dialog.title(tr("Git-репозиторий")).w(crate::ui::s(960.)).child(shown.clone())
+    });
+    cx.spawn(async move |cx| {
+        for step in 0..2 {
+            cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
+            view.update(cx, |this, cx| this.debug_show(&tab, step, cx));
+        }
+    })
+    .detach();
+}
+
+fn open_at(dir: PathBuf, file: Option<(String, bool)>, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| {
+        let mut view = GitModal::new(dir, window, cx);
+        match file {
+            Some((path, true)) => view.show_blame(path, cx),
+            Some((path, false)) => view.show_history(Some(path), cx),
+            None => {}
+        }
+        view
+    });
+    window.open_centered(cx, move |dialog, _, _| {
+        dialog.title(tr("Git-репозиторий")).w(crate::ui::s(960.)).child(view.clone())
     });
 }
 
@@ -388,12 +462,18 @@ struct GitModal {
     dir: PathBuf,
     tab: Tab,
     summary: Arc<Mutex<Option<RepoSummary>>>,
-    diff: Arc<Mutex<Option<DiffView>>>,
+    diff: Arc<Mutex<Option<Arc<DiffView>>>>,
+    /// Count what was asked for, so a late answer to an old question is dropped.
+    shown: Cell<u64>,
+    refreshed: Cell<u64>,
+    diff_state: Entity<DiffState>,
     output: Arc<Mutex<String>>,
     status_line: Arc<Mutex<(String, bool)>>,
     busy: Arc<AtomicBool>,
     commit_input: Entity<InputState>,
     branch_input: Entity<InputState>,
+    more: more::More,
+    _diff_sub: Subscription,
 }
 
 impl GitModal {
@@ -407,16 +487,24 @@ impl GitModal {
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("Сообщение коммита…")));
         let branch_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("Имя новой ветки…")));
+        let diff_state = cx.new(|cx| DiffState::new([], cx));
+        // A conflict resolved there shows the button that saves the file.
+        let _diff_sub = cx.observe(&diff_state, |_, _, cx| cx.notify());
         let m = Self {
             dir,
             tab: Tab::Changes,
             summary,
             diff,
+            shown: Cell::new(0),
+            refreshed: Cell::new(0),
+            diff_state,
             output,
             status_line,
             busy,
             commit_input,
             branch_input,
+            more: more::More::new(window, cx),
+            _diff_sub,
         };
         m.refresh(cx);
         m
@@ -424,8 +512,7 @@ impl GitModal {
 
     fn work_dir(&self) -> PathBuf {
         self.summary
-            .lock()
-            .unwrap()
+            .lock().unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|s| s.root.clone())
             .unwrap_or_else(|| self.dir.clone())
@@ -433,15 +520,25 @@ impl GitModal {
 
     fn refresh(&self, cx: &mut Context<Self>) {
         let dir = self.dir.clone();
-        let sum = self.summary.clone();
-        let weak = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let info = cx
+        let asked = self.refreshed.get() + 1;
+        self.refreshed.set(asked);
+        cx.spawn(async move |this, cx| {
+            let (info, lists) = cx
                 .background_executor()
-                .spawn(async move { inspect_repo(&dir) })
+                .spawn(async move {
+                    let info = inspect_repo(&dir);
+                    let lists = info.as_ref().map(|i| more::Lists::read(&i.root)).unwrap_or_default();
+                    (info, lists)
+                })
                 .await;
-            *sum.lock().unwrap() = info;
-            let _ = weak.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |this, cx| {
+                if this.refreshed.get() != asked {
+                    return;
+                }
+                *this.summary.lock().unwrap_or_else(|e| e.into_inner()) = info;
+                this.set_lists(lists, cx);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -451,14 +548,15 @@ impl GitModal {
             return;
         }
         let dir = self.work_dir();
+        let ask = crate::settings::General::get(cx).ui.feat_git_ask;
         let out_box = self.output.clone();
         let status_line = self.status_line.clone();
         let busy = self.busy.clone();
         let sum = self.summary.clone();
         let weak = cx.entity().downgrade();
         let preview = format!("git {}…", args.join(" "));
-        *status_line.lock().unwrap() = (preview.clone(), false);
-        *out_box.lock().unwrap() = preview;
+        *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (preview.clone(), false);
+        *out_box.lock().unwrap_or_else(|e| e.into_inner()) = preview;
         cx.notify();
 
         cx.spawn(async move |_, cx| {
@@ -466,7 +564,7 @@ impl GitModal {
                 .background_executor()
                 .spawn(async move {
                     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    let r = git_run(&dir, &refs, read_only);
+                    let r = git_run_asking(&dir, &refs, read_only, ask);
                     let i = inspect_repo(&dir);
                     (r, i)
                 })
@@ -474,19 +572,22 @@ impl GitModal {
             match res {
                 Ok(s) => {
                     let full = if s.trim().is_empty() { tr("Готово.").to_string() } else { s };
-                    let first = full.lines().next().unwrap_or("Готово.").to_string();
-                    *out_box.lock().unwrap() = full;
-                    *status_line.lock().unwrap() = (first, false);
+                    let first = full.lines().next().unwrap_or(tr("Готово.")).to_string();
+                    *out_box.lock().unwrap_or_else(|e| e.into_inner()) = full;
+                    *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, false);
                 }
                 Err(e) => {
-                    let first = e.lines().next().unwrap_or("Ошибка").to_string();
-                    *out_box.lock().unwrap() = format!("Ошибка:\n{e}");
-                    *status_line.lock().unwrap() = (first, true);
+                    let first = e.lines().next().unwrap_or(tr("Ошибка")).to_string();
+                    *out_box.lock().unwrap_or_else(|e| e.into_inner()) = format!("{}:\n{e}", tr("Ошибка"));
+                    *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, true);
                 }
             }
-            *sum.lock().unwrap() = info;
+            *sum.lock().unwrap_or_else(|e| e.into_inner()) = info;
             busy.store(false, Ordering::SeqCst);
-            let _ = weak.update(cx, |_, cx| cx.notify());
+            let _ = weak.update(cx, |this, cx| {
+                this.refresh(cx);
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -498,7 +599,7 @@ impl GitModal {
     fn commit(&self, stage_all: bool, window: &mut Window, cx: &mut Context<Self>) {
         let msg = self.commit_input.read(cx).value().trim().to_string();
         if msg.is_empty() {
-            *self.status_line.lock().unwrap() = (tr("Введите сообщение коммита.").into(), true);
+            *self.status_line.lock().unwrap_or_else(|e| e.into_inner()) = (tr("Введите сообщение коммита.").into(), true);
             cx.notify();
             return;
         }
@@ -510,10 +611,10 @@ impl GitModal {
         let status_line = self.status_line.clone();
         let busy = self.busy.clone();
         let sum = self.summary.clone();
-        let diff_box = self.diff.clone();
         let input = self.commit_input.clone();
+        let amend = self.more.amend;
         let weak = cx.entity().downgrade();
-        *status_line.lock().unwrap() = (tr("Выполняется коммит…").into(), false);
+        *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (tr("Выполняется коммит…").into(), false);
         cx.notify();
 
         cx.spawn_in(window, async move |_, cx| {
@@ -525,7 +626,8 @@ impl GitModal {
                     {
                         return (Err(e), inspect_repo(&dir));
                     }
-                    let r = git_run(&dir, &["commit", "-m", &msg], false);
+                    let args: &[&str] = if amend { &["commit", "--amend", "-m", &msg] } else { &["commit", "-m", &msg] };
+                    let r = git_run(&dir, args, false);
                     let i = inspect_repo(&dir);
                     (r, i)
                 })
@@ -533,24 +635,60 @@ impl GitModal {
             let ok = res.is_ok();
             match res {
                 Ok(s) => {
-                    let first = s.lines().next().unwrap_or("Коммит создан.").to_string();
-                    *out_box.lock().unwrap() = s;
-                    *status_line.lock().unwrap() = (first, false);
-                    *diff_box.lock().unwrap() = None;
+                    let first = s.lines().next().unwrap_or(tr("Коммит создан.")).to_string();
+                    *out_box.lock().unwrap_or_else(|e| e.into_inner()) = s;
+                    *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, false);
                 }
                 Err(e) => {
-                    let first = e.lines().next().unwrap_or("Ошибка коммита").to_string();
-                    *out_box.lock().unwrap() = format!("Ошибка:\n{e}");
-                    *status_line.lock().unwrap() = (first, true);
+                    let first = e.lines().next().unwrap_or(tr("Ошибка коммита")).to_string();
+                    *out_box.lock().unwrap_or_else(|e| e.into_inner()) = format!("{}:\n{e}", tr("Ошибка"));
+                    *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, true);
                 }
             }
-            *sum.lock().unwrap() = info;
+            *sum.lock().unwrap_or_else(|e| e.into_inner()) = info;
             busy.store(false, Ordering::SeqCst);
             let _ = cx.update(|window, cx| {
                 if ok {
                     input.update(cx, |inp, cx| inp.set_value("", window, cx));
                 }
-                let _ = weak.update(cx, |_, cx| cx.notify());
+                let _ = weak.update(cx, |this, cx| {
+                    if ok {
+                        this.hide();
+                        this.more.amend = false;
+                    }
+                    this.refresh(cx);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Switches between a new commit and replacing the last one, whose message
+    /// is put into the empty field.
+    fn toggle_amend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.more.amend = !self.more.amend;
+        cx.notify();
+        let typed = self.commit_input.read(cx).value().trim().to_string();
+        if !self.more.amend {
+            // A new commit does not get the message of the old one.
+            if self.more.old_message.take().is_some_and(|old| old == typed) {
+                self.commit_input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            return;
+        }
+        if !typed.is_empty() {
+            return;
+        }
+        let root = self.work_dir();
+        cx.spawn_in(window, async move |this, cx| {
+            let last = cx.background_executor().spawn(async move { git_data::message(&root, "HEAD") }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Ok(last) = last else { return };
+                if this.more.amend && this.commit_input.read(cx).value().trim().is_empty() {
+                    this.commit_input.update(cx, |input, cx| input.set_value(last.clone(), window, cx));
+                    this.more.old_message = Some(last);
+                }
             });
         })
         .detach();
@@ -558,8 +696,8 @@ impl GitModal {
 
     fn create_branch(&self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.branch_input.read(cx).value().trim().to_string();
-        if !crate::gitcmd::valid_branch_name(&self.work_dir(), &name) {
-            *self.status_line.lock().unwrap() =
+        if !crate::gitcmd::branch_name_precheck(&name) {
+            *self.status_line.lock().unwrap_or_else(|e| e.into_inner()) =
                 (tr("Введите корректное имя ветки без пробелов.").into(), true);
             cx.notify();
             return;
@@ -568,34 +706,138 @@ impl GitModal {
         self.run_owned(vec!["checkout".into(), "-b".into(), name], false, cx);
     }
 
-    fn show_file_diff(&self, path: String, staged: bool, untracked: bool, cx: &mut Context<Self>) {
+    /// Puts the changes shown away, and those still being read.
+    fn hide(&self) {
+        self.shown.set(self.shown.get() + 1);
+        *self.diff.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Loads changes off the UI thread and shows them.
+    fn show(&self, load: impl FnOnce(&Path) -> DiffView + Send + 'static, cx: &mut Context<Self>) {
         let root = self.work_dir();
-        let diff_box = self.diff.clone();
-        let weak = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let view = cx
-                .background_executor()
-                .spawn(async move { load_file_diff(&root, &path, staged, untracked) })
-                .await;
-            *diff_box.lock().unwrap() = Some(view);
-            let _ = weak.update(cx, |_, cx| cx.notify());
+        let asked = self.shown.get() + 1;
+        self.shown.set(asked);
+        cx.spawn(async move |this, cx| {
+            let view = cx.background_executor().spawn(async move { load(&root) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.shown.get() != asked {
+                    return;
+                }
+                this.diff_state.update(cx, |state, cx| state.set_files(view.files.clone(), cx));
+                *this.diff.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(view));
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    fn show_commit_diff(&self, hash: String, cx: &mut Context<Self>) {
-        let root = self.work_dir();
-        let diff_box = self.diff.clone();
-        let weak = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            let view = cx
-                .background_executor()
-                .spawn(async move { load_commit_diff(&root, &hash) })
-                .await;
-            *diff_box.lock().unwrap() = Some(view);
-            let _ = weak.update(cx, |_, cx| cx.notify());
+    fn show_file_diff(&self, path: String, staged: bool, untracked: bool, cx: &mut Context<Self>) {
+        self.show(move |root| load_file_diff(root, &path, staged, untracked), cx);
+    }
+
+    /// Moves hunk `ix` of the file shown into the index, or out of it.
+    fn move_hunk(&self, ix: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.diff.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+        let (Some((hunk, _)), Some(path)) = (view.hunks.get(ix).cloned(), view.path.clone()) else { return };
+        if self.busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (root, asked) = (self.work_dir(), self.shown.get());
+        cx.spawn(async move |this, cx| {
+            let staged = view.staged;
+            let done = cx.background_executor().spawn(async move { git_data::apply_hunk(&root, &hunk, staged) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy.store(false, Ordering::SeqCst);
+                let line = match done {
+                    Ok(()) if staged => (tr("Фрагмент снят с индекса").to_string(), false),
+                    Ok(()) => (tr("Фрагмент добавлен в индекс").to_string(), false),
+                    Err(e) => (e.lines().next().unwrap_or(tr("Ошибка")).to_string(), true),
+                };
+                *this.status_line.lock().unwrap_or_else(|e| e.into_inner()) = line;
+                this.refresh(cx);
+                // Unless something else was opened meanwhile.
+                if this.shown.get() == asked {
+                    this.show_file_diff(path, staged, false, cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
+    }
+
+    fn render_diff_panel(&self, view: &DiffView, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (border, muted, bg) = (theme.border, theme.muted_foreground, theme.secondary);
+        let split = self.diff_state.read(cx).mode() == DiffMode::Split;
+        let resolved = view.conflict.is_some()
+            && view.path.as_ref().is_some_and(|p| self.diff_state.read(cx).resolved_text(p).is_some());
+        let weak = cx.entity().downgrade();
+        let label = if view.staged { tr("Убрать фрагмент из индекса") } else { tr("Фрагмент в индекс") };
+        let marks = view.hunks.iter().enumerate().map(|(i, (_, at))| DiffAnnotation::line(("git-hunk", i), at.clone()));
+        let body = Diff::new(&self.diff_state)
+            .size_full()
+            .annotations(marks)
+            .render_annotation(move |mark, _, _| {
+                let ix = match mark.id() {
+                    ElementId::NamedInteger(_, ix) => *ix as usize,
+                    _ => usize::MAX,
+                };
+                let weak = weak.clone();
+                h_flex().px_2().py_1().child(Button::new(mark.id().clone()).xsmall().label(label).on_click(
+                    move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| this.move_hunk(ix, cx));
+                    },
+                ))
+            });
+        v_flex()
+            .border_1()
+            .border_color(border)
+            .rounded_md()
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .bg(bg)
+                    .border_b_1()
+                    .border_color(border)
+                    .items_center()
+                    .child(
+                        div().flex_1().min_w_0().truncate().text_xs().font_weight(FontWeight::MEDIUM).child(view.title.clone()),
+                    )
+                    .when(resolved, |d| {
+                        d.child(
+                            Button::new("git-save-conflict")
+                                .xsmall()
+                                .primary()
+                                .label(tr("Сохранить и отметить решённым"))
+                                .on_click(cx.listener(|this, _, _, cx| this.save_conflict(cx))),
+                        )
+                    })
+                    .when(!view.files.is_empty() && view.conflict.is_none(), |d| {
+                        d.child(
+                            Button::new("git-diff-split").xsmall().ghost().selected(split).label(tr("Рядом")).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.diff_state.update(cx, |state, cx| {
+                                        let split = state.mode() == DiffMode::Split;
+                                        state.set_mode(if split { DiffMode::Unified } else { DiffMode::Split }, cx);
+                                    });
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
+                    .child(Button::new("git-diff-close").xsmall().ghost().label("×").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.hide();
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .when_some(view.note.clone(), |d, note| d.child(div().p_2().text_xs().text_color(muted).child(note)))
+            .when(!view.files.is_empty(), |d| d.child(div().h(px(self.more.room * if view.conflict.is_some() { 0.95 } else { 0.52 })).text_xs().child(body)))
+            .into_any_element()
     }
 }
 
@@ -608,78 +850,11 @@ fn status_color(c: char) -> Hsla {
     }
 }
 
-fn render_diff_panel(diff: &DiffView, cx: &mut Context<GitModal>) -> AnyElement {
-    let theme = cx.theme();
-    let (border, muted, fg, bg) = (theme.border, theme.muted_foreground, theme.foreground, theme.secondary);
-    let green: Hsla = rgb(0x3fb950).into();
-    let red: Hsla = rgb(0xf85149).into();
-    let blue: Hsla = rgb(0x58a6ff).into();
-
-    v_flex()
-        .border_1()
-        .border_color(border)
-        .rounded_md()
-        .overflow_hidden()
-        .child(
-            h_flex()
-                .px_2()
-                .py_1()
-                .bg(bg)
-                .border_b_1()
-                .border_color(border)
-                .justify_between()
-                .items_center()
-                .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(diff.title.clone()))
-                .child(
-                    Button::new("git-diff-close")
-                        .xsmall()
-                        .ghost()
-                        .label("×")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            *this.diff.lock().unwrap() = None;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .child(
-            v_flex()
-                .id("git-diff-body")
-                .h(crate::ui::s(190.))
-                .overflow_y_scroll()
-                .p_2()
-                .gap(px(1.))
-                .text_xs()
-                .children(diff.lines.iter().map(|line| {
-                    let color = if line.starts_with('+') && !line.starts_with("+++") {
-                        green
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        red
-                    } else if line.starts_with("@@") {
-                        blue
-                    } else if line.starts_with("diff ")
-                        || line.starts_with("+++")
-                        || line.starts_with("---")
-                    {
-                        muted
-                    } else {
-                        fg
-                    };
-                    div().text_color(color).child(line.clone())
-                }))
-                .when(diff.truncated, |d| {
-                    d.child(
-                        div()
-                            .pt_1()
-                            .text_color(muted)
-                            .child(tr("… diff усечён до 350 строк")),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
 impl Render for GitModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let taken = if self.more.lists.pending.is_some() { 440. } else { 330. };
+        self.more.room = f32::from(window.viewport_size().height - crate::ui::s(taken)).max(240.);
+        let room = self.more.room;
         let theme = cx.theme();
         let (muted, border, hover, secondary, primary, danger) = (
             theme.muted_foreground,
@@ -689,10 +864,11 @@ impl Render for GitModal {
             theme.primary,
             theme.danger,
         );
-        let summary = self.summary.lock().unwrap().clone();
-        let diff = self.diff.lock().unwrap().clone();
-        let out = self.output.lock().unwrap().clone();
-        let (status_msg, status_err) = self.status_line.lock().unwrap().clone();
+        let summary = self.summary.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let diff = self.diff.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.more.sync_search(window, cx);
+        let out = self.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (status_msg, status_err) = self.status_line.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let busy = self.busy.load(Ordering::Relaxed);
         let trusted = crate::gitcmd::repo_root(&self.dir).is_none_or(|r| crate::gitcmd::is_trusted(&r));
 
@@ -762,7 +938,7 @@ impl Render for GitModal {
                             div()
                                 .text_xs()
                                 .text_color(primary)
-                                .child(format!("Stash: {}", repo.stash_count)),
+                                .child(trf("Отложено: {}", &[&repo.stash_count])),
                         )
                     }),
             )
@@ -772,7 +948,8 @@ impl Render for GitModal {
                     .child(
                         Button::new("git-fetch")
                             .xsmall()
-                            .label("Fetch")
+                            .label(tr("Получить"))
+                            .tooltip("git fetch --all --prune")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.run_git(&["fetch", "--all", "--prune"], false, cx);
                             })),
@@ -780,7 +957,8 @@ impl Render for GitModal {
                     .child(
                         Button::new("git-pull")
                             .xsmall()
-                            .label("Pull")
+                            .label(tr("Подтянуть"))
+                            .tooltip("git pull --rebase")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.run_git(&["pull", "--rebase"], false, cx);
                             })),
@@ -788,7 +966,8 @@ impl Render for GitModal {
                     .child(
                         Button::new("git-push")
                             .xsmall()
-                            .label("Push")
+                            .label(tr("Отправить коммиты"))
+                            .tooltip("git push")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.run_git(&["push"], false, cx);
                             })),
@@ -797,7 +976,8 @@ impl Render for GitModal {
                         d.child(
                             Button::new("git-stash")
                                 .xsmall()
-                                .label("Stash")
+                                .label(tr("Отложить"))
+                                .tooltip("git stash push -u")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_git(&["stash", "push", "-u"], false, cx);
                                 })),
@@ -807,7 +987,8 @@ impl Render for GitModal {
                         d.child(
                             Button::new("git-stash-pop")
                                 .xsmall()
-                                .label("Pop")
+                                .label(tr("Вернуть отложенное"))
+                                .tooltip("git stash pop")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_git(&["stash", "pop"], false, cx);
                                 })),
@@ -855,7 +1036,15 @@ impl Render for GitModal {
                 .selected(active)
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    // Changes shown under one list do not belong to another.
+                    if this.tab != tab {
+                        this.hide();
+                    }
                     this.tab = tab;
+                    if tab == Tab::History {
+                        let file = this.more.history_file();
+                        this.show_history(file, cx);
+                    }
                     cx.notify();
                 }))
         };
@@ -874,7 +1063,7 @@ impl Render for GitModal {
             ))
             .child(tab_btn(
                 "git-tab-history",
-                format!("{} ({})", tr("История"), repo.commits.len()),
+                tr("История").into(),
                 Tab::History,
                 self.tab == Tab::History,
                 cx,
@@ -887,6 +1076,30 @@ impl Render for GitModal {
                 cx,
             ))
             .child(tab_btn(
+                "git-tab-stashes",
+                format!("{} ({})", tr("Отложенное"), self.more.lists.stashes.len()),
+                Tab::Stashes,
+                self.tab == Tab::Stashes,
+                cx,
+            ))
+            .child(tab_btn(
+                "git-tab-tags",
+                format!("{} ({})", tr("Теги"), self.more.lists.tags.len()),
+                Tab::Tags,
+                self.tab == Tab::Tags,
+                cx,
+            ))
+            .child(tab_btn(
+                "git-tab-trees",
+                format!("{} ({})", tr("Рабочие копии"), self.more.lists.trees.len()),
+                Tab::Trees,
+                self.tab == Tab::Trees,
+                cx,
+            ))
+            .when(self.more.blame.is_some(), |d| {
+                d.child(tab_btn("git-tab-blame", tr("Авторы строк").into(), Tab::Blame, self.tab == Tab::Blame, cx))
+            })
+            .child(tab_btn(
                 "git-tab-output",
                 tr("Вывод").into(),
                 Tab::Output,
@@ -898,8 +1111,9 @@ impl Render for GitModal {
             Tab::Changes => {
                 let staged = repo.staged.clone();
                 let unstaged = repo.unstaged.clone();
-                let list_h = if diff.is_some() { crate::ui::s(155.) } else { crate::ui::s(260.) };
+                let list_h = px(if diff.is_some() { room * 0.36 } else { room - 40. });
                 let has_staged = !staged.is_empty();
+                let no_conflicts = self.more.lists.conflicts.is_empty();
                 let has_unstaged = !unstaged.is_empty();
 
                 let files_box = v_flex()
@@ -912,9 +1126,6 @@ impl Render for GitModal {
                     .p_2()
                     .gap_2()
                     .when(!has_staged && !has_unstaged, |d| {
-                        let last = repo.commits.first().map(|c| {
-                            format!("{} — {} ({})", c.hash, c.subject, c.when)
-                        });
                         d.child(
                             v_flex()
                                 .gap_1()
@@ -926,9 +1137,6 @@ impl Render for GitModal {
                                         .text_color(muted)
                                         .child(tr("Рабочее дерево чистое — нет локальных изменений")),
                                 )
-                                .when_some(last, |d, line| {
-                                    d.child(div().text_xs().text_color(muted).child(line))
-                                }),
                         )
                     })
                     .when(has_staged, |d| {
@@ -988,7 +1196,7 @@ impl Render for GitModal {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.run_owned(
-                                                        vec!["reset".into(), "HEAD".into(), "--".into(), p_unstage.clone()],
+                                                        vec!["reset".into(), "HEAD".into(), "--".into(), git_data::literal(&p_unstage)],
                                                         false,
                                                         cx,
                                                     );
@@ -1016,7 +1224,7 @@ impl Render for GitModal {
                                                     unstaged.len()
                                                 )),
                                         )
-                                        .child(
+                                        .when(no_conflicts, |d| d.child(
                                             Button::new("git-stage-all")
                                                 .xsmall()
                                                 .ghost()
@@ -1024,7 +1232,7 @@ impl Render for GitModal {
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.run_git(&["add", "-A"], false, cx);
                                                 })),
-                                        ),
+                                        )),
                                 )
                                 .children(unstaged.into_iter().enumerate().map(|(i, ch)| {
                                     let p_diff = ch.path.clone();
@@ -1060,9 +1268,13 @@ impl Render for GitModal {
                                                     .label("↶")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.run_owned(
-                                                            vec!["checkout".into(), "--".into(), p_disc.clone()],
-                                                            false,
+                                                        let path = p_disc.clone();
+                                                        this.ask_first(
+                                                            trf("Отменить несохранённые в Git изменения файла {}?", &[&path]),
+                                                            move |this, cx| {
+                                                                let spec = git_data::literal(&path);
+                                                                this.run_owned(vec!["checkout".into(), "--".into(), spec], false, cx)
+                                                            },
                                                             cx,
                                                         );
                                                     })),
@@ -1076,7 +1288,7 @@ impl Render for GitModal {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.run_owned(
-                                                        vec!["add".into(), "--".into(), p_stage.clone()],
+                                                        vec!["add".into(), "--".into(), git_data::literal(&p_stage)],
                                                         false,
                                                         cx,
                                                     );
@@ -1086,10 +1298,28 @@ impl Render for GitModal {
                         )
                     });
 
+                let resolving = diff.as_deref().is_some_and(|d| d.conflict.is_some());
+                let amend = self.more.amend;
+                // Its replacement would differ from what others already have.
+                let sent = amend && repo.ahead == 0 && repo.branches.iter().any(|b| b.current && !b.upstream.is_empty());
                 let commit_bar = h_flex()
                     .gap_2()
                     .items_center()
                     .child(div().flex_1().child(Input::new(&self.commit_input)))
+                    .child(
+                        Button::new("git-amend")
+                            .small()
+                            .ghost()
+                            .selected(amend)
+                            .label(tr("Исправить последний"))
+                            .tooltip(tr("Заменить последний коммит вместо нового (git commit --amend)"))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_amend(window, cx))),
+                    )
+                    .when(amend && !has_staged, |d| {
+                        d.child(Button::new("git-commit-amend").small().primary().label(tr("Коммит")).on_click(
+                            cx.listener(|this, _, window, cx| this.commit(false, window, cx)),
+                        ))
+                    })
                     .when(has_staged, |d| {
                         d.child(
                             Button::new("git-commit")
@@ -1101,7 +1331,7 @@ impl Render for GitModal {
                                 })),
                         )
                     })
-                    .when(!has_staged && has_unstaged, |d| {
+                    .when(!amend && !has_staged && has_unstaged, |d| {
                         d.child(
                             Button::new("git-commit-all")
                                 .small()
@@ -1115,72 +1345,22 @@ impl Render for GitModal {
 
                 v_flex()
                     .gap_2()
-                    .child(files_box)
-                    .when_some(diff.as_ref(), |d, dv| d.child(render_diff_panel(dv, cx)))
-                    .when(has_staged || has_unstaged, |d| d.child(commit_bar))
+                    .when(!resolving, |d| d.child(files_box))
+                    .when_some(diff.as_deref(), |d, dv| d.child(self.render_diff_panel(dv, cx)))
+                    .when(no_conflicts, |d| d.child(commit_bar))
+                    .when(sent, |d| {
+                        d.child(div().text_xs().text_color(danger).child(tr(
+                            "Последний коммит уже отправлен: после исправления обычная отправка не пройдёт.",
+                        )))
+                    })
                     .into_any_element()
             }
 
-            Tab::History => {
-                let list_h = if diff.is_some() { crate::ui::s(165.) } else { crate::ui::s(310.) };
-                v_flex()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .id("git-log-list")
-                            .h(list_h)
-                            .overflow_y_scroll()
-                            .border_1()
-                            .border_color(border)
-                            .rounded_md()
-                            .p_2()
-                            .gap_1()
-                            .children(repo.commits.iter().enumerate().map(|(i, c)| {
-                                let h = c.hash.clone();
-                                h_flex()
-                                    .id(("git-log", i))
-                                    .px_2()
-                                    .py(crate::ui::s(3.))
-                                    .rounded_sm()
-                                    .gap_2()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.show_commit_diff(h.clone(), cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(primary)
-                                            .flex_shrink_0()
-                                            .child(c.hash.clone()),
-                                    )
-                                    .when(!c.refs.is_empty(), |row| {
-                                        row.child(
-                                            div()
-                                                .px_1()
-                                                .rounded_sm()
-                                                .bg(secondary)
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .flex_shrink_0()
-                                                .child(c.refs.clone()),
-                                        )
-                                    })
-                                    .child(div().flex_1().min_w_0().truncate().text_xs().child(c.subject.clone()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .flex_shrink_0()
-                                            .child(format!("{} · {}", c.author, c.when)),
-                                    )
-                            })),
-                    )
-                    .when_some(diff.as_ref(), |d, dv| d.child(render_diff_panel(dv, cx)))
-                    .into_any_element()
-            }
+            Tab::History => self.render_history(diff.as_deref(), cx),
+            Tab::Stashes => self.render_stashes(diff.as_deref(), cx),
+            Tab::Tags => self.render_tags(cx),
+            Tab::Trees => self.render_trees(cx),
+            Tab::Blame => self.render_blame(diff.as_deref(), cx),
 
             Tab::Branches => {
                 let local_names: Vec<String> = repo.branches.iter().map(|b| b.name.clone()).collect();
@@ -1213,7 +1393,7 @@ impl Render for GitModal {
                     .child(
                         v_flex()
                             .id("git-branches-list")
-                            .h(crate::ui::s(270.))
+                            .h(px(room - 40.))
                             .overflow_y_scroll()
                             .border_1()
                             .border_color(border)
@@ -1272,7 +1452,8 @@ impl Render for GitModal {
                                             Button::new(("git-mg", i))
                                                 .xsmall()
                                                 .ghost()
-                                                .label("Merge")
+                                                .label(tr("Слить"))
+                                                .tooltip("git merge")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.run_owned(
                                                         vec!["merge".into(), name_mg.clone()],
@@ -1347,7 +1528,7 @@ impl Render for GitModal {
                 .child(
                     div()
                         .id("git-out")
-                        .h(crate::ui::s(280.))
+                        .h(px(room - 30.))
                         .overflow_y_scroll()
                         .border_1()
                         .border_color(border)
@@ -1367,6 +1548,8 @@ impl Render for GitModal {
         v_flex()
             .gap_3()
             .child(header_bar)
+            .children(self.render_confirm(cx))
+            .children(self.render_pending(cx))
             .child(tabs_bar)
             .child(body)
             .child(
@@ -1401,7 +1584,29 @@ impl Render for GitModal {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileChange, normalize_remote_url, parse_log, parse_porcelain_z};
+    use super::{DiffSide, FileChange, hunk_end, load_file_diff, normalize_remote_url, parse_porcelain_z};
+
+    #[test]
+    fn finds_the_line_under_a_hunk() {
+        let end = |h: &str| hunk_end(format!("--- a/f\n+++ b/f\n{h}\n").as_bytes());
+        assert_eq!(end("@@ -1,3 +4,5 @@ fn x"), Some((DiffSide::Modified, 8)));
+        assert_eq!(end("@@ -1 +1 @@"), Some((DiffSide::Modified, 1)));
+        assert_eq!(end("@@ -2,3 +1,0 @@"), Some((DiffSide::Original, 4)));
+        assert_eq!(end("no hunk"), None);
+    }
+
+    #[test]
+    fn a_new_file_is_shown_as_added() {
+        let dir = std::env::temp_dir().join(format!("folderfox-newfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b.txt"), "one\r\ntwo").unwrap();
+        std::fs::write(dir.join("bin"), [0u8, 1]).unwrap();
+        let view = load_file_diff(&dir, "a b.txt", false, true);
+        assert!(view.note.is_none() && view.files.len() == 1 && view.files[0].additions() == 2 && view.hunks.is_empty());
+        assert!(load_file_diff(&dir, "bin", false, true).files.is_empty());
+        assert!(load_file_diff(&dir, "gone", false, true).note.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn normalizes_remote_urls() {
@@ -1428,6 +1633,7 @@ mod tests {
     fn parses_porcelain_z_changes() {
         let raw = b"M  src/main.rs\0 M src/pane.rs\0MM Cargo.toml\0?? new.txt\0R  new_name.rs\0old_name.rs\0!! target/\0";
         let (staged, unstaged) = parse_porcelain_z(raw);
+        assert_eq!(parse_porcelain_z(b"UU a\0AA b\0DU c\0UD d\0DD e\0"), (vec![], vec![]));
         assert_eq!(staged.len(), 3);
         assert_eq!(staged[0], FileChange { status: 'M', path: "src/main.rs".into(), untracked: false });
         assert_eq!(staged[1], FileChange { status: 'M', path: "Cargo.toml".into(), untracked: false });
@@ -1436,15 +1642,5 @@ mod tests {
         assert_eq!(unstaged[0], FileChange { status: 'M', path: "src/pane.rs".into(), untracked: false });
         assert_eq!(unstaged[1], FileChange { status: 'M', path: "Cargo.toml".into(), untracked: false });
         assert_eq!(unstaged[2], FileChange { status: '?', path: "new.txt".into(), untracked: true });
-    }
-
-    #[test]
-    fn parses_git_log() {
-        let raw = "283c813\x1fdev\x1f2 minutes ago\x1fHEAD -> dev, tag: v0.12.0-dev.4\x1ffix preview\n";
-        let log = parse_log(raw);
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].hash, "283c813");
-        assert_eq!(log[0].refs, "HEAD -> dev, tag: v0.12.0-dev.4");
-        assert_eq!(log[0].subject, "fix preview");
     }
 }

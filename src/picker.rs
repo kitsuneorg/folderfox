@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -89,7 +90,9 @@ pub fn try_activate(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) -> b
         return false;
     }
     let Some(h) = cx.try_global::<PickerHandle>().and_then(|h| h.0.upgrade()) else { return true };
-    h.update(cx, |root, cx| root.activated(paths, window, cx));
+    // The pane or the workspace calling this is being updated, and the answer
+    // reads both.
+    window.defer(cx, move |window, cx| h.update(cx, |root, cx| root.activated(paths, window, cx)));
     true
 }
 
@@ -233,6 +236,37 @@ pub fn filter_accepts(f: &Filter, name: &str) -> bool {
     globs.iter().any(|g| glob_match(&g.chars().collect::<Vec<_>>(), &text))
 }
 
+/// `name` with the extension of filter `to`: an extension of another offered
+/// type is replaced, anything else after a dot belongs to the name.
+pub fn name_for_filter(name: &str, to: &Filter, all: &[Filter]) -> String {
+    let name = name.trim();
+    let exts = |f: &Filter| -> Vec<String> {
+        filter_globs(f)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|g| g.strip_prefix("*.").filter(|e| !e.is_empty() && !e.contains(['*', '?', '['])))
+            .map(str::to_string)
+            .collect()
+    };
+    let Some(ext) = exts(to).into_iter().next() else { return name.to_string() };
+    if name.is_empty() || filter_accepts(to, name) {
+        return name.to_string();
+    }
+    // The longest one first: "a.tar.gz" loses ".tar.gz", not ".gz".
+    let lower = name.to_lowercase();
+    let known = all
+        .iter()
+        .flat_map(exts)
+        .filter(|e| lower.ends_with(&format!(".{e}")) && lower.len() > e.len() + 1)
+        .max_by_key(|e| e.len());
+    // Extensions are ASCII, so the cut is at the same place in `name`.
+    let stem = known
+        .filter(|e| e.is_ascii())
+        .and_then(|e| name.get(..name.len() - e.len() - 1))
+        .unwrap_or(name);
+    format!("{stem}.{ext}")
+}
+
 /// Text for the pane's mask filter (`*.jpg; *.png`), if it can express the filter.
 pub fn pane_mask(f: &Filter) -> String {
     match filter_globs(f) {
@@ -363,6 +397,21 @@ impl PickerRoot {
 
     fn filter(&self) -> Option<&Filter> {
         self.filter_ix.and_then(|i| self.req.filters.get(i))
+    }
+
+    /// A file type chosen from the list; a name being saved follows it.
+    fn choose_filter(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(to) = self.req.filters.get(ix) else { return };
+        if self.req.mode == Mode::Save {
+            let old = self.name.read(cx).value().to_string();
+            let new = name_for_filter(&old, to, &self.req.filters);
+            if new != old {
+                self.name.update(cx, |s, cx| s.set_value(new, window, cx));
+            }
+        }
+        self.filter_ix = Some(ix);
+        self.sync_filter(window, cx);
+        cx.notify();
     }
 
     /// The pane clears its text filter when navigating; put ours back.
@@ -513,13 +562,17 @@ impl PickerRoot {
         let me = cx.entity().downgrade();
         let text = trf("«{}» уже есть. Заменить?", &[&existing.join(", ")]);
         window.open_centered(cx, move |dialog, _, _| {
-            let (ok, no) = (me.clone(), me.clone());
+            let (ok, no, esc) = (me.clone(), me.clone(), me.clone());
             let targets = targets.clone();
             dialog
                 .title(tr("Файл уже существует"))
                 .w(crate::ui::s(480.))
                 .close_button(false)
                 .overlay_closable(false)
+                .on_cancel(move |_, _, cx| {
+                    let _ = esc.update(cx, |r, _| r.asking = false);
+                    true
+                })
                 .child(text.clone())
                 .footer(
                     h_flex()
@@ -558,7 +611,8 @@ impl Render for PickerRoot {
         let filter_btn = self.filter().map(|f| f.name.clone()).filter(|_| {
             !self.req.directory && self.req.mode != Mode::SaveFiles
         });
-        let count = self.req.filters.len();
+        let filters: Vec<SharedString> = self.req.filters.iter().map(|f| f.name.clone().into()).collect();
+        let (chosen, me) = (self.filter_ix, cx.entity().downgrade());
         v_flex()
             .size_full()
             .bg(bg)
@@ -581,15 +635,26 @@ impl Render for PickerRoot {
                     .when(saving, |d| d.child(div().flex_1().child(Input::new(&self.name).small())))
                     .when(!saving, |d| d.child(div().flex_1()))
                     .when_some(filter_btn, |d, name| {
-                        d.child(Button::new("pick-filter").small().label(name).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if count > 1 {
-                                    this.filter_ix = Some((this.filter_ix.unwrap_or(0) + 1) % count);
-                                    this.sync_filter(window, cx);
-                                    cx.notify();
+                        let button = Button::new("pick-filter").small().label(name);
+                        if filters.len() < 2 {
+                            return d.child(button);
+                        }
+                        d.child(button.dropdown_caret(true).dropdown_menu_with_anchor(
+                            Anchor::BottomRight,
+                            move |mut menu, _, _| {
+                                for (i, name) in filters.iter().enumerate() {
+                                    let me = me.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(name.clone()).checked(chosen == Some(i)).on_click(
+                                            move |_, window, cx| {
+                                                let _ = me.update(cx, |r, cx| r.choose_filter(i, window, cx));
+                                            },
+                                        ),
+                                    );
                                 }
+                                menu.scrollable(true).max_h(crate::ui::s(360.))
                             },
-                        )))
+                        ))
                     })
                     .when(!self.req.app_id.is_empty(), |d| {
                         let app_id = self.req.app_id.clone();
@@ -661,7 +726,7 @@ pub fn run_windows_pipe(pipe_name: &str) -> i32 {
             return 2;
         }
     };
-    *WIN_PIPE_OUT.lock().unwrap() = Some(pipe);
+    *WIN_PIPE_OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(pipe);
     let filters = req
         .filters
         .into_iter()
@@ -711,18 +776,19 @@ fn run_request(req: PickRequest) -> i32 {
             window_decorations: Some(WindowDecorations::Client),
             ..gpui_kit::component::TitleBar::window_options()
         };
-        let handle = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| PickerRoot::new(req, window, cx))
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+            let root = cx.new(|cx| PickerRoot::new(req, window, cx));
+            cx.set_global(PickerHandle(root.downgrade()));
+            root
         });
-        match handle {
-            Ok((_, root)) => cx.set_global(PickerHandle(root.downgrade())),
-            Err(e) => {
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
                 eprintln!("folderfox --pick: cannot open the window: {e}");
                 emit(&PickResult { cancelled: true, ..Default::default() });
-                cx.quit();
-                return;
+                cx.update(|cx| cx.quit());
             }
-        }
+        })
+        .detach();
         // Closing the window without answering = cancelled.
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -744,6 +810,19 @@ mod tests {
 
     fn f(pats: &[(u32, &str)]) -> Filter {
         Filter { name: "t".into(), patterns: pats.iter().map(|(k, p)| (*k, p.to_string())).collect() }
+    }
+
+    #[test]
+    fn name_follows_the_chosen_type() {
+        let all = [f(&[(0, "*.md")]), f(&[(0, "*.txt")]), f(&[(0, "*.tar.gz")]), f(&[(0, "*.gz")]), f(&[(0, "*")])];
+        let to = |name: &str, i: usize| name_for_filter(name, &all[i], &all);
+        assert_eq!(to("notes.md", 1), "notes.txt");
+        assert_eq!(to("notes.TXT", 1), "notes.TXT");
+        assert_eq!(to("a.tar.gz", 0), "a.md");
+        assert_eq!(to("план v1.2", 0), "план v1.2.md");
+        assert_eq!(to("notes.md", 4), "notes.md");
+        assert_eq!(to("", 0), "");
+        assert_eq!(to(".md", 1), ".md.txt");
     }
 
     #[test]

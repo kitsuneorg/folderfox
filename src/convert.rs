@@ -5,7 +5,7 @@
 
 use std::io::{BufRead as _, BufReader};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -486,12 +486,18 @@ pub fn wants_ffmpeg(ext: &str) -> bool {
 /// drives on Windows, so the menu and settings must not stat them per frame).
 const LOOKUP_TTL: Duration = Duration::from_secs(30);
 
+static FFMPEG: Mutex<Option<(String, Instant, Option<PathBuf>)>> = Mutex::new(None);
+
+/// One was downloaded or removed.
+pub fn forget_ffmpeg() {
+    *FFMPEG.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// The ffmpeg to run: the configured path, else one found in PATH. Cached
 /// per configured value for `LOOKUP_TTL`.
 pub fn ffmpeg_path(cfg: &ConvertConfig) -> Option<PathBuf> {
-    static CACHE: OnceLock<Mutex<Option<(String, Instant, Option<PathBuf>)>>> = OnceLock::new();
     let key = cfg.ffmpeg.trim().to_string();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let cache = &FFMPEG;
     if let Ok(g) = cache.lock()
         && let Some((k, at, found)) = g.as_ref()
         && *k == key
@@ -511,12 +517,7 @@ fn lookup_ffmpeg(set: &str) -> Option<PathBuf> {
         let p = PathBuf::from(set);
         return p.is_file().then_some(p);
     }
-    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    // Empty or relative PATH entries would resolve against the current
-    // directory; skip them.
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths).filter(|d| d.is_absolute()).map(|d| d.join(exe)).find(|p| p.is_file())
-    })
+    crate::util::find_executable("ffmpeg")
 }
 
 /// ffmpeg arguments between the input and the output file.

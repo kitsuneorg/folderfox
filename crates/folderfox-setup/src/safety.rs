@@ -97,7 +97,7 @@ pub fn check_install_dir_in(dir: &str, env: &SafeEnv) -> Result<(), String> {
     pfs.extend(["c:\\program files".to_string(), "c:\\program files (x86)".to_string()]);
 
     // Folders that may not be the target themselves.
-    let mut exact: Vec<String> = vec!["c:\\users".into(), pdata.clone(), sysroot.clone()];
+    let mut exact: Vec<String> = vec!["c:\\users".into(), pdata, sysroot.clone()];
     exact.extend(pfs.iter().cloned());
     if let Some(p) = &profile {
         exact.push(p.clone());

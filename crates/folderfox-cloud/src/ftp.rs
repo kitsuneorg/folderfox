@@ -260,6 +260,7 @@ fn list_inner(p: &CloudProfile, rel_path: &str, strict: bool) -> Result<Vec<Remo
             remote_id: None,
             thumbnail_url: None,
             parent_id: None,
+            media: None,
         });
     }
     Ok(out)
@@ -384,7 +385,8 @@ pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), Stri
     let mut ftp = acquire(p)?;
     let remote = remote_full(p, rel_path);
     let res: Result<(), suppaftp::FtpError> = on_conn!(&mut ftp, f => {
-        let r = (|| {
+        
+        (|| {
             if !is_dir {
                 return f.rm(&remote);
             }
@@ -410,8 +412,7 @@ pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), Stri
                 f.rmdir(dir)?;
             }
             Ok(())
-        })();
-        r
+        })()
     });
     res.map_err(|e| format!("FTP delete error: {e}"))?;
     release(p, ftp);

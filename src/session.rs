@@ -14,6 +14,10 @@ pub struct Session {
     pub tabs: Vec<SessionTab>,
     #[serde(default)]
     pub preview: bool,
+    /// The preview was closed by hand on an ultrawide window: it does not
+    /// open there by itself again.
+    #[serde(default)]
+    pub wide_preview_off: bool,
     /// Widths of the sidebar and preview, and the dual-pane split (0..1).
     #[serde(default)]
     pub sidebar_w: Option<f32>,
@@ -71,6 +75,9 @@ pub struct SessionTab {
     /// View zoom position (continuous); preferred over `zoom`.
     #[serde(default)]
     pub zoom_f: Option<f32>,
+    /// "list" or "columns"; other views follow from the zoom.
+    #[serde(default)]
+    pub view: Option<String>,
     #[serde(default)]
     pub sort_col: Option<usize>,
     #[serde(default)]
@@ -159,6 +166,7 @@ mod tests {
         // A fractional position is written back as the nearest old index and
         // an older build (unknown field ignored) still loads the file.
         let json = serde_json::to_string(&SessionTab {
+            view: None,
             left: "/a".into(),
             right: None,
             right_active: false,

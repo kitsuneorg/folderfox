@@ -64,12 +64,28 @@ pub fn base_of(t: &Theme) -> [Hsla; 6] {
     [t.background, t.sidebar, t.foreground, t.muted_foreground, t.border, t.accent]
 }
 
+/// Pressed and chosen buttons carry a share of the accent: the hover colour
+/// alone can hardly be told from the plain one. Call after the accent is set.
+pub fn mark_chosen(t: &mut Theme) {
+    let chosen = mix(t.colors.secondary, t.colors.primary, 0.3);
+    t.colors.secondary_active = chosen;
+    t.colors.button_active = chosen;
+    t.colors.button_secondary_active = chosen;
+}
+
+fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let at = |a: f32, b: f32| a + (b - a) * t;
+    Rgba { r: at(a.r, b.r), g: at(a.g, b.g), b: at(a.b, b.b), a: 1. }.into()
+}
+
 /// Sets the theme's colours from the six base ones.
 pub fn apply(t: &mut Theme, [bg, panel, fg, muted, border, hover]: [Hsla; 6]) {
     t.colors.background = bg;
     t.colors.foreground = fg;
     t.colors.border = border;
-    t.colors.input = border;
+    // Edges of fields and empty check boxes: easier to see than plain lines.
+    t.colors.input = mix(border, muted, 0.4);
     t.colors.caret = fg;
     t.colors.muted = panel;
     t.colors.muted_foreground = muted;
@@ -146,12 +162,12 @@ pub fn user_dir() -> Option<std::path::PathBuf> {
 }
 
 fn rgb_of(v: &serde_json::Value) -> Result<u32, String> {
-    let text = v.as_str().ok_or("colour is not a string")?;
+    let text = v.as_str().ok_or("color is not a string")?;
     let hex = text.trim().trim_start_matches('#');
     if hex.len() != 6 {
-        return Err(format!("bad colour {text:?}"));
+        return Err(format!("bad color {text:?}"));
     }
-    u32::from_str_radix(hex, 16).map_err(|_| format!("bad colour {text:?}"))
+    u32::from_str_radix(hex, 16).map_err(|_| format!("bad color {text:?}"))
 }
 
 /// Parses a theme file; Err is a short reason for the settings page.

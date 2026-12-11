@@ -1,7 +1,6 @@
 # Russian<TAB>English. Keys are the Russian strings of the code (tr / trf).
 не удалось запустить поток поиска	could not start the search thread
 не удалось отправить запрос	could not send the query
-отменено	cancelled
 Everything не запущен	Everything is not running
 Everything не принял запрос	Everything did not accept the query
 Everything не ответил	Everything did not respond
@@ -154,7 +153,6 @@ SVGZ не распаковался: {}	Could not decompress the SVGZ: {}
 Пустая страница	Empty page
 Пустой рисунок	Empty image
 Пустой слайд	Empty slide
-Размер	Size
 Размер превью	Preview size
 Размер холста	Canvas size
 Режим {}	Mode {}
@@ -209,7 +207,6 @@ SVGZ не распаковался: {}	Could not decompress the SVGZ: {}
 Ввести путь (с /)	Type a path (with /)
 Копировать в другую панель (в одной панели: обновить)	Copy to the other pane (single pane: refresh)
 Переместить в другую панель	Move to the other pane
-Копировать	Copy
 Вырезать	Cut
 Вставить	Paste
 Переименовать	Rename
@@ -241,7 +238,7 @@ SVGZ не распаковался: {}	Could not decompress the SVGZ: {}
 Размеры папок	Folder sizes
 Сравнить панели	Compare panes
 Снять выделение	Clear selection
-{} шт.	{} items
+{} шт.	{} in total
 Новая вкладка	New tab
 Закрыть вкладку	Close tab
 Следующая вкладка	Next tab
@@ -249,7 +246,6 @@ SVGZ не распаковался: {}	Could not decompress the SVGZ: {}
 Две панели	Two panes
 Другая панель	Other pane
 Фильтр	Filter
-Поиск по диску	Search the disk
 Предпросмотр	Preview
 Скрытые файлы	Hidden files
 Настройки	Settings
@@ -262,7 +258,6 @@ SVGZ не распаковался: {}	Could not decompress the SVGZ: {}
 Сравнение работает в двух панелях (Ctrl+\)	Comparing needs two panes (Ctrl+\)
 Папки одинаковые	The folders are identical
 Отличий: {}. Выделено то, чего нет или что старее в другой панели: F5 скопирует	Differences: {}. Selected: items missing or older in the other pane. F5 will copy them
-Не удалось открыть: {}	Could not open: {}
 Путь не найден: {}	Path not found: {}
 Две панели  {}	Two panes  {}
 Вкладки у каждой панели — сделать общими	Tabs per pane: make them shared
@@ -308,7 +303,7 @@ Ctrl+D или перетащите папку сюда	Ctrl+D or drag a folder h
 Найти команду	Find a command
 {} больше не делает: {}	{} no longer does: {}
 Клавиши	Keys
-Вид	Appearance
+Вид	View
 Как в системе	Same as system
 Светлая	Light
 Тёмная	Dark
@@ -406,7 +401,7 @@ Word, Excel, PowerPoint, письма и другие файлы показыв�
 Папок: {} · файлов: {}	Folders: {} · files: {}
 Вес: {}{}	Size: {}{}
   (считаю…)	  (counting…)
-Всего внутри: {} файлов, {} папок{}	In total: {} files, {} folders{}
+Всего внутри: файлов {}, папок {}{}	Inside in total: files {}, folders {}{}
 , без доступа: {}	, no access: {}
 Файлов: {} · папок: {}	Files: {} · folders: {}
 Распаковано: {}{}	Unpacked: {}{}
@@ -415,7 +410,6 @@ Word, Excel, PowerPoint, письма и другие файлы показыв�
 … и ещё {}	… and {} more
 Рендер…	Rendering…
 Мышь — вращать, колесо — масштаб	Mouse: rotate, wheel: zoom
-Тип	Type
 Увеличение ×{} · двойной клик — вписать	Zoom ×{} · double-click to fit
 Колесо — лупа · двойной клик — 1:1	Wheel: magnifier · double-click: 1:1
 Слайд {}	Slide {}
@@ -498,15 +492,14 @@ STL, OBJ, PLY, 3MF, glTF — вращать мышью	STL, OBJ, PLY, 3MF, glTF:
 Мята	Mint
 Контрастная	High contrast
 свой	custom
-любой цвет	any colour
+любой цвет	any color
 Без	None
 Палитра	Palette
-Свои цвета	Own colours
+Свои цвета	Own colors
 для тёмной темы	for the dark theme
 для светлой темы	for the light theme
 Скругление углов	Corner radius
 Стандартная	Default
-Нужен mpv (libmpv) — см. Настройки → Предпросмотр	mpv (libmpv) is needed — see Settings → Preview
 Поле поиска по диску	Disk search field
 Без него на панели остаётся только фильтр; Ctrl+E всё равно открывает поиск.	Without it only the filter stays in the toolbar; Ctrl+E still opens the search.
 Видео не воспроизводится: {}	The video does not play: {}
@@ -515,7 +508,6 @@ STL, OBJ, PLY, 3MF, glTF — вращать мышью	STL, OBJ, PLY, 3MF, glTF:
 Клик — предпросмотр, двойной клик — открыть, перетащите в панель — распаковать	Click to preview, double-click to open, drag into a pane to extract
 Клик по кадру — пауза · колесо над громкостью — громче/тише	Click the picture to pause · wheel over the volume to change it
 Видеоплеер	Video player
-видео играет прямо в предпросмотре; нужен mpv (libmpv-2.dll рядом с FolderFox или в папке mpv, на Linux — пакет libmpv2)	videos play right in the preview; needs mpv (libmpv-2.dll next to FolderFox or in the mpv folder, on Linux the libmpv2 package)
 Масштаб меняет интерфейс: меню, панели, вкладки, предпросмотр. «Авто» подбирает его по размеру экрана. Также Ctrl+= / Ctrl+- / Ctrl+0 (авто). Размер файлов в списке — отдельно: Ctrl+колесо мыши или ползунок справа внизу.	The scale changes the interface: menus, panels, tabs, preview. "Auto" picks it from the screen size. Also Ctrl+= / Ctrl+- / Ctrl+0 (auto). The size of files in the list is separate: Ctrl+mouse wheel or the slider at the bottom right.
 Авто	Auto
 Клик по обложке — пауза · колесо над громкостью — громче/тише	Click the cover to pause · wheel over the volume to change it
@@ -524,12 +516,12 @@ STL, OBJ, PLY, 3MF, glTF — вращать мышью	STL, OBJ, PLY, 3MF, glTF:
 Тестовые данные созданы	Test data created
 Тестовые данные: {}	Test data: {}
 Палитра команд	Command palette
-пустая команда терминала	Empty terminal command
-не удалось запустить: {}	Could not start: {}
-не удалось запустить терминал	Could not start the terminal
-не найден терминал (задайте его в настройках или $TERMINAL)	No terminal found (set one in settings or $TERMINAL)
-сюда нельзя создать ссылку: это не папка	Cannot create a link here: not a folder
-неверное имя	Bad name
+пустая команда терминала	empty terminal command
+не удалось запустить: {}	could not start: {}
+не удалось запустить терминал	could not start the terminal
+не найден терминал (задайте его в настройках или $TERMINAL)	no terminal found (set one in settings or $TERMINAL)
+сюда нельзя создать ссылку: это не папка	cannot create a link here: not a folder
+неверное имя	bad name
 Терминал (пусто — автоматически)	Terminal (empty: automatic)
 Команда запуска; {dir} заменяется папкой, без {dir} папка добавляется в конец.	Launch command; {dir} is replaced by the folder, without {dir} the folder is appended.
 Показывать цель ссылок	Show link targets
@@ -548,7 +540,6 @@ STL, OBJ, PLY, 3MF, glTF — вращать мышью	STL, OBJ, PLY, 3MF, glTF:
 Открыть папку тем	Open themes folder
 Открыть папку языков	Open languages folder
 Экспорт шаблона перевода	Export translation template
-Сохранено: {}	Saved: {}
 Не удалось сохранить: {}	Could not save: {}
 Не удалось открыть: {}	Could not open: {}
 Пропущен файл {}	Skipped file {}
@@ -636,29 +627,26 @@ sftp:// с ключами ssh-agent и ~/.ssh/config	sftp:// with ssh-agent keys
 Вкладку в новое окно	Move tab to new window
 Создать архив	Create archive
 Создать архив…	Create archive…
-Архив	Archive
 Архив создаётся только из файлов на диске	Archives can only be made from files on disk
 Создаётся архив {}…	Creating archive {}…
 Архив создан: {}	Archive created: {}
 Не удалось создать архив: {}	Could not create archive: {}
-Формат архива: .zip, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2	Archive format: .zip, .tar, .tar.gz, .tar.xz, .tar.zst or .tar.bz2
-формат архива: .zip, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2	archive format: .zip, .tar, .tar.gz, .tar.xz, .tar.zst or .tar.bz2
 Индекс, иначе fzf или обход	Index, else fzf or folder walk
 fzf не запустился: {}	fzf did not start: {}
 нечёткий поиск по папке (Ctrl+E)	fuzzy search in the folder (Ctrl+E)
 Выделите архивы на диске	Select archives on disk
-{} архивов	{} archives
+архивов: {}	archives: {}
 Распаковывается {}…	Extracting {}…
 Распаковано: {}	Extracted: {}
 Распаковать сюда	Extract here
 Распаковать в папку	Extract to folder
 Свойства: {}	Properties: {}
-Свойства: {} объектов	Properties: {} items
+Свойства: объектов {}	Properties: {} items
 байт	bytes
 считается…	counting…
 Содержит	Contains
 файлов: {}, папок: {}	files: {}, folders: {}
- (нет доступа к {} папкам)	 (no access to {} folders)
+ (нет доступа к папкам: {})	 (folders without access: {})
 Читается…	Reading…
 Закрыть	Close
 Расположение	Location
@@ -667,7 +655,7 @@ fzf не запустился: {}	fzf did not start: {}
 Создан	Created
 Открывался	Accessed
 Выделено	Selected
-{} объектов: файлов {}, папок {}	{} items: {} files, {} folders
+Объектов: {} (файлов {}, папок {})	{} items (files: {}, folders: {})
 разные папки	different folders
 Диск	Disk
 свободно {} из {}	{} free of {}
@@ -742,8 +730,8 @@ zstd здесь только с быстрым уровнем	zstd is only avail
 Повторено перемещение ({})	Redone move ({})
 Отменено перемещение ({})	Undone move ({})
 Скопированные файлы не найдены	Copied files not found
-Копии отправлены в корзину ({})	Copies moved to Trash ({})
-отменено	canceled
+Копии отправлены в корзину ({})	Copies moved to trash ({})
+отменено	cancelled
 недопустимое имя в архиве	invalid name in archive
 Сравнить с хешем…	Compare with hash…
 Контрольные суммы	Checksums
@@ -762,15 +750,15 @@ zstd здесь только с быстрым уровнем	zstd is only avail
 Не найдено	Not found
 Поворот EXIF	EXIF orientation
 повреждённый STL	corrupted STL
-Поиск дубликатов	Duplicate Finder
+Поиск дубликатов	Duplicate finder
 Этап 2/3 · быстрая проверка ({}/{})	Stage 2/3 · quick hash ({}/{})
 Этап 3/3 · SHA-256 ({}/{})	Stage 3/3 · SHA-256 ({}/{})
-Этап 1/3 · обход папок ({} папок, {} файлов)	Stage 1/3 · scanning folders ({} folders, {} files)
+Этап 1/3 · обход папок (папок {}, файлов {})	Stage 1/3 · scanning folders (folders: {}, files: {})
 Дубликаты не найдены	No duplicates found
 Групп: {} · можно освободить {}	Groups: {} · reclaimable {}
 Выбрать копии	Select copies
 Снять выбор	Clear selection
-В корзину ({})	To Trash ({})
+В корзину ({})	To trash ({})
 Сканирование…	Scanning…
 {} × {} (потери: {}) · {}	{} × {} (wasted: {}) · {}
 Поиск по индексу	Index search
@@ -779,7 +767,7 @@ zstd здесь только с быстрым уровнем	zstd is only avail
 Поиск Everything	Everything search
 Поиск по диску (locate)	Disk search (locate)
 Настройки  {}	Settings  {}
-Поиск дубликатов работает только в обычных папках	Duplicate Finder works only in regular folders
+Поиск дубликатов работает только в обычных папках	Duplicate finder works only in regular folders
 В обеих панелях открыта одна папка	Both panes show the same folder
 Отменить	Undo
 Повторить	Redo
@@ -791,44 +779,38 @@ zstd здесь только с быстрым уровнем	zstd is only avail
 
 # FolderFox v0.12 additions (DirectLook, WinDirStat Treemap, Clouds/FTP, LocalSend v2, Windows Shell UX)
 Быстрый просмотр (DirectLook)	Quick Look (DirectLook)
-Анализ диска (WinDirStat Treemap)	Disk Usage Analyzer (WinDirStat Treemap)
-Полка (накопитель файлов)	File Shelf
-Добавить на Полку	Add to Shelf
-Цветные теги	Color Tags
-Автоорганизатор папки	Folder Organizer
-Колонки свойств Windows	Windows Property Columns
-Git-панель (ветка, Pull/Push)	Git Panel (Branch, Pull/Push)
+Полка (накопитель файлов)	File shelf
+Добавить на Полку	Add to shelf
+Цветные теги	Color tags
+Автоорганизатор папки	Folder organizer
+Колонки свойств Windows	Windows property columns
+Git-панель (ветка, Pull/Push)	Git panel (branch, pull/push)
 Облака и FTP (Nextcloud/Immich/Cloudreve)	Clouds & FTP (Nextcloud/Immich/Cloudreve)
-LocalSend — передача по сети	LocalSend — LAN File Transfer
-Тест скорости FolderFox	FolderFox Speed Test
-Повернуть фото на 90° вправо	Rotate Image 90° Clockwise
-Повернуть фото на 90° влево	Rotate Image 90° Counter-Clockwise
-Облака и FTP (Nextcloud / Immich / Cloudreve / WebDAV / FTP)	Clouds & FTP (Nextcloud / Immich / Cloudreve / WebDAV / FTP)
+LocalSend — передача по сети	LocalSend — LAN file transfer
+Тест скорости FolderFox	FolderFox speed test
+Повернуть фото на 90° вправо	Rotate image 90° clockwise
+Повернуть фото на 90° влево	Rotate image 90° counter-clockwise
+Облака и серверы	Clouds and servers
+Из ~/.ssh/config:	From ~/.ssh/config:
+S3 (Amazon, MinIO, Cloudflare R2, Backblaze B2 и другие): адрес сервера, за ним можно указать бакет и папку — https://s3.example.com/bucket/folder. Логин — это Access key, пароль — Secret key. Без бакета откроется их список.	S3 (Amazon, MinIO, Cloudflare R2, Backblaze B2 and others): the server address, optionally followed by a bucket and a folder: https://s3.example.com/bucket/folder. The user name is the access key, the password is the secret key. Without a bucket you get the list of buckets.
 Название (напр. Мой Immich)	Name (e.g. My Immich)
 Логин (для WebDAV/Nextcloud/FTP)	Username (for WebDAV/Nextcloud/FTP)
-Пароль / API-ключ	Password / API Key
+Пароль / API-ключ	Password / API key
 Загрузка {}…	Loading {}…
 Элементов: {}	Items: {}
 Скачать	Download
 Скачивание {}…	Downloading {}…
 Добавить	Add
-Загрузить выделенное ({})	Upload Selected ({})
+Загрузить выделенное ({})	Upload selected ({})
 Загрузка в облако…	Uploading to cloud…
-Анализ диска (WinDirStat): {}	Disk Usage (WinDirStat): {}
-Сканирование {}… файлов: {}, объём: {}	Scanning {}… files: {}, size: {}
-(без расш.)	(no ext)
-↑ Вверх	↑ Up
-Сбросить фильтр	Clear Filter
-Двойной клик по папке углубляется в карту; клик по расширению справа подсвечивает тип.	Double-click a folder to drill down; click an extension on the right to highlight its type.
-В корзину	Move to Trash
-Отправлено в корзину	Moved to Trash
+В корзину	Move to trash
 Сетевой сервер не отвечает	Network server is not responding
-Git-репозиторий	Git Repository
+Git-репозиторий	Git repository
 Готово.	Done.
 Ветка: {} · ↑{} ↓{} · изменений: {}	Branch: {} · ↑{} ↓{} · changes: {}
 Папка не является Git-репозиторием	Folder is not a Git repository
 Выберите действие выше.	Choose an action above.
-LocalSend — обмен файлами в локальной сети	LocalSend — LAN File Sharing
+LocalSend — обмен файлами в локальной сети	LocalSend — LAN file sharing
 PIN (если требуется)	PIN (if required)
 Сначала выделите файлы для отправки.	Select files to send first.
 Отправка на {}…	Sending to {}…
@@ -837,10 +819,9 @@ PIN (если требуется)	PIN (if required)
 Поиск устройств LocalSend в локальной сети… Откройте LocalSend на телефоне или другом ПК.	Searching for LocalSend devices on LAN… Open LocalSend on your phone or another PC.
 Отправить ({})	Send ({})
 Быстрый просмотр (Space)	Quick Look (Space)
-Цветные теги…	Color Tags…
+Цветные теги…	Color tags…
 Отправить через LocalSend…	Send via LocalSend…
-Анализ диска (Treemap)…	Disk Usage (Treemap)…
-Автоорганизатор папки (правила)	Folder Organizer (Rules)
+Автоорганизатор папки (правила)	Folder organizer (rules)
 Расширения через запятую (напр. jpg, png, webp)	Extensions separated by commas (e.g. jpg, png, webp)
 Папка назначения (напр. Изображения/{year})	Target folder (e.g. Pictures/{year})
 Системные папки защищены от автоорганизации	System folders are protected from auto-organization
@@ -848,11 +829,11 @@ PIN (если требуется)	PIN (if required)
 Выполнено: {}, ошибок: {}	Completed: {}, errors: {}
 Для этой папки пока нет правил.	No rules configured for this folder yet.
 Папка: {}	Folder: {}
-Добавить правило	Add Rule
+Добавить правило	Add rule
 Предпросмотр (Dry-run)	Preview (Dry-run)
 Применить	Apply
 Вставлено из буфера: {}	Pasted from clipboard: {}
-Добавлено на Полку: {}	Added to Shelf: {}
+Добавлено на Полку: {}	Added to shelf: {}
 Повёрнуто изображений: {}	Rotated images: {}
 Закрепить папку для программы	Pin folder for this app
 Папка закреплена для этой программы	Folder pinned for this app
@@ -868,10 +849,10 @@ PIN (если требуется)	PIN (if required)
 Очистить корзину	Empty Recycle Bin
 Корзина очищена	Recycle Bin emptied
 Показывать панель производительности (FPS, кадр, ОЗУ)	Show performance bar (FPS, frame time, RAM)
-Набор иконок	Icon Pack
+Набор иконок	Icon pack
 Системные	System
-Папка иконок	Icons Folder
-Интеграция с Windows	Windows Integration
+Папка иконок	Icons folder
+Интеграция с Windows	Windows integration
 Фоновый режим в трее (быстрый старт)	Background tray mode (instant startup)
 При закрытии окна освобождает кэши и рабочий набор ОЗУ.	Frees caches and trims RAM working set when windows close.
 Перехватывать новые окна Проводника	Intercept new Explorer windows
@@ -880,13 +861,13 @@ PIN (если требуется)	PIN (if required)
 Отключить диалоги FolderFox	Disable FolderFox dialogs
 Заменить диалоги Открыть/Сохранить	Replace Open/Save dialogs
 Настройка системных диалогов обновлена.	System dialog setting updated.
-Тест скорости диска/сети…	Disk/Network Speed Test…
-Папка конфигов	Config Folder
+Тест скорости диска/сети…	Disk/network speed test…
+Папка настроек	Settings folder
 Полка пуста. Добавляйте сюда файлы из любых папок, чтобы скопировать или переместить их разом.	Shelf is empty. Add files from any folders to copy or move them all at once.
 Текущая папка назначения: {}	Current target folder: {}
 Очистить	Clear
-Копировать сюда	Copy Here
-Переместить сюда	Move Here
+Копировать сюда	Copy here
+Переместить сюда	Move here
 Подготовка тестовой папки (2 000 файлов)…	Preparing test folder (2,000 files)…
 Замер чтения папки (2 000 файлов)…	Measuring directory listing (2,000 files)…
 Замер копирования (2 000 файлов)…	Measuring file copying (2,000 files)…
@@ -894,15 +875,14 @@ PIN (если требуется)	PIN (if required)
 Нажмите «Запустить», чтобы измерить скорость чтения папок, параллельного копирования и удаления на вашем диске.	Click "Run" to benchmark folder listing, parallel copy, and deletion on your disk.
 Выполняется…	Running…
 Запустить	Run
-Запущено: {}	Launched: {}
 Не удалось выполнить «{}»: {}	Failed to run "{}": {}
-Открыть Полку	Open Shelf
-Облачные диски	Cloud Drives
+Открыть Полку	Open shelf
+Облачные диски	Cloud drives
 Инструменты	Tools
 Облака и FTP	Clouds & FTP
 LocalSend (LAN)	LocalSend (LAN)
-Кто держит файл	Locked By
-Цифровая подпись	Digital Signature
+Кто держит файл	Locked by
+Цифровая подпись	Digital signature
 Подписано (действительная цифровая подпись)	Signed (valid digital signature)
 Нет цифровой подписи	Not digitally signed
 Подпись не прошла проверку	Signature verification failed
@@ -937,7 +917,7 @@ LocalSend — передача файлов по сети	LocalSend — LAN file
 Не индексировано	Unstaged
 Добавить все	Stage all
 Коммит	Commit
-Добавить все и коммит	Stage all & Commit
+Добавить все и коммит	Stage all & commit
 Создать ветку	Create branch
 Локальные ветки	Local branches
 Переключить	Switch
@@ -947,21 +927,21 @@ LocalSend — передача файлов по сети	LocalSend — LAN file
 Корень: {}	Root: {}
 Сланцевая	Slate
 Карбон	Carbon
-Режим фокуса	Focus Mode
+Режим фокуса	Focus mode
 Полка: {} ссылок	Shelf: {} references
-Галерея компонентов FolderFox	FolderFox Component Gallery
+Галерея компонентов FolderFox	FolderFox component gallery
 Выполняются файловые операции…	File operations in progress…
-Свернуть/развернуть Rail	Toggle Rail
-Студия тем FolderFox	FolderFox Theme Studio
+Свернуть/развернуть Rail	Toggle rail
+Студия тем FolderFox	FolderFox theme studio
 Развернуть панель	Expand sidebar
 Тема «{}» применена	Theme "{}" applied
 Сохранено: {}	Saved: {}
 Сброшено к Carbon	Reset to Carbon
 Экспорт JSON	Export JSON
-Свернуть в Rail (Alt+Shift+R)	Collapse to Rail (Alt+Shift+R)
+Свернуть в Rail (Alt+Shift+R)	Collapse to rail (Alt+Shift+R)
 Команда или путь (C:\..., /...)	Command or path (C:\..., /...)
 Перейти к пути: {}	Go to path: {}
-Быстрое сравнение папок	Quick Folder Compare
+Быстрое сравнение папок	Quick folder compare
 Только слева	Left only
 Только справа	Right only
 Разный размер	Different size
@@ -971,52 +951,51 @@ LocalSend — передача файлов по сети	LocalSend — LAN file
 Разное содержимое (SHA-256)	Different content (SHA-256)
 Слева: {}  |  Справа: {}	Left: {}  |  Right: {}
 Проверить содержимое (SHA-256)	Verify content (SHA-256)
-Умные коллекции	Smart Collections
+Умные коллекции	Smart collections
 Название коллекции	Collection name
 Расширения (png, pdf, rs)	Extensions (png, pdf, rs)
 Найдено в папке: {}	Found in folder: {}
-Пользовательские действия	Custom Actions
+Пользовательские действия	Custom actions
 Название действия	Action label
 Программа (например, code)	Program (e.g. code)
 Нет выбранного файла	No file selected
 Запущено: {}	Launched: {}
-Режим: Canvas First	Mode: Canvas First
-Режим: Precision Workspace	Mode: Precision Workspace
-Режим: Spatial Gallery	Mode: Spatial Gallery
-Поиск по диску  {}	Disk Search  {}
+Режим: Canvas First	Mode: Canvas first
+Режим: Precision Workspace	Mode: Precision workspace
+Режим: Spatial Gallery	Mode: Spatial gallery
+Поиск по диску  {}	Disk search  {}
 Создать	New
-Новая папка  {}	New Folder  {}
+Новая папка  {}	New folder  {}
 Копировать  {}	Copy  {}
 Вырезать  {}	Cut  {}
 Вставить  {}	Paste  {}
 Переименовать  {}	Rename  {}
-В корзину  {}	Move to Trash  {}
+В корзину  {}	Move to trash  {}
 Свойства  {}	Properties  {}
 Отменить  {}	Undo  {}
 Повторить  {}	Redo  {}
 Быстрый просмотр DirectLook (Space)	Quick Look DirectLook (Space)
-Цветные теги  {}	Color Tags  {}
-Повернуть фото на 90° вправо (Ctrl+Alt+→)	Rotate Image 90° Clockwise (Ctrl+Alt+→)
-Колонки свойств (Ctrl+Alt+C)	Property Columns (Ctrl+Alt+C)
-Закрепить папку  {}	Pin Folder  {}
-Git-репозиторий (Ctrl+Shift+G)	Git Repository (Ctrl+Shift+G)
-Анализ диска (WinDirStat Treemap)  Ctrl+Shift+U	Disk Usage (WinDirStat Treemap)  Ctrl+Shift+U
-Полка (накопитель файлов)  Ctrl+Shift+S	File Shelf  Ctrl+Shift+S
-Автоорганизатор папки  Ctrl+Shift+O	Folder Organizer  Ctrl+Shift+O
-LocalSend — передача файлов по сети (Ctrl+Shift+L)	LocalSend — LAN File Transfer (Ctrl+Shift+L)
-Терминал здесь  {}	Open Terminal Here  {}
-Палитра команд  {}	Command Palette  {}
-Анализ диска	Disk Usage
+Цветные теги  {}	Color tags  {}
+Повернуть фото на 90° вправо (Ctrl+Alt+→)	Rotate image 90° clockwise (Ctrl+Alt+→)
+Колонки свойств (Ctrl+Alt+C)	Property columns (Ctrl+Alt+C)
+Закрепить папку  {}	Pin folder  {}
+Git-репозиторий (Ctrl+Shift+G)	Git repository (Ctrl+Shift+G)
+Полка (накопитель файлов)  Ctrl+Shift+S	File shelf  Ctrl+Shift+S
+Автоорганизатор папки  Ctrl+Shift+O	Folder organizer  Ctrl+Shift+O
+LocalSend — передача файлов по сети (Ctrl+Shift+L)	LocalSend — LAN file transfer (Ctrl+Shift+L)
+Терминал здесь  {}	Open terminal here  {}
+Палитра команд  {}	Command palette  {}
+Анализ диска	Disk analysis
 Полка	Shelf
 Автоорганизатор	Organizer
-Тест скорости	Speed Test
+Тест скорости	Speed test
 Таблица	Table
 Плитка	Tiles
 Репозиторий	Repository
-Новая вкладка  {}	New Tab  {}
+Новая вкладка  {}	New tab  {}
 Повернуть 90°	Rotate 90°
 Распаковать	Extract
-Облака и сеть	Clouds & Network
+Облака и сеть	Clouds & network
 только что	just now
 {} мин назад	{} min ago
 {} ч назад	{} h ago
@@ -1028,37 +1007,36 @@ LocalSend — передача файлов по сети (Ctrl+Shift+L)	LocalSe
 Назад к файлам	Back to files
 Общие	General
 Внешний вид	Appearance
-Интерфейс и модули	Interface & Modules
-Система и интеграция	System & Integration
-Поиск и индекс	Search & Index
-Горячие клавиши	Keyboard Shortcuts
-Тема и палитра	Theme & Palette
-Цвета и скругление	Colors & Corners
+Интерфейс и модули	Interface & modules
+Система и интеграция	System & integration
+Поиск и индекс	Search & index
+Горячие клавиши	Keyboard shortcuts
+Тема и палитра	Theme & palette
+Цвета и скругление	Colors & corners
 Свои цвета для тёмной темы	Custom colors for dark theme
 Свои цвета для светлой темы	Custom colors for light theme
-Масштаб и набор иконок	Scale & Icon Pack
-Файлы и поведение	Files & Behavior
+Масштаб и набор иконок	Scale & icon pack
+Файлы и поведение	Files & behavior
 Всплывающие карточки файлов у курсора	Hover info cards near cursor
 При наведении показывает тип, размер, дату изменения/создания и расположение.	Shows type, size, modified/created dates and location on hover.
-Пресеты интерфейса	Interface Presets
-Минимальный UI	Minimal UI
+Пресеты интерфейса	Interface presets
+Минимальный	Minimal
 Стандартный	Standard
-Всё включено	All Enabled
+Всё включено	All enabled
 Скрывайте любые панели, кнопки и модули — горячие клавиши и Палитра команд (Ctrl+K) продолжают работать.	Hide any panels, buttons or modules — hotkeys and Command Palette (Ctrl+K) keep working.
-Панели и элементы окна	Window Panels & Chrome
-Панель действий и инструментов	Action & Tools Bar
+Панели и элементы окна	Window panels & chrome
+Панель действий и инструментов	Action & tools bar
 Вторая строка кнопок под адресной строкой.	Secondary row of buttons under the address bar.
 Боковая панель (Места / Дерево)	Sidebar (Places / Tree)
-Раздел «Инструменты» в боковой панели	"Tools" section in Sidebar
-Строка состояния снизу	Bottom Status Bar
-Индикатор ветки Git в строке состояния	Git branch badge in Status Bar
-Видимость модулей и кнопок	Modules & Buttons Visibility
-Анализ диска (Treemap)	Disk Usage (Treemap)
+Раздел «Инструменты» в боковой панели	"Tools" section in sidebar
+Строка состояния снизу	Bottom status bar
+Индикатор ветки Git в строке состояния	Git branch badge in status bar
+Видимость модулей и кнопок	Modules & buttons visibility
 Терминал	Terminal
-Колонки свойств	Property Columns
-Корзина в боковой панели	Recycle Bin in Sidebar
-Фоновый режим	Background Mode
-Диагностика и конфиги	Diagnostics & Configs
+Колонки свойств	Property columns
+Корзина в боковой панели	Recycle Bin in sidebar
+Фоновый режим	Background mode
+Диагностика	Diagnostics
 Загрузка для просмотра: {}…	Loading for preview: {}…
 Открыто в быстром просмотре	Opened in Quick Look
 Для Immich укажите URL сервера (http://host:2283) и API-ключ в поле справа; логин не нужен.	For Immich enter server URL (http://host:2283) and API key on the right; username is not needed.
@@ -1100,20 +1078,19 @@ Immich: URL (https://imm.example.com) + API-ключ (логин пусто) И�
 FolderFox обновлён до v{}	FolderFox updated to v{}
 Новый файл обновления был заблокирован антивирусом или не запустился — выполнен автоматический откат.	The new update binary was blocked by antivirus or failed to launch — rolled back automatically.
 {} → {}: в очереди диска…	{} → {}: waiting in disk queue…
-Файловые операции и очередь дисков	File Operations & Disk Queue
+Файловые операции и очередь дисков	File operations & disk queue
 Быстрое удаление в корзину ($Recycle.Bin)	Fast Recycle Bin ($Recycle.Bin)
 Мгновенное перемещение локальных файлов напрямую в $Recycle.Bin с автооткатом на системный Shell для сети и OneDrive.	Instantly moves local files straight into $Recycle.Bin with automatic fallback to Windows Shell for network shares and OneDrive.
-Очередь операций по дискам	Per-Disk Operation Queue
+Очередь операций по дискам	Per-disk operation queue
 Выстраивает параллельные копирования на один физический диск в очередь, а на разные диски запускает одновременно.	Serializes concurrent transfers targeting the same physical drive while letting different drives run in parallel.
-Обновления (minisign)	Updates (minisign)
-Тихие фоновые обновления (minisign)	Silent background updates (minisign)
-Проверка цифровой подписи minisign, автооткат, если новая версия не запустилась; пауза во время копирования и на лимитном интернете. Работает в Windows, для tar.gz и AppImage в доступной для записи папке.	Verifies minisign signatures with automatic rollback if the new version does not start; pauses during file transfers and on metered connections. Works on Windows and for tar.gz and AppImage installs in a writable folder.
+Обновления	Updates
+Тихие фоновые обновления	Silent background updates
+Проверка цифровой подписи, автооткат, если новая версия не запустилась; пауза во время копирования и на лимитном интернете. Работает в Windows, для tar.gz и AppImage в доступной для записи папке.	Verifies minisign signatures with automatic rollback if the new version does not start; pauses during file transfers and on metered connections. Works on Windows and for tar.gz and AppImage installs in a writable folder.
 Выйти из поиска	Exit search
 Команды	Commands
 Развернуть панель (Alt+Shift+R)	Expand panel (Alt+Shift+R)
 Палитра команд (Ctrl+K)	Command palette (Ctrl+K)
 Полка (Ctrl+Shift+S)	Shelf (Ctrl+Shift+S)
-Анализ диска (Ctrl+Shift+U)	Disk analysis (Ctrl+Shift+U)
 Рабочее пространство	Workspace
 Хранилище	Storage
 Нет закреплённых папок — нажмите Ctrl+D	No pinned folders — press Ctrl+D
@@ -1123,7 +1100,7 @@ FolderFox обновлён до v{}	FolderFox updated to v{}
 Выбрано: {}	Selected: {}
 индекс FolderFox ещё не построен (Настройки → Поиск)	FolderFox index is not built yet (Settings → Search)
 Не удалось запустить с правами администратора (UAC отменён)	Could not launch elevated (UAC cancelled)
-Индекс FolderFox (встроенный аналог Everything)	FolderFox Index (built-in Everything alternative)
+Индекс FolderFox (встроенный аналог Everything)	FolderFox index (built-in Everything alternative)
 Доверять этому репозиторию	Trust this repository
 Разрешить хуки и фильтры репозитория и автоматический статус git в списке файлов	Allow repository hooks and filters and automatic git status in the file list
 Применение…	Applying…
@@ -1146,7 +1123,7 @@ FTP (небезопасно)	FTP (insecure)
 Принять	Accept
 PIN для приёма: {}	Receiving PIN: {}
 Отправитель должен ввести этот PIN. Каждую входящую передачу нужно подтвердить.	The sender must enter this PIN. Every incoming transfer needs your confirmation.
-Репозиторий не доверенный: его настройки могут запускать программы. Нажмите «Доверять этому репозиторию».	Untrusted repository: its settings can run programs. Click “Trust this repository”.
+Репозиторий не доверенный: его настройки могут запускать программы. Нажмите «Доверять этому репозиторию».	Untrusted repository: its settings can run programs. Click "Trust this repository".
 Предпросмотр недоступен для этого файла	Preview unavailable for this file
 Поиск	Search
 Полка  {}	Shelf  {}
@@ -1159,7 +1136,7 @@ Cloudreve v4: URL сервера + Email и пароль аккаунта (ил�
 Открыть в новом окне	Open in new window
 Новое окно	New window
 Быстрый просмотр	Quick Look
-Группировать «Загрузки» по дате	Group Downloads by date
+Группировать «Загрузки» по дате	Group downloads by date
 Разделы «Сегодня», «Вчера», «На прошлой неделе». Выключение убирает группировку по дате во всех папках.	Sections like Today, Yesterday, Last week. Turning it off removes date grouping in every folder.
 Удалить в корзину?	Move to trash?
 Объектов: {}. Их можно будет восстановить из корзины.	Items: {}. They can be restored from the trash.
@@ -1174,7 +1151,6 @@ Cloudreve v4: URL сервера + Email и пароль аккаунта (ил�
 Распаковка отменена: {}	Extraction cancelled: {}
 Создание архива отменено: {}	Archive creation cancelled: {}
 Пароль (необязательно)	Password (optional)
-Пароль поддерживают только zip и rar	Only zip and rar support a password
 Этот формат не поддерживает пароль	This format does not support a password
 не найден rar: установите WinRAR или rar	rar not found: install WinRAR or rar
 rar завершился с кодом {}	rar exited with code {}
@@ -1185,24 +1161,24 @@ rar завершился с кодом {}	rar exited with code {}
 Обновить список	Rescan
 Книга слишком большая для просмотра	The workbook is too large to preview
 перемещено как	moved as
-Облако «{}» не найдено	Cloud “{}” not found
+Облако «{}» не найдено	Cloud "{}" not found
 Облако не поддерживает это действие здесь	The cloud service does not support this action here
 Не найдено: {}	Not found: {}
 Некорректный адрес облака	Invalid cloud address
 Это папка	This is a folder
 нельзя удалить вместе облачные и обычные файлы	cloud and local items cannot be deleted together
 для облака это действие недоступно	this action is not available for a cloud
-«{}» уже существует и это не папка	“{}” already exists and is not a folder
+«{}» уже существует и это не папка	"{}" already exists and is not a folder
 Открыть в панели	Open in the pane
 Добавьте облако или FTP выше — оно появится в боковой панели и на Главной и откроется как обычный диск.	Add a cloud or FTP above — it appears in the sidebar and on Home and opens like a regular drive.
 Нажмите на облако, чтобы открыть его в панели.	Click a cloud to open it in the pane.
-Пароль облака «{}» недоступен: хранилище секретов заблокировано	The password of cloud “{}” is unavailable: the secret store is locked
+Пароль облака «{}» недоступен: хранилище секретов заблокировано	The password of cloud "{}" is unavailable: the secret store is locked
 получено {} байт из {}	received {} of {} bytes
-«{}» — это папка: заменить её файлом нельзя	“{}” is a folder: it cannot be replaced by a file
-«{}»: на сервере {} байт вместо {}	“{}”: the server has {} bytes instead of {}
-«{}»: загруженный файл не найден на сервере	“{}”: the uploaded file was not found on the server
+«{}» — это папка: заменить её файлом нельзя	"{}" is a folder: it cannot be replaced by a file
+«{}»: на сервере {} байт вместо {}	"{}": the server has {} bytes instead of {}
+«{}»: загруженный файл не найден на сервере	"{}": the uploaded file was not found on the server
 {} (пропущено)	{} (skipped)
-Папка «{}» не пуста и оставлена	Folder “{}” is not empty and was left
+Папка «{}» не пуста и оставлена	Folder "{}" is not empty and was left
 Готово, но: {}{}	Done, but: {}{}
 Не удалось сохранить список облаков: {}	Could not save the list of clouds: {}
 нет папки настроек	no settings folder
@@ -1211,11 +1187,11 @@ rar завершился с кодом {}	rar exited with code {}
 «{}»: элемент не найден в списке, обновите папку	"{}": the item is not in the listing, refresh the folder
 «{}» изменился на сервере, обновите папку	"{}" changed on the server, refresh the folder
 SFTP: файл приватного ключа (необязательно)	SFTP: private key file (optional)
-SFTP: сервер (host, host:порт или алиас из ~/.ssh/config) и логин; пароль ИЛИ файл ключа (тогда пароль — это фраза ключа). Без них используются ssh-agent и ключи из ~/.ssh. Ключ сервера проверяется по ~/.ssh/known_hosts.	SFTP: server (host, host:port or a ~/.ssh/config alias) and user; a password OR a key file (the password is then the key passphrase). Without them the ssh-agent and the keys in ~/.ssh are used. The server key is checked against ~/.ssh/known_hosts.
+SFTP: сервер (host, host:порт или алиас из ~/.ssh/config) и логин; пароль ИЛИ файл ключа (тогда пароль — это фраза ключа). Без них используются ssh-agent и ключи из ~/.ssh. Ключ сервера проверяется по ~/.ssh/known_hosts. ProxyJump из ~/.ssh/config учитывается.	SFTP: server (host, host:port or a ~/.ssh/config alias) and user; a password OR a key file (the password is then the key passphrase). Without them the ssh-agent and the keys in ~/.ssh are used. The server key is checked against ~/.ssh/known_hosts. ProxyJump in ~/.ssh/config is followed.
 Сервер {} (порт {}) подключается впервые. Тип ключа: {}. Отпечаток: {}. Сверьте отпечаток с тем, что показывает администратор сервера. Если доверять, ключ будет записан в ~/.ssh/known_hosts.	Server {} (port {}) is being connected to for the first time. Key type: {}. Fingerprint: {}. Compare the fingerprint with what the server administrator shows. If you trust it, the key is saved to ~/.ssh/known_hosts.
 Доверять ключу SFTP-сервера?	Trust the SFTP server key?
 Доверять и подключиться	Trust and connect
-Для хоста «{}» нужен ProxyJump/ProxyCommand — не поддерживается	Host "{}" needs ProxyJump/ProxyCommand, which is not supported
+Для хоста «{}» нужен ProxyCommand — не поддерживается	Host "{}" needs ProxyCommand, which is not supported
 подсчёт…	counting…
 завершение…	finishing…
 Очистка корзины	Emptying the trash
@@ -1243,7 +1219,7 @@ SFTP: сервер (host, host:порт или алиас из ~/.ssh/config) и
 Шрифт интерфейса	Interface font
 Моноширинный шрифт	Monospace font
 Системный	System
-система не сообщает цвет	the system reports no colour
+система не сообщает цвет	the system reports no color
 Поиск шрифта	Search fonts
 Поля фильтра и поиска всегда раскрыты	Filter and search fields always open
 Выключено — на панели значки; поле раскрывается по клику, Ctrl+F или Ctrl+E и сворачивается, когда пустое.	Off: the toolbar shows icons; a field opens on click, Ctrl+F or Ctrl+E and folds back when empty.
@@ -1265,7 +1241,6 @@ M4A (только звук)	M4A (audio only)
 ffmpeg завершился с ошибкой	ffmpeg failed
 Путь к ffmpeg (пусто — найти в PATH)	Path to ffmpeg (empty = find in PATH)
 ffmpeg: {}	ffmpeg: {}
-ffmpeg не найден — аудио и видео конвертироваться не будут. Установите его (Windows: winget install Gyan.FFmpeg, Linux: пакет ffmpeg) или укажите путь.	ffmpeg not found — audio and video can't be converted. Install it (Windows: winget install Gyan.FFmpeg, Linux: the ffmpeg package) or set its path.
 Качество видео	Video quality
 Высокое	High
 Среднее	Medium
@@ -1279,8 +1254,8 @@ ffmpeg не найден — аудио и видео конвертироват
 Не удалось сконвертировать: {} — {}	Failed to convert: {} — {}
 Отменено	Cancelled
 Файл назначения уже существует	The target file already exists
-Формат «{}» не поддерживается для конвертации	Converting “{}” files is not supported
-Конвертация «{}» → «{}» не поддерживается	Converting “{}” → “{}” is not supported
+Формат «{}» не поддерживается для конвертации	Converting "{}" files is not supported
+Конвертация «{}» → «{}» не поддерживается	Converting "{}" → "{}" is not supported
 Внутренняя ошибка: файл повреждён или не поддерживается	Internal error: the file is damaged or not supported
 Не удалось сохранить файл	Could not save the file
 Не удалось прочитать файл	Could not read the file
@@ -1368,10 +1343,730 @@ Shell-скрипт	Shell script
 Показать дополнительные параметры	Show more options
 Запуск от имени администратора	Run as administrator
 Расположение файла	Open file location
-Закрепить в меню «Пуск»	Pin to Start
+Закрепить в меню «Пуск»	Pin to start
 Объект, на который указывает ярлык, не найден	The item this shortcut points to was not found
 «Расположение файла» в контекстном меню	"Open file location" in the context menu
 «Запуск от имени администратора» в контекстном меню	"Run as administrator" in the context menu
 «Закрепить в меню «Пуск»» в контекстном меню	"Pin to Start" in the context menu
 Переим.	Rename
 Копир.	Copy
+Колонки таблицы рядом с именем	Table columns next to the name
+На широком окне дата, тип и размер стоят сразу после имени. Края колонок можно тянуть мышью, двойной щелчок по краю возвращает обычную ширину, а перетаскивание заголовка меняет порядок.	In a wide window the date, type and size stand right after the name. Drag a column's edge to resize it, double-click the edge for the normal width, drag a header to change the order.
+Размеры папок в списке	Folder sizes in the list
+Считаются в фоне и запоминаются, дальше обновляются только изменившиеся папки. На сетевых дисках сами не считаются: там размеры включает Ctrl+Shift+S.	Counted in the background and remembered; after that only changed folders are counted again. Network drives are left out: press Ctrl+Shift+S there.
+Восстановить всё	Restore all
+Окно Windows принимает один файл за раз	The Windows share window takes one file at a time
+Список	List
+Карточки	Cards
+Сетка	Grid
+Колонки	Columns
+Удалено	Deleted
+Очистить корзину?	Empty the Recycle Bin?
+Объектов: {}. Они удалятся навсегда, отменить нельзя.	Items: {}. They will be deleted for good, this cannot be undone.
+Откуда	Deleted from
+Удалён	Deleted on
+Новая папка или файл	New folder or file
+Поделиться	Share
+Окно «Поделиться» Windows	Windows share window
+Добавить на полку	Add to the shelf
+Сортировка	Sort
+Порядок и группы	Order and groups
+По возрастанию	Ascending
+По убыванию	Descending
+Группы	Groups
+Вид, размер и панели	View, size and panes
+Расширения имён файлов	File name extensions
+Сетка для папок с фото и видео	Grid for folders of photos and videos
+Ещё	More
+Свои вкладки у каждой панели	Separate tabs for each pane
+Предпросмотр снизу	Preview at the bottom
+Файловые операции	File operations
+Убрать завершённые	Clear finished
+Сейчас ничего не выполняется	Nothing is running
+Не всё удалось удалить: файл занят или нет прав	Not everything could be deleted: a file is in use or access is denied
+Показывать системные файлы Windows	Show Windows system files
+Файлы вроде desktop.ini видны вместе со скрытыми, только если включить этот пункт.	Files like desktop.ini are shown along with hidden ones only when this is on.
+Имена папок как в Windows	Folder names as in Windows
+«Загрузки» вместо Downloads: имя берётся из desktop.ini, сама папка не меняется.	The localized name from desktop.ini is shown; the folder itself is not changed.
+Папка, где больше двух третей файлов — снимки или видео, открывается сеткой, остальные — как обычно.	A folder where over two thirds of the files are pictures or videos opens as a grid, the others as usual.
+Предпросмотр на сверхшироком окне	Preview on an ultrawide window
+На окне 21:9 и шире панель справа открывается сама. Закрытая вручную, она не возвращается.	On a 21:9 or wider window the panel on the right opens by itself. Once closed by hand, it stays closed.
+Вторая панель на сверхшироком окне	Second pane on an ultrawide window
+Панель команд над файлами	Command bar over the files
+Создать, вырезать, сортировка, вид и остальное одной строкой. Выключено — заголовок папки и прежние кнопки.	New, cut, sort, view and the rest in one row. Off: the folder title and the previous buttons.
+Файловые операции по кнопке	File operations behind a button
+Ход копирования — за кнопкой на панели адреса. Выключено — строка под файлами.	Copy progress is behind a button next to the address. Off: a row under the files.
+Предыдущий файл	Previous file
+Следующий файл	Next file
+Быстрый просмотр: автозапуск	Quick look: autoplay
+видео и музыка в окне по пробелу начинают играть сами	videos and music in the Space window start by themselves
+Быстрый просмотр: окно по размеру файла	Quick look: window fits the file
+без полей вокруг фото и видео; выключено — окно одного размера	no bars around photos and videos; off: the window keeps one size
+Другая программа	Another application
+Программы для типа файла в «Открыть с помощью»	Applications of the file type in "Open with"
+формат архива: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2	archive format: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst or .tar.bz2
+Этот формат не делится на части	This format cannot be split into parts
+Пароль поддерживают только zip, 7z и rar	Only zip, 7z and rar support a password
+Размер части: число от 1 МБ	Part size: a number from 1 MB
+Без пароля	No password
+Одним файлом	One file
+Файл будет называться «{}»	The file will be named "{}"
+Словарь	Dictionary
+Нужно до {} памяти	Needs up to {} of memory
+Части по	Parts of
+Имена файлов внутри останутся видны без пароля	File names inside stay visible without the password
+Пароль и деление на части есть у zip, 7z и rar	zip, 7z and rar have a password and parts
+Лента	Timeline
+{} год назад	{} year ago
+{} года назад	{} years ago
+{} лет назад	{} years ago
+Остальные файлы	Other files
+Фото из Immich открывать лентой по дням	Open Immich photos as a timeline by day
+Анализ: {}	Analysis: {}
+Месяц	A month
+Полгода	Half a year
+Два года	Two years
+Дольше	Longer
+Игры	Games
+Фото	Photos
+Резервные копии	Backups
+Проекты	Projects
+Папки node_modules	node_modules folders
+Кэши программ	Program caches
+Временные файлы	Temporary files
+Прошлая версия Windows	Previous version of Windows
+Файлы больше 1 ГБ	Files over 1 GB
+Не менялись два года	Unchanged for two years
+Архивы и образы дисков	Archives and disk images
+Одинаковые файлы	Identical files
+Эту папку целиком удалить нельзя	This folder cannot be deleted as a whole
+Фильтр: *.mp4 >1GB >2y :duplicates	Filter: *.mp4 >1GB >2y :duplicates
+Карта	Map
+Кольца	Rings
+Цвет по содержимому	Color by contents
+Цвет по возрасту	Color by age
+Сравниваю файлы…	Comparing files…
+Мелкие файлы: {}	Small files: {}
+найти	find
+Найдено: {}, {}	Found: {}, {}
+{} в файлах: {}	{}, files: {}
+Показать всё	Show everything
+Содержимое	Contents
+Последнее изменение	Last change
+Что можно удалить	What could go
+В корзину перемещено: {}, {}	Moved to the bin: {}, {}
+файлов: {}	files: {}
+нет доступа	no access
+Выбрано: {}, {}	Selected: {}, {}
+Показать в папке	Show in folder
+занято {} из {}	{} of {} used
+Что занимает место	What takes the space
+WSL и диски виртуальных машин	WSL and virtual machine disks
+Папку не удалось прочитать	The folder could not be read
+Просмотрено файлов: {}	Files seen: {}
+Файлы заняты: {}	In use by: {}
+Стекло и металл	Glass and metal
+Движение	Motion
+Материал окна	Window material
+Окно становится стеклянным или металлическим. Меню и диалоги остаются непрозрачными.	The window turns into glass or metal. Menus and dialogs stay opaque.
+Прозрачное	Clear
+Матовое	Frosted
+Жидкое	Liquid
+Сатин	Satin
+Дымчатое	Smoked
+Янтарь	Amber
+Жемчуг	Pearl
+Обсидиан	Obsidian
+Хром	Chrome
+Алюминий	Aluminium
+Mica	Mica
+Своё	Custom
+Непрозрачность	Opacity
+Прозрачнее нельзя: текст станет нечитаемым на ярком фоне.	It cannot be thinner: the text would be unreadable over a bright background.
+Цвет	Color
+Блик	Shine
+Размывать то, что за окном	Blur what is behind the window
+Список файлов на сплошном фоне	Solid background under the file list
+Размытие делает рабочий стол: оно есть в KDE Plasma. Там, где его нет, стекло просто прозрачное.	The desktop does the blurring: KDE Plasma has it. Where it is missing, the glass is simply see-through.
+Анимации	Animations
+Включены	On
+Выключены	Off
+Плавная прокрутка колесом	Smooth wheel scrolling
+Тачпад прокручивает плавно всегда.	A touchpad always scrolls smoothly.
+Перенос настроек	Moving settings
+Сообщить о проблеме	Report a problem
+Экспорт в файл…	Export to a file…
+Импорт из файла…	Import from a file…
+Портативный режим	Portable mode
+Настройки лежат рядом с программой и переезжают вместе с ней, например на флешке. Пароли облаков на другом компьютере придётся ввести снова.	The settings live next to the program and move along with it, on a USB stick for example. Cloud passwords have to be typed again on another computer.
+Папка настроек задана снаружи: переменной FOLDERFOX_CONFIG_DIR или папкой рядом с программой.	The settings folder is set from outside: by the FOLDERFOX_CONFIG_DIR variable or a folder next to the program.
+Недоступно: в папку программы нельзя записывать.	Not available: the program's folder cannot be written to.
+В файл входят настройки, темы, клавиши, метки и свои действия. Облака, серверы, пароли и открытые вкладки не входят.	The file holds settings, themes, keys, tags and own actions. Clouds, servers, passwords and open tabs are left out.
+Перезапустить сейчас	Restart now
+Заменить настройки?	Replace the settings?
+Настройки из файла вступят в силу при следующем запуске. Нынешние сохранятся в папке настроек.	The settings from the file take effect at the next start. The present ones are kept in the settings folder.
+В файле есть команды, которые запускают программы: {} (свои действия, терминал, редактор). Берите такой файл только у тех, кому доверяете.	The file holds commands that run programs: {} (own actions, terminal, editor). Only take such a file from people you trust.
+Не всё нашлось в корзине, ничего не возвращено	Not everything was found in the Recycle Bin, nothing was put back
+Готово: применится при следующем запуске.	Ready: it will be applied at the next start.
+Это не файл настроек FolderFox.	This is not a FolderFox settings file.
+Отчёт — архив в «Загрузках»: версия, система, короткий журнал и настройки. Имена файлов, адреса и логины из него убраны. Сам он никуда не отправляется: посмотрите, что внутри, и приложите к описанию на GitHub.	The report is a zip in Downloads: version, system, a short log and the settings. File names, addresses and logins are taken out. It is not sent anywhere: look inside and attach it to your description on GitHub.
+Собрать отчёт	Make a report
+Описать проблему на GitHub	Describe the problem on GitHub
+Вести журнал для отчётов	Keep a log for reports
+Последние операции и ошибки хранятся в памяти, сбои — в файле на этом компьютере.	The last operations and errors stay in memory, crashes in a file on this computer.
+Архивы и конвертация	Archives and conversion
+Разработчику	Developer
+Связанные настройки	Related settings
+Язык интерфейса	Interface language
+Без них «фото.jpg» показывается как «фото»; тип виден в своей колонке.	Without them "photo.jpg" is shown as "photo"; the type has its own column.
+Файлы с точкой в начале имени и с атрибутом «скрытый».	Files whose name starts with a dot and files with the "hidden" attribute.
+После имени ссылки пишется, куда она ведёт.	Shows where a link leads after its name.
+У правого края списка; без неё остаются колесо и клавиши.	At the right edge of the list; without it, use the wheel and the keys.
+Нажмите колесо и ведите мышь: список едет тем быстрее, чем дальше курсор.	Press the wheel and move the mouse: the farther the pointer, the faster the list moves.
+Ctrl+колесо меняет размер понемногу, а не ступенями.	Ctrl+wheel changes the size gradually instead of in steps.
+Когда браузер, мессенджер или Проводник передаёт папку уже запущенному FolderFox.	When a browser, a messenger or Explorer hands a folder to FolderFox that is already running.
+Список файлов	File list
+Мышь и прокрутка	Mouse and scrolling
+Обмен с другими программами	Working with other programs
+анимации, плавная прокрутка, масштаб	animations, smooth scrolling, zoom
+панели, широкие окна, модули	panels, wide windows, modules
+файловый менеджер по умолчанию	default file manager
+Набор панелей и модулей	Set of panels and modules
+Быстрый доступ, диски, сеть и дерево папок слева.	Quick access, drives, network and the folder tree on the left.
+Значки включённых модулей: полка, Git, анализ диска и другие.	Icons of the modules that are on: shelf, Git, disk analysis and others.
+Число объектов, выделение и масштаб файлов.	Number of items, selection and file zoom.
+Открывает рядом вторую папку, как Ctrl+\.	Opens a second folder next to the first one, like Ctrl+\.
+Пробел открывает файл в отдельном окне без запуска программы.	Space opens a file in its own window without starting a program.
+Карта того, что занимает место, с подсказками по очистке.	A map of what takes up space, with cleanup suggestions.
+Находит одинаковые файлы по содержимому.	Finds identical files by content.
+Метки на файлах и отбор по ним; переезжают вместе с файлом.	Labels on files and filtering by them; they move along with the file.
+Соберите файлы из разных папок и перенесите одним действием.	Collect files from different folders and move them in one go.
+Раскладывает файлы по папкам по вашим правилам, с показом до применения.	Sorts files into folders by your rules, with a preview before anything moves.
+Длительность, размеры снимка, автор и другие свойства в таблице.	Duration, picture dimensions, author and other properties in the table.
+Скорость чтения и записи диска или сетевой папки.	Read and write speed of a drive or a network folder.
+Открывается как обычная папка.	Opens like a regular folder.
+Файлы установленных Linux рядом с дисками.	Files of the installed Linux distributions next to the drives.
+Облака	Cloud storage
+WebDAV, Nextcloud, Immich, Cloudreve и SFTP как обычные папки.	WebDAV, Nextcloud, Immich, Cloudreve and SFTP as regular folders.
+Пароль и файлы по обычному FTP идут по сети открыто. Включайте для старых серверов в своей сети.	Plain FTP sends the password and the files unencrypted. Turn it on for old servers in your own network.
+Выключено — альбомы и библиотека открываются списком или сеткой.	When off, albums and the library open as a list or a grid.
+Обмен файлами с телефоном и компьютерами в одной сети. Пока включено, FolderFox принимает подключения.	Exchange files with a phone and computers in the same network. While it is on, FolderFox accepts connections.
+Сверхширокие окна	Ultrawide windows
+Места и сеть	Places and network
+какие команды видны по правой кнопке	which commands the right button shows
+Git, терминал, редактор	Git, terminal, editor
+клавиши для скрытых кнопок	keys for hidden buttons
+Меню по правой кнопке	Right-click menu
+Меню FolderFox открывается сразу. Системное — с пунктами других программ; при нём всё ниже не действует. Shift+правая кнопка всегда открывает системное.	The FolderFox menu opens at once. The system menu has the items of other programs; with it, nothing below applies. Shift+right button always opens the system menu.
+Какое меню показывать	Which menu to show
+В меню	In the menu
+В «Ещё»	Under "More"
+Скрыть	Hide
+Редкие команды можно убрать в подменю «Ещё» в конце меню или скрыть совсем. Пункт виден, только когда подходит к выделенному и его модуль включён.	Rarely used commands can go to the "More" submenu at the end of the menu or be hidden. An item is shown only when it fits the selection and its module is on.
+Выключено — остаются найденные редакторы и выбор программы.	When off, only the editors found and the program chooser remain.
+Команды меню	Menu commands
+редактор для пункта «Открыть в редакторе»	editor for the "Open in editor" item
+модули, которые добавляют пункты	modules that add items
+FolderFox в меню Проводника	FolderFox in the Explorer menu
+Формат нового архива	Format of a new archive
+Предлагается в окне «Создать архив»; там же запоминается последний выбор.	Offered in the "Create archive" window, which also remembers the last choice.
+Сильное сжатие медленнее. Фото, видео и музыка почти не сжимаются.	Stronger compression is slower. Photos, videos and music hardly get smaller.
+Складывать россыпь файлов в папку	Put loose files into a folder
+«Распаковать сюда» создаёт папку, если в архиве на верхнем уровне больше одного объекта.	"Extract here" makes a folder if the archive has more than one item at the top level.
+Открывать распакованную папку	Open the extracted folder
+После распаковки вкладка переходит в новую папку.	The tab goes to the new folder after extraction.
+Убирать архив в корзину после распаковки	Move the archive to the recycle bin after extraction
+Только если всё распаковалось без ошибок.	Only if everything was extracted without errors.
+Создание архивов	Creating archives
+пункты «Распаковать», «Создать архив», «Конвертировать»	the "Extract", "Create archive" and "Convert" items
+просмотр архивов без распаковки	viewing archives without extracting them
+Нет	None
+Добавляет в контекстное меню файлов и папок пункт «Открыть в …». {path} заменяется выделенными файлами, без него они добавляются в конец.	Adds an "Open in …" item to the context menu of files and folders. {path} is replaced with the selected files; without it they are added at the end.
+Кнопка и пункт меню «Терминал здесь».	The "Terminal here" button and menu item.
+Автоматически	Automatic
+Состояние файлов в списке, панель с изменениями, коммитами и ветками.	File status in the list and a panel with changes, commits and branches.
+Нажатие открывает панель Git.	A click opens the Git panel.
+В строке состояния; пригодится, если что-то тормозит.	In the status bar; useful when something is slow.
+Редактор кода	Code editor
+Отладка	Debugging
+место пунктов в меню	where the items are in the menu
+Открыть в {}	Open in {}
+Редактор не задан	No editor is set
+Команда редактора (пусто — нет пункта в меню)	Editor command (empty: no menu item)
+своё или системное меню	own or system menu
+версия и отчёт о проблеме	version and problem report
+Диски в индексе	Drives in the index
+Выключите диски, на которых не нужен поиск: индекс станет меньше и обновляться будет быстрее.	Turn off drives you do not search: the index gets smaller and updates faster.
+Плагины	Plugins
+Использовать плагины	Use plugins
+место пунктов плагинов в меню	where the plugin items go in the menu
+Плагин сделан для другой версии FolderFox	The plugin was made for another version of FolderFox
+Плагин не установлен	The plugin is not installed
+Плагин выключен	The plugin is switched off
+Плагин не отвечает	The plugin does not answer
+Не удалось запустить плагин: {}	Could not start the plugin: {}
+плагин неожиданно завершился	the plugin ended unexpectedly
+ошибка	error
+Начать	Start
+Выбрать папку…	Choose a folder…
+папка загрузок	the downloads folder
+выходит в интернет	connects to the internet
+сохраняет файлы в выбранные вами папки	saves files into the folders you choose
+скачивает и запускает свои программы	downloads and runs its own programs
+принимает ссылки из браузера, а cookies — если разрешите	takes links from a browser, and cookies if you allow it
+Установить	Install
+Плагин установлен	The plugin is installed
+Плагин {}.	The plugin {}.
+Плагин обновлён	The plugin is updated
+Удалятся сам плагин, его списки и скачанные им программы. Ваши загруженные файлы останутся.	This removes the plugin, its lists and the programs it downloaded. Your downloaded files stay.
+Удалить плагин?	Remove the plugin?
+Плагин удалён	The plugin is removed
+Включён	On
+Выключен	Off
+Установка…	Installing…
+Установить из файла…	Install from a file…
+{}: в очереди	{}: queued
+{} из {}	{} of {}
+Загрузчик	Downloader
+Скачивает файлы в несколько потоков с докачкой, торренты, видео и галереи с сайтов. Принимает ссылки из браузера.	Downloads files in several connections with resume, torrents, videos and galleries from sites. Takes links from a browser.
+# Labels kept or worded outside the program's own code.
+Ранее на этой неделе	Earlier this week
+На прошлой неделе	Last week
+Ранее в этом месяце	Earlier this month
+В прошлом месяце	Last month
+Ранее в этом году	Earlier this year
+Важное	Important
+В работе	In progress
+Позже	Later
+Личное	Personal
+Размеры (изображение)	Dimensions (image)
+Дата съёмки	Date taken
+Модель камеры	Camera model
+Продолжительность	Length
+Битрейт аудио	Audio bit rate
+Ширина кадра	Frame width
+Высота кадра	Frame height
+Авторы	Authors
+Открыть FolderFox	Open FolderFox
+Выход	Quit
+Открыть в FolderFox	Open in FolderFox
+Изображение из буфера	Clipboard image
+Текст из буфера	Clipboard text
+копия	copy
+Ошибка	Error
+Выбрано: {} / {}	Selected: {} / {}
+{} мс	{} ms
+{} мс ({} ф/с)	{} ms ({} files/s)
+Чтение папки (файлов: {})	Reading a folder (files: {})
+Копирование (файлов: {})	Copying (files: {})
+Удаление (файлов: {})	Deleting (files: {})
+{} к/с · кадр {} мс (макс {}) · дерево {} мс · list_dir {}/с	{} fps · frame {} ms (max {}) · tree {} ms · list_dir {}/s
+ · лаги {} ({} мс)	 · stalls {} ({} ms)
+{} → Корзина	{} → Recycle Bin
+← {} ({} ф.)	← {} (files: {})
+Принято (в Загрузки): {}	Received (in Downloads): {}
+{} (новый)	{} (new)
+Коммит создан.	Commit created.
+Ошибка коммита	Commit failed
+# System errors.
+файл или папка не найдены	file or folder not found
+такое имя уже есть	this name already exists
+на диске не осталось места	no space left on the disk
+превышена квота диска	disk quota exceeded
+диск только для чтения	the disk is read-only
+папка не пуста	the folder is not empty
+это папка, а не файл	this is a folder, not a file
+это не папка	this is not a folder
+недопустимое имя	this name is not allowed
+файл слишком большой для этого диска	the file is too large for this disk
+занято другой программой	in use by another program
+это другой диск	this is another disk
+слишком много ссылок на файл	too many links to the file
+сервер отклонил подключение	the server refused the connection
+соединение оборвалось	the connection was lost
+нет сети	no network
+сервер недоступен	the server cannot be reached
+порт занят другой программой	the port is in use by another program
+файл оборван	unexpected end of file
+файл не в UTF-8	stream did not contain valid UTF-8
+сервер не найден: {}	failed to lookup address information: {}
+# Errors of the library crates and of the system parts (shown through `say`).
+Архив нельзя переписать: имя записи не в UTF-8 ({})	The archive cannot be rewritten: an entry name is not UTF-8 ({})
+Архив нельзя переписать: «{}» — разреженный файл GNU tar	The archive cannot be rewritten: "{}" is a GNU tar sparse file
+Не удалось прочитать RAR: {}	Could not read the RAR: {}
+Файл не является архивом RAR или повреждён	Not a RAR archive, or it is damaged
+Слишком старый формат RAR 1.3/1.4	The RAR 1.3/1.4 format is too old
+Архив защищён паролем	The archive is password-protected
+Неверный пароль архива	Wrong archive password
+Контрольная сумма не совпадает: {}	Checksum mismatch: {}
+Повреждённый RAR-архив: {}	Damaged RAR archive: {}
+Неподдерживаемая функция RAR: {}	Unsupported RAR feature: {}
+Запись не найдена в RAR: {}	No such entry in the RAR: {}
+поток распаковки остановлен	the extraction thread has stopped
+ошибка записи при распаковке	could not write while extracting
+Не удалось открыть ISO: {}	Could not open the ISO: {}
+Ошибка чтения ISO: {}	Could not read the ISO: {}
+Слишком глубокое дерево каталогов ISO	The folder tree of the ISO is too deep
+Ошибка ISO: {}	ISO error: {}
+Слишком много записей в ISO	Too many entries in the ISO
+Не удалось смонтировать ISO: {}	Could not mount the ISO: {}
+Запись не найдена в ISO: {}	No such entry in the ISO: {}
+Ошибка открытия файла ISO: {}	Could not open the ISO file: {}
+{}: такой файл уже есть	{}: already exists
+файл слишком большой	the file is too large
+это не STEP-файл	not a STEP file
+корень облака не является элементом	the root of a cloud is not an item
+не найдено: {}	not found: {}
+Некорректное имя файла	Invalid file name
+код {}	code {}
+Cloudreve не вернул access_token	Cloudreve returned no access_token
+Cloudreve не вернул ссылку скачивания	Cloudreve returned no download link
+Cloudreve не создал сессию загрузки	Cloudreve did not create an upload session
+Cloudreve {}: ответ не JSON ({}); это точно Cloudreve v4?	Cloudreve {}: the answer is not JSON ({}); is this really Cloudreve v4?
+Cloudreve вход: {}	Cloudreve login: {}
+Укажите пароль (или токен доступа) для Cloudreve	Enter a password (or an access token) for Cloudreve
+Cloudreve: не удалось авторизоваться	Cloudreve: could not sign in
+Cloudreve скачивание: {}	Cloudreve download: {}
+Cloudreve: не удалось определить политику хранения папки	Cloudreve: could not find the storage policy of the folder
+Cloudreve: файл загружен как {}, заменить не удалось: {}	Cloudreve: the file was uploaded as {}, but could not replace the old one: {}
+Cloudreve: политика хранения «{}» не поддерживается для загрузки; используйте WebDAV (…/dav)	Cloudreve: uploading to the storage policy "{}" is not supported; use WebDAV (…/dav)
+Cloudreve: нет URL удалённого узла	Cloudreve: no address of the remote node
+Cloudreve загрузка части {}: {}	Cloudreve upload of part {}: {}
+Cloudreve, список папки: {}	Cloudreve list JSON: {}
+FTP, список папки: {}	FTP LIST error: {}
+FTP, новая папка: {}	FTP MKD error: {}
+FTP, скачивание: {}	FTP RETR error: {}
+FTP, загрузка: {}	FTP STOR error: {}
+FTP, удаление: {}	FTP delete error: {}
+FTP, переименование: {}	FTP rename error: {}
+FTP, подключение к {}: {}	FTP connect {}: {}
+FTP, вход не удался: {}	FTP login failed: {}
+FTPS: защищённое соединение с {} не установлено: {}	FTPS TLS handshake with {} failed: {}
+FTP: «{}» уже существует	FTP: "{}" already exists
+FTP: загружено как {}, переименовать не удалось: {}	FTP: uploaded as {}, but could not rename it: {}
+FTP: не удалось разобрать строку LIST: {}	FTP: could not parse a LIST line: {}
+FTP: недопустимое имя в списке: {}	FTP: invalid name in the listing: {}
+FTP: недопустимое имя: {}	FTP: invalid name: {}
+Immich, ответ на загрузку: {}	Immich JSON (upload): {}
+Immich, ответ сервера ({}): {}	Immich JSON ({}): {}
+Immich, вход: {}	Immich auth JSON error: {}
+Immich auth/login не вернул accessToken	Immich auth/login returned no accessToken
+Укажите API-ключ (или Email + Пароль) для Immich	Enter an API key (or email and password) for Immich
+Immich 401 Unauthorized ({}/{}) — проверьте API-ключ (Настройки Immich → API Keys, права album.read / asset.read) или введите Email + Пароль	Immich 401 Unauthorized ({}/{}): check the API key (Immich settings → API Keys, permissions album.read / asset.read) or enter email and password
+Immich: альбом не найден: {}	Immich: album not found: {}
+Immich: альбом «{}» изменился на сервере, обновите папку	Immich: the album "{}" has changed on the server, refresh the folder
+Immich: имя альбома «{}» неоднозначно, обновите папку	Immich: several albums are named "{}", refresh the folder
+Immich: неизвестный ID альбома, обновите папку	Immich: unknown album ID, refresh the folder
+Неизвестный ID файла Immich	Unknown Immich file ID
+Неизвестный ID альбома Immich	Unknown Immich album ID
+Неизвестный ID Immich	Unknown Immich ID
+У файла нет миниатюры	The file has no thumbnail
+Адрес миниатюры не принадлежит серверу Immich	The thumbnail address is not on the Immich server
+S3: не указан сервер	S3: no server given
+S3: слишком длинный список	S3: the listing is too long
+S3: получено {} из {} байт	S3: got {} of {} bytes
+S3: недопустимое имя: {}	S3: invalid name: {}
+S3: «{}» уже существует	S3: "{}" already exists
+S3: нельзя переместить папку в саму себя	S3: a folder cannot be moved into itself
+S3: такого файла нет (404)	S3: 404 not found
+S3: сервер не вернул ETag	S3: no ETag
+S3: сервер не начал загрузку	S3: no upload id
+S3: непонятный ответ сервера	S3: unexpected answer
+SFTP, подключение к {}:{}: {}	SFTP connect {}:{}: {}
+SFTP {}: время ожидания истекло	SFTP {}: timed out
+SFTP: «{}» уже существует	SFTP: "{}" already exists
+SFTP: время ожидания входа истекло	SFTP: the login timed out
+SFTP: вход на {} отклонён (проверьте логин, пароль или ключ)	SFTP: {} refused the login (check the user name, password or key)
+SFTP: ключ {}: {}	SFTP: key {}: {}
+SFTP: ключ сервера {} отозван (known_hosts, строка {})	SFTP: the host key of {} is revoked (known_hosts, line {})
+SFTP: ключ сервера {} не подтверждён	SFTP: the host key of {} is not confirmed
+SFTP: {}:{}: время ожидания подключения истекло	SFTP: {}:{}: the connection timed out
+SFTP: не указан сервер	SFTP: no server given
+SFTP: недопустимое имя: {}	SFTP: invalid name: {}
+WebDAV, удаление: {}	WebDAV DELETE error: {}
+WebDAV, скачивание: {}	WebDAV GET error: {}
+WebDAV, список папки: {}	WebDAV PROPFIND error: {}
+WebDAV, загрузка: {}	WebDAV PUT error: {}
+WebDAV, запрос: {}	WebDAV build error: {}
+WebDAV, чтение ответа: {}	WebDAV read error: {}
+WebDAV, ошибка {}: {}	WebDAV {} error: {}
+Ответ сервера не разобран: {}	XML parse error: {}
+Ошибка в регулярном выражении: {}	invalid regular expression: {}
+недопустимый путь к программе	invalid program path
+в аргументе есть нулевой символ	literal argument contains NUL
+LocalSend: порт UDP {} не открылся: {}	UDP bind :{} failed: {}
+LocalSend: сокет UDP: {}	UDP socket error: {}
+LocalSend: порт не открылся: {}	LocalSend bind failed: {}
+Не удалось запустить LocalSend: {}	Could not start LocalSend: {}
+Получатель использует незащищённый http; отправка отклонена	The recipient uses plain http; nothing was sent
+Нет файлов для отправки	No files to send
+Получатель требует PIN-код	The recipient asks for a PIN
+Получатель отклонил передачу	The recipient declined the transfer
+Ошибка подготовки LocalSend (HTTP {})	LocalSend could not prepare the transfer (HTTP {})
+Некорректный ответ: {}	Invalid answer: {}
+Ошибка передачи {} (HTTP {})	Could not send {} (HTTP {})
+Не удалось подключиться к {}: {}	Could not connect to {}: {}
+LocalSend: отпечаток сертификата получателя неверного вида	LocalSend peer announced a malformed certificate fingerprint
+LocalSend: отпечаток сертификата получателя не совпадает	LocalSend peer certificate fingerprint mismatch
+LocalSend: у получателя нет отпечатка сертификата	LocalSend peer has no certificate fingerprint
+LocalSend: сертификат не создан: {}	TLS cert generation failed: {}
+LocalSend: настройка TLS клиента: {}	TLS client auth config failed: {}
+LocalSend: настройка TLS сервера: {}	TLS server config failed: {}
+плагин: недопустимый id действия: {}	bad action id: {}
+плагин: недопустимый id: {}	bad id: {}
+плагин: недопустимое имя программы: {}	bad program name: {}
+программа не найдена	application not found
+файл не найден	file not found
+Проводник не отвечает	the shell does not respond
+Не найден {} рядом с folderfox.exe	{} is missing next to folderfox.exe
+LOCALAPPDATA не задан	LOCALAPPDATA is not set
+дисков NTFS не найдено	No NTFS drives found
+журнал NTFS сброшен, нужна новая постройка	USN journal reset or wrapped
+помощник завершился с ошибкой	helper exited with error
+помощник не ответил вовремя	helper timed out
+нет родительской папки	no parent dir
+Неизвестный исходный путь элемента	It is not known where this item came from
+Скопировано, но не удалось удалить исходный файл: {}	Copied, but the original could not be deleted: {}
+Проверка копии: размер не совпадает	Copy check: the size differs
+Проверка копии: содержимое не совпадает	Copy check: the content differs
+Список блокирующих процессов постоянно меняется	The list of blocking processes keeps changing
+Формат виртуальных файлов недоступен	The virtual file format is not available
+сохранённый пароль повреждён	corrupt dpapi hex payload
+в ярлыке нет команды запуска	empty Exec
+не найден терминал	no terminal
+{}: не найдено	{}: not found
+не удалось занять буфер обмена	could not own CLIPBOARD
+в этой системе негде хранить пароли	no secret storage on this platform
+не найдена папка настроек	no config dir
+папка настроек недоступна	no config folder
+не найдена папка данных	no data dir
+нет папки данных	no data folder
+не определён путь к программе	no exe path
+цвет «{}» не в виде #RRGGBB	invalid hex color '{}'
+файл темы не разобран: {}	invalid theme json: {}
+файл темы больше {} байт	theme file exceeds {} bytes
+имя темы должно быть от 1 до 64 символов	theme name must be 1..=64 characters
+версия темы {} не поддерживается (нужна {})	unsupported theme schema_version {} (expected {})
+недопустимый код языка	bad code
+файл больше допустимого	file too large
+нет поля "name"	no "name"
+нет объекта "strings"	no "strings" object
+это не файл	not a file
+восстановление прервалось	restore job ended unexpectedly
+хранилище паролей: чтение завершилось с кодом {}	secret-tool lookup exited with {}
+хранилище паролей недоступно для чтения: {}	secret-tool lookup unavailable: {}
+хранилище паролей: запись завершилась с кодом {}	secret-tool store exited with {}
+хранилище паролей недоступно: {}	secret-tool unavailable: {}
+хранилище паролей не ответило: {}	secret-tool wait failed: {}
+хранилище паролей: запись не удалась: {}	secret-tool write failed: {}
+чтение MFT есть только в Windows	NTFS MFT is only available on Windows
+недопустимый путь	bad path
+недопустимое имя файла	bad name
+не удалось выполнить	failed
+не указана папка назначения	no destination
+недоступно или не ответило вовремя	not available or timed out
+Нет доступа к буферу обмена (установите wl-clipboard или xclip)	No access to the clipboard (install wl-clipboard or xclip)
+{} повторяется в пакете плагина	duplicate {} in the package
+нет папки для плагинов	no folder for plugins
+плагин не отвечает	no pipes
+в пакете нет plugin.json	no plugin.json in the package
+такого плагина нет	no such plugin
+плагин ещё не настроен	not set up yet
+пакет плагина слишком большой	the package is too large
+в пакете плагина слишком много файлов	too many files in the package
+лишний файл в пакете плагина: {}	unexpected entry in the package: {}
+это другой плагин: {}	unexpected plugin: {}
+в пакете плагина нет {}	{} is not in the package
+модуль предпросмотра не запустился: {}	failed to spawn preview worker: {}
+рядом с программой нет folderfox-preview-worker	folderfox-preview-worker binary not found alongside folderfox
+модуль предпросмотра не ответил: {}	handshake read failed: {}
+модуль предпросмотра не принял запрос: {}	handshake write failed: {}
+модуль предпросмотра другой версии ({})	incompatible worker protocol major {}
+модуль предпросмотра закрылся при запуске	preview worker closed before HelloAck
+модуль предпросмотра не ответил вовремя	preview worker handshake timed out
+модуль предпросмотра недоступен	preview worker stdio unavailable
+непонятный ответ модуля предпросмотра: {}	unexpected handshake response: {}
+связь с модулем предпросмотра потеряна: {}	worker read failed: {}
+модуль предпросмотра не принял данные: {}	worker write failed: {}
+некуда записать отчёт	no folder to write to
+не найдена программа	no program
+не найдена папка программы	no program folder
+нет папки для временных подключений	no runtime dir
+это не подключение sshfs	not an sshfs mount
+"mode" должно быть dark или light	"mode" must be dark or light
+недопустимый цвет {}	bad color {}
+цвет должен быть строкой	color is not a string
+загрузка больше допустимого размера	download exceeds size limit
+{} повторяется в пакете	duplicate {} in package
+открытый ключ неверен: {}	invalid public key: {}
+подпись неверного вида: {}	invalid signature: {}
+нет папки программы	no exe folder
+это не AppImage (нет заголовка ELF)	not an AppImage (no ELF header)
+подпись не совпадает: {}	signature mismatch: {}
+подпись: {}	signature: {}
+подписано для «{}», нужно «{}»	signed for '{}', expected '{}'
+v{} не новее v{}	v{} is not newer than v{}
+{}: файл слишком большой	{} is too large
+в пакете нет {}	{} missing from package
+файл больше {} МБ	file exceeds {} MB limit
+это не обычный файл	not a regular file
+пустое изображение	empty image
+изображение слишком большое	image too large
+данные изображения обрываются	truncated pixel buffer
+нет открытого окна FolderFox	no active FolderFox window
+неизвестная команда «{}»	unknown command '{}'
+git не найден: {}	git not found: {}
+Неизвестный формат: {}	Unknown format: {}
+Не удалось открыть изображение: {}	Could not open the image: {}
+Не удалось сохранить изображение: {}	Could not save the image: {}
+SFTP: ключ сервера {} изменился (known_hosts, строка {}); отпечаток {}. Подключение отклонено: возможна подмена сервера. Если ключ сменили намеренно, удалите старую строку из known_hosts	SFTP: the host key of {} has changed (known_hosts, line {}); fingerprint {}. The connection was refused: someone may be posing as the server. If the key was changed on purpose, delete the old line from known_hosts
+модель слишком большая: {} байт	3D model size {} exceeds worker limit
+файл слишком большой: {} байт	file size {} exceeds worker limit
+формат 3D «{}» не поддерживается	unsupported 3D ext '{}'
+# Formats: the decimal sign, then date and time as in strftime.
+,	.
+%d.%m.%Y %H:%M	%Y-%m-%d %H:%M
+Получить	Fetch
+Подтянуть	Pull
+Отправить коммиты	Push
+Отложить	Stash
+Вернуть отложенное	Pop stash
+Слить	Merge
+Отложено: {}	Stashed: {}
+{} (индексировано)	{} (staged)
+Цвета Carbon и контраст WCAG AA	Carbon colors and WCAG AA contrast
+Состояния кнопок	Button states
+Обычная	Primary
+Без фона	Ghost
+Опасная	Danger
+Недоступная	Disabled
+Не удалось вставить: {}	Could not paste: {}
+Аккаунт «{}» и сохранённый пароль будут удалены. Файлы в облаке останутся.	The account "{}" and its saved password will be deleted. The files in the cloud stay.
+Отключить облако?	Disconnect the cloud?
+Ссылки и особые файлы не перенесены: {}. Первый: {}	Links and special files were not transferred: {}. The first one: {}
+Настройки не сохранены: {}	The settings are not saved: {}
+Рядом с плагином нет файла подписи (.minisig). Без неё плагин не ставится.	There is no signature file (.minisig) next to the plugin. A plugin is not installed without one.
+Подпись плагина не подходит, он не установлен: {}	The signature of the plugin is not valid, so it was not installed: {}
+Файлы плагина изменены или не подписаны. Установите его заново.	The files of the plugin were changed or are not signed. Install it again.
+Файлы плагина изменены или не подписаны, поэтому он не запускается.	The files of the plugin were changed or are not signed, so it is not started.
+Установить заново	Reinstall
+Плагины — отдельные программы с дополнительными возможностями. Они ставятся только по вашему нажатию, запускаются, когда нужны, и удаляются целиком. Ставятся только плагины с подписью FolderFox, и подпись проверяется перед каждым запуском.	Plugins are separate programs that add features. They are installed only when you click, started when needed and removed completely. Only plugins signed by FolderFox are installed, and the signature is checked before every start.
+Контрольная сумма не совпала, файл удалён	The checksum does not match, the file was deleted
+Программа занята, закройте FolderFox и повторите: {}	The program is in use, close FolderFox and try again: {}
+Файл загружен не полностью	The file was not downloaded completely
+Сервер не отвечает	The server does not respond
+ffmpeg не найден — аудио и видео конвертироваться не будут. Его можно получить на странице «Программы» или указать путь.	ffmpeg was not found, audio and video will not be converted. Get it on the Programs page or enter its path.
+видео играет прямо в предпросмотре; нужен mpv (libmpv), его можно получить на странице «Программы»	video plays right in the preview; needs mpv (libmpv), get it on the Programs page
+Нужен mpv (libmpv) — см. Настройки → Программы	mpv (libmpv) is needed — see Settings → Programs
+отчёт о проблеме	problem report
+скачать ffmpeg, mpv и другие	download ffmpeg, mpv and others
+программы, которые скачивает загрузчик	programs the downloader fetches
+Скачать ffmpeg, mpv, fzf	Download ffmpeg, mpv, fzf
+внешние программы	external programs
+видеоплеер	video player
+конвертация через ffmpeg	conversion with ffmpeg
+загрузчик	downloader
+Готовить меню заранее	Prepare the menu ahead
+Программы для типа файла и их значки узнаются, пока указатель стоит на файле, и меню открывается сразу.	The programs for the file type and their icons are looked up while the pointer rests on a file, so the menu opens at once.
+{} скачан и готов к работе	{} was downloaded and is ready
+скачивается…	downloading…
+скачан, {}	downloaded, {}
+{} удалён	{} was removed
+Скачать, {}	Download, {}
+Открыть сайт	Open the site
+Скачать всё недостающее, {}	Download everything missing, {}
+Скачиваются официальные сборки с GitHub в папку FolderFox, без прав администратора. Версия и контрольная сумма каждой записаны в самой программе: подменённый файл не установится. Ход виден в списке операций.	Official builds are downloaded from GitHub into the FolderFox folder, without administrator rights. The version and the checksum of each are written in the program itself: a replaced file is not installed. The progress is in the list of operations.
+Пакеты системы	System packages
+Остальное ставится из пакетов вашей системы. Выполните в терминале:	The rest comes from the packages of your system. Run in a terminal:
+Программы загрузчика	Programs of the downloader
+yt-dlp, gallery-dl и Deno плагин «Загрузчик» скачивает сам, когда они впервые нужны. Новые версии первых двух он ищет раз в два дня. Можно сделать это сейчас.	The Downloader plugin fetches yt-dlp, gallery-dl and Deno when they are first needed. It looks for new versions of the first two every two days. You can do it now.
+файл из архива слишком большой	a file of the archive is too large
+нет папки для программ	no folder for programs
+в архиве нет {}	{} is not in the archive
+подписано как {} {}	signed as {} {}
+подписано для «{}»	signed for '{}'
+Плагин занят, закройте браузер и повторите: {}	The plugin is in use, close the browser and try again: {}
+Список отложенного изменился, повторите	The stash list has changed, try again
+Конфликта в этом файле уже нет	This file is no longer in conflict
+Файл не в UTF-8: выберите одну из версий целиком	The file is not UTF-8: take one of the versions as a whole
+Файл изменился, откройте его заново	The file has changed, open it again
+Новый сервер. Подключиться?	New server. Connect?
+Имя пользователя для {}	User name for {}
+{} принимает здесь токен доступа, а не пароль от сайта.	{} takes an access token here, not the password of the website.
+Пароль или токен для {}	Password or token for {}
+Пароль ключа SSH	SSH key passphrase
+Git спрашивает	Git is asking
+Подключиться	Connect
+Продолжить	Continue
+Сверьте отпечаток с тем, что указан на сайте сервера.	Compare the fingerprint with the one on the website of the server.
+Спрашивать пароль для приватных репозиториев	Ask for the password of private repositories
+Имя, пароль или токен, пароль ключа SSH и доверие новому серверу. FolderFox ответы не сохраняет.	Name, password or token, SSH key passphrase and trust in a new server. FolderFox does not store the answers.
+Изменений слишком много: показано только начало.	Too many changes: only the beginning is shown.
+Коммит {}	Commit {}
+Фрагмент снят с индекса	Hunk unstaged
+Фрагмент добавлен в индекс	Hunk staged
+Убрать фрагмент из индекса	Unstage hunk
+Фрагмент в индекс	Stage hunk
+Рядом	Side by side
+Найти в истории…	Search the history…
+Имя ветки или тега…	Name of a branch or tag…
+Введите имя без пробелов.	Enter a name without spaces.
+Сохраняю {}…	Saving {}…
+Конфликт разрешён: {}	Conflict resolved: {}
+Подтвердить	Confirm
+Слияние не закончено	The merge is not finished
+Перенос коммитов (rebase) не закончен	The rebase is not finished
+Перенос коммита не закончен	The cherry-pick is not finished
+Отмена коммита не закончена	The revert is not finished
+Есть конфликты	There are conflicts
+Разобрать	Resolve
+Взять текущую	Take current
+Весь файл из текущей ветки	The whole file of the current branch
+Взять входящую	Take incoming
+Весь файл с другой стороны	The whole file of the other side
+Закончить	Finish
+Заканчиваю…	Finishing…
+Прервать	Abort
+Прервать и вернуть всё, как было до начала?	Abort and put everything back as it was before?
+Прерываю…	Aborting…
+Конфликтов не осталось, можно закончить.	No conflicts left, it can be finished.
+Сообщение	Message
+Все ветки	All branches
+История файла {}	History of {}
+Вся история	Whole history
+Копировать хеш	Copy hash
+Отменить коммит	Revert
+Новый коммит, который убирает эти изменения (git revert)	A new commit that undoes these changes (git revert)
+Перенести в текущую ветку	Cherry-pick
+Создать тег	Create tag
+ещё не в коммите	not committed yet
+Авторы строк: {}	Line authors: {}
+История файла	File history
+Показать	Show
+Вернуть изменения и оставить запись (git stash apply)	Bring the changes back and keep the entry (git stash apply)
+Вернуть изменения и убрать запись (git stash pop)	Bring the changes back and remove the entry (git stash pop)
+Удалить отложенное «{}»? Вернуть его будет нельзя.	Delete the stash '{}'? It cannot be brought back.
+Ничего не отложено	Nothing is stashed
+Показать коммит	Show commit
+Удалить тег «{}» на этом компьютере?	Delete the tag '{}' on this computer?
+Тегов нет	No tags
+без ветки	no branch
+Удалить рабочую копию {}? Папку с несохранёнными изменениями Git не удалит.	Remove the worktree {}? Git does not remove a folder with unsaved changes.
+Создать рабочую копию	Create worktree
+Папка рядом с репозиторием, в которой открыта другая ветка	A folder beside the repository with another branch open
+Сохранить и отметить решённым	Save and mark resolved
+Отложенное	Stashes
+Теги	Tags
+Рабочие копии	Worktrees
+Авторы строк	Line authors
+Исправить последний	Amend last
+Заменить последний коммит вместо нового (git commit --amend)	Replace the last commit instead of making a new one (git commit --amend)
+Последний коммит уже отправлен: после исправления обычная отправка не пройдёт.	The last commit is already pushed: after amending it, a plain push will be refused.
+История файла в Git	File history in Git
+Вернуть изменения	Pop
+Это не обычный файл репозитория	Not a regular file of the repository
+Отменить несохранённые в Git изменения файла {}?	Discard the uncommitted changes of {}?
+Дождитесь, пока закончится текущая операция.	Wait until the current operation is finished.
+Весь файл из ветки, на которую переносятся коммиты	The whole file of the branch the commits are moved onto
+Весь файл из переносимого коммита	The whole file of the commit being moved
+Этот вопрос мог прислать сервер. Не вводите здесь пароль ключа SSH и пароли от других сайтов.	The server may have sent this question. Do not type the passphrase of an SSH key or passwords of other sites here.

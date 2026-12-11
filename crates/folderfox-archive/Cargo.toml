@@ -1,6 +1,6 @@
 [package]
 name = "folderfox-archive"
-version = "0.1.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -14,10 +14,10 @@ hadris-io = "3.0.0-rc.3"
 hadris-storage = "3.0.0-rc.3"
 crc32fast = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto", "lzma"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate", "aes-crypto", "lzma"] }
 tar = "0.4.46"
 flate2 = "1.1.11"
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 lzma-rust2 = "0.26"
 bzip2 = "0.6"
-sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["util", "ppmd", "bzip2", "aes256"] }
+sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["util", "ppmd", "bzip2", "aes256", "compress"] }

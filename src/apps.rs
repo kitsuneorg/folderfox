@@ -21,6 +21,8 @@ pub struct DesktopApp {
     pub mime: Vec<String>,
     pub terminal: bool,
     pub path: PathBuf,
+    /// Icon name or file (Windows: the file that holds the icon).
+    pub icon: String,
 }
 
 /// Fields of `[Desktop Entry]` we care about; `None` when the entry must not
@@ -29,6 +31,7 @@ pub fn parse_desktop(text: &str, lang: &str) -> Option<DesktopApp> {
     let mut in_entry = false;
     let (mut name, mut name_loc, mut exec, mut mime) = (None, None, None, Vec::new());
     let (mut hidden, mut terminal, mut try_exec, mut kind) = (false, false, None, None);
+    let mut icon = String::new();
     let lang_key = format!("Name[{lang}]");
     for line in text.lines() {
         let line = line.trim();
@@ -47,6 +50,7 @@ pub fn parse_desktop(text: &str, lang: &str) -> Option<DesktopApp> {
             "MimeType" => mime = v.split(';').filter(|s| !s.is_empty()).map(str::to_string).collect(),
             "NoDisplay" | "Hidden" => hidden |= v == "true",
             "Terminal" => terminal = v == "true",
+            "Icon" => icon = unescape(v),
             "TryExec" => try_exec = Some(v.to_string()),
             "Type" => kind = Some(v.to_string()),
             _ if !lang.is_empty() && k == lang_key => name_loc = Some(unescape(v)),
@@ -68,6 +72,7 @@ pub fn parse_desktop(text: &str, lang: &str) -> Option<DesktopApp> {
         mime,
         terminal,
         path: PathBuf::new(),
+        icon,
     })
 }
 
@@ -399,7 +404,13 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Programs are named in the language of the interface.
 fn lang() -> String {
+    match crate::i18n::language() {
+        0 => return "ru".into(),
+        1 => return String::new(),
+        _ => {}
+    }
     let l = std::env::var("LC_MESSAGES").or_else(|_| std::env::var("LANG")).unwrap_or_default();
     if l.starts_with("ru") { "ru".into() } else { String::new() }
 }
@@ -528,7 +539,81 @@ fn ranked(db: &Db, mime: &str) -> Vec<DesktopApp> {
 /// Applications that can open `path`, best first. May run `xdg-mime`; call
 /// from a background thread.
 pub fn apps_for(path: &Path) -> Vec<DesktopApp> {
+    #[cfg(windows)]
+    return registered(&extension(path));
+    #[cfg(not(windows))]
     apps_for_mime(&mime_of(path))
+}
+
+/// Gets what the menu of `path` needs before it is asked for, so that the
+/// menu opens at once. Off the UI thread.
+pub fn warm(path: &Path) {
+    for app in apps_for(path) {
+        app_icon(&app);
+    }
+}
+
+/// Programs registered for `ext`. Kept for a minute: asking Windows takes
+/// longer than a menu should.
+#[cfg(windows)]
+fn registered(ext: &str) -> Vec<DesktopApp> {
+    type Known = std::collections::HashMap<String, (std::time::Instant, Vec<DesktopApp>)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let ext = ext.to_lowercase();
+    let lock = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, apps)) = lock().get_or_insert_default().get(&ext)
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return apps.clone();
+    }
+    let apps: Vec<DesktopApp> = folderfox_win::assoc::list(&ext)
+        .into_iter()
+        .map(|h| DesktopApp {
+            id: h.name,
+            name: h.label,
+            exec: String::new(),
+            mime: Vec::new(),
+            terminal: false,
+            path: PathBuf::new(),
+            icon: h.icon.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        })
+        .collect();
+    lock().get_or_insert_default().insert(ext, (std::time::Instant::now(), apps.clone()));
+    apps
+}
+
+#[cfg(windows)]
+fn extension(path: &Path) -> String {
+    path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Every installed application by name, for "Another application" (Linux;
+/// Windows has its own dialog).
+pub fn all_apps() -> Vec<DesktopApp> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
+    let mut apps = db().apps.clone();
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps.dedup_by(|a, b| a.name == b.name && a.exec == b.exec);
+    apps
+}
+
+/// The icon of `app`, about 16 px wide (drawn at twice that). Blocks; kept
+/// for the next menu.
+pub fn app_icon(app: &DesktopApp) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+    type Icons = std::collections::HashMap<String, Option<std::sync::Arc<gpui_kit::RenderImage>>>;
+    static ICONS: std::sync::Mutex<Option<Icons>> = std::sync::Mutex::new(None);
+    if app.icon.is_empty() {
+        return None;
+    }
+    let lock = || ICONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = lock().get_or_insert_default().get(&app.icon) {
+        return known.clone();
+    }
+    let icon = crate::icon_theme::app_icon(&app.icon);
+    lock().get_or_insert_default().insert(app.icon.clone(), icon.clone());
+    icon
 }
 
 pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
@@ -537,6 +622,11 @@ pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
 
 /// Starts `app` with `files`. Terminal apps run inside `$TERMINAL -e`.
 pub fn launch(app: &DesktopApp, files: &[PathBuf]) -> Result<(), String> {
+    #[cfg(windows)]
+    if app.exec.is_empty() {
+        let ext = files.first().map(|f| extension(f)).unwrap_or_default();
+        return folderfox_win::assoc::open(&ext, &app.id, files);
+    }
     use std::process::{Command, Stdio};
     let cwd = files.first().and_then(|f| f.parent()).map(Path::to_path_buf);
     let argvs = expand_exec(app, files);
@@ -604,6 +694,7 @@ mod tests {
 
     fn app(exec: &str) -> DesktopApp {
         DesktopApp {
+            icon: String::new(),
             id: "x.desktop".into(),
             name: "X".into(),
             exec: exec.into(),

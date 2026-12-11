@@ -51,6 +51,54 @@ pub fn volume_set(first: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// `path` + ".001": the name of part `n` of a split archive.
+pub fn part_path(path: &Path, n: u64) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{n:03}"));
+    path.with_file_name(name)
+}
+
+/// Cuts the finished file `path` into `path.001`, `path.002`... of `size` bytes
+/// (the last one may be smaller) and returns the first part. The file is taken
+/// apart from its end, so this needs room for one more part, not for a second
+/// copy. A file that fits one part stays as it is. On failure or cancel nothing
+/// is left behind.
+pub fn split_file(path: &Path, size: u64, obs: &dyn crate::Observer) -> Result<PathBuf, String> {
+    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if size == 0 || len <= size {
+        return Ok(path.to_path_buf());
+    }
+    let count = len.div_ceil(size);
+    // The one after the last, too: it would be read as a part of this archive.
+    if (1..=count + 1).any(|n| std::fs::symlink_metadata(part_path(path, n)).is_ok()) {
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{}: already exists", part_path(path, 1).display()));
+    }
+    let cut = || -> io::Result<()> {
+        let mut whole = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        for n in (2..=count).rev() {
+            let from = (n - 1) * size;
+            whole.seek(SeekFrom::Start(from))?;
+            let mut part = std::fs::OpenOptions::new().write(true).create_new(true).open(part_path(path, n))?;
+            // The bytes were reported while packing.
+            let mut tail = crate::ObservedReader::new(&mut whole, obs, false);
+            io::copy(&mut tail, &mut part)?;
+            part.sync_all()?;
+            whole.set_len(from)?;
+        }
+        drop(whole);
+        std::fs::rename(path, part_path(path, 1))
+    };
+    cut().map_err(|e| {
+        for n in 1..=count {
+            let _ = std::fs::remove_file(part_path(path, n));
+        }
+        let _ = std::fs::remove_file(path);
+        if obs.cancelled() { crate::CANCELLED.to_string() } else { e.to_string() }
+    })?;
+    Ok(part_path(path, 1))
+}
+
 /// Chains multiple files into a single seekable reader.
 pub struct VolumeReader {
     parts: Vec<(File, u64)>,

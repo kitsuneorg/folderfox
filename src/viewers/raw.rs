@@ -25,6 +25,9 @@ struct Meta {
     make: String,
     model: String,
     orientation: Option<u8>,
+    /// DateTimeOriginal, or the time the file was last written by the camera.
+    taken: Option<String>,
+    written: Option<String>,
     /// (offset, length) of JPEG candidates inside the TIFF data.
     jpegs: Vec<(usize, usize)>,
 }
@@ -123,6 +126,14 @@ impl<'a> Tiff<'a> {
                     0x0110 if top && index == 0 && m.model.is_empty() => m.model = self.string(e),
                     0x0112 if top && index == 0 && m.orientation.is_none() => {
                         m.orientation = first_num().and_then(|v| u8::try_from(v).ok());
+                    }
+                    0x0132 if top && index == 0 => m.written = Some(self.string(e)),
+                    0x9003 if m.taken.is_none() => m.taken = Some(self.string(e)),
+                    // The EXIF block of its own.
+                    0x8769 if depth < 3 => {
+                        for sub in self.nums(e, 1) {
+                            self.walk(sub, depth + 1, seen, m, false);
+                        }
                     }
                     0x0103 => comp = first_num(),
                     0x0111 if e.count == 1 => so = first_num(),
@@ -236,10 +247,41 @@ fn jpeg_exif(d: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// How much of a photo is read for its EXIF block, which comes first.
+const HEAD_READ: u64 = 256 << 10;
+
+/// Width by height as shown, and when it was taken by the camera's clock.
+/// Reads only the start of the file.
+pub fn photo_facts(path: &Path) -> (Option<f32>, Option<chrono::NaiveDateTime>) {
+    let mut head = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(HEAD_READ).read_to_end(&mut head);
+    }
+    let meta = jpeg_exif(&head).map(tiff_meta).unwrap_or_else(|| tiff_meta(&head));
+    let taken = [meta.taken, meta.written].into_iter().flatten().find_map(|t| {
+        let t = chrono::NaiveDateTime::parse_from_str(t.trim(), "%Y:%m:%d %H:%M:%S").ok()?;
+        // A camera whose clock was never set.
+        (chrono::Datelike::year(&t) > 1980).then_some(t)
+    });
+    let raw = path.extension().is_some_and(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()));
+    let size = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .ok()
+        // The first picture in a RAW file is often a small preview of another shape.
+        .filter(|_| !raw)
+        .and_then(|r| r.into_dimensions().ok())
+        .filter(|(w, h)| *w > 0 && *h > 0);
+    let aspect = size.map(|(w, h)| {
+        let a = w as f32 / h as f32;
+        if matches!(meta.orientation, Some(5..=8)) { 1. / a } else { a }
+    });
+    (aspect, taken)
+}
+
 fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
-    let f = std::fs::File::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&e]))?;
+    let f = std::fs::File::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&crate::i18n::say(&e)]))?;
     let mut buf = Vec::new();
-    f.take(MAX_READ).read_to_end(&mut buf).map_err(|e| trf("Ошибка чтения: {}", &[&e]))?;
+    f.take(MAX_READ).read_to_end(&mut buf).map_err(|e| trf("Ошибка чтения: {}", &[&crate::i18n::say(&e)]))?;
     Ok(buf)
 }
 
@@ -302,7 +344,7 @@ pub fn load(path: &Path) -> Result<(Bgra, Info), String> {
         }
         let mut info = Info::new();
         let cam = if meta.model.starts_with(&meta.make) || meta.make.is_empty() {
-            meta.model.clone()
+            meta.model
         } else {
             format!("{} {}", meta.make, meta.model)
         };
@@ -342,6 +384,42 @@ mod tests {
         e.extend(count.to_le_bytes());
         e.extend(val.to_le_bytes());
         e
+    }
+
+    #[test]
+    fn date_and_shape_of_a_photo() {
+        // A TIFF block: orientation 6 and a pointer to the EXIF block with the date.
+        let date = b"2024:05:01 12:34:56\0";
+        let mut t: Vec<u8> = b"II*\0".to_vec();
+        t.extend(8u32.to_le_bytes());
+        let entry = |tag: u16, typ: u16, n: u32, v: u32| {
+            [tag.to_le_bytes().to_vec(), typ.to_le_bytes().to_vec(), n.to_le_bytes().to_vec(), v.to_le_bytes().to_vec()].concat()
+        };
+        t.extend(2u16.to_le_bytes());
+        t.extend(entry(0x0112, 3, 1, 6));
+        t.extend(entry(0x8769, 4, 1, 38));
+        t.extend(0u32.to_le_bytes());
+        assert_eq!(t.len(), 38);
+        t.extend(1u16.to_le_bytes());
+        t.extend(entry(0x9003, 2, 20, 56));
+        t.extend(0u32.to_le_bytes());
+        t.extend(date);
+        let mut jpeg = Vec::new();
+        image::DynamicImage::new_rgb8(40, 20)
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut app1 = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        app1.extend(((t.len() + 8) as u16).to_be_bytes());
+        app1.extend(b"Exif\0\0");
+        app1.extend(&t);
+        app1.extend(&jpeg[2..]);
+        let path = std::env::temp_dir().join(format!("folderfox-exif-{}.jpg", std::process::id()));
+        std::fs::write(&path, app1).unwrap();
+        let (aspect, taken) = photo_facts(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(aspect, Some(0.5));
+        assert_eq!(taken.unwrap().to_string(), "2024-05-01 12:34:56");
+        assert_eq!(photo_facts(Path::new("/nonexistent.jpg")), (None, None));
     }
 
     #[test]

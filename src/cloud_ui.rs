@@ -167,6 +167,39 @@ fn save_profiles(p: &CloudProfiles) -> Result<Vec<String>, String> {
     written.map(|()| unsaved)
 }
 
+/// Asks before an account is forgotten together with its password.
+pub fn ask_remove(name: &str, window: &mut Window, cx: &mut App, go: impl Fn(&mut Window, &mut App) + 'static) {
+    let (go, text) = (Rc::new(go), trf("Аккаунт «{}» и сохранённый пароль будут удалены. Файлы в облаке останутся.", &[&name]));
+    window.open_centered(cx, move |dialog, _, _| {
+        let go = go.clone();
+        dialog.title(tr("Отключить облако?")).w(crate::ui::s(460.)).child(div().child(text.clone())).footer(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .justify_end()
+                .child(
+                    Button::new("cloud-ask-no").label(tr("Отмена")).on_click(|_, window, cx| window.close_dialog(cx)),
+                )
+                .child(Button::new("cloud-ask-yes").primary().label(tr("Отключить")).on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    go(window, cx);
+                })),
+        )
+    });
+}
+
+/// Removes the account after a question; a failure is told in `window`.
+pub fn remove_asking(id: String, name: &str, window: &mut Window, cx: &mut App) {
+    ask_remove(name, window, cx, move |window, cx| {
+        if let Err(e) = remove_profile(&id, cx) {
+            window.push_notification(
+                trf("Не удалось сохранить список облаков: {}", &[&crate::i18n::say(&e)]),
+                cx,
+            );
+        }
+    });
+}
+
 /// Removes a saved cloud/FTP profile and refreshes all FolderFox windows (sidebar + home).
 pub fn remove_profile(id: &str, cx: &mut App) -> Result<(), String> {
     let mut profiles = load_profiles();
@@ -191,7 +224,7 @@ pub fn open(on_open: OpenAccount, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| CloudModal::new(on_open, window, cx));
     window.open_centered(cx, move |dialog, _, _| {
         dialog
-            .title(tr("Облака и FTP (Nextcloud / Immich / Cloudreve / WebDAV / FTP)"))
+            .title(tr("Облака и серверы"))
             .w(crate::ui::s(700.))
             .child(view.clone())
     });
@@ -208,6 +241,7 @@ struct CloudModal {
     user_in: Entity<InputState>,
     secret_in: Entity<InputState>,
     key_in: Entity<InputState>,
+    ssh_hosts: Vec<crate::sshconfig::SshHost>,
 }
 
 impl CloudModal {
@@ -228,6 +262,7 @@ impl CloudModal {
             user_in,
             secret_in,
             key_in,
+            ssh_hosts: crate::sshconfig::hosts().into_iter().take(24).collect(),
         }
     }
 
@@ -239,7 +274,7 @@ impl CloudModal {
                     crate::linux_vault::clear_secret(id);
                     session_secret_clear(id);
                 }
-                Err(e) => self.error = Some(trf("Не удалось сохранить список облаков: {}", &[&e])),
+                Err(e) => self.error = Some(trf("Не удалось сохранить список облаков: {}", &[&crate::i18n::say(&e)])),
             }
             cx.refresh_windows();
             cx.notify();
@@ -261,7 +296,7 @@ impl Render for CloudModal {
         if ftp_enabled {
             kinds.push(CloudKind::Ftp);
         }
-        kinds.push(CloudKind::Sftp);
+        kinds.extend([CloudKind::Sftp, CloudKind::S3]);
         let mut kind_row = h_flex().gap_1().flex_wrap();
         for (i, kind) in kinds.into_iter().enumerate() {
             kind_row = kind_row.child(
@@ -279,14 +314,15 @@ impl Render for CloudModal {
         let kind_hint = match self.new_kind {
             CloudKind::Immich => tr("Immich: URL (https://imm.example.com) + API-ключ (логин пусто) ИЛИ Email + Пароль."),
             CloudKind::Cloudreve => tr("Cloudreve v4: URL сервера + Email и пароль аккаунта (или токен доступа без логина). Для v3 и WebDAV: URL/dav + логин и пароль WebDAV."),
-            CloudKind::Sftp => tr("SFTP: сервер (host, host:порт или алиас из ~/.ssh/config) и логин; пароль ИЛИ файл ключа (тогда пароль — это фраза ключа). Без них используются ssh-agent и ключи из ~/.ssh. Ключ сервера проверяется по ~/.ssh/known_hosts."),
+            CloudKind::Sftp => tr("SFTP: сервер (host, host:порт или алиас из ~/.ssh/config) и логин; пароль ИЛИ файл ключа (тогда пароль — это фраза ключа). Без них используются ssh-agent и ключи из ~/.ssh. Ключ сервера проверяется по ~/.ssh/known_hosts. ProxyJump из ~/.ssh/config учитывается."),
+            CloudKind::S3 => tr("S3 (Amazon, MinIO, Cloudflare R2, Backblaze B2 и другие): адрес сервера, за ним можно указать бакет и папку — https://s3.example.com/bucket/folder. Логин — это Access key, пароль — Secret key. Без бакета откроется их список."),
             CloudKind::Ftp => tr("Для FTP укажите ftp://host:21 или ftps://host:21 (шифрование), логин и пароль."),
             _ => tr("Укажите URL сервера, логин и пароль (или пароль приложения / токен)."),
         };
 
         let mut prof_row = h_flex().gap_1p5().flex_wrap();
         for (i, p) in self.profiles.profiles.iter().enumerate() {
-            let (id_open, id_del) = (p.id.clone(), p.id.clone());
+            let (id_open, id_del, name_del) = (p.id.clone(), p.id.clone(), p.name.clone());
             prof_row = prof_row.child(
                 h_flex()
                     .items_center()
@@ -312,9 +348,12 @@ impl Render for CloudModal {
                             .xsmall()
                             .icon(IconName::Close)
                             .tooltip(tr("Отключить"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |_, _, window, cx| {
                                 cx.stop_propagation();
-                                this.disconnect(&id_del, cx);
+                                let (me, id) = (cx.entity().downgrade(), id_del.clone());
+                                ask_remove(&name_del, window, cx, move |_, cx| {
+                                    let _ = me.update(cx, |this, cx| this.disconnect(&id, cx));
+                                });
                             })),
                     ),
             );
@@ -365,6 +404,7 @@ impl Render for CloudModal {
                                     root_path: String::new(),
                                     insecure_tls: this.new_kind == CloudKind::Immich && this.new_insecure_tls,
                                     key_file: if this.new_kind == CloudKind::Sftp { this.key_in.read(cx).value().trim().to_string() } else { String::new() },
+                                    jumps: Vec::new(),
                                 });
                                 match save_profiles(&this.profiles) {
                                     Ok(unsaved) if unsaved.is_empty() => {}
@@ -374,7 +414,7 @@ impl Render for CloudModal {
                                     ),
                                     Err(e) => {
                                         this.profiles.remove(&new_id);
-                                        this.error = Some(trf("Не удалось сохранить список облаков: {}", &[&e]));
+                                        this.error = Some(trf("Не удалось сохранить список облаков: {}", &[&crate::i18n::say(&e)]));
                                         cx.notify();
                                         return;
                                     }
@@ -391,6 +431,27 @@ impl Render for CloudModal {
                     ),
             )
             .when(self.new_kind == CloudKind::Sftp, |d| d.child(Input::new(&self.key_in)))
+            .when(self.new_kind == CloudKind::Sftp && !self.ssh_hosts.is_empty(), |d| {
+                let hosts = self.ssh_hosts.iter().enumerate().map(|(i, h)| {
+                    let alias = h.alias.clone();
+                    Button::new(("cssh", i)).ghost().xsmall().label(h.alias.clone()).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            // The rest of the fields come from the config at every connection.
+                            this.url_in.update(cx, |i, cx| i.set_value(alias.clone(), window, cx));
+                            if this.name_in.read(cx).value().trim().is_empty() {
+                                this.name_in.update(cx, |i, cx| i.set_value(alias.clone(), window, cx));
+                            }
+                        },
+                    ))
+                });
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(div().text_xs().text_color(muted).child(tr("Из ~/.ssh/config:")))
+                        .children(hosts),
+                )
+            })
             .child(div().text_xs().text_color(muted).child(kind_hint))
             .when(self.new_kind == CloudKind::Ftp, |d| {
                 d.child(
@@ -461,7 +522,7 @@ impl Render for CloudModal {
 pub fn ask_host_key(req: crate::cloud_vfs::HostKeyRequest, window: &mut Window, cx: &mut App) {
     let q = req.query.clone();
     let reply = Rc::new(std::cell::RefCell::new(Some(req.reply)));
-    let (yes, no) = (reply.clone(), reply.clone());
+    let (yes, no) = (reply.clone(), reply);
     let body = trf(
         "Сервер {} (порт {}) подключается впервые. Тип ключа: {}. Отпечаток: {}. Сверьте отпечаток с тем, что показывает администратор сервера. Если доверять, ключ будет записан в ~/.ssh/known_hosts.",
         &[&q.host, &q.port, &q.key_type, &q.fingerprint],
@@ -487,7 +548,7 @@ pub fn ask_host_key(req: crate::cloud_vfs::HostKeyRequest, window: &mut Window, 
                     .justify_end()
                     .gap_2()
                     .child(Button::new("hk-no").label(tr("Отмена")).on_click({
-                        let no = no.clone();
+                        let no = no;
                         move |_, window, cx| {
                             if let Some(tx) = no.borrow_mut().take() {
                                 let _ = tx.send(false);

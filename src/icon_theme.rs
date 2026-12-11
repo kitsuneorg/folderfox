@@ -64,12 +64,12 @@ pub fn generation() -> u64 {
 
 /// True while a freedesktop theme (system or named) supplies the icons.
 pub fn freedesktop_active() -> bool {
-    matches!(*MODE.lock().unwrap(), Mode::System | Mode::Theme(_))
+    matches!(*MODE.lock().unwrap_or_else(|e| e.into_inner()), Mode::System | Mode::Theme(_))
 }
 
 /// Re-reads installed themes and the desktop setting.
 pub fn rescan() {
-    *THEMES.lock().unwrap() = None;
+    *THEMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -77,7 +77,7 @@ static THEMES: Mutex<Option<Vec<icon_fd::ThemeInfo>>> = Mutex::new(None);
 
 /// Installed freedesktop themes, scanned once and cached until `rescan`.
 pub fn installed_themes() -> Vec<icon_fd::ThemeInfo> {
-    let mut g = THEMES.lock().unwrap();
+    let mut g = THEMES.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(|| icon_fd::list_themes(&icon_fd::icon_roots())).clone()
 }
 
@@ -135,7 +135,7 @@ impl Loader {
         let mode = match &self.fixed_theme {
             Some(Some(id)) => Mode::Theme(id.clone()),
             Some(None) => Mode::System,
-            None => MODE.lock().unwrap().clone(),
+            None => MODE.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         };
         self.theme = match mode {
             Mode::Theme(id) => id,
@@ -194,6 +194,31 @@ impl Loader {
             icon_fd::mime_icon_names(&mime, self.mime.generic_icon(&mime))
         }
     }
+}
+
+/// The icon of an application for menus: `icon` is the name or file from its
+/// desktop entry; on Windows the program or picture that holds the icon.
+pub fn app_icon(icon: &str) -> Option<Arc<RenderImage>> {
+    const SIZE: u32 = 16;
+    #[cfg(windows)]
+    let bitmap = {
+        let path = PathBuf::from(icon);
+        let wait = std::time::Duration::from_millis(400);
+        folderfox_win::sta::call(wait, wait, move |_| crate::preview::shell_icon(&path, SIZE * 2)).ok().flatten()
+    };
+    #[cfg(not(windows))]
+    let bitmap = if Path::new(icon).is_absolute() {
+        icon_fd::render_icon(Path::new(icon), SIZE * 2)
+    } else {
+        // Reading the theme's index takes a moment: once for all menus.
+        static LOADER: Mutex<Option<Loader>> = Mutex::new(None);
+        let mut loader = LOADER.lock().unwrap_or_else(|e| e.into_inner());
+        let loader = loader.get_or_insert_with(|| Loader::for_preview(None));
+        // Some entries name the file: "app.png".
+        let stem = icon.strip_suffix(".png").or_else(|| icon.strip_suffix(".svg")).unwrap_or(icon);
+        loader.load_names(&[stem.to_string()], SIZE)
+    };
+    bitmap.and_then(bgra_image)
 }
 
 /// One icon shown in the settings preview of an icon pack.
@@ -309,7 +334,7 @@ pub fn list_packs() -> Vec<String> {
 pub fn set_active(setting: &str) {
     let mode = parse_setting(setting);
     {
-        let mut m = MODE.lock().unwrap();
+        let mut m = MODE.lock().unwrap_or_else(|e| e.into_inner());
         if *m != mode {
             *m = mode.clone();
             GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -323,7 +348,7 @@ pub fn set_active(setting: &str) {
 
 /// Activates a legacy folder pack by name (empty = none).
 fn set_active_folder(pack_name: &str) {
-    let mut g = ACTIVE_PACK.lock().unwrap();
+    let mut g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
     if pack_name.trim().is_empty() {
         *g = None;
         return;
@@ -348,7 +373,7 @@ fn set_active_folder(pack_name: &str) {
 
 /// Looks up an icon override for a folder or file extension from the active icon pack.
 pub fn lookup(is_dir: bool, ext: &str) -> Option<Arc<RenderImage>> {
-    let mut g = ACTIVE_PACK.lock().unwrap();
+    let mut g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
     let cache = g.as_mut()?;
     let key = if is_dir {
         "folder".to_string()
@@ -401,8 +426,7 @@ fn load_icon_from_dir(dir: &Path, stem: &str) -> Option<Arc<RenderImage>> {
 
 fn render_svg(path: &Path, size: u32) -> Option<Arc<RenderImage>> {
     let data = std::fs::read(path).ok()?;
-    let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(&data, &opt).ok()?;
+    let tree = crate::viewers::svg::parse(&data).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
     let ts = tree.size();
     let sx = size as f32 / ts.width().max(1.0);

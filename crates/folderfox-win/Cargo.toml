@@ -1,6 +1,6 @@
 [package]
 name = "folderfox-win"
-version = "0.1.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -9,9 +9,9 @@ publish = false
 [target.'cfg(windows)'.dependencies]
 crc32fast = "1"
 folderfox-core = { path = "../folderfox-core" }
-windows-core = "0.62"
-windows-collections = "0.3"
-windows = { version = "0.62", features = [
+windows-core = "0.101"
+windows-collections = "0.101"
+windows = { version = "0.101", features = [
     "Foundation",
     "Foundation_Collections",
     "Storage",
@@ -19,6 +19,7 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "System",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_WNet",
     "Win32_Security",

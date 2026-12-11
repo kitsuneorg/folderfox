@@ -1,6 +1,6 @@
 [package]
 name = "folderfox-setup"
-version = "0.1.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -12,12 +12,12 @@ name = "folderfox-setup"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.11.0"
+gpui-kit = "0.13.0"
 # Same build as the main crate's (already in the tree): the embedded payload is a zip.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",

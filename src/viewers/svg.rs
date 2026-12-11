@@ -3,7 +3,7 @@
 
 use crate::i18n::{tr, trf};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use super::{Bgra, Info};
@@ -25,14 +25,48 @@ pub fn clear_cache() {
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-fn fonts() -> Arc<resvg::usvg::fontdb::Database> {
-    static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
-    DB.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    })
-    .clone()
+/// The system fonts. Linux seldom has Times New Roman or Arial, the defaults
+/// of the library, and text that names no font would not be drawn at all.
+fn fonts() -> resvg::usvg::fontdb::Database {
+    use resvg::usvg::fontdb::{Database, Family, Query};
+    fn has(db: &Database, family: Family) -> bool {
+        db.query(&Query { families: &[family], ..Default::default() }).is_some()
+    }
+    fn pick(db: &Database, names: &[&str]) -> Option<String> {
+        let known = names.iter().find(|n| has(db, Family::Name(n))).map(|n| n.to_string());
+        known.or_else(|| Some(db.faces().next()?.families.first()?.0.clone()))
+    }
+    let mut db = Database::new();
+    db.load_system_fonts();
+    const SERIF: &[&str] = &["Liberation Serif", "DejaVu Serif", "Noto Serif", "FreeSerif"];
+    const SANS: &[&str] = &["Liberation Sans", "DejaVu Sans", "Noto Sans", "FreeSans"];
+    const MONO: &[&str] = &["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", "FreeMono"];
+    if !has(&db, Family::Serif)
+        && let Some(name) = pick(&db, SERIF)
+    {
+        db.set_serif_family(name);
+    }
+    if !has(&db, Family::SansSerif)
+        && let Some(name) = pick(&db, SANS)
+    {
+        db.set_sans_serif_family(name);
+    }
+    if !has(&db, Family::Monospace)
+        && let Some(name) = pick(&db, MONO)
+    {
+        db.set_monospace_family(name);
+    }
+    db
+}
+
+/// Reads a drawing. Only images embedded as `data:` URLs are taken: linked
+/// files would be read from disk or, for \\server paths, make Windows
+/// authenticate to that server.
+pub fn parse(data: &[u8]) -> Result<resvg::usvg::Tree, String> {
+    static FONTS: LazyLock<resvg::usvg::FontdbResolver> = LazyLock::new(|| resvg::usvg::FontdbResolver::new(fonts));
+    let mut resolvers = resvg::usvg::Resolvers { font: &*FONTS, ..Default::default() };
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default(), &resolvers).map_err(|e| e.to_string())
 }
 
 /// Renders the drawing so its longer side is `side` px.
@@ -78,15 +112,11 @@ fn load(path: &Path) -> Result<Arc<resvg::usvg::Tree>, String> {
             if e == "LIMIT_EXCEEDED" {
                 tr("Файл слишком большой для предпросмотра").into()
             } else {
-                trf("SVGZ не распаковался: {}", &[&e])
+                trf("SVGZ не распаковался: {}", &[&crate::i18n::say(&e)])
             }
         })?;
     }
-    let mut options = resvg::usvg::Options { fontdb: fonts(), ..Default::default() };
-    // Only images embedded as data: URLs. Linked files would be read from
-    // disk or, for \\server paths, make Windows authenticate to that server.
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    let tree = resvg::usvg::Tree::from_data(&data, &options).map_err(|e| trf("SVG не прочитан: {}", &[&e]))?;
+    let tree = parse(&data).map_err(|e| trf("SVG не прочитан: {}", &[&crate::i18n::say(&e)]))?;
     let size = tree.size();
     if size.width() <= 0. || size.height() <= 0. {
         return Err(tr("Пустой рисунок").into());

@@ -4,6 +4,8 @@
 //! on the GPUI UI thread.
 
 #[cfg(windows)]
+pub mod assoc;
+#[cfg(windows)]
 pub mod dialog_reg;
 #[cfg(windows)]
 pub mod explorer_catch;

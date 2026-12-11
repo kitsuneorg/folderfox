@@ -72,18 +72,24 @@ fn reader(s: &str) -> Reader<&[u8]> {
 }
 
 fn attr(e: &BytesStart, local: &str) -> Option<String> {
-    e.attributes().flatten().find(|a| a.key.local_name().as_ref() == local.as_bytes()).map(|a| {
-        a.unescape_value().map(|v| v.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned())
+    e.attributes().flatten().find(|a| a.key.local_name().as_ref() == local).map(|a| {
+        a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map(|v| v.into_owned()).unwrap_or_else(|_| a.value.to_string())
     })
 }
 
 /// The `r:id` style attribute (any prefix), as opposed to a plain `id`.
 fn rid(e: &BytesStart) -> Option<String> {
-    e.attributes().flatten().find(|a| a.key.as_ref().ends_with(b":id")).map(|a| String::from_utf8_lossy(&a.value).into_owned())
+    e.attributes().flatten().find(|a| a.key.as_ref().ends_with(":id")).map(|a| a.value.to_string())
 }
 
 fn txt(t: &quick_xml::events::BytesText) -> String {
-    t.unescape().map(|c| c.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(t).into_owned())
+    t.xml10_content().into_owned()
+}
+
+/// `&amp;`, `&#39;` and the like: the reader gives them apart from the text.
+fn entity(r: &quick_xml::events::BytesRef) -> String {
+    let whole = format!("&{};", &**r);
+    quick_xml::escape::unescape(&whole).map(|s| s.into_owned()).unwrap_or(whole)
 }
 
 fn truncate_chars(s: &mut String, max: usize) {
@@ -116,7 +122,7 @@ fn rels(z: &mut Zip, path: &str) -> HashMap<String, String> {
     let mut r = reader(&xml);
     while let Ok(ev) = r.read_event() {
         match ev {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"Relationship" => {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "Relationship" => {
                 if let (Some(id), Some(t)) = (attr(&e, "Id"), attr(&e, "Target")) {
                     m.insert(id, t);
                 }
@@ -135,18 +141,23 @@ fn core_info(z: &mut Zip, odf: bool, info: &mut Info) {
     let name = if odf { "meta.xml" } else { "docProps/core.xml" };
     let Some(xml) = part(z, name) else { return };
     let mut r = reader(&xml);
-    let mut cur = String::new();
+    let (mut cur, mut text) = (String::new(), String::new());
     let (mut title, mut author, mut modby, mut date) = (String::new(), String::new(), String::new(), String::new());
     while let Ok(ev) = r.read_event() {
         match ev {
-            Event::Start(e) => cur = String::from_utf8_lossy(e.local_name().as_ref()).into_owned(),
-            Event::End(_) => cur.clear(),
-            Event::Text(t) => {
-                let v = txt(&t).trim().to_string();
+            Event::Start(e) => {
+                cur = e.local_name().as_ref().to_string();
+                text.clear();
+            }
+            Event::Text(t) => text.push_str(&txt(&t)),
+            Event::GeneralRef(r) => text.push_str(&entity(&r)),
+            Event::End(_) => {
+                let v = std::mem::take(&mut text).trim().to_string();
+                let tag = std::mem::take(&mut cur);
                 if v.is_empty() {
                     continue;
                 }
-                match (odf, cur.as_str()) {
+                match (odf, tag.as_str()) {
                     (_, "title") => title = v,
                     (false, "creator") | (true, "initial-creator") => author = v,
                     (false, "lastModifiedBy") | (true, "creator") => modby = v,
@@ -183,22 +194,23 @@ fn docx(z: &mut Zip) -> Result<String, String> {
     while let Ok(ev) = r.read_event() {
         match ev {
             Event::Start(e) => match e.local_name().as_ref() {
-                b"t" => in_t = true,
-                b"tab" => out.push('\t'),
-                b"br" | b"cr" => out.push('\n'),
+                "t" => in_t = true,
+                "tab" => out.push('\t'),
+                "br" | "cr" => out.push('\n'),
                 _ => {}
             },
             Event::Empty(e) => match e.local_name().as_ref() {
-                b"tab" => out.push('\t'),
-                b"br" | b"cr" => out.push('\n'),
+                "tab" => out.push('\t'),
+                "br" | "cr" => out.push('\n'),
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
-                b"t" => in_t = false,
-                b"p" => out.push('\n'),
+                "t" => in_t = false,
+                "p" => out.push('\n'),
                 _ => {}
             },
             Event::Text(t) if in_t => out.push_str(&txt(&t)),
+            Event::GeneralRef(r) if in_t => out.push_str(&entity(&r)),
             Event::Eof => break,
             _ => {}
         }
@@ -436,17 +448,18 @@ fn slide_text(xml: &str) -> String {
     while let Ok(ev) = r.read_event() {
         match ev {
             Event::Start(e) => match e.local_name().as_ref() {
-                b"t" => in_t = true,
-                b"br" => out.push('\n'),
+                "t" => in_t = true,
+                "br" => out.push('\n'),
                 _ => {}
             },
-            Event::Empty(e) if e.local_name().as_ref() == b"br" => out.push('\n'),
+            Event::Empty(e) if e.local_name().as_ref() == "br" => out.push('\n'),
             Event::End(e) => match e.local_name().as_ref() {
-                b"t" => in_t = false,
-                b"p" if !out.ends_with('\n') && !out.is_empty() => out.push('\n'),
+                "t" => in_t = false,
+                "p" if !out.ends_with('\n') && !out.is_empty() => out.push('\n'),
                 _ => {}
             },
             Event::Text(t) if in_t => out.push_str(&txt(&t)),
+            Event::GeneralRef(r) if in_t => out.push_str(&entity(&r)),
             Event::Eof => break,
             _ => {}
         }
@@ -464,7 +477,7 @@ fn pptx(z: &mut Zip) -> Result<(Vec<String>, usize), String> {
         let mut r = reader(&p);
         while let Ok(ev) = r.read_event() {
             match ev {
-                Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"sldId" => {
+                Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "sldId" => {
                     if let Some(t) = rid(&e).and_then(|id| rel.get(&id)) {
                         paths.push(resolve("ppt", t));
                     }
@@ -581,79 +594,79 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
 
         match ev {
             Event::Start(e) => match e.name().local_name().as_ref() {
-                b"p" | b"h" if matches!(kind, OdfKind::Text | OdfKind::Sheets | OdfKind::Slides) => {
+                "p" | "h" if matches!(kind, OdfKind::Text | OdfKind::Sheets | OdfKind::Slides) => {
                     if para_depth == 0 {
                         para.clear();
                     }
                     para_depth += 1;
                 }
-                b"tab" if para_depth > 0 => para.push('\t'),
-                b"line-break" if para_depth > 0 => para.push('\n'),
-                b"s" if para_depth > 0 => para.extend(std::iter::repeat_n(' ', rep(&e, "c").min(64))),
-                b"table" if matches!(kind, OdfKind::Sheets) => {
+                "tab" if para_depth > 0 => para.push('\t'),
+                "line-break" if para_depth > 0 => para.push('\n'),
+                "s" if para_depth > 0 => para.extend(std::iter::repeat_n(' ', rep(&e, "c").min(64))),
+                "table" if matches!(kind, OdfKind::Sheets) => {
                     table_depth += 1;
                     if table_depth == 1 {
                         sheet = Sheet { name: attr(&e, "name").unwrap_or_default(), rows: Vec::new(), styles: Vec::new(), widths: Vec::new() };
                     }
                 }
-                b"table-row" if table_depth == 1 => {
+                "table-row" if table_depth == 1 => {
                     row.clear();
                     row_rep = rep(&e, "number-rows-repeated");
                 }
-                b"table-cell" | b"covered-table-cell" if table_depth == 1 => {
+                "table-cell" | "covered-table-cell" if table_depth == 1 => {
                     cell.clear();
                     cell_rep = rep(&e, "number-columns-repeated");
                     in_cell = true;
                 }
-                b"page" if matches!(kind, OdfKind::Slides) => page = Some(String::new()),
+                "page" if matches!(kind, OdfKind::Slides) => page = Some(String::new()),
                 _ => {}
             },
             Event::Empty(e) => match e.name().local_name().as_ref() {
-                b"p" | b"h" if matches!(kind, OdfKind::Text | OdfKind::Sheets | OdfKind::Slides) => {
+                "p" | "h" if matches!(kind, OdfKind::Text | OdfKind::Sheets | OdfKind::Slides) => {
                     if para_depth == 0 {
                         finish_para(String::new(), in_cell, &mut cell, &mut page, &mut o);
                     }
                 }
-                b"tab" if para_depth > 0 => para.push('\t'),
-                b"line-break" if para_depth > 0 => para.push('\n'),
-                b"s" if para_depth > 0 => para.extend(std::iter::repeat_n(' ', rep(&e, "c").min(64))),
-                b"table" if matches!(kind, OdfKind::Sheets) && table_depth == 0 => {
+                "tab" if para_depth > 0 => para.push('\t'),
+                "line-break" if para_depth > 0 => para.push('\n'),
+                "s" if para_depth > 0 => para.extend(std::iter::repeat_n(' ', rep(&e, "c").min(64))),
+                "table" if matches!(kind, OdfKind::Sheets) && table_depth == 0 => {
                     let name = attr(&e, "name").unwrap_or_default();
                     if o.sheets.len() < MAX_SHEETS {
                         o.sheets.push(Sheet { name, rows: Vec::new(), styles: Vec::new(), widths: Vec::new() });
                     }
                 }
-                b"table-row" if table_depth == 1 => {
+                "table-row" if table_depth == 1 => {
                     let mut empty_row = Vec::new();
                     let r_rep = rep(&e, "number-rows-repeated");
                     finish_row(&mut empty_row, r_rep, &mut sheet);
                 }
-                b"table-cell" | b"covered-table-cell" if table_depth == 1 && !in_cell => {
+                "table-cell" | "covered-table-cell" if table_depth == 1 && !in_cell => {
                     let mut empty_cell = String::new();
                     let c_rep = rep(&e, "number-columns-repeated");
                     end_cell(&mut empty_cell, c_rep, &mut row);
                 }
-                b"page" if matches!(kind, OdfKind::Slides) && o.slides.len() < MAX_SLIDES => {
+                "page" if matches!(kind, OdfKind::Slides) && o.slides.len() < MAX_SLIDES => {
                     o.slides.push(String::new());
                 }
                 _ => {}
             },
             Event::End(e) => match e.name().local_name().as_ref() {
-                b"p" | b"h" if para_depth > 0 => {
+                "p" | "h" if para_depth > 0 => {
                     para_depth -= 1;
                     if para_depth == 0 {
                         let line = std::mem::take(&mut para);
                         finish_para(line, in_cell, &mut cell, &mut page, &mut o);
                     }
                 }
-                b"table-cell" | b"covered-table-cell" if table_depth == 1 && in_cell => {
+                "table-cell" | "covered-table-cell" if table_depth == 1 && in_cell => {
                     in_cell = false;
                     end_cell(&mut cell, cell_rep, &mut row);
                 }
-                b"table-row" if table_depth == 1 => {
+                "table-row" if table_depth == 1 => {
                     finish_row(&mut row, row_rep, &mut sheet);
                 }
-                b"table" if matches!(kind, OdfKind::Sheets) && table_depth > 0 => {
+                "table" if matches!(kind, OdfKind::Sheets) && table_depth > 0 => {
                     table_depth -= 1;
                     if table_depth == 0 {
                         let rows = normalize_rows(std::mem::take(&mut sheet.rows));
@@ -662,7 +675,7 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
                         }
                     }
                 }
-                b"page" if matches!(kind, OdfKind::Slides) => {
+                "page" if matches!(kind, OdfKind::Slides) => {
                     if let Some(p) = page.take()
                         && o.slides.len() < MAX_SLIDES {
                             o.slides.push(p.trim().to_string());
@@ -671,6 +684,7 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
                 _ => {}
             },
             Event::Text(t) if para_depth > 0 => para.push_str(&txt(&t)),
+            Event::GeneralRef(r) if para_depth > 0 => para.push_str(&entity(&r)),
             Event::Eof => break,
             _ => {}
         }
@@ -758,22 +772,22 @@ mod tests {
         p
     }
 
-    const CORE: &str = r#"<cp:coreProperties xmlns:cp="a" xmlns:dc="b" xmlns:dcterms="c"><dc:title>T</dc:title><dc:creator>Ann</dc:creator><cp:lastModifiedBy>Bob</cp:lastModifiedBy><dcterms:modified>2024-01-01T00:00:00Z</dcterms:modified></cp:coreProperties>"#;
+    const CORE: &str = r#"<cp:coreProperties xmlns:cp="a" xmlns:dc="b" xmlns:dcterms="c"><dc:title>T</dc:title><dc:creator>Ann &amp; Co</dc:creator><cp:lastModifiedBy>Bob</cp:lastModifiedBy><dcterms:modified>2024-01-01T00:00:00Z</dcterms:modified></cp:coreProperties>"#;
 
     #[test]
     fn docx_text() {
         let p = make(
             "a.docx",
             &[
-                ("word/document.xml", r#"<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Привет</w:t></w:r><w:r><w:tab/><w:t>мир</w:t></w:r></w:p><w:p><w:r><w:t>Line 2</w:t></w:r></w:p></w:body></w:document>"#),
+                ("word/document.xml", r#"<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Привет</w:t></w:r><w:r><w:tab/><w:t>мир</w:t></w:r></w:p><w:p><w:r><w:t>Line &lt;2&gt; &#38; 3</w:t></w:r></w:p></w:body></w:document>"#),
                 ("docProps/core.xml", CORE),
                 ("docProps/app.xml", "<Properties><Pages>3</Pages></Properties>"),
             ],
         );
         let (doc, info) = load(&p, "docx").unwrap();
         let Doc::Text(t) = doc else { panic!() };
-        assert_eq!(t, "Привет\tмир\nLine 2");
-        assert!(info.contains(&("Автор".into(), "Ann".into())));
+        assert_eq!(t, "Привет\tмир\nLine <2> & 3");
+        assert!(info.contains(&("Автор".into(), "Ann & Co".into())));
         assert!(info.contains(&("Изменил".into(), "Bob".into())));
         assert!(info.contains(&("Страниц".into(), "3".into())));
     }

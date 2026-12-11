@@ -18,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 
-use crate::{CANCELLED, CloudProfile, Op, Progress, ProgressReader, RemoteEntry, copy_with};
+use crate::{CANCELLED, CloudProfile, MediaInfo, Op, Progress, ProgressReader, RemoteEntry, copy_with};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +37,49 @@ struct Asset {
     exif_info: Option<ExifInfo>,
     #[serde(default)]
     file_created_at: Option<String>,
+    /// The clock where the photo was taken, written as UTC.
+    #[serde(default)]
+    local_date_time: Option<String>,
+    /// "0:00:12.345678"; newer servers send milliseconds.
+    #[serde(default)]
+    duration: serde_json::Value,
+    /// Newer servers: the size after rotation.
+    #[serde(default)]
+    width: Option<f64>,
+    #[serde(default)]
+    height: Option<f64>,
+}
+
+impl Asset {
+    fn media(&self) -> MediaInfo {
+        let side = |v: Option<f64>| v.filter(|v| *v >= 1. && *v < 1e6).map(|v| v as u32);
+        let exif = self.exif_info.as_ref();
+        let (mut width, mut height) =
+            (side(exif.and_then(|e| e.exif_image_width)), side(exif.and_then(|e| e.exif_image_height)));
+        // EXIF 5-8: the picture lies on its side in the file.
+        if exif.and_then(|e| e.orientation.as_deref()).is_some_and(|o| matches!(o.trim(), "5" | "6" | "7" | "8")) {
+            std::mem::swap(&mut width, &mut height);
+        }
+        if let (Some(w), Some(h)) = (side(self.width), side(self.height)) {
+            (width, height) = (Some(w), Some(h));
+        }
+        MediaInfo {
+            width: width.unwrap_or(0),
+            height: height.unwrap_or(0),
+            secs: duration_secs(&self.duration),
+            local_unix: self.local_date_time.as_deref().and_then(crate::parse_rfc3339),
+        }
+    }
+}
+
+/// Seconds of a video; a photo has "0:00:00.00000", null or 0.
+fn duration_secs(v: &serde_json::Value) -> Option<u32> {
+    let secs = match v {
+        serde_json::Value::Number(ms) => ms.as_f64()? / 1000.,
+        serde_json::Value::String(s) => s.split(':').try_fold(0., |sum, part| Some(sum * 60. + part.parse::<f64>().ok()?))?,
+        _ => return None,
+    };
+    (secs > 0. && secs < 1e7).then(|| (secs.round() as u32).max(1))
 }
 
 #[derive(Deserialize)]
@@ -44,6 +87,12 @@ struct Asset {
 struct ExifInfo {
     #[serde(default)]
     file_size_in_byte: Option<u64>,
+    #[serde(default)]
+    exif_image_width: Option<f64>,
+    #[serde(default)]
+    exif_image_height: Option<f64>,
+    #[serde(default)]
+    orientation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -146,12 +195,12 @@ fn resolve_auth(agent: &ureq::Agent, p: &CloudProfile, base: &str, force_refresh
     }
     let cache_key = (base.to_string(), user.to_string());
     if !force_refresh
-        && let Some(tok) = token_cache().lock().unwrap().get(&cache_key).cloned()
+        && let Some(tok) = token_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned()
     {
         return Ok(Auth::Bearer(tok));
     }
     let tok = login_bearer(agent, base, user, secret)?;
-    token_cache().lock().unwrap().insert(cache_key, tok.clone());
+    token_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, tok.clone());
     Ok(Auth::Bearer(tok))
 }
 
@@ -238,6 +287,7 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
     let rel = rel_path.trim_matches('/');
     if rel.is_empty() {
         return Ok(vec![
+            dir_entry(ALL_PHOTOS, ALL_PHOTOS),
             dir_entry("Albums", "Albums"),
             dir_entry("Favorites", "Favorites"),
             dir_entry("Recent", "Recent"),
@@ -256,6 +306,7 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
                 remote_id: Some(id),
                 thumbnail_url: None,
                 parent_id: None,
+                media: None,
             })
             .collect());
     }
@@ -265,7 +316,11 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
         return Ok(assets_to_entries(&base, rel, Some(&album_id), assets));
     }
     if rel == "Favorites" {
-        let assets = search_all(p, &base, |page| favorites_search_body(page), 100)?;
+        let assets = search_all(p, &base, favorites_search_body, 100)?;
+        return Ok(assets_to_entries(&base, rel, None, assets));
+    }
+    if rel == ALL_PHOTOS {
+        let assets = search_all(p, &base, all_search_body, 1000)?;
         return Ok(assets_to_entries(&base, rel, None, assets));
     }
     if rel == "Recent" {
@@ -276,6 +331,14 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
 }
 
 const SEARCH_PAGE_SIZE: u32 = 1000;
+
+/// The whole library, newest first, as on Immich's own main page: a new
+/// photo is here even when it is in no album.
+pub const ALL_PHOTOS: &str = "All photos";
+
+fn all_search_body(page: u32) -> serde_json::Value {
+    serde_json::json!({ "withExif": true, "order": "desc", "size": SEARCH_PAGE_SIZE, "page": page })
+}
 
 fn album_search_body(album_id: &str, page: u32) -> serde_json::Value {
     serde_json::json!({
@@ -331,6 +394,7 @@ fn dir_entry(name: &str, rel: &str) -> RemoteEntry {
         remote_id: None,
         thumbnail_url: None,
         parent_id: None,
+        media: None,
     }
 }
 
@@ -411,6 +475,7 @@ fn assets_to_entries(base: &str, parent_rel: &str, parent_id: Option<&str>, asse
         .into_iter()
         .zip(names)
         .map(|(a, name)| {
+            let media = Some(a.media());
             let size = a.exif_info.and_then(|e| e.file_size_in_byte).unwrap_or(0);
             let thumb = format!("{base}/assets/{}/thumbnail", a.id);
             let modified = a.file_created_at.as_deref().and_then(crate::parse_rfc3339);
@@ -423,6 +488,7 @@ fn assets_to_entries(base: &str, parent_rel: &str, parent_id: Option<&str>, asse
                 remote_id: Some(a.id),
                 thumbnail_url: Some(thumb),
                 parent_id: parent_id.map(str::to_string),
+                media,
             }
         })
         .collect()
@@ -568,10 +634,10 @@ fn segments(rel: &str) -> Vec<&str> {
 pub fn supports(op: Op, rel_path: &str) -> bool {
     let seg = segments(rel_path);
     match (op, seg.as_slice()) {
-        (Op::Upload, ["Recent" | "Favorites"] | ["Albums", _]) => true,
+        (Op::Upload, [ALL_PHOTOS | "Recent" | "Favorites"] | ["Albums", _]) => true,
         (Op::Mkdir, ["Albums"]) => true,
         (Op::Rename, ["Albums", _]) => true,
-        (Op::Delete, ["Albums", _] | ["Albums", _, _] | ["Favorites" | "Recent", _]) => true,
+        (Op::Delete, ["Albums", _] | ["Albums", _, _] | ["Favorites" | "Recent" | ALL_PHOTOS, _]) => true,
         _ => false,
     }
 }
@@ -587,8 +653,8 @@ pub fn link(p: &CloudProfile, entry: &RemoteEntry, dest_dir: &str, dest_id: Opti
             call_json(p, &base, "PUT", &format!("albums/{album_id}/assets"), &serde_json::json!({ "ids": [id] })).map(|_| ())
         }
         ["Favorites"] => call_json(p, &base, "PUT", "assets", &serde_json::json!({ "ids": [id], "isFavorite": true })).map(|_| ()),
-        // Every photo is in `Recent` already.
-        ["Recent"] => Ok(()),
+        // Every photo is there already.
+        ["Recent" | ALL_PHOTOS] => Ok(()),
         _ => Err(crate::UNSUPPORTED.into()),
     }
 }
@@ -603,7 +669,7 @@ pub fn unlink(p: &CloudProfile, entry: &RemoteEntry) -> Result<(), String> {
             call_json(p, &base, "DELETE", &format!("albums/{album_id}/assets"), &serde_json::json!({ "ids": [id] })).map(|_| ())
         }
         ["Favorites", _] => call_json(p, &base, "PUT", "assets", &serde_json::json!({ "ids": [id], "isFavorite": false })).map(|_| ()),
-        // `Recent` is not a place a photo can leave.
+        // `Recent` and `All photos` are not places a photo can leave.
         _ => Ok(()),
     }
 }
@@ -622,7 +688,7 @@ pub fn rename(p: &CloudProfile, entry: &RemoteEntry, new_name: &str) -> Result<(
 }
 
 /// Deletes an album (its photos stay), takes a photo out of its album, or
-/// moves a photo of `Favorites`/`Recent` to the Immich trash.
+/// moves a photo of `Favorites`/`Recent`/`All photos` to the Immich trash.
 pub fn delete(p: &CloudProfile, entry: &RemoteEntry) -> Result<(), String> {
     let base = api_base(p);
     let id = entry.remote_id.as_deref().ok_or("Неизвестный ID Immich")?;
@@ -708,6 +774,7 @@ mod tests {
             root_path: String::new(),
             insecure_tls: false,
             key_file: String::new(),
+            jumps: Vec::new(),
         }
     }
 
@@ -719,6 +786,8 @@ mod tests {
         assert_eq!(b["withExif"], true);
         assert_eq!(favorites_search_body(1)["isFavorite"], true);
         assert!(recent_search_body(1).get("isFavorite").is_none());
+        assert_eq!(all_search_body(3)["page"], 3);
+        assert!(all_search_body(1).get("albumIds").is_none());
     }
 
     #[test]
@@ -737,6 +806,22 @@ mod tests {
         assert_eq!(e[0].thumbnail_url.as_deref(), Some("https://i.example.com/api/assets/a1/thumbnail"));
         let last: SearchResp = serde_json::from_str(r#"{"assets":{"items":[],"nextPage":null}}"#).unwrap();
         assert!(last.assets.next_page.is_none());
+    }
+
+    #[test]
+    fn media_of_photos_and_videos() {
+        let media = |json: &str| serde_json::from_str::<Asset>(json).unwrap().media();
+        let m = media(
+            r#"{"id":"a","duration":"0:01:12.500","localDateTime":"2024-05-01T23:30:00.000Z",
+                "exifInfo":{"exifImageWidth":4000,"exifImageHeight":3000,"orientation":"6"}}"#,
+        );
+        assert_eq!((m.width, m.height, m.secs), (3000, 4000, Some(73)));
+        assert_eq!(m.local_unix, crate::parse_rfc3339("2024-05-01T23:30:00Z"));
+        assert_eq!(m.aspect(), Some(0.75));
+        let m = media(r#"{"id":"b","duration":34000,"width":1920,"height":1080,"exifInfo":{"orientation":"6"}}"#);
+        assert_eq!((m.width, m.height, m.secs), (1920, 1080, Some(34)));
+        let m = media(r#"{"id":"c","duration":"0:00:00.00000","width":null,"exifInfo":null}"#);
+        assert_eq!((m.aspect(), m.secs), (None, None));
     }
 
     #[test]
@@ -767,6 +852,14 @@ mod tests {
         assert!(text.contains("2024-05-01T12:34:56.000Z"));
         assert!(text.contains("filename=\"a_b.jpg\""));
         assert!(text.ends_with(&format!("--{b}--\r\n")));
+    }
+
+    #[test]
+    fn all_photos_takes_uploads_and_deletes() {
+        assert!(supports(Op::Upload, "All photos"));
+        assert!(supports(Op::Delete, "All photos/a.jpg"));
+        assert!(!supports(Op::Delete, "All photos"));
+        assert!(!supports(Op::Rename, "All photos"));
     }
 
     #[test]

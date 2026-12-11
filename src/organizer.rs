@@ -301,7 +301,7 @@ impl Render for OrganizerModal {
                 StepKind::Move(dst) | StepKind::Rename(dst) => {
                     format!("{} → {}", fs::display_name(&step.src), dst.display())
                 }
-                StepKind::Trash => format!("{} → Корзина", fs::display_name(&step.src)),
+                StepKind::Trash => trf("{} → Корзина", &[&fs::display_name(&step.src)]),
             };
             preview_box = preview_box.child(div().text_xs().truncate().child(desc));
         }

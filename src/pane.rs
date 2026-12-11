@@ -79,16 +79,55 @@ gpui_kit::actions!(
     ]
 );
 
-const CONTEXT: &str = "FilePane";
+pub(crate) const CONTEXT: &str = "FilePane";
 
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewKind {
     Details,
+    /// Small icons and names in lines, without columns.
+    List,
     Tiles,
     Icons,
 }
+
+/// The views offered in the View menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Details,
+    List,
+    Cards,
+    Grid,
+    Columns,
+    Timeline,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 6] = [
+        ViewMode::Details,
+        ViewMode::List,
+        ViewMode::Cards,
+        ViewMode::Grid,
+        ViewMode::Columns,
+        ViewMode::Timeline,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Details => tr("Таблица"),
+            ViewMode::List => tr("Список"),
+            ViewMode::Cards => tr("Карточки"),
+            ViewMode::Grid => tr("Сетка"),
+            ViewMode::Columns => tr("Колонки"),
+            ViewMode::Timeline => tr("Лента"),
+        }
+    }
+}
+
+const LIST_LEVEL: Level = Level { kind: ViewKind::List, cell_w: 230., cell_h: 26., visual: 18. };
+/// Zoom positions "Cards" and "Grid" start from when the last grid was the other one.
+const CARDS_ZOOM: f32 = 8.;
 
 /// One step of the view zoom (Ctrl+wheel, the slider in the status bar).
 #[derive(Clone, Copy)]
@@ -255,7 +294,7 @@ impl Global for UiScale {}
 
 /// Text and icon sizes of the file list: fixed, so the interface scale
 /// leaves the files alone (they have their own zoom levels).
-const LIST_TEXT: f32 = 16.;
+pub(crate) const LIST_TEXT: f32 = 16.;
 const LIST_SMALL: f32 = 12.;
 const LIST_ICON: f32 = 16.;
 
@@ -291,8 +330,10 @@ pub enum Mark {
 
 #[path = "pane_helpers.rs"]
 mod helpers;
+#[path = "timeline.rs"]
+mod timeline;
 pub use helpers::{BatchRename, DateBand, FilterSpec, Group, SizeBand};
-pub(crate) use helpers::COLUMNS;
+pub(crate) use helpers::{COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE, COLUMNS};
 use helpers::*;
 
 
@@ -328,7 +369,9 @@ impl Matcher {
     fn accepts(&self, e: &Entry) -> bool {
         match self {
             Matcher::All => true,
-            Matcher::Substr(s) => e.name_lower.contains(s.as_str()),
+            Matcher::Substr(s) => {
+                e.name_lower.contains(s.as_str()) || e.label().is_some_and(|l| l.to_lowercase().contains(s.as_str()))
+            }
             Matcher::Globs(globs) => {
                 let name: Vec<char> = e.name_lower.chars().collect();
                 globs.iter().any(|g| glob_match(g, &name))
@@ -400,6 +443,8 @@ struct Listing {
     /// Row of each visible item by key: selection lookups without scanning
     /// the whole folder on every frame.
     row_index: HashMap<String, usize>,
+    /// Characters of the longest name shown.
+    longest: usize,
     groups: Vec<GroupInfo>,
     filter: String,
     spec: FilterSpec,
@@ -408,6 +453,7 @@ struct Listing {
     /// Computed recursive sizes of folders, by key (the size column).
     dir_sizes: HashMap<String, u64>,
     show_hidden: bool,
+    show_system: bool,
     sort_col: usize,
     sort_desc: bool,
 }
@@ -434,6 +480,7 @@ impl Listing {
             collapsed: self.collapsed.clone(),
             dir_sizes: self.dir_sizes.clone(),
             show_hidden: self.show_hidden,
+            show_system: self.show_system,
             sort_col: self.sort_col,
             sort_desc: self.sort_desc,
         }
@@ -446,6 +493,7 @@ impl Listing {
         self.row_disp = out.row_disp;
         self.groups = out.groups;
         self.row_index = out.row_index;
+        self.longest = out.longest;
     }
 
     fn rebuild(&mut self) {
@@ -479,6 +527,7 @@ struct RebuildInput {
     collapsed: HashSet<String>,
     dir_sizes: HashMap<String, u64>,
     show_hidden: bool,
+    show_system: bool,
     sort_col: usize,
     sort_desc: bool,
 }
@@ -490,6 +539,7 @@ struct RebuildOutput {
     row_disp: Vec<usize>,
     groups: Vec<GroupInfo>,
     row_index: HashMap<String, usize>,
+    longest: usize,
 }
 
 fn row_index(entries: &[Entry], rows: &[usize]) -> HashMap<String, usize> {
@@ -502,11 +552,11 @@ fn compute_rows(input: RebuildInput) -> RebuildOutput {
     let entries = &input.entries;
     let matcher = Matcher::new(&input.filter);
     let spec = &input.spec;
-    let show_hidden = input.show_hidden;
+    let (show_hidden, show_system) = (input.show_hidden, input.show_system);
     let mut rows: Vec<usize> = (0..entries.len())
         .filter(|&i| {
             let e = &entries[i];
-            (show_hidden || !e.hidden) && matcher.accepts(e) && spec.accepts(e)
+            (show_hidden || !e.hidden) && (show_system || !e.system) && matcher.accepts(e) && spec.accepts(e)
         })
         .collect();
 
@@ -516,24 +566,27 @@ fn compute_rows(input: RebuildInput) -> RebuildOutput {
         let (x, y) = (&entries[a], &entries[b]);
         // Folders always come first, as in Explorer.
         y.is_dir.cmp(&x.is_dir).then_with(|| {
-            let size = |e: &Entry| if e.is_dir { dir_sizes.get(&e.key()).copied().unwrap_or(0) } else { e.size };
+            let size = |e: &Entry| if e.is_dir { dir_sizes.get(&e.key()).copied().unwrap_or(e.size) } else { e.size };
             let ord = match col {
                 COL_MODIFIED => x.modified.cmp(&y.modified),
-                COL_TYPE => x.ext.cmp(&y.ext),
+                // The folder where the column shows one (search, Recycle Bin).
+                COL_TYPE => x.dir().cmp(&y.dir()).then_with(|| x.ext.cmp(&y.ext)),
                 COL_SIZE => size(x).cmp(&size(y)),
                 _ => Ordering::Equal,
             }
-            .then_with(|| fs::natural_cmp(&x.name_lower, &y.name_lower));
+            .then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()));
             if desc { ord.reverse() } else { ord }
         })
     });
 
+    // Characters of the longest name, for the width of the name column.
+    let longest = rows.iter().map(|&i| entries[i].shown(true).chars().count()).max().unwrap_or(0);
     let (mut groups, mut display) = (Vec::new(), Vec::new());
     if input.group == Group::None {
         display = (0..rows.len()).map(Disp::Item).collect();
         let row_disp = (0..rows.len()).collect();
         let row_index = row_index(entries, &rows);
-        return RebuildOutput { view: input.entries.clone(), rows, display, row_disp, groups, row_index };
+        return RebuildOutput { view: input.entries.clone(), rows, display, row_disp, groups, row_index, longest };
     }
     // Stable sort by group keeps the column order inside each group.
     let group = input.group;
@@ -557,11 +610,11 @@ fn compute_rows(input: RebuildInput) -> RebuildOutput {
         }
     }
     let row_index = row_index(entries, &out_rows);
-    RebuildOutput { view: input.entries.clone(), rows: out_rows, display, row_disp, groups, row_index }
+    RebuildOutput { view: input.entries.clone(), rows: out_rows, display, row_disp, groups, row_index, longest }
 }
 
 /// Checks whether `name` is a valid single file or folder name on the current OS.
-fn valid_item_name(name: &str) -> bool {
+pub(crate) fn valid_item_name(name: &str) -> bool {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return false;
@@ -599,6 +652,16 @@ impl DraggedFiles {
         }
         Some(ExternalDragPayload::Files(FileDragPaths::new(self.paths.iter().map(|p| (p.clone(), p.is_dir())))))
     }
+}
+
+/// A column header being dragged to another place.
+struct DraggedColumn(usize);
+
+/// Changes the columns of the Details view for every pane and saves them.
+fn change_columns(f: impl FnOnce(&mut crate::columns::Columns), cx: &mut App) {
+    let mut g = crate::settings::General::get(cx);
+    f(&mut g.columns);
+    crate::settings::set_general(g, cx);
 }
 
 /// The small label that follows the mouse during a drag.
@@ -686,6 +749,13 @@ pub fn confirm_bulk(
 
 /// Copies or moves dropped files into `dest`, following Explorer's rules.
 pub fn drop_files(paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &mut App) {
+    // Dropped on the Recycle Bin.
+    if crate::trash::is_trash(&dest) && !paths.is_empty() {
+        if paths.iter().all(|p| on_disk(p)) {
+            run_drop(FileOp::Recycle, paths, None, window, cx);
+        }
+        return;
+    }
     if paths.is_empty() || fs::is_home(&dest) || crate::gvfs::is_uri(&dest) {
         return;
     }
@@ -701,19 +771,22 @@ pub fn drop_files(paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &
     let op = ops::drop_op(&paths, &dest, m.shift, m.control);
     crate::debug_log!("drop {paths:?} -> {dest:?}: {op:?}");
     if let Some(op) = op {
-        let count = paths.len();
-        let at = dest.clone();
-        confirm_bulk(op, count, Some(&at), window, cx, move |window, cx| {
-            let outcome = ops::run(op, paths.clone(), Some(dest.clone()));
-            window
-                .spawn(cx, async move |cx| {
-                    if let Ok(Err(e)) = outcome.await {
-                        let _ = cx.update(|window, cx| window.push_notification(e, cx));
-                    }
-                })
-                .detach();
-        });
+        run_drop(op, paths, Some(dest), window, cx);
     }
+}
+
+fn run_drop(op: FileOp, paths: Vec<PathBuf>, dest: Option<PathBuf>, window: &mut Window, cx: &mut App) {
+    let (count, at) = (paths.len(), dest.clone());
+    confirm_bulk(op, count, at.as_deref(), window, cx, move |window, cx| {
+        let outcome = ops::run(op, paths.clone(), dest.clone());
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Err(e)) = outcome.await {
+                    let _ = cx.update(|window, cx| window.push_notification(crate::i18n::say(&e), cx));
+                }
+            })
+            .detach();
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -733,76 +806,6 @@ pub enum PaneEvent {
     Changed,
     /// The items of the folder were read or patched (subfolders may differ).
     Listed,
-}
-
-/// Formats offered when creating an archive: label and extension.
-const ARCHIVE_FORMATS: [(&str, &str); 6] =
-    [("zip", ".zip"), ("tar.gz", ".tar.gz"), ("tar.xz", ".tar.xz"), ("tar.zst", ".tar.zst"), ("tar.bz2", ".tar.bz2"), ("tar", ".tar")];
-
-/// `ARCHIVE_FORMATS`, plus rar when the external `rar` program is installed.
-fn archive_formats() -> Vec<(&'static str, &'static str)> {
-    let mut formats = ARCHIVE_FORMATS.to_vec();
-    if fs::archive::rar_binary().is_some() {
-        formats.push(("rar", ".rar"));
-    }
-    formats
-}
-
-/// Format and compression buttons of the "create archive" dialog. A format
-/// button rewrites the extension of the typed name; the level lives in the
-/// pane until the next archive.
-fn archive_options(
-    pane: &WeakEntity<FilePane>,
-    input: &Entity<InputState>,
-    password: &Entity<InputState>,
-    cx: &mut App,
-) -> AnyElement {
-    let name = input.read(cx).value().to_string();
-    let lower = name.to_lowercase();
-    let formats_list = archive_formats();
-    let current = formats_list.iter().find(|(_, ext)| lower.ends_with(ext)).map(|(_, ext)| *ext);
-    let can_password = fs::archive::supports_password(&lower);
-    let level = pane.upgrade().map(|p| p.read(cx).archive_level).unwrap_or_default();
-    let muted = cx.theme().muted_foreground;
-    let mut formats = h_flex().gap_1().flex_wrap();
-    for (i, (label, ext)) in formats_list.into_iter().enumerate() {
-        let input = input.clone();
-        formats = formats.child(
-            Button::new(("arc-format", i)).xsmall().label(label).selected(current == Some(ext)).on_click(
-                move |_, window, cx| {
-                    let name = input.read(cx).value().to_string();
-                    let base = fs::archive::stem(Path::new(&name));
-                    input.update(cx, |s, cx| s.set_value(format!("{base}{ext}"), window, cx));
-                },
-            ),
-        );
-    }
-    let mut levels = h_flex().gap_1().flex_wrap();
-    for (i, l) in fs::archive::Level::ALL.into_iter().enumerate() {
-        let pane = pane.clone();
-        levels = levels.child(
-            Button::new(("arc-level", i)).xsmall().label(tr(l.label())).selected(level == l).on_click(move |_, window, cx| {
-                let _ = pane.update(cx, |p, _| p.archive_level = l);
-                window.refresh();
-            }),
-        );
-    }
-    v_flex()
-        .gap_2()
-        .pt_2()
-        .child(div().text_xs().text_color(muted).child(tr("Формат")))
-        .child(formats)
-        .child(div().text_xs().text_color(muted).child(tr("Сжатие")))
-        .child(levels)
-        .when(current == Some(".tar.zst") && level != fs::archive::Level::Store, |d| {
-            d.child(div().text_xs().text_color(muted).child(tr("zstd здесь только с быстрым уровнем")))
-        })
-        .child(div().text_xs().text_color(muted).child(tr("Пароль (необязательно)")))
-        .child(Input::new(password).mask_toggle().disabled(!can_password))
-        .when(!can_password, |d| {
-            d.child(div().text_xs().text_color(muted).child(tr("Пароль поддерживают только zip и rar")))
-        })
-        .into_any_element()
 }
 
 /// More changed names than this in one batch: read the folder again.
@@ -848,6 +851,46 @@ fn classify(dir: &Path, res: notify::Result<notify::Event>) -> Vec<Change> {
 }
 
 /// A real file system path: not MTP, not a URI, not inside an archive.
+/// Opens the quick look window for a file or folder on disk.
+pub(crate) fn look_at(path: &Path, window: &mut Window, cx: &mut App) {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--look").arg(path);
+        // Pass the center of the current monitor so DirectLook opens on the exact same screen.
+        if let Some(disp) = window.display(cx) {
+            let b = disp.bounds();
+            let cx_pt = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
+            let cy_pt = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+            cmd.arg("--at").arg(format!("{cx_pt:.0},{cy_pt:.0}"));
+        }
+        if let Ok(mut child) = cmd.spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return;
+        }
+    }
+    window.dispatch_action(Box::new(crate::workspace::TogglePreview), cx);
+}
+
+/// Adds the programs that keep the files open to the error of an operation
+/// (Windows can tell them).
+async fn with_holders(error: String, paths: Vec<PathBuf>, cx: &mut AsyncWindowContext) -> String {
+    #[cfg(windows)]
+    {
+        let found = cx.background_spawn(async move { folderfox_win::lockers::who_holds(&paths) }).await;
+        let mut names: Vec<String> = found.unwrap_or_default().into_iter().map(|l| l.name).collect();
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            return format!("{error}. {}", trf("Файлы заняты: {}", &[&names.join(", ")]));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (paths, cx);
+    error
+}
+
 fn on_disk(p: &Path) -> bool {
     !fs::is_shell_path(p) && !crate::gvfs::is_uri(p) && !crate::cloud_vfs::is_cloud(p) && !fs::archive::is_inside(p)
 }
@@ -897,8 +940,6 @@ enum NameMode {
     NewFolder,
     /// A new file of this kind in the current folder.
     NewFile(crate::new_file::Kind),
-    /// Packing these items into a new archive in the current folder.
-    Archive(Vec<PathBuf>),
 }
 
 pub struct FilePane {
@@ -917,11 +958,23 @@ pub struct FilePane {
     cursor_shown: bool,
     anchor: Option<usize>,
     scroll: UniformListScrollHandle,
-    col_widths: [Pixels; 4],
+    /// Columns while an edge is dragged; saved for all panes on release.
+    col_live: Option<crate::columns::Columns>,
+    /// Sort order to return to after an Immich photo library.
+    sort_before_feed: Option<(usize, bool)>,
     /// Column being resized: (column, mouse x at start, width at start).
     resizing: Option<(usize, Pixels, Pixels)>,
     /// View zoom position: continuous, 0..=ZOOM_MAX (see `level_at`).
     zoom: f32,
+    /// A view outside the zoom scale: the list of small names or the columns
+    /// of the parent folders.
+    special: Option<ViewMode>,
+    /// The grid was chosen by the "adaptive view" setting, not by hand.
+    auto_grid: bool,
+    /// The parent folders shown by the Columns view.
+    parents: Option<Entity<crate::parent_columns::ParentColumns>>,
+    /// The localized names setting this listing was read with.
+    localized: bool,
     /// Last table and last grid zoom, for the Table / Tiles buttons.
     last_zoom: [f32; 2],
     /// Pending touchpad wheel distance (in notches) below one zoom move.
@@ -929,6 +982,9 @@ pub struct FilePane {
     /// Middle-button autoscroll in progress, and its frame timer.
     autoscroll: Option<AutoScroll>,
     _autoscroll_task: Option<Task<()>>,
+    smooth: crate::motion::SmoothScroll,
+    /// Counts folders shown and layouts switched; a new number fades the rows in.
+    shown: usize,
     /// Last date-grouping switch-off this pane applied.
     date_groups_epoch: u32,
     /// Git status letter per entry name, when inside a repository.
@@ -939,7 +995,13 @@ pub struct FilePane {
     /// Compare marks from "Сравнить панели".
     marks: HashMap<String, Mark>,
     /// Folder sizes in the size column (Ctrl+Shift+S).
-    sizes_on: bool,
+    /// Folder sizes: the setting, the choice made in this pane (Ctrl+Shift+S)
+    /// and whether the folder is on a local drive.
+    sizes_auto: bool,
+    sizes_manual: Option<bool>,
+    sizes_local: bool,
+    /// Some sizes are still being counted.
+    sizes_busy: bool,
     _sizes_job: Option<(StopOnDrop, Task<()>)>,
     /// Grid views: lines of cells, cells per line, line of each row.
     lines: Vec<Line>,
@@ -961,6 +1023,8 @@ pub struct FilePane {
     /// Spring-loaded folder target armed while hovering a drag over a folder (~600 ms).
     spring_target: Option<PathBuf>,
     _spring_task: Option<Task<()>>,
+    /// Getting the menu of the file under the pointer ready.
+    _menu_task: Option<Task<()>>,
     /// Banner shown when displaying a cached offline snapshot of an unreachable network share.
     offline_banner: Option<String>,
     /// Hover info card near cursor.
@@ -999,11 +1063,12 @@ pub struct FilePane {
     name_mode: NameMode,
     /// Rebuild generation: a background rebuild applies only if still current.
     rebuild_rev: u64,
+    /// Counts the changes of the rows on screen.
+    rows_rev: u64,
+    timeline: timeline::Timeline,
+    /// The disk analyzer, while the pane shows its page.
+    disk_view: Option<Entity<crate::disk_usage::DiskView>>,
     _rebuild_task: Option<Task<()>>,
-    /// Compression chosen in the "create archive" dialog (kept for the next one).
-    archive_level: fs::archive::Level,
-    /// Password field of the open "create archive" dialog.
-    archive_pw: Option<Entity<InputState>>,
     /// Lazily loaded Windows Property System column values keyed by full path.
     prop_cache: HashMap<PathBuf, Vec<folderfox_core::propcols::PropValue>>,
     prop_pending: HashSet<PathBuf>,
@@ -1036,6 +1101,7 @@ impl FilePane {
             cx.observe_global_in::<crate::settings::General>(window, |this, window, cx| {
                 this.filter.update(cx, |f, cx| f.set_placeholder(tr("Фильтр  Ctrl+F"), window, cx));
                 this.sync_hidden(cx);
+                this.sync_sizes(cx);
             }),
             // Redraw when icons and thumbnails finish loading.
             cx.observe(&icons::IconCache::global(cx), |_, _, cx| cx.notify()),
@@ -1053,6 +1119,7 @@ impl FilePane {
                 display: Vec::new(),
                 row_disp: Vec::new(),
                 row_index: HashMap::new(),
+                longest: 0,
                 groups: Vec::new(),
                 filter: String::new(),
                 spec: FilterSpec::default(),
@@ -1060,6 +1127,7 @@ impl FilePane {
                 collapsed: HashSet::new(),
                 dir_sizes: HashMap::new(),
                 show_hidden: crate::settings::General::get(cx).show_hidden,
+                show_system: crate::settings::General::get(cx).show_system,
                 sort_col: COL_NAME,
                 sort_desc: false,
             },
@@ -1073,19 +1141,29 @@ impl FilePane {
             anchor: None,
             scroll: UniformListScrollHandle::new(),
             // Name is flexible (this is its minimum); the rest fit their content.
-            col_widths: [px(160.), px(156.), px(130.), px(96.)],
+            col_live: None,
+            sort_before_feed: None,
             resizing: None,
             zoom: DEFAULT_ZOOM,
+            special: None,
+            auto_grid: false,
+            parents: None,
+            localized: crate::settings::General::get(cx).localized_names,
             last_zoom: [DEFAULT_ZOOM, DEFAULT_GRID_ZOOM],
             wheel_acc: 0.,
             autoscroll: None,
             _autoscroll_task: None,
+            smooth: Default::default(),
+            shown: 0,
             date_groups_epoch: DATE_GROUPS_OFF_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
             git: HashMap::new(),
             git_branch: None,
             _git_task: None,
             marks: HashMap::new(),
-            sizes_on: false,
+            sizes_auto: cx.try_global::<crate::settings::General>().is_none_or(|g| g.folder_sizes),
+            sizes_manual: None,
+            sizes_local: false,
+            sizes_busy: false,
             _sizes_job: None,
             lines: Vec::new(),
             cols: 1,
@@ -1095,6 +1173,7 @@ impl FilePane {
             ctx_menu: None,
             spring_target: None,
             _spring_task: None,
+            _menu_task: None,
             offline_banner: None,
             hover_card: None,
             hovered_row: None,
@@ -1119,11 +1198,12 @@ impl FilePane {
             _typeahead_task: None,
             name_input: None,
             name_mode: NameMode::NewFolder,
-            archive_level: fs::archive::Level::Normal,
-            archive_pw: None,
             prop_cache: HashMap::new(),
             prop_pending: HashSet::new(),
             rebuild_rev: 0,
+            rows_rev: 0,
+            timeline: Default::default(),
+            disk_view: None,
             _rebuild_task: None,
             _name_sub: None,
             _subs: subs,
@@ -1134,6 +1214,12 @@ impl FilePane {
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus_handle.focus(window, cx);
+    }
+
+    /// The folder shown, when it is one on disk: no archive, cloud or home page.
+    pub fn local_folder(&self) -> Option<PathBuf> {
+        let plain = on_disk(&self.path) && !fs::is_home(&self.path) && fs::archive::split(&self.path).is_none();
+        plain.then(|| self.path.clone())
     }
 
     /// Full path and entry under the cursor, for the preview pane.
@@ -1211,66 +1297,155 @@ impl FilePane {
         }));
     }
 
+    /// Ctrl+Shift+S: shows or hides folder sizes in this pane. Asked for by
+    /// hand, they are also counted on network drives.
     pub fn toggle_folder_sizes(&mut self, cx: &mut Context<Self>) {
-        self.sizes_on = !self.sizes_on;
-        if self.sizes_on {
+        let on = !self.sizes_shown();
+        self.sizes_manual = Some(on);
+        if on {
             self.compute_sizes(cx);
         } else {
-            self._sizes_job = None;
-            self.listing.dir_sizes.clear();
-            cx.notify();
+            self.drop_sizes(cx);
         }
     }
 
-    /// Computes folder sizes one by one in the background, updating the list.
+    fn drop_sizes(&mut self, cx: &mut Context<Self>) {
+        self._sizes_job = None;
+        self.sizes_busy = false;
+        self.listing.dir_sizes.clear();
+        cx.notify();
+    }
+
+    /// Whether this pane shows folder sizes: the choice made here, else the
+    /// setting, which is for local folders only.
+    fn sizes_shown(&self) -> bool {
+        // Cloud folders would have to be listed whole over the network.
+        if !on_disk(&self.path) || fs::is_home(&self.path) {
+            return false;
+        }
+        self.sizes_manual.unwrap_or(self.sizes_auto && self.sizes_local && self.search.is_none())
+    }
+
+    /// Follows the setting.
+    fn sync_sizes(&mut self, cx: &mut Context<Self>) {
+        let auto = cx.try_global::<crate::settings::General>().is_none_or(|g| g.folder_sizes);
+        if self.sizes_auto == auto {
+            return;
+        }
+        self.sizes_auto = auto;
+        self.sizes_manual = None;
+        if self.sizes_shown() {
+            self.compute_sizes(cx);
+        } else {
+            self.drop_sizes(cx);
+        }
+    }
+
+    fn listed_dirs(&self) -> Vec<(String, PathBuf)> {
+        self.listing.entries.iter().filter(|e| e.is_dir && !e.link).map(|e| (e.key(), self.entry_path(e))).collect()
+    }
+
+    /// Shows the stored sizes at once and counts the missing or old ones in
+    /// the background, one folder after another.
     fn compute_sizes(&mut self, cx: &mut Context<Self>) {
-        // Sizes of cloud folders would mean listing them all over the network.
-        if crate::cloud_vfs::is_cloud(&self.path) {
+        self._sizes_job = None;
+        self.sizes_busy = false;
+        if !self.sizes_shown() {
+            return;
+        }
+        let dirs = self.listed_dirs();
+        if dirs.is_empty() {
             return;
         }
         let expected_dir = self.path.clone();
-        let dirs: Vec<(String, PathBuf)> = self
-            .listing
-            .entries
-            .iter()
-            .filter(|e| e.is_dir && !e.link)
-            .map(|e| (e.key(), self.entry_path(e)))
-            .collect();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<(String, u64)>();
         let flag = stop.clone();
         std::thread::spawn(move || {
+            let mut rest = Vec::new();
             for (key, path) in dirs {
+                let known = crate::folder_sizes::known(&path);
+                if let Some((size, _)) = known
+                    && tx.unbounded_send((key.clone(), size)).is_err()
+                {
+                    return;
+                }
+                if !known.is_some_and(|(_, fresh)| fresh) {
+                    rest.push((key, path));
+                }
+            }
+            for (key, path) in rest {
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
-                let size = dir_size(&path, &flag);
-                if tx.unbounded_send((key, size)).is_err() {
+                if let Some(size) = crate::folder_sizes::measure(&path, &flag)
+                    && tx.unbounded_send((key, size)).is_err()
+                {
                     return;
                 }
             }
         });
+        self.sizes_busy = true;
         let task = cx.spawn(async move |this, cx| {
+            let mut first_batch = true;
             while let Some(first) = rx.next().await {
-                cx.background_executor().timer(Duration::from_millis(200)).await;
+                // Stored sizes are all there in a moment; counted ones come slowly.
+                let pause = if std::mem::take(&mut first_batch) { 30 } else { 200 };
+                cx.background_executor().timer(Duration::from_millis(pause)).await;
                 let mut batch = vec![first];
                 while let Ok(more) = rx.try_recv() {
                     batch.push(more);
                 }
-                let ok = this.update(cx, |this, cx| {
-                    if this.path != expected_dir || !this.sizes_on {
-                        return;
-                    }
-                    this.listing.dir_sizes.extend(batch);
-                    let keep = this.cursor_entry().map(|e| e.key());
-                    this.after_rebuild(keep, None, false, false, false, cx);
-                });
-                if ok.is_err() {
-                    break;
+                if this.update(cx, |this, cx| this.take_sizes(&expected_dir, batch, cx)).is_err() {
+                    return;
                 }
             }
+            let _ = this.update(cx, |this, cx| {
+                this.sizes_busy = false;
+                cx.notify();
+            });
         });
         self._sizes_job = Some((StopOnDrop(stop), task));
+    }
+
+    fn take_sizes(&mut self, dir: &Path, sizes: Vec<(String, u64)>, cx: &mut Context<Self>) {
+        if self.path != dir || !self.sizes_shown() {
+            return;
+        }
+        let known = &mut self.listing.dir_sizes;
+        let mut changed = false;
+        for (key, size) in sizes {
+            changed |= known.insert(key, size) != Some(size);
+        }
+        if !changed {
+            return;
+        }
+        // Only the size column depends on them.
+        if self.listing.sort_col == COL_SIZE {
+            let keep = self.cursor_entry().map(|e| e.key());
+            self.after_rebuild(keep, None, false, false, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Stored sizes changed (files grew, an operation ended): shows them.
+    pub fn look_at_sizes(&mut self, cx: &mut Context<Self>) {
+        if self.sizes_busy || self.loading || !self.sizes_shown() {
+            return;
+        }
+        let (dir, dirs) = (self.path.clone(), self.listed_dirs());
+        cx.spawn(async move |this, cx| {
+            let sizes = cx
+                .background_spawn(async move {
+                    dirs.into_iter()
+                        .filter_map(|(k, p)| crate::folder_sizes::known(&p).map(|(s, _)| (k, s)))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| this.take_sizes(&dir, sizes, cx));
+        })
+        .detach();
     }
 
     /// Entries of the folder as listed (for comparing panes).
@@ -1304,12 +1479,13 @@ impl FilePane {
 
     /// Size column text: files, and folders once their size is computed.
     fn size_label(&self, e: &Entry) -> String {
-        if !e.is_dir {
+        // The Recycle Bin knows the size of its folders.
+        if !e.is_dir || (e.size > 0 && e.full().is_some()) {
             return fs::format_size(e.size);
         }
         match self.listing.dir_sizes.get(&e.key()) {
             Some(s) => fs::format_size(*s),
-            None if self.sizes_on => "…".into(),
+            None if self.sizes_busy => "…".into(),
             None => String::new(),
         }
     }
@@ -1380,6 +1556,9 @@ impl FilePane {
     }
 
     pub fn summary(&self) -> String {
+        if self.disk_view.is_some() {
+            return String::new();
+        }
         if let Some(err) = &self.error {
             return err.clone();
         }
@@ -1471,7 +1650,7 @@ impl FilePane {
     pub fn title(&self) -> String {
         match &self.search {
             Some(q) => trf("Поиск: {}", &[&q]),
-            None => fs::display_name(&self.path),
+            None => fs::shown_name(&self.path),
         }
     }
 
@@ -1504,7 +1683,7 @@ impl FilePane {
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let result = reply.await.unwrap_or_else(|_| Err(tr("поиск прерван").into()));
             let _ = this.update(cx, |this, cx| {
-                let result = result.map_err(|e| std::io::Error::other(trf("Поиск: {}", &[&e])));
+                let result = result.map_err(|e| std::io::Error::other(trf("Поиск: {}", &[&crate::i18n::say(&e)])));
                 this.apply_listing(result.map(|e| (e, None)), cx);
             });
         }));
@@ -1512,7 +1691,7 @@ impl FilePane {
         cx.notify();
     }
 
-    fn leave_search(&mut self, cx: &mut Context<Self>) {
+    pub fn leave_search(&mut self, cx: &mut Context<Self>) {
         if self.search.take().is_some() {
             self.load(self.path.clone(), true, cx);
         }
@@ -1567,12 +1746,64 @@ impl FilePane {
         self.focus(window, cx);
     }
 
+    /// Opens `dir` with the cursor on its item `name`.
+    pub fn navigate_to_item(&mut self, dir: PathBuf, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(dir, window, cx);
+        self.select_name(name);
+    }
+
+    /// The refresh button: the disk analyzer counts its folder again.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        match self.disk_view.clone() {
+            Some(view) => view.update(cx, |v, cx| v.rescan(cx)),
+            None => self.reload(cx),
+        }
+    }
+
+    pub fn disk_view(&self) -> Option<&Entity<crate::disk_usage::DiskView>> {
+        self.disk_view.as_ref()
+    }
+
+    /// Deletes for the disk analyzer; `then` runs after a move to the bin.
+    pub fn delete_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        forever: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl Fn(&mut App) + 'static,
+    ) {
+        if forever {
+            self.delete_forever(paths, window, cx);
+            return;
+        }
+        let pane = cx.entity().downgrade();
+        let then = std::rc::Rc::new(then);
+        confirm_bulk(FileOp::Recycle, paths.len(), None, window, cx, move |window, cx| {
+            let (paths, then) = (paths.clone(), then.clone());
+            let _ = pane.update(cx, |_, cx| {
+                let outcome = ops::run(FileOp::Recycle, paths.clone(), None);
+                cx.spawn_in(window, async move |_, cx| match outcome.await {
+                    Ok(Ok(())) => drop(cx.update(|_, cx| then(cx))),
+                    Ok(Err(e)) => {
+                        let e = with_holders(e, paths, cx).await;
+                        let _ = cx.update(|window, cx| window.push_notification(crate::i18n::say(&e), cx));
+                    }
+                    Err(_) => {}
+                })
+                .detach();
+            });
+        });
+    }
+
     /// Re-reads the current folder, keeping the selection and the view.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         // Finished moves/renames re-key their tags before the listing refreshes.
         crate::tags::apply_pending(cx);
-        // A new folder is still loading; its listing is fresh anyway.
+        // A new folder is still loading: read it once more afterwards, the
+        // change may have come after its listing was taken.
         if self.loading && self.fresh {
+            self.dirty_watch = true;
             return;
         }
         if self.pending_select.is_none() {
@@ -1589,10 +1820,21 @@ impl FilePane {
         // Opening a folder ends a search.
         self.search = None;
         self.path = path.clone();
+        if !crate::disk_usage::is_page(&path) {
+            self.disk_view = None;
+        } else if let Some(view) = self.disk_view.clone().filter(|_| fresh) {
+            view.update(cx, |v, cx| v.show(&path, cx));
+        } else if self.disk_view.is_none() {
+            let (pane, focus) = (cx.entity().downgrade(), self.focus_handle.clone());
+            self.disk_view = Some(cx.new(|cx| crate::disk_usage::DiskView::new(pane, focus, &path, cx)));
+        }
         self.fresh = fresh;
         self.reveal = fresh;
         self.loading = true;
         if fresh {
+            // Counting the folders of the place just left is wasted work.
+            self._sizes_job = None;
+            self.sizes_busy = false;
             self.dirty_watch = false;
             self.pending_select = None;
             self.last_row = None;
@@ -1602,7 +1844,19 @@ impl FilePane {
             let layouts: folderfox_core::layouts::LayoutStore = crate::util::config_dir()
                 .map(|d| crate::util::load_json_resilient(&d.join("layouts.json")))
                 .unwrap_or_default();
-            let layout = layouts.get(&path).unwrap_or_default();
+            let feed = layouts.auto_group_downloads && crate::cloud_vfs::is_photo_feed(&path);
+            let layout = layouts.get(&path).unwrap_or_else(|| folderfox_core::layouts::FolderLayout {
+                group: feed.then(|| "date".into()),
+                ..Default::default()
+            });
+            // A photo library opens with the newest first; the order used
+            // before comes back in the next ordinary folder.
+            if feed && self.sort_before_feed.is_none() {
+                self.sort_before_feed = Some((self.listing.sort_col, self.listing.sort_desc));
+                (self.listing.sort_col, self.listing.sort_desc) = (COL_MODIFIED, true);
+            } else if !feed && let Some((col, desc)) = self.sort_before_feed.take() {
+                (self.listing.sort_col, self.listing.sort_desc) = (col, desc);
+            }
             self.listing.group = match layout.group.as_deref() {
                 Some("date") => Group::Date,
                 Some("kind") => Group::Kind,
@@ -1618,7 +1872,8 @@ impl FilePane {
             self.cursor = None;
             self.anchor = None;
         }
-        let is_net = fs::is_network(&path) || crate::gvfs::is_uri(&path);
+        let is_net = (fs::is_network(&path) || crate::gvfs::is_uri(&path)) && !crate::trash::is_trash(&path);
+        self.sizes_local = !is_net;
         let listing = cx.background_spawn(async move {
             match fs::list_dir(&path) {
                 Ok(entries) => {
@@ -1658,9 +1913,6 @@ impl FilePane {
             self.listing.dir_sizes.clear();
         }
         self.refresh_git(cx);
-        if self.sizes_on && self.fresh {
-            self.compute_sizes(cx);
-        }
         self.listing.entries = Arc::new(match result {
             Ok((entries, None)) => {
                 self.error = None;
@@ -1677,7 +1929,7 @@ impl FilePane {
             }
             Err(e) => {
                 self.offline_banner = None;
-                self.error = Some(trf("Не удалось открыть {}: {}", &[&self.path.display(), &e]));
+                self.error = Some(trf("Не удалось открыть {}: {}", &[&self.path.display(), &crate::i18n::say(&e)]));
                 Vec::new()
             }
         });
@@ -1685,6 +1937,12 @@ impl FilePane {
         let last_row = self.last_row.take();
         let (fresh, reveal) = (self.fresh, self.reveal);
         self.after_rebuild(select, last_row, fresh, reveal, fresh, cx);
+        self.compute_sizes(cx);
+        if fresh {
+            self.shown += 1;
+            self.adapt_timeline(cx);
+            self.adapt_view(cx);
+        }
         cx.emit(PaneEvent::Listed);
         if std::mem::take(&mut self.dirty_watch) {
             self.reload(cx);
@@ -1735,6 +1993,7 @@ impl FilePane {
         fresh: bool,
         cx: &mut Context<Self>,
     ) {
+        self.rows_rev = self.rows_rev.wrapping_add(1);
         // Selection keys are names, or full paths for search results.
         let visible: HashSet<String> =
             self.listing.rows.iter().map(|&i| self.listing.view[i].key()).collect();
@@ -1756,17 +2015,15 @@ impl FilePane {
                 self.selected.clear();
                 // A folder just opened: the cursor waits on the first row
                 // without selecting it.
-                if kept.is_some() {
-                    if let Some(e) = self.listing.entry(r) {
+                if kept.is_some()
+                    && let Some(e) = self.listing.entry(r) {
                         self.selected.insert(e.key());
                     }
-                }
                 self.cursor_shown = !self.selected.is_empty();
             }
-            if reveal {
-                self.ensure_grid_lines();
-                let line = self.line_of(r);
-                self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+            // The first row of the listing is not the top of a timeline.
+            if reveal && (self.cursor_shown || !self.in_timeline()) {
+                self.reveal_row(r, cx);
             }
         }
         self.refresh_sel_stats();
@@ -1856,6 +2113,9 @@ impl FilePane {
         crate::preview::forget_stats(dir);
         self.refresh_git(cx);
         self.after_rebuild(keep, last_row, false, false, false, cx);
+        if !self.sizes_busy && self.listing.entries.iter().any(|e| e.is_dir && !e.link && !self.listing.dir_sizes.contains_key(&e.key())) {
+            self.compute_sizes(cx);
+        }
         cx.emit(PaneEvent::Listed);
     }
 
@@ -1905,7 +2165,9 @@ impl FilePane {
         if extend {
             let anchor = *self.anchor.get_or_insert(self.cursor.unwrap_or(row));
             let (a, b) = if anchor <= row { (anchor, row) } else { (row, anchor) };
-            self.selected = (a..=b)
+            let rows = if self.in_timeline() { self.timeline_between(a, b) } else { (a..=b).collect() };
+            self.selected = rows
+                .into_iter()
                 .filter_map(|r| self.listing.entry(r).map(|e| e.key()))
                 .collect();
         } else {
@@ -1917,11 +2179,20 @@ impl FilePane {
         }
         self.cursor = Some(row);
         self.refresh_sel_stats();
+        self.reveal_row(row, cx);
+        cx.emit(PaneEvent::Changed);
+        cx.notify();
+    }
+
+    /// Scrolls just enough to show `row`.
+    fn reveal_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        if self.in_timeline() {
+            self.timeline_reveal(row, cx);
+            return;
+        }
         self.ensure_grid_lines();
         let line = self.line_of(row);
         self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
-        cx.emit(PaneEvent::Changed);
-        cx.notify();
     }
 
     /// List bounds and scroll offset (window coordinates).
@@ -1983,7 +2254,9 @@ impl FilePane {
         let first = (f32::from(y0) / level.cell_h).floor().max(0.) as usize;
         let last = (f32::from(y1) / level.cell_h).floor().max(0.) as usize;
         let mut rows: Vec<usize> = Vec::new();
-        if level.kind == ViewKind::Details {
+        if self.in_timeline() {
+            rows = self.timeline_band((f32::from(x0), f32::from(x1)), (f32::from(y0), f32::from(y1)));
+        } else if level.kind == ViewKind::Details {
             for d in first..=last.min(self.listing.display.len().saturating_sub(1)) {
                 if let Some(Disp::Item(row)) = self.listing.display.get(d).copied() {
                     rows.push(row);
@@ -2006,7 +2279,7 @@ impl FilePane {
             }
         }
         let _ = line_h;
-        let mut sel = band.base.clone();
+        let mut sel = band.base;
         for &r in &rows {
             if let Some(e) = self.listing.entry(r) {
                 sel.insert(e.key());
@@ -2180,7 +2453,7 @@ impl FilePane {
                     }
                 });
                 window.on_key_event({
-                    let pane = pane.clone();
+                    let pane = pane;
                     move |ev: &KeyDownEvent, phase, _, cx| {
                         if phase.capture() && ev.keystroke.key == "escape" {
                             pane.update(cx, |p, cx| p.stop_autoscroll(cx));
@@ -2268,7 +2541,7 @@ impl FilePane {
                             cx.stop_propagation();
                         }
                     });
-                    let e = this.clone();
+                    let e = this;
                     window.on_key_event(move |ev: &KeyDownEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture
                             && ev.keystroke.key == "escape"
@@ -2476,6 +2749,10 @@ impl FilePane {
             self.set_cursor(self.cursor.unwrap_or(0), extend, cx);
             return;
         }
+        if self.in_timeline() {
+            self.set_cursor(self.timeline_target(m, self.cursor), extend, cx);
+            return;
+        }
         let level = self.level();
         // In grid views up/down move a line of cells, left/right one cell.
         let step = if level.kind == ViewKind::Details { 1 } else { self.cols.max(1) };
@@ -2535,7 +2812,7 @@ impl FilePane {
             return;
         }
         if let Err(e) = ops::open(&target) {
-            window.push_notification(trf("Не удалось открыть {}: {}", &[&entry.name, &e]), cx);
+            window.push_notification(trf("Не удалось открыть {}: {}", &[&entry.name, &crate::i18n::say(&e)]), cx);
         }
     }
 
@@ -2557,18 +2834,18 @@ impl FilePane {
                 }
                 Ok(Ok(local)) => {
                     if let Err(e) = ops::open(&local) {
-                        window.push_notification(trf("Не удалось открыть: {}", &[&e]), cx);
+                        window.push_notification(trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]), cx);
                     }
                 }
                 Ok(Err(e)) if e == tr("отменено") => {}
-                Ok(Err(e)) => window.push_notification(e, cx),
+                Ok(Err(e)) => window.push_notification(crate::i18n::say(&e), cx),
                 Err(_) => {}
             });
         })
         .detach();
     }
 
-    fn on_open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
         let selected: Vec<Entry> = self.selected_entries().into_iter().cloned().collect();
         if selected.len() <= 1 {
             // One item, or nothing selected: open the cursor row (if shown).
@@ -2625,10 +2902,16 @@ impl FilePane {
 
     /// Applies the "hidden files" setting when it changed.
     fn sync_hidden(&mut self, cx: &mut Context<Self>) {
-        let on = crate::settings::General::get(cx).show_hidden;
-        if self.listing.show_hidden != on {
+        let general = crate::settings::General::get(cx);
+        // Localized names come with the listing: read it again.
+        if std::mem::replace(&mut self.localized, general.localized_names) != general.localized_names {
+            self.reload(cx);
+        }
+        let (on, system) = (general.show_hidden, general.show_system);
+        if self.listing.show_hidden != on || self.listing.show_system != system {
             let keep = self.cursor_entry().map(|e| e.key());
             self.listing.show_hidden = on;
+            self.listing.show_system = system;
             self.after_rebuild(keep, None, true, true, false, cx);
         }
     }
@@ -2707,18 +2990,19 @@ impl FilePane {
         cx.notify();
     }
 
-    fn on_copy(&mut self, _: &CopyFiles, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_copy(&mut self, _: &CopyFiles, window: &mut Window, cx: &mut Context<Self>) {
         self.to_clipboard(false, window, cx);
     }
 
-    fn on_cut(&mut self, _: &CutFiles, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_cut(&mut self, _: &CutFiles, window: &mut Window, cx: &mut Context<Self>) {
         self.to_clipboard(true, window, cx);
     }
 
     #[allow(clippy::wrong_self_convention)]
     fn to_clipboard(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
-        if paths.is_empty() {
+        // Items of the Recycle Bin have other names on disk: restore them instead.
+        if paths.is_empty() || self.in_trash() {
             return;
         }
         // Explorer-style: cut files fade until pasted; a copy clears that.
@@ -2737,14 +3021,14 @@ impl FilePane {
             let res = cx.background_spawn(async move { ops::clipboard_set(&paths, cut) }).await;
             if let Err(e) = res {
                 let _ = cx.update(|window, cx| {
-                    window.push_notification(trf("Буфер обмена: {}", &[&e]), cx);
+                    window.push_notification(trf("Буфер обмена: {}", &[&crate::i18n::say(&e)]), cx);
                 });
             }
         })
         .detach();
         #[cfg(windows)]
         if let Err(e) = ops::clipboard_set(&paths, cut) {
-            window.push_notification(trf("Буфер обмена: {}", &[&e]), cx);
+            window.push_notification(trf("Буфер обмена: {}", &[&crate::i18n::say(&e)]), cx);
         }
     }
 
@@ -2783,14 +3067,18 @@ impl FilePane {
             let first = paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if paths.len() > 1 { format!("{first} (+{})", paths.len() - 1) } else { first }
         };
+        let held = paths.clone();
         let outcome = ops::run(op, paths, dest);
         cx.spawn_in(window, async move |this, cx| {
-            let result = outcome.await;
+            let result = match outcome.await {
+                Ok(Err(e)) if op != FileOp::Copy => Ok(Err(with_holders(e, held, cx).await)),
+                other => other,
+            };
             let _ = cx.update(|window, cx| {
                 // Reload explicitly: the watcher may be late or absent.
                 let _ = this.update(cx, |pane, cx| pane.reload(cx));
                 match result {
-                    Ok(Err(e)) => window.push_notification(e, cx),
+                    Ok(Err(e)) => window.push_notification(crate::i18n::say(&e), cx),
                     Ok(Ok(())) => match op {
                         FileOp::Recycle => window.push_notification(trf("Удалено в корзину: {}", &[&label]), cx),
                         FileOp::DeletePermanently => window.push_notification(trf("Удалено: {}", &[&label]), cx),
@@ -2803,11 +3091,18 @@ impl FilePane {
         .detach();
     }
 
-    fn on_paste(&mut self, _: &PasteFiles, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_paste(&mut self, _: &PasteFiles, window: &mut Window, cx: &mut Context<Self>) {
         let dest = self.path.clone();
-        if self.search.is_some() || fs::is_home(&dest) || fs::archive::split(&dest).is_some() {
+        if self.search.is_some() || fs::is_home(&dest) || self.in_trash() {
             return;
         }
+        let into_archive = fs::archive::split(&dest);
+        if into_archive.as_ref().is_some_and(|(arc, _)| !fs::archive::writable(arc)) {
+            window.push_notification(tr("в архив этого формата добавлять нельзя: только zip и tar"), cx);
+            return;
+        }
+        // Only files can be added to an archive, not a copied picture or text.
+        let files_only = into_archive.is_some();
         // Cloud items copied in FolderFox: valid while the system clipboard
         // still holds their marker text.
         if crate::cloud_vfs::clip_active() {
@@ -2825,37 +3120,44 @@ impl FilePane {
                 let _ = this.update_in(cx, |pane, window, cx| {
                     pane.paste_paths(paths, cut, dest, window, cx);
                 });
-            } else {
+            } else if !files_only {
                 let res = cx
                     .background_spawn(async move { ops::paste_virtual_or_content(&dest_for_content) })
                     .await;
-                let _ = this.update_in(cx, |pane, window, cx| match res {
-                    Ok(written) if !written.is_empty() => {
-                        pane.reload(cx);
-                        window.push_notification(trf("Вставлено из буфера: {}", &[&written.len()]), cx);
-                    }
-                    _ => {}
-                });
+                let _ = this.update_in(cx, |pane, window, cx| pane.content_pasted(res, window, cx));
             }
         })
         .detach();
         #[cfg(windows)]
         if let Some((paths, cut)) = ops::clipboard_get() {
             self.paste_paths(paths, cut, dest, window, cx);
-        } else {
+        } else if !files_only {
             cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_spawn(async move { ops::paste_virtual_or_content(&dest) })
                     .await;
-                let _ = this.update_in(cx, |pane, window, cx| match res {
-                    Ok(written) if !written.is_empty() => {
-                        pane.reload(cx);
-                        window.push_notification(trf("Вставлено из буфера: {}", &[&written.len()]), cx);
-                    }
-                    _ => {}
-                });
+                let _ = this.update_in(cx, |pane, window, cx| pane.content_pasted(res, window, cx));
             })
             .detach();
+        }
+    }
+
+    /// Tells what came of pasting text, a picture or files of another program.
+    fn content_pasted(
+        &mut self,
+        result: Result<(Vec<PathBuf>, Vec<String>), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (written, failed) = result.unwrap_or_else(|e| (Vec::new(), vec![e]));
+        if !written.is_empty() {
+            self.reload(cx);
+            window.push_notification(trf("Вставлено из буфера: {}", &[&written.len()]), cx);
+        }
+        if let Some(first) = failed.first() {
+            let more = if failed.len() > 1 { format!(" (+{})", failed.len() - 1) } else { String::new() };
+            let text = trf("Не удалось вставить: {}", &[&crate::i18n::say(first)]);
+            window.push_notification(format!("{text}{more}"), cx);
         }
     }
 
@@ -2875,24 +3177,7 @@ impl FilePane {
             }
             return;
         }
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.arg("--look").arg(&path);
-            // Pass the center of the current monitor so DirectLook opens on the exact same screen.
-            if let Some(disp) = window.display(cx) {
-                let b = disp.bounds();
-                let cx_pt = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
-                let cy_pt = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
-                cmd.arg("--at").arg(format!("{cx_pt:.0},{cy_pt:.0}"));
-            }
-            if let Ok(mut child) = cmd.spawn() {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return;
-            }
-        }
-        window.dispatch_action(Box::new(crate::workspace::TogglePreview), cx);
+        look_at(&path, window, cx);
     }
 
     fn on_add_to_shelf(&mut self, _: &AddToShelf, window: &mut Window, cx: &mut Context<Self>) {
@@ -2908,7 +3193,7 @@ impl FilePane {
         }
     }
 
-    fn on_open_tag_picker(&mut self, _: &OpenTagPicker, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_open_tag_picker(&mut self, _: &OpenTagPicker, window: &mut Window, cx: &mut Context<Self>) {
         let mut paths = self.selected_paths();
         if paths.is_empty()
             && let Some((p, _)) = self.cursor_item()
@@ -2967,7 +3252,7 @@ impl FilePane {
                     pane.reload(cx);
                     window.push_notification(trf("Повёрнуто изображений: {}", &[&ok]), cx);
                 } else if let Some(e) = err {
-                    window.push_notification(e, cx);
+                    window.push_notification(crate::i18n::say(&e), cx);
                 }
             });
         })
@@ -3070,7 +3355,7 @@ impl FilePane {
     }
 
     fn paste_paths(&mut self, paths: Vec<PathBuf>, cut: bool, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if fs::is_home(&dest) || fs::archive::split(&dest).is_some() {
+        if fs::is_home(&dest) {
             return;
         }
         let op = if cut { FileOp::Move } else { FileOp::Copy };
@@ -3082,7 +3367,11 @@ impl FilePane {
         self.run_op(op, paths, Some(dest), window, cx);
     }
 
-    fn on_delete(&mut self, _: &DeleteToTrash, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_delete(&mut self, _: &DeleteToTrash, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            self.on_delete_permanently(&DeletePermanently, window, cx);
+            return;
+        }
         let paths = self.selected_paths();
         // A cloud and an archive have no Trash: the delete asks like a permanent one.
         if paths.iter().any(|p| crate::cloud_vfs::is_cloud(p) || fs::archive::is_inside(p)) {
@@ -3092,13 +3381,17 @@ impl FilePane {
         self.run_op(FileOp::Recycle, paths, None, window, cx);
     }
 
-    fn on_delete_permanently(
+    pub(crate) fn on_delete_permanently(
         &mut self,
         _: &DeletePermanently,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let paths = self.selected_paths();
+        self.delete_forever(paths, window, cx);
+    }
+
+    fn delete_forever(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
@@ -3109,7 +3402,8 @@ impl FilePane {
             window.push_notification(tr("архив этого формата открыт только для чтения: изменять его можно только в zip и tar"), cx);
             return;
         }
-        if cfg!(windows) && !paths.iter().any(|p| crate::cloud_vfs::is_cloud(p) || fs::archive::is_inside(p)) {
+        let in_trash = self.in_trash();
+        if cfg!(windows) && !in_trash && !paths.iter().any(|p| crate::cloud_vfs::is_cloud(p) || fs::archive::is_inside(p)) {
             // The shell asks for confirmation itself.
             self.run_op(FileOp::DeletePermanently, paths, None, window, cx);
             return;
@@ -3120,11 +3414,15 @@ impl FilePane {
         window.open_centered(cx, move |dialog, _, _| {
             let (pane, paths) = (pane.clone(), paths.clone());
             let confirm = {
-                let (pane, paths) = (pane.clone(), paths.clone());
+                let (pane, paths) = (pane, paths);
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                     let paths = paths.clone();
                     let _ = pane.update(cx, |pane, cx| {
-                        pane.run_op(FileOp::DeletePermanently, paths, None, window, cx)
+                        if in_trash {
+                            pane.run_trash(crate::trash::delete(paths), tr("Удалено"), window, cx);
+                        } else {
+                            pane.run_op(FileOp::DeletePermanently, paths, None, window, cx)
+                        }
                     });
                     true
                 }
@@ -3132,7 +3430,11 @@ impl FilePane {
             let on_click = confirm.clone();
             dialog
                 .title(tr("Удалить навсегда?"))
-                .child(trf("Объектов: {}. Корзина не используется, отменить нельзя.", &[&count]))
+                .child(if in_trash {
+                    trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count])
+                } else {
+                    trf("Объектов: {}. Корзина не используется, отменить нельзя.", &[&count])
+                })
                 .on_ok(confirm)
                 .on_cancel(|_, _, _| true)
                 .footer(
@@ -3155,6 +3457,91 @@ impl FilePane {
         });
     }
 
+    pub fn selection_count(&self) -> usize {
+        self.sel_stats.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.listing.entries.is_empty()
+    }
+
+    pub fn in_trash(&self) -> bool {
+        crate::trash::is_trash(&self.path) && self.search.is_none()
+    }
+
+    /// Puts the selected items of the Recycle Bin (or all of them) back.
+    pub fn trash_restore(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = if all {
+            self.listing.entries.iter().map(|e| self.entry_path(e)).collect()
+        } else {
+            self.selected_paths()
+        };
+        if self.in_trash() && !paths.is_empty() {
+            self.run_trash(crate::trash::restore(paths), tr("Восстановлено"), window, cx);
+        }
+    }
+
+    /// Asks, then empties the Recycle Bin.
+    pub fn trash_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.listing.entries.len();
+        if count == 0 {
+            window.push_notification(tr("Корзина пуста."), cx);
+            return;
+        }
+        let pane = cx.entity().downgrade();
+        window.open_centered(cx, move |dialog, _, _| {
+            let pane = pane.clone();
+            let run = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = pane.update(cx, |p, cx| p.run_trash(ops::empty_trash_job(), tr("Корзина очищена"), window, cx));
+                true
+            };
+            let on_click = run.clone();
+            dialog
+                .title(tr("Очистить корзину?"))
+                .child(trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count]))
+                .on_ok(run)
+                .on_cancel(|_, _, _| true)
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("empty-cancel")
+                                .label(tr("Отмена"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("empty-ok").danger().label(tr("Очистить")).on_click(move |ev, window, cx| {
+                            window.close_dialog(cx);
+                            on_click(ev, window, cx);
+                        })),
+                )
+        });
+    }
+
+    /// Waits for a job of the Recycle Bin, then shows its result.
+    fn run_trash(
+        &mut self,
+        job: futures::channel::oneshot::Receiver<Result<(), String>>,
+        done: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let res = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(Ok(())) => window.push_notification(done, cx),
+                    Ok(Err(e)) => window.push_notification(crate::i18n::say(&e), cx),
+                    Err(_) => {}
+                }
+                // Never leave rows of deleted items on screen.
+                this.reload(cx);
+            });
+        })
+        .detach();
+    }
+
     fn on_batch_rename(&mut self, _: &BatchRenameOpen, window: &mut Window, cx: &mut Context<Self>) {
         let items: Vec<(PathBuf, Option<std::time::SystemTime>)> = self
             .selected_entries()
@@ -3170,7 +3557,10 @@ impl FilePane {
         window.open_centered(cx, move |dialog, _, _| dialog.title(tr("Переименовать несколько")).w(crate::ui::s(720.)).child(view.clone()));
     }
 
-    fn on_rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_rename(&mut self, _: &Rename, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_trash() {
+            return;
+        }
         // F2 on several items: batch rename.
         if self.selected.len() > 1 {
             self.on_batch_rename(&BatchRenameOpen, window, cx);
@@ -3189,8 +3579,8 @@ impl FilePane {
         }
     }
 
-    fn on_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.is_some() {
+    pub(crate) fn on_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_some() || self.in_trash() {
             return;
         }
         if crate::cloud_vfs::is_cloud(&self.path) && !crate::cloud_vfs::allows(&self.path, folderfox_cloud::Op::Mkdir) {
@@ -3253,10 +3643,11 @@ impl FilePane {
         let had_password = password.is_some();
         let label = match archives.as_slice() {
             [one] => fs::display_name(one),
-            many => trf("{} архивов", &[&many.len()]),
+            many => trf("архивов: {}", &[&many.len()]),
         };
         // Runs as a job of the progress panel: progress, pause and cancel there.
-        let rx = ops::extract_job(archives.clone(), dest, subfolder, password);
+        let prefs = crate::settings::General::get(cx).archives;
+        let rx = ops::extract_job(archives.clone(), dest, subfolder, prefs.tidy, password);
         cx.spawn_in(window, async move |this, cx| {
             let outcome = rx.await;
             let _ = this.update_in(cx, |pane, window, cx| {
@@ -3265,6 +3656,16 @@ impl FilePane {
                     window.push_notification(trf("Не удалось распаковать: {}", &[&tr("прервано")]), cx);
                     return;
                 };
+                if outcome.failed.is_none() && !outcome.made.is_empty() && prefs.trash_after {
+                    let gone = ops::run(FileOp::Recycle, archives.clone(), None);
+                    cx.spawn_in(window, async move |_, cx| {
+                        if let Ok(Err(e)) = gone.await {
+                            let _ = cx.update(|window, cx| window.push_notification(crate::i18n::say(&e), cx));
+                        }
+                    })
+                    .detach();
+                }
+                let only = outcome.made.first().filter(|_| outcome.made.len() == 1).cloned();
                 if still_here && !outcome.made.is_empty() {
                     // Select the new folders.
                     let names: HashSet<String> = outcome
@@ -3280,7 +3681,13 @@ impl FilePane {
                     }
                 }
                 match outcome.failed {
-                    None => window.push_notification(trf("Распаковано: {}", &[&label]), cx),
+                    None => {
+                        window.push_notification(trf("Распаковано: {}", &[&label]), cx);
+                        if let Some(folder) = only.filter(|f| prefs.open_after && still_here && *f != pane.path && f.is_dir()) {
+                            pane.navigate(folder, window, cx);
+                            return;
+                        }
+                    }
                     Some((_, e)) if folderfox_archive::is_cancelled(&e) => {
                         window.push_notification(trf("Распаковка отменена: {}", &[&label]), cx)
                     }
@@ -3293,7 +3700,7 @@ impl FilePane {
                         pane.prompt_archive_password(rest, subfolder, had_password, window, cx);
                         return;
                     }
-                    Some((_, e)) => window.push_notification(trf("Не удалось распаковать: {}", &[&e]), cx),
+                    Some((_, e)) => window.push_notification(trf("Не удалось распаковать: {}", &[&crate::i18n::say(&e)]), cx),
                 }
                 if still_here {
                     pane.reload(cx);
@@ -3316,7 +3723,7 @@ impl FilePane {
         pw_input.update(cx, |s, cx| s.focus(window, cx));
         let label = match archives.as_slice() {
             [one] => fs::display_name(one),
-            many => trf("{} архивов", &[&many.len()]),
+            many => trf("архивов: {}", &[&many.len()]),
         };
         let hint = if wrong_attempt {
             tr("Неверный пароль. Попробуйте ещё раз.")
@@ -3372,7 +3779,7 @@ impl FilePane {
     }
 
     /// "Свойства": the selection, or the open folder when nothing is selected.
-    fn on_show_properties(&mut self, _: &ShowProperties, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_show_properties(&mut self, _: &ShowProperties, window: &mut Window, cx: &mut Context<Self>) {
         let mut paths = self.selected_paths();
         if paths.is_empty() {
             paths.push(self.path.clone());
@@ -3393,41 +3800,38 @@ impl FilePane {
             }
             return;
         }
-        self.open_name_dialog(NameMode::Archive(paths), window, cx);
+        // One item: its name; several: the folder's name.
+        let base = match paths.as_slice() {
+            [one] if one.is_dir() => fs::display_name(one),
+            [one] => one.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            _ => fs::display_name(&self.path),
+        };
+        let base = if base.is_empty() { tr("Архив").to_string() } else { base };
+        crate::archive_dialog::open(cx.entity().downgrade(), self.path.clone(), paths, base, window, cx);
     }
 
-    /// Packs `sources` into `name` in the background, then selects it.
-    fn pack(
+    /// Packs `sources` into the new archive `arc` as a job of the operations
+    /// center, then selects it.
+    pub(crate) fn pack(
         &mut self,
-        name: String,
+        arc: PathBuf,
         sources: Vec<PathBuf>,
-        password: Option<String>,
+        how: fs::archive::Packing,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dest = self.path.clone();
-        let arc = dest.join(&name);
-        let label = name.clone();
-        let level = self.archive_level;
-        // rar runs an external program: a job with progress and a cancel that kills it.
-        let rar = name.to_lowercase().ends_with(".rar");
-        let task = if rar {
-            let rx = ops::pack_job(arc, sources, level, password);
-            cx.background_executor().spawn(async move { rx.await.unwrap_or_else(|_| Err(tr("прервано").into())) })
-        } else {
-            cx.background_executor().spawn(async move {
-                fs::archive::create_with(&arc, &sources, level, password.as_deref(), &folderfox_archive::NoObserver)
-            })
-        };
-        if !rar {
-            window.push_notification(trf("Создаётся архив {}…", &[&label]), cx);
-        }
+        let dest = arc.parent().map(Path::to_path_buf).unwrap_or_default();
+        let name = fs::display_name(&arc);
+        let rx = ops::pack_job(arc, sources, how);
+        let task =
+            cx.background_executor().spawn(async move { rx.await.unwrap_or_else(|_| Err(tr("прервано").into())) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |pane, window, cx| {
                 let still_here = crate::util::path_eq(&pane.path, &dest);
                 match result {
-                    Ok(()) => {
+                    Ok(file) => {
+                        let label = fs::display_name(&file);
                         window.push_notification(trf("Архив создан: {}", &[&label]), cx);
                         if still_here {
                             pane.selected = HashSet::from([label.clone()]);
@@ -3436,9 +3840,9 @@ impl FilePane {
                         }
                     }
                     Err(e) if folderfox_archive::is_cancelled(&e) => {
-                        window.push_notification(trf("Создание архива отменено: {}", &[&label]), cx)
+                        window.push_notification(trf("Создание архива отменено: {}", &[&name]), cx)
                     }
-                    Err(e) => window.push_notification(trf("Не удалось создать архив: {}", &[&e]), cx),
+                    Err(e) => window.push_notification(trf("Не удалось создать архив: {}", &[&crate::i18n::say(&e)]), cx),
                 }
                 if still_here {
                     pane.reload(cx);
@@ -3453,16 +3857,6 @@ impl FilePane {
             NameMode::Rename(path) => (tr("Переименовать"), fs::display_name(path)),
             NameMode::NewFolder => (tr("Новая папка"), tr("Новая папка").to_string()),
             NameMode::NewFile(kind) => (tr("Новый файл"), crate::new_file::default_name(kind)),
-            NameMode::Archive(paths) => {
-                // One item: its name; several: the folder's name.
-                let base = match paths.as_slice() {
-                    [one] if one.is_dir() => fs::display_name(one),
-                    [one] => one.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                    _ => fs::display_name(&self.path),
-                };
-                let base = if base.is_empty() { tr("Архив").to_string() } else { base };
-                (tr("Создать архив"), format!("{base}.zip"))
-            }
         };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
         self._name_sub = Some(cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -3472,23 +3866,18 @@ impl FilePane {
         }));
         self.name_input = Some(input.clone());
         self.name_mode = mode;
-        let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Пароль")).masked(true));
-        self.archive_pw = matches!(self.name_mode, NameMode::Archive(_)).then(|| password.clone());
 
         let pane = cx.entity().downgrade();
         let first_render = Cell::new(true);
-        let archive = matches!(self.name_mode, NameMode::Archive(_));
         window.open_centered(cx, move |dialog, window, cx| {
             if first_render.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
-            let options = archive.then(|| archive_options(&pane, &input, &password, cx));
             let pane = pane.clone();
             dialog
                 .title(title)
                 .w(crate::ui::s(420.))
                 .child(Input::new(&input))
-                .children(options)
                 .footer(
                     h_flex()
                         .w_full()
@@ -3513,35 +3902,6 @@ impl FilePane {
         let name = input.read(cx).value().trim().to_string();
         if !valid_item_name(&name) {
             window.push_notification(tr("Недопустимое имя"), cx);
-            return;
-        }
-        if let NameMode::Archive(sources) = &self.name_mode {
-            if !fs::archive::creatable(&name) {
-                window.push_notification(tr("Формат архива: .zip, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2"), cx);
-                return;
-            }
-            if std::fs::symlink_metadata(self.path.join(&name)).is_ok() {
-                window.push_notification(trf("«{}» уже существует", &[&name]), cx);
-                return;
-            }
-            let password = self
-                .archive_pw
-                .as_ref()
-                .map(|p| p.read(cx).value().to_string())
-                .filter(|p| !p.is_empty());
-            // Never drop a typed password silently into an unprotected archive.
-            if password.is_some() && !fs::archive::supports_password(&name) {
-                window.push_notification(tr("Пароль поддерживают только zip и rar"), cx);
-                return;
-            }
-            let sources = sources.clone();
-            window.close_dialog(cx);
-            self.archive_pw = None;
-            self.name_input = None;
-            self._name_sub = None;
-            self.name_mode = NameMode::NewFolder;
-            self.focus(window, cx);
-            self.pack(name, sources, password, window, cx);
             return;
         }
         // Cloud: the service does it, off the UI thread.
@@ -3569,7 +3929,7 @@ impl FilePane {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if let Err(e) = res {
                         this.pending_select = None;
-                        window.push_notification(trf("Ошибка: {}", &[&e]), cx);
+                        window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx);
                     }
                     this.reload(cx);
                     this.focus(window, cx);
@@ -3599,7 +3959,7 @@ impl FilePane {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if let Err(e) = res {
                         this.pending_select = None;
-                        window.push_notification(trf("Ошибка: {}", &[&e]), cx);
+                        window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx);
                     }
                     this.reload(cx);
                     this.focus(window, cx);
@@ -3652,7 +4012,6 @@ impl FilePane {
                     }
                 })
             }
-            NameMode::Archive(_) => unreachable!("handled above"),
         };
         match result {
             Ok(()) => {
@@ -3670,7 +4029,7 @@ impl FilePane {
                 self.refresh_sel_stats();
                 self.focus(window, cx);
             }
-            Err(e) => window.push_notification(trf("Ошибка: {}", &[&e]), cx),
+            Err(e) => window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx),
         }
     }
 
@@ -3686,7 +4045,7 @@ impl FilePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let use_own = !cfg!(windows) || (crate::settings::General::get(cx).own_context_menu && !extended);
+        let use_own = !cfg!(windows) || self.in_trash() || (crate::settings::General::get(cx).own_context_menu && !extended);
         if use_own {
             let at = window.mouse_position();
             self.show_own_menu(background, at, window, cx);
@@ -3737,7 +4096,7 @@ impl FilePane {
 
     fn on_context_menu(&mut self, _: &ContextMenu, window: &mut Window, cx: &mut Context<Self>) {
         let background = self.selected.is_empty();
-        if !cfg!(windows) || crate::settings::General::get(cx).own_context_menu {
+        if !cfg!(windows) || self.in_trash() || crate::settings::General::get(cx).own_context_menu {
             let at = self.cursor_menu_pos();
             self.show_own_menu(background, at, window, cx);
             return;
@@ -3750,7 +4109,10 @@ impl FilePane {
         let handle = self.scroll.0.borrow().base_handle.clone();
         let (b, off) = (handle.bounds(), handle.offset());
         let level = self.level();
-        let (x, y) = match self.cursor.filter(|_| !self.selected.is_empty()) {
+        let cursor = self.cursor.filter(|_| !self.selected.is_empty());
+        let spot = cursor.filter(|_| self.in_timeline()).and_then(|row| self.timeline_spot(row));
+        let (x, y) = match cursor {
+            _ if spot.is_some() => spot.unwrap_or_default(),
             Some(row) => {
                 let line = self.line_of(row) as f32;
                 let col = if level.kind == ViewKind::Details { 0. } else { (self.listing.disp_of(row) % self.cols.max(1)) as f32 };
@@ -3762,25 +4124,56 @@ impl FilePane {
         point(b.origin.x + px(x), b.origin.y + px(y))
     }
 
+    /// Prepares the menu of the file under the pointer once it rests there.
+    fn warm_menu(&mut self, row: usize, cx: &mut Context<Self>) {
+        let g = crate::settings::General::get(cx);
+        self._menu_task = None;
+        if !g.menu_ahead || !g.own_context_menu || !g.ui.feat_open_with || self.in_trash() {
+            return;
+        }
+        let Some(path) = self.listing.entry(row).filter(|e| !e.is_dir).map(|e| self.entry_path(e)) else { return };
+        // Types of files on other machines are not worth a request.
+        if !on_disk(&path) {
+            return;
+        }
+        let timer = cx.background_executor().timer(std::time::Duration::from_millis(150));
+        self._menu_task = Some(cx.background_spawn(async move {
+            timer.await;
+            apps::warm(&path);
+        }));
+    }
+
     /// Opens the own context menu at `at` (selection menu, or the background
     /// one). MIME lookup and link probing run off the UI thread first.
     fn show_own_menu(&mut self, background: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let selection = if background { Vec::new() } else { self.selected_paths() };
+        if self.in_trash() {
+            self.open_own_menu(menu::Spec { selection, trash: true, ..Default::default() }, at, window, cx);
+            return;
+        }
         let dir = self.path.clone();
         let show_hidden = self.listing.show_hidden;
         let in_search = self.search.is_some();
+        let general = crate::settings::General::get(cx);
+        let (open_with, in_git) = (general.ui.feat_open_with, general.ui.feat_git);
         // An archive file itself is a plain file here; only items inside one are not.
         let plain = |p: &PathBuf| on_disk(p);
         cx.spawn_in(window, async move |this, cx| {
             let work = cx.background_executor().spawn(async move {
                 let ok = !selection.is_empty() && !fs::is_home(&dir) && selection.iter().all(plain);
-                let (mut app_list, mut links) = (Vec::new(), Vec::new());
+                if selection.iter().any(|p| crate::convert::wants_ffmpeg(&crate::convert::ext_of(p))) {
+                    // Remembered for "Convert to", which is built on the UI thread.
+                    crate::convert::ffmpeg_path(&general.convert);
+                }
+                let (mut app_list, mut all_apps, mut links) = (Vec::new(), Vec::new(), Vec::new());
                 if ok {
                     // One list of apps, only when the files share an extension.
                     let ext = |p: &PathBuf| p.extension().map(|e| e.to_ascii_lowercase());
-                    if selection.iter().all(|p| ext(p) == ext(&selection[0])) && selection.iter().all(|p| !p.is_dir()) {
-                        app_list = apps::apps_for(&selection[0]);
-                    }
+                    if selection.iter().all(|p| ext(p) == ext(&selection[0])) && selection.iter().all(|p| !p.is_dir())
+                        && open_with {
+                            app_list = apps::apps_for(&selection[0]);
+                            all_apps = apps::all_apps();
+                        }
                     if on_disk(&dir) && fs::archive::split(&dir).is_none() {
                         links = ops::link_kinds(&selection, &dir);
                     }
@@ -3797,10 +4190,19 @@ impl FilePane {
                 };
                 #[cfg(not(windows))]
                 let editors = Vec::new();
+                // An editor registered for the type is in the list already.
+                #[cfg(windows)]
+                let editors: Vec<(String, PathBuf)> = editors
+                    .into_iter()
+                    .filter(|(_, p)| !app_list.iter().any(|a| crate::util::path_eq(Path::new(&a.id), p)))
+                    .collect();
+                let app_icons = app_list.iter().filter_map(|a| Some((a.icon.clone(), apps::app_icon(a)?))).collect();
                 // Background menu in a folder on disk: files can be created here.
                 let new_files = selection.is_empty() && on_disk(&dir) && !fs::is_home(&dir);
                 let templates = if new_files { crate::new_file::templates() } else { Vec::new() };
-                menu::Spec { selection, apps: app_list, editors, links, show_hidden, pack: ok, archives, new_files, templates, in_search }
+                let git = ok && in_git && matches!(&selection[..], [p] if p.is_file() && crate::gitcmd::repo_root(p).is_some());
+                let here = on_disk(&dir).then_some(dir).filter(|d| !fs::is_home(d));
+                menu::Spec { here, selection, apps: app_list, all_apps, app_icons, editors, links, show_hidden, pack: ok, archives, new_files, templates, in_search, trash: false, git }
             });
             let spec = work.await;
             let _ = this.update_in(cx, |this, window, cx| this.open_own_menu(spec, at, window, cx));
@@ -3850,7 +4252,7 @@ impl FilePane {
     /// "Open with" a desktop application.
     pub(crate) fn open_with(&mut self, app: apps::DesktopApp, files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if let Err(e) = apps::launch(&app, &files) {
-            window.push_notification(trf("Не удалось открыть {}: {}", &[&app.name, &e]), cx);
+            window.push_notification(trf("Не удалось открыть {}: {}", &[&app.name, &crate::i18n::say(&e)]), cx);
         }
     }
 
@@ -3895,7 +4297,7 @@ impl FilePane {
         cx.spawn_in(window, async move |_, cx| {
             let res = cx.background_spawn(async move { ops::shell_verb(&path, verb) }).await;
             if let Err(e) = res {
-                let _ = cx.update(|window, cx| window.push_notification(trf("Ошибка: {}", &[&e]), cx));
+                let _ = cx.update(|window, cx| window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx));
             }
         })
         .detach();
@@ -3913,7 +4315,7 @@ impl FilePane {
         let done = ops::make_links(kind, sources, self.path.clone());
         cx.spawn_in(window, async move |_, cx| {
             if let Ok(Err(e)) = done.await {
-                let _ = cx.update(|window, cx| window.push_notification(e, cx));
+                let _ = cx.update(|window, cx| window.push_notification(crate::i18n::say(&e), cx));
             }
         })
         .detach();
@@ -3952,14 +4354,14 @@ impl FilePane {
             let start = self.cursor.map(|c| (c + 1) % count).unwrap_or(0);
             (0..count)
                 .map(|off| (start + off) % count)
-                .find(|&r| l.view[l.rows[r]].name_lower.starts_with(&low))
+                .find(|&r| l.view[l.rows[r]].starts_with(&low))
                 .or_else(|| {
                     let prefix = self.typeahead.as_str();
-                    l.rows.iter().position(|&i| l.view[i].name_lower.starts_with(prefix))
+                    l.rows.iter().position(|&i| l.view[i].starts_with(prefix))
                 })
         } else {
             let prefix = self.typeahead.as_str();
-            l.rows.iter().position(|&i| l.view[i].name_lower.starts_with(prefix))
+            l.rows.iter().position(|&i| l.view[i].starts_with(prefix))
         };
         self.typeahead_miss = hit.is_none();
         if let Some(r) = hit {
@@ -4005,16 +4407,33 @@ impl FilePane {
     // ---- rendering --------------------------------------------------------
 
     pub fn sort_state(&self) -> (usize, bool) {
-        (self.listing.sort_col, self.listing.sort_desc)
+        self.sort_before_feed.unwrap_or((self.listing.sort_col, self.listing.sort_desc))
     }
 
     pub fn set_sort_state(&mut self, col: usize, desc: bool, cx: &mut Context<Self>) {
+        if self.sort_before_feed.is_some() {
+            if col <= COL_SIZE {
+                self.sort_before_feed = Some((col, desc));
+            }
+            return;
+        }
         if col <= COL_SIZE && (self.listing.sort_col != col || self.listing.sort_desc != desc) {
             self.listing.sort_col = col;
             self.listing.sort_desc = desc;
             let keep = self.cursor_entry().map(|e| e.key());
             self.after_rebuild(keep, None, false, true, false, cx);
         }
+    }
+
+    /// The order on screen (a photo library has its own).
+    pub fn shown_sort(&self) -> (usize, bool) {
+        (self.listing.sort_col, self.listing.sort_desc)
+    }
+
+    pub fn sort_as(&mut self, col: usize, desc: bool, cx: &mut Context<Self>) {
+        (self.listing.sort_col, self.listing.sort_desc) = (col, desc);
+        let keep = self.cursor_entry().map(|e| e.key());
+        self.after_rebuild(keep, None, false, true, false, cx);
     }
 
     fn sort_by(&mut self, col: usize, cx: &mut Context<Self>) {
@@ -4134,9 +4553,39 @@ impl FilePane {
         if avail <= 0. {
             return true;
         }
+        let cols = self.columns(cx);
+        avail >= crate::ui::sf(cols.width(COL_NAME) + self.other_columns_w(&cols, true, cx))
+    }
+
+    fn columns(&self, cx: &App) -> crate::columns::Columns {
+        let mut cols = self.col_live.clone().unwrap_or_else(|| {
+            cx.try_global::<crate::settings::General>().map(|g| g.columns.clone()).unwrap_or_default()
+        });
+        cols.type_min = if self.search.is_some() || self.in_trash() { 260. } else { 0. };
+        cols
+    }
+
+    /// Everything in a row but the name column, in design px.
+    fn other_columns_w(&self, cols: &crate::columns::Columns, show_type: bool, cx: &App) -> f32 {
         let props: f32 = crate::prop_chooser::active_columns(cx).iter().map(|c| c.width).sum();
-        let need: f32 = crate::ui::sf(self.col_widths.iter().map(|w| f32::from(*w)).sum::<f32>() + props + 8. + LIST_SCROLL_W);
-        avail >= need
+        let own: f32 = cols.order().iter().filter(|c| show_type || **c != COL_TYPE).map(|c| cols.width(*c)).sum();
+        own + props + 14. + LIST_SCROLL_W
+    }
+
+    /// Fixed width of the name column in design px; None = it fills the row.
+    fn name_col_w(&self, cols: &crate::columns::Columns, show_type: bool, cx: &App) -> Option<f32> {
+        let avail = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width) / crate::ui::scale();
+        cols.name_width(avail, self.other_columns_w(cols, show_type, cx), self.listing.longest)
+    }
+
+    /// Keeps the columns as dragged, for every pane and the next start.
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        self.end_scrub(cx);
+        if self.resizing.take().is_some()
+            && let Some(cols) = self.col_live.take()
+        {
+            change_columns(move |c| *c = cols, cx);
+        }
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4144,27 +4593,43 @@ impl FilePane {
         let (muted, border) = (theme.muted_foreground, theme.border);
         let (sort_col, desc) = (self.listing.sort_col, self.listing.sort_desc);
         let show_type = self.show_type_col(cx);
+        let cols = self.columns(cx);
+        let name_w = self.name_col_w(&cols, show_type, cx);
+        let list_w = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width) / crate::ui::scale();
+        // Where a drag of the name's edge starts from.
+        let name_now = name_w.unwrap_or((list_w - self.other_columns_w(&cols, show_type, cx)).max(cols.width(COL_NAME)));
+        let drop_bg = theme.drag_border;
+        let order = std::iter::once(COL_NAME).chain(cols.order()).filter(move |c| show_type || *c != COL_TYPE);
         h_flex()
             .h(crate::ui::s(28.))
             .flex_shrink_0()
-            .pl_1()
-            .pr(crate::ui::s(LIST_SCROLL_W))
+            // As far in as the rows: list and row padding plus the row's mark.
+            .pl(crate::ui::s(8.) + px(2.))
+            .pr(crate::ui::s(LIST_SCROLL_W + 4.))
             .border_b_1()
             .border_color(border)
             .text_size(crate::ui::s(LIST_SMALL))
             .text_color(muted)
-            .children((0..COLUMNS.len()).filter(|c| show_type || *c != COL_TYPE).map(|c| {
+            .children(order.map(|c| {
+                let width = if c == COL_NAME { name_now } else { cols.width(c) };
                 h_flex()
                     .id(("th", c))
                     .relative()
                     .h_full()
-                    .when(c == COL_NAME, |d| d.flex_1().min_w(self.col_widths[c] * crate::ui::scale()).overflow_hidden())
-                    .when(c != COL_NAME, |d| d.w(self.col_widths[c] * crate::ui::scale()).flex_shrink_0())
+                    .when(c == COL_NAME && name_w.is_none(), |d| {
+                        d.flex_1().min_w(crate::ui::s(cols.width(c))).overflow_hidden()
+                    })
+                    .when(c != COL_NAME || name_w.is_some(), |d| d.w(crate::ui::s(width)).flex_shrink_0().overflow_hidden())
                     .px_2()
                     .gap_1()
                     .cursor_pointer()
                     .when(c == COL_SIZE, |d| d.justify_end())
-                    .child(if c == COL_TYPE && self.search.is_some() { tr("Папка") } else { tr(COLUMNS[c]) })
+                    .child(match c {
+                        COL_TYPE if self.search.is_some() => tr("Папка"),
+                        COL_TYPE if self.in_trash() => tr("Откуда"),
+                        COL_MODIFIED if self.in_trash() => tr("Удалён"),
+                        _ => tr(COLUMNS[c]),
+                    })
                     .when(c == sort_col, |d| {
                         d.child(
                             Icon::new(if desc { IconName::ChevronDown } else { IconName::ChevronUp })
@@ -4172,6 +4637,18 @@ impl FilePane {
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.sort_by(c, cx)))
+                    // A header dropped on another one takes its place.
+                    .when(c != COL_NAME, |d| {
+                        d.on_drag(DraggedColumn(c), |col, _, _, cx| {
+                            let label = tr(COLUMNS[col.0]).into();
+                            cx.new(|_| DragPreview { label })
+                        })
+                    })
+                    .drag_over::<DraggedColumn>(move |s, _, _, _| s.bg(drop_bg))
+                    .on_drop(cx.listener(move |_, col: &DraggedColumn, _, cx| {
+                        let col = col.0;
+                        change_columns(move |cols| cols.move_to(col, c), cx);
+                    }))
                     .child(
                         // Drag the right edge to resize the column.
                         div()
@@ -4181,12 +4658,19 @@ impl FilePane {
                             .right_0()
                             .h_full()
                             .w(crate::ui::s(6.))
+                            .border_r_1()
+                            .border_color(border)
                             .cursor_col_resize()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    this.resizing = Some((c, ev.position.x, this.col_widths[c]));
                                     cx.stop_propagation();
+                                    if ev.click_count == 2 {
+                                        (this.resizing, this.col_live) = (None, None);
+                                        change_columns(move |cols| cols.reset_width(c), cx);
+                                        return;
+                                    }
+                                    this.resizing = Some((c, ev.position.x, px(width)));
                                 }),
                             ),
                     )
@@ -4199,7 +4683,7 @@ impl FilePane {
                     .flex_shrink_0()
                     .px_2()
                     .truncate()
-                    .child(col.label)
+                    .child(crate::i18n::label(&col.label).to_string())
             }))
     }
 
@@ -4208,6 +4692,10 @@ impl FilePane {
     #[allow(clippy::too_many_arguments)]
     /// What dragging entry `e` carries: the whole selection when it is selected.
     fn dragged_for(&self, e: &Entry, selected: bool, selection: &Arc<[PathBuf]>) -> DraggedFiles {
+        // Taking something out of the Recycle Bin is "Restore".
+        if self.in_trash() {
+            return DraggedFiles { paths: Arc::from([]) };
+        }
         DraggedFiles {
             paths: if selected { Arc::clone(selection) } else { Arc::from([self.entry_path(e)]) },
         }
@@ -4226,7 +4714,8 @@ impl FilePane {
     ) -> Stateful<Div> {
         let path = self.entry_path(e);
         let dragged = self.dragged_for(e, selected, selection);
-        let is_dir = e.is_dir;
+        // Nothing is put into a folder that lies in the Recycle Bin.
+        let is_dir = e.is_dir && !self.in_trash();
         let (drop_dir, ext_dir, spring_dir1, spring_dir2) =
             (path.clone(), path.clone(), path.clone(), path);
         el.on_mouse_down(
@@ -4321,6 +4810,7 @@ impl FilePane {
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             if *hovered {
                 this.hovered_row = Some(row);
+                this.warm_menu(row, cx);
             } else {
                 if this.hovered_row == Some(row) {
                     this.hovered_row = None;
@@ -4331,7 +4821,7 @@ impl FilePane {
             }
         }))
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-            if this.band.is_some() {
+            if this.band.is_some() || this.timeline.scrubbing {
                 return;
             }
             if this.resizing.is_none() {
@@ -4386,7 +4876,7 @@ impl FilePane {
         if was_visible {
             cx.notify();
         }
-        let dir_check = path.clone();
+        let dir_check = path;
         self._hover_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(450)).await;
             let (created, folder_size) = cx
@@ -4485,7 +4975,7 @@ impl FilePane {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(kv("Тип", h.entry.type_label().to_string()))
+                    .child(kv("Тип", h.entry.type_label()))
                     .when_some(size_val, |d, s| d.child(kv("Размер", s)))
                     .when_some(mod_val, |d, m| d.child(kv("Изменено", m)))
                     .when_some(cre_val, |d, c| d.child(kv("Создано", c)))
@@ -4539,18 +5029,29 @@ impl FilePane {
 
     /// The image shown for an entry in tile and icon views: a thumbnail when
     /// there is one, else a large icon.
-    fn big_visual(&self, e: &Entry, size: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    /// The thumbnail of `e`, if it has one and it is loaded (else it is asked for).
+    fn thumb(&self, e: &Entry, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let path = self.entry_path(e);
-        let image = !e.is_dir && fs::Category::of(e) == fs::Category::Image;
-        // Cloud items: only images get a (downloaded) thumbnail; folders and
-        // other files keep their icons, no shell request for a cloud address.
-        let want = if crate::cloud_vfs::is_cloud(&path) { image } else { cfg!(windows) || image };
-        let thumb = if want {
-            let cache = crate::preview::ThumbCache::global(cx);
-            cache.update(cx, |c, cx| c.get(path, e.modified, cx))
+        let kind = fs::Category::of(e);
+        let image = !e.is_dir && kind == fs::Category::Image;
+        let video = !e.is_dir && kind == fs::Category::Video;
+        // Cloud items: only images get a (downloaded) thumbnail, and videos
+        // where the service makes one; folders and other files keep their
+        // icons, no shell request for a cloud address.
+        let want = if crate::cloud_vfs::is_cloud(&path) {
+            image || (video && crate::cloud_vfs::has_previews(&path))
         } else {
-            None
+            cfg!(windows) || image || (video && self.in_timeline())
         };
+        if !want {
+            return None;
+        }
+        let cache = crate::preview::ThumbCache::global(cx);
+        cache.update(cx, |c, cx| c.get(path, e.modified, cx))
+    }
+
+    fn big_visual(&self, e: &Entry, size: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let thumb = self.thumb(e, cx);
         let theme = cx.theme();
         let color = if e.is_dir { theme.primary } else { theme.muted_foreground };
         match thumb {
@@ -4583,8 +5084,12 @@ impl FilePane {
         let drop_bg = theme.drag_border;
         let k = crate::ui::scale();
         let level = self.level();
-        let widths = self.col_widths.map(|w| w * k);
+        let cols = self.columns(cx);
         let show_type = self.show_type_col(cx);
+        // Next to the columns of the parent folders only the names fit.
+        let only_names = self.special == Some(ViewMode::Columns);
+        let name_w = if only_names { None } else { self.name_col_w(&cols, show_type, cx) };
+        let order = if only_names { Vec::new() } else { cols.order().to_vec() };
         let selection: Arc<[PathBuf]> = Arc::from(self.selected_paths());
         let show_targets = crate::settings::General::get(cx).show_link_targets;
 
@@ -4624,7 +5129,12 @@ impl FilePane {
                                 .when(ignored, |d| d.opacity(0.45).italic())
                                 .when(cut, |d| d.opacity(0.45))
                                 .overflow_hidden();
-                            let cell = if level.kind == ViewKind::Tiles {
+                            let cell = if level.kind == ViewKind::List {
+                                base.flex().flex_row().items_center().gap_2().px_2().py_0()
+                                    .child(div().size(visual).flex_shrink_0().flex().items_center().justify_center().child(pic))
+                                    .child(name_el(&e, false, true, cx))
+                                    .children(badge)
+                            } else if level.kind == ViewKind::Tiles {
                                 base.flex().flex_row().items_center().gap_2().child(
                                     div().size(visual).flex_shrink_0().flex().items_center().justify_center().child(pic),
                                 )
@@ -4654,7 +5164,7 @@ impl FilePane {
         }
 
         let row_h = px(level.cell_h);
-        let prop_cols = crate::prop_chooser::active_columns(cx);
+        let prop_cols = if only_names { Vec::new() } else { crate::prop_chooser::active_columns(cx) };
         if !prop_cols.is_empty() {
             let mut to_fetch: Vec<PathBuf> = Vec::new();
             for d in range.clone() {
@@ -4724,7 +5234,7 @@ impl FilePane {
                         cx,
                     )
                 };
-                let cell = |c: usize| div().w(widths[c]).flex_shrink_0().px_2().truncate();
+                let cell = |c: usize| div().w(px(cols.width(c) * k)).flex_shrink_0().px_2().truncate();
                 let el = h_flex()
                     .id(("row", row))
                     .w_full()
@@ -4741,8 +5251,10 @@ impl FilePane {
                     .when(cut, |d| d.opacity(0.45))
                     .child(
                         h_flex()
-                            .flex_1()
-                            .min_w(widths[COL_NAME])
+                            .map(|d| match name_w {
+                                Some(w) => d.w(px(w * k)).flex_shrink_0(),
+                                None => d.flex_1().min_w(px(cols.width(COL_NAME) * k)),
+                            })
                             .px_2()
                             .gap_2()
                             .overflow_hidden()
@@ -4768,15 +5280,18 @@ impl FilePane {
                             }))
                             .children(badge),
                     )
-                    .child(cell(COL_MODIFIED).text_color(muted).child(fs::format_time(e.modified)))
-                    .when(show_type, |d| {
-                        d.child(cell(COL_TYPE).text_color(muted).child(match e.dir() {
-                            // Search results show where they are.
-                            Some(dir) => dir.to_string_lossy().into_owned(),
-                            None => e.type_label(),
-                        }))
-                    })
-                    .child(cell(COL_SIZE).text_right().text_color(muted).child(size_text))
+                    .children(order.iter().copied().filter(|c| show_type || *c != COL_TYPE).map(|c| {
+                        let text: SharedString = match c {
+                            COL_MODIFIED => fs::format_time(e.modified).into(),
+                            COL_TYPE => match e.dir() {
+                                // Search results show where they are.
+                                Some(dir) => dir.to_string_lossy().into_owned().into(),
+                                None => e.type_label().into(),
+                            },
+                            _ => size_text.clone().into(),
+                        };
+                        cell(c).when(c == COL_SIZE, |d| d.text_right()).text_color(muted).child(text)
+                    }))
                     .children(prop_cols.iter().enumerate().map(|(pi, col)| {
                         let text = prop_vals
                             .as_ref()
@@ -4827,7 +5342,7 @@ impl FilePane {
 
     fn ensure_grid_lines(&mut self) {
         let level = self.level();
-        if level.kind == ViewKind::Details {
+        if level.kind == ViewKind::Details || self.in_timeline() {
             return;
         }
         let width = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width);
@@ -4842,7 +5357,74 @@ impl FilePane {
 
     /// The current view level in real pixels (UI scale applied).
     fn level(&self) -> Level {
-        level_at(self.zoom).scaled()
+        match self.special {
+            Some(ViewMode::List) => LIST_LEVEL.scaled(),
+            // Not a table; its own sizes are in `timeline.rs`.
+            Some(ViewMode::Timeline) => level_at(DEFAULT_GRID_ZOOM).scaled(),
+            _ => level_at(self.zoom).scaled(),
+        }
+    }
+
+    /// The columns left of the list in the Columns view.
+    pub fn parent_columns(&self) -> Option<Entity<crate::parent_columns::ParentColumns>> {
+        self.parents.clone().filter(|_| self.search.is_none() && self.special == Some(ViewMode::Columns))
+    }
+
+    pub fn view_mode(&self) -> ViewMode {
+        self.special.unwrap_or(match level_at(self.zoom).kind {
+            ViewKind::Details | ViewKind::List => ViewMode::Details,
+            ViewKind::Tiles => ViewMode::Cards,
+            ViewKind::Icons => ViewMode::Grid,
+        })
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.auto_grid = false;
+        self.timeline_chosen(mode);
+        let kind = |z: f32| level_at(z).kind;
+        let zoom = match mode {
+            ViewMode::List | ViewMode::Timeline => self.zoom,
+            ViewMode::Details | ViewMode::Columns if kind(self.zoom) == ViewKind::Details => self.zoom,
+            ViewMode::Details | ViewMode::Columns => self.last_zoom[0],
+            ViewMode::Cards if kind(self.zoom) == ViewKind::Tiles => self.zoom,
+            ViewMode::Cards if kind(self.last_zoom[1]) == ViewKind::Tiles => self.last_zoom[1],
+            ViewMode::Cards => CARDS_ZOOM,
+            ViewMode::Grid if kind(self.zoom) == ViewKind::Icons => self.zoom,
+            ViewMode::Grid if kind(self.last_zoom[1]) == ViewKind::Icons => self.last_zoom[1],
+            ViewMode::Grid => DEFAULT_GRID_ZOOM,
+        };
+        self.special = None;
+        self.set_zoom(zoom, cx);
+        self.special = matches!(mode, ViewMode::List | ViewMode::Columns | ViewMode::Timeline).then_some(mode);
+        self.parents = (mode == ViewMode::Columns).then(|| {
+            let (pane, path) = (cx.entity(), self.path.clone());
+            cx.new(|cx| crate::parent_columns::ParentColumns::new(&pane, path, cx))
+        });
+        self.ensure_grid_lines();
+        cx.emit(PaneEvent::Changed);
+        cx.notify();
+    }
+
+    /// The "adaptive view" setting: a folder of mostly pictures and videos
+    /// opens as a grid, the next ordinary one as a table again.
+    fn adapt_view(&mut self, cx: &mut Context<Self>) {
+        if !crate::settings::General::get(cx).adaptive_view || self.special.is_some() {
+            return;
+        }
+        let files = self.listing.entries.iter().filter(|e| !e.is_dir && !e.hidden).count();
+        let media = self
+            .listing
+            .entries
+            .iter()
+            .filter(|e| !e.hidden && matches!(fs::Category::of(e), fs::Category::Image | fs::Category::Video))
+            .count();
+        let want = files >= 4 && media * 10 >= files * 7;
+        if want && !self.is_grid() {
+            self.show_grid(cx);
+            self.auto_grid = true;
+        } else if !want && std::mem::take(&mut self.auto_grid) {
+            self.show_table(cx);
+        }
     }
 
     pub fn is_grid(&self) -> bool {
@@ -4866,13 +5448,22 @@ impl FilePane {
 
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         let zoom = clamp_zoom(zoom);
-        if zoom != self.zoom {
+        // The wheel leaves the list; the columns keep any table size.
+        let left = matches!(self.special, Some(ViewMode::List | ViewMode::Timeline))
+            || (self.special.is_some() && level_at(zoom).kind != ViewKind::Details);
+        if left {
+            self.special = None;
+            self.parents = None;
+        }
+        if zoom != self.zoom || left {
+            if left || level_at(zoom).kind != level_at(self.zoom).kind {
+                self.shown += 1;
+            }
             self.zoom = zoom;
             self.last_zoom[usize::from(self.is_grid())] = zoom;
             self.ensure_grid_lines();
             if let Some(r) = self.cursor {
-                let line = self.line_of(r);
-                self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+                self.reveal_row(r, cx);
             }
             cx.emit(PaneEvent::Changed);
             cx.notify();
@@ -4903,7 +5494,7 @@ impl Render for FilePane {
         }
         let level = self.level();
         let grid = level.kind != ViewKind::Details;
-        if grid {
+        if grid && !self.in_timeline() {
             let width = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width);
             let width = if width > 0. { width } else { 800. };
             let cell = level.cell_w + crate::ui::sf(4.);
@@ -4952,12 +5543,25 @@ impl Render for FilePane {
                             .position(m.pos)
                             .snap_to_window_with_margin(crate::ui::s(8.))
                             .anchor(Anchor::TopLeft)
-                            .child(m.menu.clone()),
+                            .child(crate::motion::pop(("ctx-menu-in", m.menu.entity_id()), div().child(m.menu.clone()))),
                     ),
                 ),
             )
             .with_priority(gpui_kit::base::POPUP_PRIORITY)
         });
+
+        let timeline = self.in_timeline().then(|| self.render_timeline(window, cx));
+        let dense = if self.special == Some(ViewMode::List) { LIST_LEVEL } else { level_at(self.zoom) }.cell_h;
+        let list = uniform_list("rows", count, cx.processor(Self::render_rows))
+            // The two densest levels are lower than a line of normal text.
+            .text_size(crate::ui::s(LIST_TEXT.min(dense * 0.78)))
+            .track_scroll(&self.scroll)
+            .size_full()
+            // Without a header nothing parts the first row from the bar.
+            .when(grid || self.special.is_some(), |l| l.pt_1())
+            .pl_1()
+            // Room for the scrollbar, so the last column stays readable.
+            .pr(crate::ui::s(LIST_SCROLL_W));
 
         v_flex()
             .id("file-pane")
@@ -5034,9 +5638,17 @@ impl Render for FilePane {
             // Column resizing follows the mouse anywhere over the pane; moving
             // over empty pane space (not a row) also dismisses any hover card.
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.timeline.scrubbing {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.scrub_to(ev.position, cx);
+                    } else {
+                        this.end_scrub(cx);
+                    }
+                    return;
+                }
                 // The button may have been released outside the window.
                 if this.resizing.is_some() && ev.pressed_button != Some(MouseButton::Left) {
-                    this.resizing = None;
+                    this.end_resize(cx);
                 }
                 if this.band.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -5048,14 +5660,16 @@ impl Render for FilePane {
                 }
                 if let Some((col, start_x, start_w)) = this.resizing {
                     let w = start_w + (ev.position.x - start_x) / crate::ui::scale();
-                    this.col_widths[col] = if w < px(MIN_COL_W) { px(MIN_COL_W) } else { w };
+                    let mut cols = this.columns(cx);
+                    cols.resize(col, f32::from(w));
+                    this.col_live = Some(cols);
                     cx.notify();
                 } else {
                     this.hovered_row = None;
                     this.clear_hover_card(cx);
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.resizing = None))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_resize(cx)))
             // Mouse side buttons: back / forward in the pane under the cursor.
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -5114,7 +5728,7 @@ impl Render for FilePane {
                 cx.spawn(async move |_, _| dragout::start(paths)).detach();
             })))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.resizing = None;
+                this.end_resize(cx);
                 this.end_band(cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.end_band(cx)))
@@ -5124,8 +5738,8 @@ impl Render for FilePane {
             .children(self.render_gesture_hint(cx))
             .children(self.render_autoscroll(cx))
             .children(self.render_typeahead(cx))
-            .child(self.render_canvas_header(cx))
-            .when(!grid, |d| d.child(self.render_header(cx)))
+            .when(!crate::settings::General::get(cx).ui.command_bar, |d| d.child(self.render_canvas_header(cx)))
+            .when(!grid && self.special != Some(ViewMode::Columns), |d| d.child(self.render_header(cx)))
             // Ctrl+wheel changes the view size, as in Explorer.
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 this.clear_hover_card(cx);
@@ -5144,7 +5758,11 @@ impl Render for FilePane {
                 this.wheel_acc += notches;
                 if this.wheel_acc.abs() >= 0.2 {
                     let acc = std::mem::take(&mut this.wheel_acc);
-                    this.set_zoom(zoom_after_wheel(this.zoom, acc), cx);
+                    if this.in_timeline() {
+                        this.timeline_zoom(acc, cx);
+                    } else {
+                        this.set_zoom(zoom_after_wheel(this.zoom, acc), cx);
+                    }
                 }
                 cx.stop_propagation();
             }))
@@ -5152,68 +5770,71 @@ impl Render for FilePane {
             .children(offline)
             .children(menu_layer)
             .children(self.render_hover_card(cx))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        uniform_list("rows", count, cx.processor(Self::render_rows))
-                            .text_size(crate::ui::s(LIST_TEXT))
-                            .track_scroll(&self.scroll)
-                            .size_full()
-                            .pl_1()
-                            // Room for the scrollbar, so the last column stays readable.
-                            .pr(crate::ui::s(LIST_SCROLL_W))
-                            // A click on the empty area below the rows clears the
-                            // selection and may start a band.
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                                    this.focus(window, cx);
-                                    this.arm_band(ev.position, ev.modifiers.control || ev.modifiers.shift);
-                                    if ev.modifiers.control || ev.modifiers.shift {
-                                        return;
-                                    }
-                                    this.selected.clear();
-                                    this.refresh_sel_stats();
-                                    cx.emit(PaneEvent::Changed);
-                                    cx.notify();
-                                }),
-                            )
-                            // Middle button anywhere in the list (empty area or a row):
-                            // autoscroll. Rows have no middle handler, so it lands here.
-                            .on_mouse_down(
-                                MouseButton::Middle,
-                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                                    this.focus(window, cx);
-                                    this.start_autoscroll(ev.position, window, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .on_mouse_up(
-                                MouseButton::Middle,
-                                cx.listener(|this, _: &MouseUpEvent, _, cx| this.autoscroll_middle_up(cx)),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Middle,
-                                cx.listener(|this, _: &MouseUpEvent, _, cx| this.autoscroll_middle_up(cx)),
-                            )
-                            // Right click on the empty area: the folder's own menu.
-                            .on_mouse_up(
-                                MouseButton::Right,
-                                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                                    this.focus(window, cx);
-                                    this.selected.clear();
-                                    this.refresh_sel_stats();
-                                    cx.notify();
-                                    this.show_context_menu(true, ev.modifiers.shift, window, cx);
-                                }),
-                            ),
-                    )
-                    .child(self.render_list_scrollbar()),
-            )
+            .child(crate::motion::fade(
+                ("rows-in", self.shown),
+                match timeline {
+                    Some(view) => div().relative().flex_1().min_h_0().child(view),
+                    None => div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.smooth.layer(&self.scroll.0.borrow().base_handle))
+                        .child(empty_area(list, cx))
+                        .child(self.render_list_scrollbar()),
+                },
+            ))
     }
+}
+
+/// Mouse behaviour of the space between and below the items, the same for the
+/// list and the timeline.
+fn empty_area<E: InteractiveElement>(el: E, cx: &mut Context<FilePane>) -> E {
+    el
+        // A click on the empty area below the rows clears the
+        // selection and may start a band.
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                this.focus(window, cx);
+                this.arm_band(ev.position, ev.modifiers.control || ev.modifiers.shift);
+                if ev.modifiers.control || ev.modifiers.shift {
+                    return;
+                }
+                this.selected.clear();
+                this.refresh_sel_stats();
+                cx.emit(PaneEvent::Changed);
+                cx.notify();
+            }),
+        )
+        // Middle button anywhere in the list (empty area or a row):
+        // autoscroll. Rows have no middle handler, so it lands here.
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                this.focus(window, cx);
+                this.start_autoscroll(ev.position, window, cx);
+                cx.stop_propagation();
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Middle,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| this.autoscroll_middle_up(cx)),
+        )
+        .on_mouse_up_out(
+            MouseButton::Middle,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| this.autoscroll_middle_up(cx)),
+        )
+        // Right click on the empty area: the folder's own menu.
+        .on_mouse_up(
+            MouseButton::Right,
+            cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                this.focus(window, cx);
+                this.selected.clear();
+                this.refresh_sel_stats();
+                cx.notify();
+                this.show_context_menu(true, ev.modifiers.shift, window, cx);
+            }),
+        )
 }
 
 /// Makes `el` a source of a file drag (inside FolderFox and out to other apps).
@@ -5283,9 +5904,10 @@ struct Band {
 fn name_el(e: &Entry, show_target: bool, truncate_name: bool, cx: &App) -> Div {
     let theme = cx.theme();
     let (muted, danger) = (theme.muted_foreground, theme.danger);
+    let shown = e.shown(cx.try_global::<crate::settings::General>().is_none_or(|g| g.show_extensions));
     // min_w_0 lets the name shrink inside the flex row, so it ends in an
     // ellipsis instead of being clipped on both sides when centred.
-    let name = div().when(truncate_name, |d| d.min_w_0().truncate()).child(e.name.clone());
+    let name = div().when(truncate_name, |d| d.min_w_0().truncate()).child(shown.to_string());
     if !e.link {
         return h_flex().min_w_0().overflow_hidden().child(name);
     }
@@ -5320,6 +5942,7 @@ mod tests {
             collapsed: HashSet::new(),
             dir_sizes: HashMap::new(),
             show_hidden: false,
+            show_system: false,
             sort_col: COL_NAME,
             sort_desc: false,
         });

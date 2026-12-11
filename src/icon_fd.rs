@@ -610,7 +610,7 @@ pub fn render_icon(path: &Path, px: u32) -> Option<(u32, u32, Vec<u8>)> {
 /// Premultiplied RGBA.
 fn render_svg(path: &Path, px: u32) -> Option<Vec<u8>> {
     let data = std::fs::read(path).ok()?;
-    let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()?;
+    let tree = crate::viewers::svg::parse(&data).ok()?;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(px, px)?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));

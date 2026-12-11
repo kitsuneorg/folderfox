@@ -21,6 +21,10 @@ Rust · [GPUI](https://www.gpui.rs/) (the Zed engine) · [gpui-kit](https://gith
 
 ![Two panes with a Markdown preview](docs/screenshots/dual-en.png)
 
+![Git window: history with a branch graph and the changes of a commit](docs/screenshots/git-en.png)
+
+![Disk analyzer: a map of what takes up space](docs/screenshots/disk-en.png)
+
 
 ---
 
@@ -87,6 +91,12 @@ the fly; more languages can be added as JSON files.
 - **Grouping** by type, date, size or letter; groups collapse.
 - **Folder sizes** right in the size column (Ctrl+Shift+S), sortable.
 - **Git status** next to file names in repositories; ignored files faded.
+- **Git window** (Ctrl+Alt+G): history with a branch graph and search, changes
+  side by side, staging file by file or part by part, commits, branches,
+  stashes, tags, worktrees and conflicts. The history of a file and the authors
+  of its lines open from the context menu. Private repositories work with the
+  logins Git already has, or FolderFox asks and passes the answer to Git
+  without saving it.
 - Themes: system, light, dark, an accent color, or your own JSON themes.
 
 ### Preview (Alt+P)
@@ -97,8 +107,8 @@ the fly; more languages can be added as JSON files.
   on Windows optionally with the same handler as Explorer. Excel and
   OpenDocument as tables and text.
 - **Video and audio player** in the preview (sound, pause, seek, volume)
-  when mpv is installed: on Windows `libmpv-2.dll` next to `folderfox.exe`, in
-  PATH or in the mpv folder (mpv-dev builds); on Linux the `libmpv2`
+  with mpv: on Windows download it in Settings → Programs (or put
+  `libmpv-2.dll` next to `folderfox.exe`); on Linux the `libmpv2`
   package. Without it a video frame is shown (freedesktop thumbnailers or
   ffmpeg).
 - Code with **syntax highlighting** (213 languages), **Markdown** as a
@@ -131,6 +141,19 @@ the fly; more languages can be added as JSON files.
   "Browse network" and a "Connect to server" form in the sidebar.
 - `sftp://` goes through **sshfs** when it is installed, so ssh-agent keys
   and the whole `~/.ssh/config` (aliases, IdentityFile, ProxyJump) work.
+- **Clouds and servers as folders**: Nextcloud, WebDAV, Immich, Cloudreve,
+  S3 storage, FTP and SFTP (with aliases and ProxyJump from
+  `~/.ssh/config`, on Windows too).
+
+### Plugins
+- Separate programs, installed in Settings → Plugins and started only when
+  used. FolderFox works the same without them.
+- Only packages signed with the release key are installed. Before every start
+  the files are compared with the signed package.
+- **Downloader**: files, videos, sound, pictures and torrents by link, with
+  pause and resume. Uses yt-dlp, gallery-dl and aria2 and fetches them when
+  needed (on Linux, install `aria2` for torrents). A browser extension for
+  Chrome, Edge and Firefox comes with it.
 
 ### Settings
 - **Every key can be rebound** (Ctrl+,): click a key, press the new
@@ -188,7 +211,7 @@ distributions already have them. Optional, each enables only its feature:
 `plocate` or `fzf` (search), `udisks2` (USB sticks), `wl-clipboard` or
 `xclip` (clipboard), `sshfs` (sftp with your keys), `gvfs` (network, MTP),
 `xdg-utils` (open with), `libmpv2` (player), `ffmpeg` (video frames).
-Settings → About shows which ones were found.
+Settings → Programs shows which ones were found and how to install the rest.
 
 ## FolderFox as the system file chooser (Linux)
 
@@ -321,7 +344,7 @@ Windows: Rust with MSVC (`x86_64-pc-windows-msvc`); the result is
 Linux: needs `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
 libvulkan-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev`.
 
-Tests: `cargo test --release` (CI runs the same).
+Tests: `cargo test --workspace`; they are run on both systems before a tag.
 
 Developer features (test data, Tracy profiling, heap profiling, valgrind)
 are described in [docs/DEVELOPING.md](docs/DEVELOPING.md).
@@ -339,8 +362,8 @@ A release Windows exe can't be built on Linux: GPUI's release shaders need
 `fxc.exe`, so CI builds the release on `windows-latest`.
 
 ### Releases
-CI builds Windows and Linux on every push (artifacts `folderfox-windows-x64`
-and `folderfox-linux-x64`). To release a version: bump `version` in
+CI builds Windows and Linux from a version tag, or when started by hand
+(artifacts `folderfox-windows-x64` and `folderfox-linux-x64`). To release a version: bump `version` in
 `Cargo.toml`, add a section to `CHANGELOG.md`, commit, then
 `git tag vX.Y.Z && git push origin vX.Y.Z`. CI checks that the tag matches
 the version and publishes a release with the exe, zip, tar.gz and AppImage;
@@ -401,7 +424,12 @@ It connects to the network only for:
 - update checks: the GitHub releases of this repository (or a mirror you
   set), turned off in Settings → Updates;
 - servers you add yourself: cloud accounts, SFTP/FTP/WebDAV, network
-  folders, LocalSend (off by default).
+  folders, LocalSend (off by default);
+- programs you download in Settings → Programs: libmpv, ffmpeg and fzf from
+  their releases on GitHub;
+- plugins you install: the package comes from the GitHub releases of this
+  repository. The downloader connects to the links you give it and fetches
+  yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg.
 
 ## License
 

@@ -33,8 +33,8 @@ pub fn start(paths: Vec<PathBuf>) {
 
 #[cfg(windows)]
 mod imp {
-    use std::cell::Cell;
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK};
     use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
     use windows::Win32::System::Ole::{
@@ -100,7 +100,7 @@ mod imp {
     #[implement(IDropSource)]
     #[derive(Default)]
     struct Source {
-        last: Cell<Option<u32>>,
+        last: Mutex<Option<u32>>,
     }
 
     impl IDropSource_Impl for Source_Impl {
@@ -112,7 +112,7 @@ mod imp {
                 crate::debug_log!(
                     "OLE drag: button released over {:?}, last target effect {:?}",
                     window_under_cursor(),
-                    self.last.get()
+                    *self.last.lock().unwrap_or_else(|e| e.into_inner())
                 );
                 DRAGDROP_S_DROP
             } else {
@@ -121,8 +121,8 @@ mod imp {
         }
 
         fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
-            if self.last.get() != Some(effect.0) {
-                self.last.set(Some(effect.0));
+            let before = self.last.lock().unwrap_or_else(|e| e.into_inner()).replace(effect.0);
+            if before != Some(effect.0) {
                 crate::debug_log!("OLE drag: target effect {:#x} (0 = refused, 1 copy, 2 move, 4 link)", effect.0);
             }
             DRAGDROP_S_USEDEFAULTCURSORS

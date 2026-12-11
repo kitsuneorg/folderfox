@@ -1,7 +1,7 @@
 //! Per-disk operation queue, `Job` progress state machine, conflict resolution, and copy worker.
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -189,6 +189,8 @@ pub enum JobKind {
     Rotate,
     /// Converting files to another format.
     Convert,
+    /// A job of a plugin; `Job::title` says what it is.
+    Plugin,
 }
 
 /// A running or finished copy/move, shown in the progress panel.
@@ -209,6 +211,8 @@ pub struct Job {
     pub finished_at: Mutex<Option<Instant>>,
     pub error: Mutex<Option<String>>,
     pub current: Mutex<String>,
+    /// What a plugin works on.
+    pub title: Mutex<String>,
     /// A file name waiting for a conflict decision, and the answer.
     pub asking: Mutex<Option<String>>,
     answer: Mutex<Option<(Conflict, bool)>>,
@@ -217,6 +221,8 @@ pub struct Job {
     pause_cv: Condvar,
     /// Decision applied to all further conflicts of this job.
     pub(super) policy: Mutex<Option<Conflict>>,
+    /// What could not be copied or moved at all (links on Windows, pipes).
+    pub(super) skipped: Mutex<Vec<PathBuf>>,
 }
 
 impl Job {
@@ -312,9 +318,11 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         finished_at: Mutex::new(None),
         error: Mutex::new(None),
         current: Mutex::new(String::new()),
+        title: Mutex::new(String::new()),
         asking: Mutex::new(None),
         answer: Mutex::new(None),
         answered: Condvar::new(),
+        skipped: Mutex::new(Vec::new()),
         pause_lock: Mutex::new(()),
         pause_cv: Condvar::new(),
         // A copy into its own folder makes "name (копия)", as Explorer does.
@@ -378,6 +386,20 @@ where
         let _ = tx.send(result);
     });
     rx
+}
+
+/// A job of a plugin: it is done elsewhere, only its state is kept here.
+pub fn plugin_job(dest: PathBuf) -> Arc<Job> {
+    let mut job = new_job(FileOp::Copy, &[], dest);
+    job.kind = JobKind::Plugin;
+    let job = Arc::new(job);
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
+    job
+}
+
+pub fn finish_plugin_job(job: &Arc<Job>, error: Option<String>) {
+    *job.error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    drop(FinishGuard(job.clone()));
 }
 
 /// Delete or move to the trash as a job (progress by files, pause, cancel).
@@ -448,7 +470,7 @@ pub fn empty_trash_job() -> futures::channel::oneshot::Receiver<Result<(), Strin
 /// Windows: the `$R` item and its `$I` metadata file of a Recycle Bin item,
 /// only when the path really is inside a `$Recycle.Bin` folder.
 #[cfg(windows)]
-fn bin_item_paths(bin_path: &Path) -> Vec<PathBuf> {
+pub(crate) fn bin_item_paths(bin_path: &Path) -> Vec<PathBuf> {
     let in_bin = bin_path
         .components()
         .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("$Recycle.Bin"));
@@ -558,6 +580,7 @@ pub(super) fn start_extract_job(
     archives: Vec<PathBuf>,
     dest: PathBuf,
     subfolder: bool,
+    tidy: bool,
     password: Option<String>,
     done: futures::channel::oneshot::Sender<ExtractOutcome>,
 ) {
@@ -585,6 +608,7 @@ pub(super) fn start_extract_job(
         job.total_bytes.store(bytes, Ordering::Relaxed);
         job.total_files.store(files, Ordering::Relaxed);
         for (i, arc) in archives.iter().enumerate() {
+            let subfolder = subfolder || (tidy && crate::fs::archive::many_tops(arc));
             match crate::fs::archive::extract_all_observed(arc, &dest, subfolder, password.as_deref(), &*job) {
                 Ok(got) => outcome.made.push(got),
                 Err(e) => {
@@ -613,9 +637,8 @@ pub(super) fn start_extract_job(
 pub(super) fn start_pack_job(
     arc: PathBuf,
     sources: Vec<PathBuf>,
-    level: crate::fs::archive::Level,
-    password: Option<String>,
-    done: futures::channel::oneshot::Sender<Result<(), String>>,
+    how: crate::fs::archive::Packing,
+    done: futures::channel::oneshot::Sender<Result<PathBuf, String>>,
 ) {
     let dest = arc.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut job = new_job(FileOp::Copy, &[], dest.clone());
@@ -627,7 +650,7 @@ pub(super) fn start_pack_job(
         *job.current.lock().unwrap_or_else(|e| e.into_inner()) =
             arc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let result = match disk_scheduler().acquire(involved_disks(&sources, &dest), &job) {
-            Some(_slot) => crate::fs::archive::create_with(&arc, &sources, level, password.as_deref(), &*job),
+            Some(_slot) => crate::fs::archive::create_with(&arc, &sources, &how, &*job),
             None => Err(folderfox_archive::CANCELLED.into()),
         };
         if let Err(e) = &result
@@ -820,7 +843,26 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
         }
         crate::history::record(entry);
     }
-    Ok(())
+    let skipped = std::mem::take(&mut *job.skipped.lock().unwrap_or_else(|e| e.into_inner()));
+    match skipped.first() {
+        // The rest is done, but a copy that lacks something must say so.
+        Some(first) => Err(trf(
+            "Ссылки и особые файлы не перенесены: {}. Первый: {}",
+            &[&skipped.len() as &dyn std::fmt::Display, &first.display()],
+        )),
+        None => Ok(()),
+    }
+}
+
+impl Job {
+    fn skip(&self, what: PathBuf) {
+        self.skipped.lock().unwrap_or_else(|e| e.into_inner()).push(what);
+    }
+}
+
+/// Neither file, folder nor link: opening a pipe would wait forever.
+fn is_special(kind: std::fs::FileType) -> bool {
+    !kind.is_file() && !kind.is_dir() && !kind.is_symlink()
 }
 
 /// Runs the job; returns what undo should reverse.
@@ -900,12 +942,16 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
                         links.push((f, t));
                     } else if ft.is_dir() {
                         stack.push((f, t));
+                    } else if is_special(ft) {
+                        job.skip(f);
                     } else {
                         let m = item.metadata().map_err(|e| e.to_string())?;
                         files.push((f, t, m.len()));
                     }
                 }
             }
+        } else if is_special(meta.file_type()) {
+            job.skip(src.clone());
         } else {
             root_files.push(src.clone());
             files.push((src.clone(), target, meta.len()));
@@ -941,14 +987,18 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
             let target = std::fs::read_link(&from).map_err(|e| format!("{}: {e}", from.display()))?;
             std::os::unix::fs::symlink(&target, &to).map_err(|e| format!("{}: {e}", to.display()))?;
             if !replaced {
-                fresh.insert(from.clone(), to.clone());
+                fresh.insert(from.clone(), to);
             }
             if job.op == FileOp::Move {
                 std::fs::remove_file(&from).map_err(|e| format!("{}: {e}", from.display()))?;
             }
         }
+        // Making a link needs special rights on Windows.
         #[cfg(not(unix))]
-        let _ = (&from, &to);
+        {
+            let _ = &to;
+            job.skip(from);
+        }
     }
     let mut buf = vec![0u8; 1 << 20];
     for (from, mut to, _) in files {
@@ -977,7 +1027,7 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
         let replaced = std::fs::symlink_metadata(&to).is_ok();
         copy_file(job, &from, &to, &mut buf).map_err(|e| format!("{}: {e}", from.display()))?;
         if !replaced {
-            fresh.insert(from.clone(), to.clone());
+            fresh.insert(from.clone(), to);
         }
         if job.op == FileOp::Move
             && let Err(e) = std::fs::remove_file(&from) {
@@ -1323,13 +1373,31 @@ mod task_job_tests {
     fn cross_device_move_copies_with_progress_and_removes_source() {
         let dir = scratch("mv");
         tree(&dir.join("src"));
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        std::fs::File::options().write(true).open(dir.join("src/a/2")).unwrap().set_modified(old).unwrap();
         let job = new_job(FileOp::Move, &[], dir.clone());
         crate::linux_ext::move_across_devices(&dir.join("src"), &dir.join("dst"), &job).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("dst/a/2")).unwrap().modified().unwrap(), old);
         assert_eq!(job.total_bytes.load(Ordering::Relaxed), 4);
         assert_eq!(job.done_bytes.load(Ordering::Relaxed), 4);
         assert_eq!(job.done_files.load(Ordering::Relaxed), 3);
         assert_eq!(std::fs::read_to_string(dir.join("dst/a/2")).unwrap(), "22");
         assert!(!dir.join("src").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipes_are_left_out_of_a_copy_and_told() {
+        let dir = scratch("fifo");
+        tree(&dir.join("src"));
+        let pipe = dir.join("src/pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let sources = [dir.join("src")];
+        let job = new_job(FileOp::Copy, &sources, dir.join("out"));
+        let told = run_job(&job, &sources, &dir.join("out")).unwrap_err();
+        assert!(told.contains("pipe"), "{told}");
+        assert_eq!(std::fs::read_to_string(dir.join("out/src/a/2")).unwrap(), "22");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

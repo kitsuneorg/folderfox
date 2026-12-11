@@ -38,7 +38,7 @@ impl Drop for KillOnDrop {
 }
 
 use serde::{Deserialize, Serialize};
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 pub const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.folderfox";
 pub const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -118,12 +118,12 @@ pub fn bytes_to_string(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn get<T>(opts: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
+fn get<T>(opts: &HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<Value<'static>>,
+    T: TryFrom<Variant<'static>>,
 {
     let v = opts.get(key)?.try_clone().ok()?;
-    T::try_from(Value::from(v)).ok()
+    T::try_from(Variant::from(v)).ok()
 }
 
 fn parse_filter((name, pats): (String, Vec<(u32, String)>)) -> Filter {
@@ -135,7 +135,7 @@ pub fn parse_options(
     mode: Mode,
     app_id: &str,
     title: &str,
-    opts: &HashMap<String, OwnedValue>,
+    opts: &HashMap<String, OwnedVariant>,
 ) -> PickRequest {
     let filters: Vec<Filter> = get::<Vec<(String, Vec<(u32, String)>)>>(opts, "filters")
         .unwrap_or_default()
@@ -180,7 +180,7 @@ pub fn parse_reply(line: &str) -> Option<PickResult> {
 
 // ---- D-Bus service --------------------------------------------------------
 
-type Results = HashMap<String, OwnedValue>;
+type Results = HashMap<String, OwnedVariant>;
 
 /// `org.freedesktop.impl.portal.Request` for one running picker.
 struct RequestObj {
@@ -211,7 +211,7 @@ impl FileChooser {
         app_id: &str,
         _parent_window: &str,
         title: &str,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> zbus::fdo::Result<(u32, Results)> {
         let req = parse_options(Mode::Open, app_id, title, &options);
@@ -224,7 +224,7 @@ impl FileChooser {
         app_id: &str,
         _parent_window: &str,
         title: &str,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> zbus::fdo::Result<(u32, Results)> {
         let req = parse_options(Mode::Save, app_id, title, &options);
@@ -237,7 +237,7 @@ impl FileChooser {
         app_id: &str,
         _parent_window: &str,
         title: &str,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
         #[zbus(object_server)] server: &zbus::ObjectServer,
     ) -> zbus::fdo::Result<(u32, Results)> {
         let req = parse_options(Mode::SaveFiles, app_id, title, &options);
@@ -310,7 +310,7 @@ async fn run_request(
     let path = handle.to_owned();
     let registered = matches!(
         server.at(&path, RequestObj { pid: pid.clone(), closed: closed.clone() }).await,
-        Ok(true)
+        Ok(None)
     );
     if !registered {
         pid.kill();
@@ -331,12 +331,12 @@ async fn run_request(
 
 fn build_results(req: &PickRequest, r: &PickResult) -> Results {
     let mut out = Results::new();
-    if let Ok(v) = OwnedValue::try_from(Value::from(r.uris.clone())) {
+    if let Ok(v) = OwnedVariant::try_from(Variant::from(r.uris.clone())) {
         out.insert("uris".into(), v);
     }
     if let Some(f) = r.filter.and_then(|i| req.filters.get(i)) {
         let pats: Vec<(u32, String)> = f.patterns.clone();
-        if let Ok(v) = OwnedValue::try_from(Value::from((f.name.clone(), pats))) {
+        if let Ok(v) = OwnedVariant::try_from(Variant::from((f.name.clone(), pats))) {
             out.insert("current_filter".into(), v);
         }
     }
@@ -346,9 +346,9 @@ fn build_results(req: &PickRequest, r: &PickResult) -> Results {
 /// Entry point of `folderfox --portal`; returns the process exit code.
 pub fn run() -> i32 {
     let res: zbus::Result<()> = zbus::block_on(async {
-        let _conn = zbus::connection::Builder::session()?
-            .name(BUS_NAME)?
-            .serve_at(OBJECT_PATH, FileChooser)?
+        let _conn = zbus::connection::Builder::session()
+            .name(BUS_NAME)
+            .serve_at(OBJECT_PATH, FileChooser)
             .build()
             .await?;
         std::future::pending::<()>().await;
@@ -367,8 +367,8 @@ pub fn run() -> i32 {
 mod tests {
     use super::*;
 
-    fn ov<T: Into<Value<'static>>>(v: T) -> OwnedValue {
-        OwnedValue::try_from(v.into()).unwrap()
+    fn ov<T: Into<Variant<'static>>>(v: T) -> OwnedVariant {
+        OwnedVariant::try_from(v.into()).unwrap()
     }
 
     #[test]
@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn open_options() {
-        let mut o: HashMap<String, OwnedValue> = HashMap::new();
+        let mut o: HashMap<String, OwnedVariant> = HashMap::new();
         o.insert("multiple".into(), ov(true));
         o.insert("accept_label".into(), ov("Pick"));
         o.insert("current_folder".into(), ov(b"/srv/data\0".to_vec()));
@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn save_files_options() {
-        let mut o: HashMap<String, OwnedValue> = HashMap::new();
+        let mut o: HashMap<String, OwnedVariant> = HashMap::new();
         o.insert("current_folder".into(), ov(b"/tmp\0".to_vec()));
         o.insert("files".into(), ov(vec![b"a.txt\0".to_vec(), b"b.txt\0".to_vec()]));
         let r = parse_options(Mode::SaveFiles, "", "Save", &o);
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn save_files_rejects_traversal() {
-        let mut o: HashMap<String, OwnedValue> = HashMap::new();
+        let mut o: HashMap<String, OwnedVariant> = HashMap::new();
         o.insert("current_folder".into(), ov(b"/tmp\0".to_vec()));
         let names = vec![b"../x\0".to_vec(), b"..\0".to_vec(), b".\0".to_vec(), b"a/b\0".to_vec(), b"ok.txt\0".to_vec()];
         o.insert("files".into(), ov(names));

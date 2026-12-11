@@ -11,6 +11,7 @@ use std::time::Duration;
 use folderfox_core::propcols::PropValue;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Variant::{
     VT_FILETIME, VT_I4, VT_I8, VT_LPWSTR, VT_UI4, VT_UI8,
 };
@@ -104,11 +105,12 @@ pub fn read_file_properties(path: &Path, canonicals: &[String]) -> Vec<PropValue
                 out.push(PropValue::Empty);
                 continue;
             }
-            let Ok(pv) = store.GetValue(&key) else {
+            let Ok(pv) = store.GetValue(&key).map(Value) else {
                 out.push(PropValue::Empty);
                 continue;
             };
-            let display = PSFormatForDisplayAlloc(&key, &pv, PDFF_DEFAULT)
+            let pv = &pv.0;
+            let display = PSFormatForDisplayAlloc(&key, pv, PDFF_DEFAULT)
                 .ok()
                 .and_then(|p| take_pwstr(p))
                 .unwrap_or_default();
@@ -118,13 +120,13 @@ pub fn read_file_properties(path: &Path, canonicals: &[String]) -> Vec<PropValue
             }
             let vt = pv.vt();
             let val = if vt == VT_UI4 || vt == VT_UI8 {
-                let raw = u64::try_from(&pv).unwrap_or(0);
+                let raw = u64::try_from(pv).unwrap_or(0);
                 PropValue::Unsigned { raw, display }
             } else if vt == VT_I4 || vt == VT_I8 {
-                let raw = i64::try_from(&pv).unwrap_or(0);
+                let raw = i64::try_from(pv).unwrap_or(0);
                 PropValue::Number { raw, display }
             } else if vt == VT_FILETIME {
-                let raw = i64::try_from(&pv).unwrap_or(0);
+                let raw = i64::try_from(pv).unwrap_or(0);
                 PropValue::Date { unix_ms: raw, display }
             } else if vt == VT_LPWSTR || !display.is_empty() {
                 PropValue::Text(display)
@@ -136,6 +138,16 @@ pub fn read_file_properties(path: &Path, canonicals: &[String]) -> Vec<PropValue
         out
     })
     .unwrap_or_else(|_| vec![PropValue::Empty; canonicals.len()])
+}
+
+/// A property value that frees what it holds.
+struct Value(PROPVARIANT);
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        // SAFETY: the value came from the property store and is cleared once.
+        let _ = unsafe { PropVariantClear(&mut self.0) };
+    }
 }
 
 unsafe fn take_pwstr(pw: PWSTR) -> Option<String> {

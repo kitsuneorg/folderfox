@@ -7,8 +7,10 @@
 //! to the selection are shown.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -19,6 +21,7 @@ use gpui_kit::*;
 use crate::apps::DesktopApp;
 use crate::i18n::{tr, trf};
 use crate::ops::LinkKind;
+use crate::settings::{General, UiConfig};
 use crate::pane::{
     AddToShelf, CopyFiles, CopyPath, OpenInNewWindow, CreateArchive, CutFiles, DeletePermanently, DeleteToTrash, ExtractHere,
     ExtractToFolder, FilePane, NewFolder, Open, OpenTagPicker, PasteFiles, QuickLook, Refresh,
@@ -29,10 +32,16 @@ use crate::workspace::{FindDuplicates, OpenDiskUsage, OpenLocalSend, OpenTermina
 /// What the menu is for; computed off the UI thread (MIME lookup, link probing).
 #[derive(Clone, Default)]
 pub struct Spec {
+    /// The folder shown, when it is one on disk.
+    pub here: Option<PathBuf>,
     /// Selected items; empty = the folder background.
     pub selection: Vec<PathBuf>,
     /// Applications for "Open with" (empty = no submenu).
     pub apps: Vec<DesktopApp>,
+    /// Every installed application, for "Another application" (Linux).
+    pub all_apps: Vec<DesktopApp>,
+    /// Icons of `apps` by `DesktopApp::icon`.
+    pub app_icons: HashMap<String, Arc<RenderImage>>,
     /// Installed code editors discovered on the system (VS Code, Cursor, Zed, Notepad++...).
     pub editors: Vec<(String, PathBuf)>,
     /// Link kinds possible from the selection into the current folder.
@@ -47,6 +56,25 @@ pub struct Spec {
     pub templates: Vec<PathBuf>,
     /// The pane shows search results (items from many folders).
     pub in_search: bool,
+    /// The pane shows the Recycle Bin.
+    pub trash: bool,
+    /// One file inside a git repository.
+    pub git: bool,
+}
+
+/// A menu row of an application: its icon and name.
+fn app_item(app: &DesktopApp, icons: &HashMap<String, Arc<RenderImage>>) -> PopupMenuItem {
+    let (name, icon) = (SharedString::from(app.name.clone()), icons.get(&app.icon).cloned());
+    PopupMenuItem::element(move |_, cx| {
+        let size = crate::ui::s(16.);
+        h_flex()
+            .gap_2()
+            .child(match &icon {
+                Some(i) => img(i.clone()).size(size).flex_shrink_0().into_any_element(),
+                None => Icon::new(Lucide::AppWindow).size(size).text_color(cx.theme().muted_foreground).into_any_element(),
+            })
+            .child(name.clone())
+    })
 }
 
 fn link_label(kind: LinkKind) -> String {
@@ -112,6 +140,7 @@ fn action_strip(buttons: Vec<StripButton>, focus: FocusHandle) -> PopupMenuItem 
             row = row.child(
                 v_flex()
                     .id(("menu-strip", i))
+                    .debug_selector(move || format!("menu-strip-{i}"))
                     .flex_1()
                     .min_w_0()
                     .items_center()
@@ -128,9 +157,10 @@ fn action_strip(buttons: Vec<StripButton>, focus: FocusHandle) -> PopupMenuItem 
                     .child(div().max_w_full().text_size(crate::ui::s(10.5)).whitespace_nowrap().overflow_hidden().text_ellipsis().text_color(muted).child(label.clone())),
             );
         }
-        // Mouse down outside a button: nothing to run.
+        // Forget the previous choice first. Capture phase: a bubbling handler
+        // here would run after the button's own and wipe its choice.
         let reset = pick.clone();
-        div().w_full().on_mouse_down(MouseButton::Left, move |_, _, _| reset.set(None)).child(row)
+        div().w_full().capture_any_mouse_down(move |_, _, _| reset.set(None)).child(row)
     })
     .on_click(move |_, window, cx| {
         if let Some(i) = chosen.take() {
@@ -149,85 +179,309 @@ pub fn build(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<PopupMenu> {
-    let ui = crate::settings::General::get(cx).ui;
+    let g = General::get(cx);
     PopupMenu::build(window, cx, move |menu, window, cx| {
         let menu = menu.action_context(focus.clone()).min_w(crate::ui::s(320.));
-        if spec.selection.is_empty() {
-            background_menu(menu, &spec, &ui, &pane, focus.clone(), window, cx)
+        if spec.trash {
+            trash_menu(menu, &spec, &pane)
+        } else if spec.selection.is_empty() {
+            background_menu(menu, &spec, &g, &pane, focus.clone(), window, cx)
         } else {
-            selection_menu(menu, &spec, &ui, &pane, focus.clone(), window, cx)
+            selection_menu(menu, &spec, &g, &pane, focus.clone(), window, cx)
         }
     })
 }
 
-/// "Show more options": the menu of Windows itself, last as in Explorer.
-fn system_menu_item(menu: PopupMenu, pane: &WeakEntity<FilePane>, background: bool) -> PopupMenu {
-    if !cfg!(windows) {
-        return menu;
+/// The menu of the Recycle Bin: nothing but restoring and deleting works there.
+fn trash_menu(menu: PopupMenu, spec: &Spec, pane: &WeakEntity<FilePane>) -> PopupMenu {
+    let menu = if spec.selection.is_empty() {
+        menu.item(pane_item(tr("Восстановить всё"), Lucide::Undo2, pane, |p, w, cx| p.trash_restore(true, w, cx)))
+            .item(pane_item(tr("Очистить корзину"), Lucide::Trash, pane, |p, w, cx| p.trash_empty(w, cx)))
+    } else {
+        menu.item(pane_item(tr("Восстановить"), Lucide::Undo2, pane, |p, w, cx| p.trash_restore(false, w, cx)))
+            .item(pane_item(tr("Открыть"), Lucide::FolderOpen, pane, |p, w, cx| p.on_open(&Open, w, cx)))
+            .separator()
+            .item(pane_item(tr("Удалить навсегда"), Lucide::Trash, pane, |p, w, cx| {
+                p.on_delete_permanently(&DeletePermanently, w, cx)
+            }))
+    };
+    menu.separator().menu_with_icon(tr("Обновить"), Lucide::RefreshCw, Box::new(Refresh))
+}
+
+type Add = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// Where a row of the menu goes, as chosen in the settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Menu,
+    /// The "More" submenu at the end.
+    More,
+    Hidden,
+}
+
+impl Place {
+    pub const ALL: [Place; 3] = [Place::Menu, Place::More, Place::Hidden];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Place::Menu => "menu",
+            Place::More => "more",
+            Place::Hidden => "hidden",
+        }
     }
-    menu.separator().item(pane_item(tr("Показать дополнительные параметры"), Lucide::Ellipsis, pane, move |p, w, cx| {
-        p.show_system_menu(background, w, cx)
-    }))
+}
+
+/// Switch of a feature that is nothing but a menu row.
+type Flag = fn(&mut UiConfig) -> &mut bool;
+
+/// The rows that can be moved or hidden: id, label, switch, only on Windows.
+/// "Open", deleting for good and the strip on top always stay.
+pub const ROWS: [(&str, &str, Option<Flag>, bool); 26] = [
+    ("new-window", "Открыть в новом окне", None, false),
+    ("quick-look", "Быстрый просмотр", None, false),
+    ("open-with", "Открыть с помощью", None, false),
+    ("editor", "Открыть в редакторе", None, false),
+    ("run-as", "Запуск от имени администратора", Some(|u| &mut u.feat_run_as_admin), true),
+    ("location", "Расположение файла", Some(|u| &mut u.feat_open_location), false),
+    ("copy-path", "Копировать путь", None, false),
+    ("link", "Создать ссылку", None, false),
+    ("extract", "Распаковать", None, false),
+    ("pack", "Создать архив…", None, false),
+    ("convert", "Конвертировать в", Some(|u| &mut u.feat_convert), false),
+    ("rotate", "Повернуть фото", None, false),
+    ("tags", "Цветные теги…", None, false),
+    ("shelf", "Добавить на Полку", None, false),
+    ("localsend", "Отправить через LocalSend…", None, false),
+    ("pin-start", "Закрепить в меню «Пуск»", Some(|u| &mut u.feat_pin_start), true),
+    ("disk-usage", "Анализ диска", None, false),
+    ("git-log", "История файла в Git", None, false),
+    ("git-blame", "Авторы строк", None, false),
+    ("new-folder", "Новая папка", None, false),
+    ("new-file", "Новый файл", Some(|u| &mut u.feat_new_file), false),
+    ("terminal", "Терминал здесь", None, false),
+    ("dupes", "Найти дубликаты…", None, false),
+    ("hidden-files", "Скрытые файлы", None, false),
+    ("properties", "Свойства", None, false),
+    ("system", "Показать дополнительные параметры", None, true),
+];
+
+/// Where row `id` goes.
+pub fn place(g: &General, id: &str) -> Place {
+    if let Some((_, _, Some(flag), _)) = ROWS.iter().find(|r| r.0 == id)
+        && !*flag(&mut g.ui.clone())
+    {
+        return Place::Hidden;
+    }
+    let key = g.menu_rows.get(id).map(String::as_str);
+    // Hidden here and its switch turned on elsewhere since: the switch wins.
+    if key == Some("hidden") && ROWS.iter().any(|r| r.0 == id && r.2.is_some()) {
+        return Place::Menu;
+    }
+    Place::ALL.into_iter().find(|p| Some(p.key()) == key).unwrap_or(Place::Menu)
+}
+
+pub fn set_place(g: &mut General, id: &str, to: Place) {
+    if let Some((_, _, Some(flag), _)) = ROWS.iter().find(|r| r.0 == id) {
+        *flag(&mut g.ui) = to != Place::Hidden;
+    }
+    if to == Place::Menu {
+        g.menu_rows.remove(id);
+    } else {
+        g.menu_rows.insert(id.into(), to.key().into());
+    }
+}
+
+/// The rows of a menu in groups; `show` lays them out as the settings say.
+#[derive(Default)]
+struct Rows {
+    groups: Vec<Vec<(SharedString, Add)>>,
+}
+
+impl Rows {
+    fn group(&mut self) {
+        self.groups.push(Vec::new());
+    }
+
+    fn put(
+        &mut self,
+        id: impl Into<SharedString>,
+        add: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    ) {
+        if self.groups.is_empty() {
+            self.group();
+        }
+        if let Some(last) = self.groups.last_mut() {
+            last.push((id.into(), Rc::new(add)));
+        }
+    }
+
+    fn action(&mut self, id: &'static str, label: &'static str, icon: Lucide, action: impl Action) {
+        let action: Box<dyn Action> = Box::new(action);
+        self.put(id, move |m, _, _| m.menu_with_icon(tr(label), icon, action.boxed_clone()));
+    }
+
+    fn pane(
+        &mut self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        icon: Lucide,
+        pane: &WeakEntity<FilePane>,
+        f: impl Fn(&mut FilePane, &mut Window, &mut Context<FilePane>) + 'static,
+    ) {
+        let (label, pane, f) = (label.into(), pane.clone(), Rc::new(f));
+        self.put(id, move |m, _, _| {
+            let f = f.clone();
+            m.item(pane_item(label.clone(), icon, &pane, move |p, w, cx| f(p, w, cx)))
+        });
+    }
+
+    fn show(
+        self,
+        mut menu: PopupMenu,
+        g: &General,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let mut more: Vec<Add> = Vec::new();
+        let mut system = None;
+        for group in self.groups {
+            let mut first = true;
+            for (id, add) in group {
+                match place(g, &id) {
+                    Place::Hidden => {}
+                    Place::More => more.push(add),
+                    // Last of all, next to "More".
+                    Place::Menu if id == "system" => system = Some(add),
+                    Place::Menu => {
+                        if std::mem::take(&mut first) {
+                            menu = menu.separator();
+                        }
+                        menu = add(menu, window, cx);
+                    }
+                }
+            }
+        }
+        if !more.is_empty() || system.is_some() {
+            menu = menu.separator();
+        }
+        if !more.is_empty() {
+            menu = menu.submenu_with_icon(Some(Lucide::CirclePlus.into()), tr("Ещё"), window, cx, move |sub, window, cx| {
+                more.iter().fold(sub, |sub, add| add(sub, window, cx))
+            });
+        }
+        match system {
+            Some(add) => add(menu, window, cx),
+            None => menu,
+        }
+    }
+}
+
+/// "Show more options": the menu of Windows itself, last as in Explorer.
+fn system_row(rows: &mut Rows, pane: &WeakEntity<FilePane>, background: bool) {
+    if cfg!(windows) {
+        rows.pane("system", tr("Показать дополнительные параметры"), Lucide::Ellipsis, pane, move |p, w, cx| {
+            p.show_system_menu(background, w, cx)
+        });
+    }
+}
+
+/// Actions of the plugins for this place.
+fn plugin_rows(rows: &mut Rows, g: &General, at: folderfox_plugin::Place, here: &Option<PathBuf>, files: &[PathBuf]) {
+    for offered in crate::plugins_ui::actions(g, at, files) {
+        let (here, files) = (here.clone(), files.to_vec());
+        rows.put(offered.row(), move |m, _, _| {
+            let (offered, here, files) = (offered.clone(), here.clone(), files.clone());
+            m.item(PopupMenuItem::new(offered.label.clone()).icon(Lucide::Puzzle).on_click(move |_, window, cx| {
+                crate::plugins_ui::run(offered.clone(), here.clone(), files.clone(), window, cx)
+            }))
+        });
+    }
+}
+
+/// "Open in <editor>" with the editor of the settings.
+fn editor_row(rows: &mut Rows, g: &General, targets: Vec<PathBuf>) {
+    if g.editor.trim().is_empty() || targets.is_empty() {
+        return;
+    }
+    let (command, label) = (g.editor.clone(), trf("Открыть в {}", &[&crate::devtools::name_of(&g.editor)]));
+    rows.put("editor", move |m, _, _| {
+        let (command, targets) = (command.clone(), targets.clone());
+        m.item(PopupMenuItem::new(label.clone()).icon(Lucide::Code).on_click(move |_, window, cx| {
+            if let Err(e) = crate::devtools::open_editor(&command, &targets) {
+                gpui_kit::component::WindowExt::push_notification(window, crate::i18n::say(&e), cx);
+            }
+        }))
+    });
 }
 
 fn background_menu(
-    mut menu: PopupMenu,
+    menu: PopupMenu,
     spec: &Spec,
-    ui: &crate::settings::UiConfig,
+    g: &General,
     pane: &WeakEntity<FilePane>,
     focus: FocusHandle,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    menu = menu
-        .item(action_strip(
-            vec![
-                strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
-                strip(Lucide::Undo2, "Отменить", Box::new(Undo), true),
-                strip(Lucide::Redo2, "Повторить", Box::new(Redo), true),
-                strip(Lucide::RefreshCw, "Обновить", Box::new(Refresh), true),
-            ],
-            focus,
-        ))
-        .separator()
-        .menu_with_icon(tr("Новая папка"), Lucide::FolderPlus, Box::new(NewFolder));
-    if ui.feat_new_file && spec.new_files {
+    let ui = &g.ui;
+    let menu = menu.item(action_strip(
+        vec![
+            strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
+            strip(Lucide::Undo2, "Отменить", Box::new(Undo), true),
+            strip(Lucide::Redo2, "Повторить", Box::new(Redo), true),
+            strip(Lucide::RefreshCw, "Обновить", Box::new(Refresh), true),
+        ],
+        focus,
+    ));
+    let mut rows = Rows::default();
+    rows.action("new-folder", "Новая папка", Lucide::FolderPlus, NewFolder);
+    if spec.new_files {
         let (templates, pane) = (spec.templates.clone(), pane.clone());
-        menu = menu.submenu_with_icon(Some(Lucide::FilePlus.into()), tr("Новый файл"), window, cx, move |mut sub, _, _| {
-            for (i, (label, name, _)) in crate::new_file::BUILTIN.iter().enumerate() {
-                let kind = crate::new_file::Kind::Builtin(i);
-                let icon = if name.ends_with(".txt") || name.ends_with(".md") { Lucide::FileText } else { Lucide::File };
-                sub = sub.item(pane_item(tr(label), icon, &pane, move |p, w, cx| p.new_file(kind.clone(), w, cx)));
-            }
-            if !templates.is_empty() {
-                sub = sub.separator();
-                for t in &templates {
-                    let kind = crate::new_file::Kind::Template(t.clone());
-                    sub = sub.item(pane_item(crate::new_file::template_label(t), Lucide::File, &pane, move |p, w, cx| {
-                        p.new_file(kind.clone(), w, cx)
-                    }));
+        rows.put("new-file", move |menu, window, cx| {
+            let (templates, pane) = (templates.clone(), pane.clone());
+            menu.submenu_with_icon(Some(Lucide::FilePlus.into()), tr("Новый файл"), window, cx, move |mut sub, _, _| {
+                for (i, (label, name, _)) in crate::new_file::BUILTIN.iter().enumerate() {
+                    let kind = crate::new_file::Kind::Builtin(i);
+                    let icon =
+                        if name.ends_with(".txt") || name.ends_with(".md") { Lucide::FileText } else { Lucide::File };
+                    sub = sub.item(pane_item(tr(label), icon, &pane, move |p, w, cx| p.new_file(kind.clone(), w, cx)));
                 }
-            }
-            sub
+                if !templates.is_empty() {
+                    sub = sub.separator();
+                    for t in &templates {
+                        let kind = crate::new_file::Kind::Template(t.clone());
+                        let label = crate::new_file::template_label(t);
+                        sub = sub.item(pane_item(label, Lucide::File, &pane, move |p, w, cx| {
+                            p.new_file(kind.clone(), w, cx)
+                        }));
+                    }
+                }
+                sub
+            })
         });
     }
-    if ui.feat_terminal || ui.feat_disk_usage || ui.feat_dupes {
-        menu = menu.separator();
-    }
+    rows.group();
     if ui.feat_terminal {
-        menu = menu.menu_with_icon(tr("Терминал здесь"), Lucide::SquareTerminal, Box::new(OpenTerminal));
+        rows.action("terminal", "Терминал здесь", Lucide::SquareTerminal, OpenTerminal);
     }
+    editor_row(&mut rows, g, spec.here.clone().into_iter().collect());
     if ui.feat_disk_usage {
-        menu = menu.menu_with_icon(tr("Анализ диска (Treemap)…"), Lucide::ChartPie, Box::new(OpenDiskUsage));
+        rows.action("disk-usage", "Анализ диска", Lucide::ChartPie, OpenDiskUsage);
     }
     if ui.feat_dupes {
-        menu = menu.menu_with_icon(tr("Найти дубликаты…"), Lucide::CopyPlus, Box::new(FindDuplicates));
+        rows.action("dupes", "Найти дубликаты…", Lucide::CopyPlus, FindDuplicates);
     }
-    menu = menu
-        .separator()
-        .menu_with_check(tr("Скрытые файлы"), spec.show_hidden, Box::new(ToggleHidden))
-        .menu_with_icon(tr("Свойства"), Lucide::Info, Box::new(ShowProperties));
-    system_menu_item(menu, pane, true)
+    if spec.here.is_some() {
+        plugin_rows(&mut rows, g, folderfox_plugin::Place::Background, &spec.here, &[]);
+    }
+    rows.group();
+    let show_hidden = spec.show_hidden;
+    rows.put("hidden-files", move |m, _, _| {
+        m.menu_with_check(tr("Скрытые файлы"), show_hidden, Box::new(ToggleHidden))
+    });
+    rows.action("properties", "Свойства", Lucide::Info, ShowProperties);
+    system_row(&mut rows, pane, true);
+    rows.show(menu, g, window, cx)
 }
 
 /// Files Windows can start with administrator rights.
@@ -244,49 +498,168 @@ fn is_link(p: &std::path::Path) -> bool {
 }
 
 fn selection_menu(
-    mut menu: PopupMenu,
+    menu: PopupMenu,
     spec: &Spec,
-    ui: &crate::settings::UiConfig,
+    g: &General,
     pane: &WeakEntity<FilePane>,
     focus: FocusHandle,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    let ui = &g.ui;
     let files = spec.selection.clone();
     let single = files.len() == 1;
     let any_dir = files.iter().any(|p| p.is_dir());
 
     // Everyday commands.
-    menu = menu
-        .item(action_strip(
-            vec![
-                strip(Lucide::Scissors, "Вырезать", Box::new(CutFiles), true),
-                strip(Lucide::Copy, "Копир.", Box::new(CopyFiles), true),
-                strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
-                strip(Lucide::PencilLine, "Переим.", Box::new(Rename), single),
-                strip(Lucide::Trash, "Удалить", Box::new(DeleteToTrash), true),
-            ],
-            focus,
-        ))
-        .separator();
+    let menu = menu.item(action_strip(
+        vec![
+            strip(Lucide::Scissors, "Вырезать", Box::new(CutFiles), true),
+            strip(Lucide::Copy, "Копир.", Box::new(CopyFiles), true),
+            strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
+            strip(Lucide::PencilLine, "Переим.", Box::new(Rename), single),
+            strip(Lucide::Trash, "Удалить", Box::new(DeleteToTrash), true),
+        ],
+        focus,
+    ));
+    let mut rows = Rows::default();
 
     // Open.
-    menu = menu.menu_with_icon(tr("Открыть"), Lucide::FolderOpen, Box::new(Open));
+    rows.action("open", "Открыть", Lucide::FolderOpen, Open);
     if any_dir {
-        menu = menu.menu_with_icon(tr("Открыть в новом окне"), Lucide::AppWindow, Box::new(OpenInNewWindow));
+        rows.action("new-window", "Открыть в новом окне", Lucide::AppWindow, OpenInNewWindow);
     }
     if ui.feat_quicklook {
-        menu = menu.menu_with_icon(tr("Быстрый просмотр"), Lucide::Eye, Box::new(QuickLook));
+        rows.action("quick-look", "Быстрый просмотр", Lucide::Eye, QuickLook);
     }
-    let win_pick = cfg!(windows) && single && files[0].is_file();
-    if !spec.apps.is_empty() || !spec.editors.is_empty() {
-        let (apps, editors) = (spec.apps.clone(), spec.editors.clone());
-        let (files, pane) = (files.clone(), pane.clone());
+    open_with_row(&mut rows, spec, pane);
+    if spec.pack {
+        editor_row(&mut rows, g, files.clone());
+    }
+    if cfg!(windows) && single && runnable(&files[0]) {
+        let file = files[0].clone();
+        rows.pane("run-as", tr("Запуск от имени администратора"), Lucide::ShieldCheck, pane, move |p, w, cx| {
+            p.shell_verb(file.clone(), "runas", w, cx)
+        });
+    }
+    if single && (spec.in_search || is_link(&files[0])) {
+        let file = files[0].clone();
+        rows.pane("location", tr("Расположение файла"), Lucide::FolderSearch, pane, move |p, w, cx| {
+            p.open_location(file.clone(), w, cx)
+        });
+    }
+
+    if spec.git && single {
+        rows.group();
+        for (id, label, icon, blame) in [
+            ("git-log", tr("История файла в Git"), Lucide::GitCommitHorizontal, false),
+            ("git-blame", tr("Авторы строк"), Lucide::UserPen, true),
+        ] {
+            let file = files[0].clone();
+            rows.pane(id, label, icon, pane, move |_, w, cx| crate::git_ui::open_file(&file, blame, w, cx));
+        }
+    }
+
+    // Path, links, archives, conversions.
+    rows.group();
+    rows.action("copy-path", "Копировать путь", Lucide::Clipboard, CopyPath);
+    if !spec.links.is_empty() {
+        let (links, files, pane) = (spec.links.clone(), files.clone(), pane.clone());
+        rows.put("link", move |menu, window, cx| {
+            let (links, files, pane) = (links.clone(), files.clone(), pane.clone());
+            menu.submenu_with_icon(Some(Lucide::Link.into()), tr("Создать ссылку"), window, cx, move |mut sub, _, _| {
+                for kind in &links {
+                    let (kind, files) = (*kind, files.clone());
+                    sub = sub.item(pane_item(link_label(kind), Lucide::Link, &pane, move |p, w, cx| {
+                        p.make_links(kind, files.clone(), w, cx)
+                    }));
+                }
+                sub
+            })
+        });
+    }
+    if spec.archives {
+        rows.action("extract", "Распаковать сюда", Lucide::PackageOpen, ExtractHere);
+        rows.action("extract", "Распаковать в папку", Lucide::FolderInput, ExtractToFolder);
+    }
+    if spec.pack || spec.archives {
+        rows.action("pack", "Создать архив…", Lucide::Package, CreateArchive);
+    }
+    if ui.feat_convert {
+        convert_row(&mut rows, g, &files, any_dir, pane);
+    }
+    if files.iter().any(|p| is_rotatable_image(p)) {
+        rows.put("rotate", |menu, window, cx| {
+            menu.submenu_with_icon(Some(Lucide::RotateCw.into()), tr("Повернуть фото"), window, cx, |sub, _, _| {
+                sub.menu_with_icon(tr("Повернуть фото на 90° вправо"), Lucide::RotateCw, Box::new(RotateImageCw))
+                    .menu_with_icon(tr("Повернуть фото на 90° влево"), Lucide::RotateCcw, Box::new(RotateImageCcw))
+            })
+        });
+    }
+
+    // Organize and share.
+    rows.group();
+    if ui.feat_tags {
+        rows.action("tags", "Цветные теги…", Lucide::Tag, OpenTagPicker);
+    }
+    if ui.feat_shelf {
+        rows.action("shelf", "Добавить на Полку", Lucide::Layers, AddToShelf);
+    }
+    if ui.feat_localsend {
+        rows.action("localsend", "Отправить через LocalSend…", Lucide::Send, OpenLocalSend);
+    }
+    let pinnable = |p: &PathBuf| {
+        p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk"))
+    };
+    if cfg!(windows) && single && pinnable(&files[0]) {
+        let file = files[0].clone();
+        rows.pane("pin-start", tr("Закрепить в меню «Пуск»"), Lucide::Pin, pane, move |p, w, cx| {
+            p.shell_verb(file.clone(), "pintostartscreen", w, cx)
+        });
+    }
+    if ui.feat_disk_usage && any_dir {
+        rows.action("disk-usage", "Анализ диска", Lucide::ChartPie, OpenDiskUsage);
+    }
+
+    // Only what a program can open: no archives' insides, no cloud.
+    if spec.pack {
+        let dirs = files.iter().filter(|p| p.is_dir()).count();
+        if dirs == 0 {
+            plugin_rows(&mut rows, g, folderfox_plugin::Place::Files, &spec.here, &files);
+        } else if dirs == files.len() {
+            plugin_rows(&mut rows, g, folderfox_plugin::Place::Folders, &spec.here, &files);
+        }
+    }
+
+    rows.group();
+    rows.action("delete", "Удалить навсегда", Lucide::Trash, DeletePermanently);
+    rows.action("properties", "Свойства", Lucide::Info, ShowProperties);
+    system_row(&mut rows, pane, false);
+    rows.show(menu, g, window, cx)
+}
+
+/// "Open with": programs of the file type, editors, any other program.
+fn open_with_row(rows: &mut Rows, spec: &Spec, pane: &WeakEntity<FilePane>) {
+    let files = spec.selection.clone();
+    let win_pick = cfg!(windows) && files.len() == 1 && files[0].is_file();
+    if spec.apps.is_empty() && spec.editors.is_empty() && spec.all_apps.is_empty() {
+        if win_pick {
+            let file = files[0].clone();
+            rows.pane("open-with", tr("Открыть с помощью…"), Lucide::SquareArrowOutUpRight, pane, move |p, w, cx| {
+                p.open_with_system(file.clone(), w, cx)
+            });
+        }
+        return;
+    }
+    let (spec, pane) = (Rc::new(spec.clone()), pane.clone());
+    rows.put("open-with", move |menu, window, cx| {
+        let (spec, files, pane) = (spec.clone(), files.clone(), pane.clone());
         let icon = Some(Lucide::SquareArrowOutUpRight.into());
-        menu = menu.submenu_with_icon(icon, tr("Открыть с помощью"), window, cx, move |mut sub, _, _| {
-            for app in &apps {
+        menu.submenu_with_icon(icon, tr("Открыть с помощью"), window, cx, move |mut sub, window, cx| {
+            let Spec { apps, editors, all_apps, app_icons, .. } = &*spec;
+            for app in apps {
                 let (app, files) = (app.clone(), files.clone());
-                sub = sub.item(PopupMenuItem::new(app.name.clone()).on_click({
+                sub = sub.item(app_item(&app, app_icons).on_click({
                     let pane = pane.clone();
                     move |_, window, cx| {
                         let _ = pane.update(cx, |p, cx| p.open_with(app.clone(), files.clone(), window, cx));
@@ -296,7 +669,7 @@ fn selection_menu(
             if !apps.is_empty() && !editors.is_empty() {
                 sub = sub.separator();
             }
-            for (name, prog) in &editors {
+            for (name, prog) in editors {
                 let (prog, targets) = (prog.clone(), files.clone());
                 sub = sub.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, _| {
                     if let Ok(mut child) = std::process::Command::new(&prog).args(&targets).spawn() {
@@ -305,6 +678,22 @@ fn selection_menu(
                         });
                     }
                 }));
+            }
+            if !all_apps.is_empty() {
+                let (spec, files, pane) = (spec.clone(), files.clone(), pane.clone());
+                if !apps.is_empty() {
+                    sub = sub.separator();
+                }
+                sub = sub.submenu(tr("Другая программа"), window, cx, move |mut list, _, _| {
+                    list = list.scrollable(true).max_h(crate::ui::s(420.));
+                    for app in &spec.all_apps {
+                        let (app, files, pane) = (app.clone(), files.clone(), pane.clone());
+                        list = list.item(PopupMenuItem::new(app.name.clone()).on_click(move |_, window, cx| {
+                            let _ = pane.update(cx, |p, cx| p.open_with(app.clone(), files.clone(), window, cx));
+                        }));
+                    }
+                    list
+                });
             }
             if win_pick {
                 let file = files[0].clone();
@@ -316,126 +705,123 @@ fn selection_menu(
                 }));
             }
             sub
-        });
-    } else if win_pick {
-        let file = files[0].clone();
-        menu = menu.item(pane_item(tr("Открыть с помощью…"), Lucide::SquareArrowOutUpRight, pane, move |p, w, cx| {
-            p.open_with_system(file.clone(), w, cx)
-        }));
-    }
-    if cfg!(windows) && ui.feat_run_as_admin && single && runnable(&files[0]) {
-        let file = files[0].clone();
-        menu = menu.item(pane_item(tr("Запуск от имени администратора"), Lucide::ShieldCheck, pane, move |p, w, cx| {
-            p.shell_verb(file.clone(), "runas", w, cx)
-        }));
-    }
-    if ui.feat_open_location && single && (spec.in_search || is_link(&files[0])) {
-        let file = files[0].clone();
-        menu = menu.item(pane_item(tr("Расположение файла"), Lucide::FolderSearch, pane, move |p, w, cx| {
-            p.open_location(file.clone(), w, cx)
-        }));
-    }
+        })
+    });
+}
 
-    // Path, links, archives, conversions.
-    menu = menu.separator().menu_with_icon(tr("Копировать путь"), Lucide::Clipboard, Box::new(CopyPath));
-    if !spec.links.is_empty() {
-        let (links, files, pane) = (spec.links.clone(), files.clone(), pane.clone());
-        menu = menu.submenu_with_icon(Some(Lucide::Link.into()), tr("Создать ссылку"), window, cx, move |mut sub, _, _| {
-            for kind in &links {
-                let (kind, files) = (*kind, files.clone());
-                sub = sub.item(pane_item(link_label(kind), Lucide::Link, &pane, move |p, w, cx| {
-                    p.make_links(kind, files.clone(), w, cx)
+/// "Convert to". Only plain local files: the result is written next to the
+/// source, which archives, cloud and shell (MTP) locations cannot take.
+fn convert_row(rows: &mut Rows, g: &General, files: &[PathBuf], any_dir: bool, pane: &WeakEntity<FilePane>) {
+    let local =
+        |p: &PathBuf| !crate::fs::archive::is_inside(p) && !crate::cloud_vfs::is_cloud(p) && !crate::fs::is_shell_path(p);
+    if any_dir || files.is_empty() || !files.iter().all(local) {
+        return;
+    }
+    // PATH lookup only when some file is audio/video.
+    let needs_ffmpeg = files.iter().any(|p| crate::convert::wants_ffmpeg(&crate::convert::ext_of(p)));
+    let offers = crate::convert::offers(files, needs_ffmpeg && crate::convert::ffmpeg_path(&g.convert).is_some());
+    if offers.is_empty() {
+        return;
+    }
+    let (offers, files, pane) = (Rc::new(offers), files.to_vec(), pane.clone());
+    rows.put("convert", move |menu, window, cx| {
+        let (offers, files, pane) = (offers.clone(), files.clone(), pane.clone());
+        let icon = Some(Lucide::ArrowRightLeft.into());
+        menu.submenu_with_icon(icon, tr("Конвертировать в"), window, cx, move |mut sub, _, _| {
+            for offer in offers.iter() {
+                let label = if offer.lossy { trf("{} (с потерями)", &[&offer.label]) } else { offer.label.clone() };
+                let (offer, files) = (offer.clone(), files.clone());
+                sub = sub.item(PopupMenuItem::new(label).on_click({
+                    let pane = pane.clone();
+                    move |_, window, cx| {
+                        let _ = pane.update(cx, |p, cx| p.convert_files(files.clone(), offer.clone(), window, cx));
+                    }
+                }));
+            }
+            // Every ffmpeg option in a dialog, for audio/video selections.
+            if offers.iter().any(|o| matches!(o.engine, crate::convert::Engine::Ffmpeg(_))) {
+                let files = files.clone();
+                sub = sub.separator().item(pane_item(tr("Расширенные…").to_string(), Lucide::Settings2, &pane, move |_, w, cx| {
+                    let (files, pane) = (files.clone(), cx.entity().downgrade());
+                    w.defer(cx, move |w, cx| crate::convert_ui::open(files, pane, w, cx));
                 }));
             }
             sub
-        });
+        })
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lucide, PopupMenu, action_strip, strip};
+    use crate::pane::{CopyFiles, DeleteToTrash, Rename};
+    use core::prelude::v1::test;
+    use gpui::{
+        Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, Modifiers,
+        ParentElement as _, Render, Styled as _, TestAppContext, Window, div,
+    };
+
+    struct Host {
+        focus: FocusHandle,
+        menu: Entity<PopupMenu>,
+        ran: Vec<&'static str>,
     }
-    if spec.archives {
-        menu = menu
-            .menu_with_icon(tr("Распаковать сюда"), Lucide::PackageOpen, Box::new(ExtractHere))
-            .menu_with_icon(tr("Распаковать в папку"), Lucide::FolderInput, Box::new(ExtractToFolder));
-    }
-    if spec.pack || spec.archives {
-        menu = menu.menu_with_icon(tr("Создать архив…"), Lucide::Package, Box::new(CreateArchive));
-    }
-    // Only plain local files: the result is written next to the source, which
-    // archives, cloud and shell (MTP) locations cannot take.
-    let convertible = ui.feat_convert
-        && !any_dir
-        && !files.is_empty()
-        && files.iter().all(|p| {
-            !crate::fs::archive::is_inside(p) && !crate::cloud_vfs::is_cloud(p) && !crate::fs::is_shell_path(p)
-        });
-    if convertible {
-        let cfg = crate::settings::General::get(cx).convert;
-        // PATH lookup only when some file is audio/video.
-        let needs_ffmpeg = files.iter().any(|p| crate::convert::wants_ffmpeg(&crate::convert::ext_of(p)));
-        let offers = crate::convert::offers(&files, needs_ffmpeg && crate::convert::ffmpeg_path(&cfg).is_some());
-        if !offers.is_empty() {
-            let (files, pane) = (files.clone(), pane.clone());
-            let icon = Some(Lucide::ArrowRightLeft.into());
-            menu = menu.submenu_with_icon(icon, tr("Конвертировать в"), window, cx, move |mut sub, _, _| {
-                for offer in &offers {
-                    let label = if offer.lossy { trf("{} (с потерями)", &[&offer.label]) } else { offer.label.clone() };
-                    let (offer, files) = (offer.clone(), files.clone());
-                    sub = sub.item(PopupMenuItem::new(label).on_click({
-                        let pane = pane.clone();
-                        move |_, window, cx| {
-                            let _ = pane.update(cx, |p, cx| p.convert_files(files.clone(), offer.clone(), window, cx));
-                        }
-                    }));
-                }
-                // Every ffmpeg option in a dialog, for audio/video selections.
-                if offers.iter().any(|o| matches!(o.engine, crate::convert::Engine::Ffmpeg(_))) {
-                    let files = files.clone();
-                    sub = sub.separator().item(pane_item(tr("Расширенные…").to_string(), Lucide::Settings2, &pane, move |_, w, cx| {
-                        let (files, pane) = (files.clone(), cx.entity().downgrade());
-                        w.defer(cx, move |w, cx| crate::convert_ui::open(files, pane, w, cx));
-                    }));
-                }
-                sub
-            });
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|this, _: &CopyFiles, _, _| this.ran.push("copy")))
+                .on_action(cx.listener(|this, _: &Rename, _, _| this.ran.push("rename")))
+                .on_action(cx.listener(|this, _: &DeleteToTrash, _, _| this.ran.push("delete")))
+                .child(self.menu.clone())
         }
     }
-    if files.iter().any(|p| is_rotatable_image(p)) {
-        menu = menu.submenu_with_icon(Some(Lucide::RotateCw.into()), tr("Повернуть фото"), window, cx, |sub, _, _| {
-            sub.menu_with_icon(tr("Повернуть фото на 90° вправо"), Lucide::RotateCw, Box::new(RotateImageCw))
-                .menu_with_icon(tr("Повернуть фото на 90° влево"), Lucide::RotateCcw, Box::new(RotateImageCcw))
+
+    #[test]
+    fn rows_go_where_the_settings_say() {
+        use super::{Place, ROWS, place, set_place};
+        let mut g = crate::settings::General::default();
+        for (id, ..) in ROWS {
+            assert_eq!(place(&g, id), Place::Menu, "{id}");
+            for to in [Place::More, Place::Hidden, Place::Menu] {
+                set_place(&mut g, id, to);
+                assert_eq!(place(&g, id), to, "{id}");
+            }
+        }
+        assert!(g.menu_rows.is_empty());
+        // Switched off before rows could be moved.
+        g.ui.feat_convert = false;
+        assert_eq!(place(&g, "convert"), Place::Hidden);
+        // Not in the list: always there.
+        assert_eq!(place(&g, "delete"), Place::Menu);
+    }
+
+    /// The strip of 0.1.1 forgot the pressed button before the click ran.
+    #[gpui::test]
+    fn strip_buttons_run_their_action(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            let item = action_strip(
+                vec![
+                    strip(Lucide::Copy, "Копир.", Box::new(CopyFiles), true),
+                    strip(Lucide::PencilLine, "Переим.", Box::new(Rename), false),
+                    strip(Lucide::Trash, "Удалить", Box::new(DeleteToTrash), true),
+                ],
+                focus.clone(),
+            );
+            let menu = PopupMenu::build(window, cx, |menu, _, _| menu.min_w(gpui::px(320.)).item(item));
+            Host { focus, menu, ran: Vec::new() }
         });
+        for button in ["menu-strip-0", "menu-strip-1", "menu-strip-2"] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let at = cx.debug_bounds(button).expect("button is drawn").center();
+            cx.simulate_click(at, Modifiers::default());
+            cx.run_until_parked();
+        }
+        // The disabled one does nothing.
+        host.read_with(cx, |h, _| assert_eq!(h.ran, ["copy", "delete"]));
     }
-
-    // Organize and share.
-    let pin = cfg!(windows)
-        && ui.feat_pin_start
-        && single
-        && (files[0].is_dir()
-            || files[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk")));
-    let disk_usage = ui.feat_disk_usage && any_dir;
-    if ui.feat_tags || ui.feat_shelf || ui.feat_localsend || pin || disk_usage {
-        menu = menu.separator();
-    }
-    if ui.feat_tags {
-        menu = menu.menu_with_icon(tr("Цветные теги…"), Lucide::Tag, Box::new(OpenTagPicker));
-    }
-    if ui.feat_shelf {
-        menu = menu.menu_with_icon(tr("Добавить на Полку"), Lucide::Layers, Box::new(AddToShelf));
-    }
-    if ui.feat_localsend {
-        menu = menu.menu_with_icon(tr("Отправить через LocalSend…"), Lucide::Send, Box::new(OpenLocalSend));
-    }
-    if pin {
-        let file = files[0].clone();
-        menu = menu.item(pane_item(tr("Закрепить в меню «Пуск»"), Lucide::Pin, pane, move |p, w, cx| {
-            p.shell_verb(file.clone(), "pintostartscreen", w, cx)
-        }));
-    }
-    if disk_usage {
-        menu = menu.menu_with_icon(tr("Анализ диска (Treemap)…"), Lucide::ChartPie, Box::new(OpenDiskUsage));
-    }
-
-    menu = menu
-        .separator()
-        .menu_with_icon(tr("Удалить навсегда"), Lucide::Trash, Box::new(DeletePermanently))
-        .menu_with_icon(tr("Свойства"), Lucide::Info, Box::new(ShowProperties));
-    system_menu_item(menu, pane, false)
 }

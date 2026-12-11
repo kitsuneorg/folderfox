@@ -31,6 +31,9 @@ pub struct Appearance {
     /// Monospace font family; None = the theme's.
     #[serde(default)]
     pub mono_font: Option<String>,
+    /// Window material: glass or metal.
+    #[serde(default)]
+    pub glass: crate::glass::Glass,
 }
 
 impl Appearance {
@@ -85,12 +88,25 @@ pub fn init_appearance(cx: &mut App) {
 }
 
 pub fn apply_appearance(a: Appearance, window: Option<&mut Window>, cx: &mut App) {
+    save_appearance(&a);
+    show_appearance(a, window, cx);
+}
+
+pub fn save_appearance(a: &Appearance) {
+    if let Some(path) = appearance_file() {
+        let _ = crate::util::write_json_atomic(&path, a, false);
+    }
+}
+
+/// Applies without saving: while a slider is being dragged.
+pub fn show_appearance(a: Appearance, window: Option<&mut Window>, cx: &mut App) {
     use gpui_kit::component::{Theme, ThemeMode};
     match a.mode.as_str() {
         "light" => Theme::change(ThemeMode::Light, window, cx),
         "dark" => Theme::change(ThemeMode::Dark, window, cx),
         _ => Theme::sync_system_appearance(window, cx),
     }
+    let stock = Theme::global(cx).colors;
     {
         let theme = Theme::global_mut(cx);
         let dark = theme.mode.is_dark();
@@ -128,13 +144,13 @@ pub fn apply_appearance(a: Appearance, window: Option<&mut Window>, cx: &mut App
         theme.primary = color;
         theme.primary_hover = color.opacity(0.9);
         theme.primary_active = color.opacity(0.8);
+        theme.primary_foreground = crate::glass::text_on(color);
         theme.ring = color;
         theme.list_active = color.opacity(0.18);
         theme.list_active_border = color;
     }
-    if let Some(path) = appearance_file() {
-        let _ = crate::util::write_json_atomic(&path, &a, false);
-    }
+    crate::themes::mark_chosen(Theme::global_mut(cx));
+    crate::glass::apply(&a.glass, cx);
     let (a_ui_font, a_mono_font) = (a.ui_font.clone(), a.mono_font.clone());
     cx.set_global(a);
     // Theme::change resets font sizes; keep the UI scale.
@@ -154,6 +170,12 @@ pub fn apply_appearance(a: Appearance, window: Option<&mut Window>, cx: &mut App
     theme.mono_font_family = mono;
     // Dialogs dim the window behind them clearly (the default is ~5%).
     theme.overlay = gpui_kit::hsla(0., 0., 0., if theme.mode.is_dark() { 0.5 } else { 0.32 });
+    // The library paints buttons, check boxes and dialogs from a second copy of
+    // the colours, which only `Theme::update` brings in line: hand it every
+    // edit above as one.
+    let colors = theme.colors;
+    theme.colors = stock;
+    Theme::update(cx, |t| t.colors = colors);
     cx.refresh_windows();
 }
 
@@ -181,6 +203,10 @@ pub struct PreviewSettings {
     pub archive_files: bool,
     /// Videos play in the preview through libmpv (when installed).
     pub player: bool,
+    /// Quick look (Space): videos and music start by themselves.
+    pub look_autoplay: bool,
+    /// Quick look: the window takes the size of what it shows.
+    pub look_fit: bool,
 }
 
 impl Default for PreviewSettings {
@@ -194,6 +220,8 @@ impl Default for PreviewSettings {
             details: true,
             archive_files: true,
             player: true,
+            look_autoplay: true,
+            look_fit: true,
         }
     }
 }
@@ -247,6 +275,11 @@ pub struct UiConfig {
     /// A collapsed sidebar is a strip of place icons that slides the full
     /// panel out over the files on hover; off = the classic tool rail.
     pub sidebar_hover: bool,
+    /// The command bar (new, cut, copy, sort, view...) over the files; off =
+    /// the folder title with a few icons and the old toolbar buttons.
+    pub command_bar: bool,
+    /// File operations behind a toolbar button; off = a panel under the files.
+    pub ops_button: bool,
     /// Show the bottom Status Bar.
     pub show_status_bar: bool,
     /// Show the clickable Git branch pill in the Status Bar.
@@ -255,6 +288,8 @@ pub struct UiConfig {
     pub hover_cards: bool,
     /// Feature toggles (hide unwanted buttons across toolbar, sidebar, and RMB):
     pub feat_git: bool,
+    /// Ask for names, passwords and key passphrases git needs.
+    pub feat_git_ask: bool,
     pub feat_disk_usage: bool,
     pub feat_shelf: bool,
     pub feat_tags: bool,
@@ -278,6 +313,14 @@ pub struct UiConfig {
     pub feat_new_file: bool,
     /// "Open file location" for shortcuts, links and search hits.
     pub feat_open_location: bool,
+    /// Applications of the file type in "Open with".
+    pub feat_open_with: bool,
+    /// Photo folders of an Immich account open as a timeline.
+    pub feat_timeline: bool,
+    /// The disk analyzer shows rings instead of the map.
+    pub disk_rings: bool,
+    /// ... and colours by age instead of contents.
+    pub disk_by_age: bool,
     /// "Run as administrator" in the context menu (Windows).
     pub feat_run_as_admin: bool,
     /// "Pin to Start" in the context menu (Windows).
@@ -299,10 +342,13 @@ impl UiConfig {
             show_sidebar_tools: true,
             tab_style: "browser".into(),
             sidebar_hover: true,
+            command_bar: true,
+            ops_button: true,
             show_status_bar: true,
             show_status_git: true,
             hover_cards: true,
             feat_git: true,
+            feat_git_ask: true,
             feat_disk_usage: true,
             feat_shelf: true,
             feat_tags: true,
@@ -320,6 +366,10 @@ impl UiConfig {
             feat_convert: true,
             feat_new_file: true,
             feat_open_location: true,
+            feat_open_with: true,
+            feat_timeline: true,
+            disk_rings: false,
+            disk_by_age: false,
             feat_run_as_admin: true,
             feat_pin_start: true,
         }
@@ -332,10 +382,13 @@ impl UiConfig {
             show_sidebar_tools: true,
             tab_style: "browser".into(),
             sidebar_hover: true,
+            command_bar: true,
+            ops_button: true,
             show_status_bar: true,
             show_status_git: true,
             hover_cards: true,
             feat_git: true,
+            feat_git_ask: true,
             feat_disk_usage: true,
             feat_shelf: true,
             feat_tags: true,
@@ -353,6 +406,10 @@ impl UiConfig {
             feat_convert: true,
             feat_new_file: true,
             feat_open_location: true,
+            feat_open_with: true,
+            feat_timeline: true,
+            disk_rings: false,
+            disk_by_age: false,
             feat_run_as_admin: true,
             feat_pin_start: true,
         }
@@ -365,10 +422,13 @@ impl UiConfig {
             show_sidebar_tools: false,
             tab_style: "browser".into(),
             sidebar_hover: true,
+            command_bar: true,
+            ops_button: true,
             show_status_bar: true,
             show_status_git: false,
             hover_cards: true,
             feat_git: false,
+            feat_git_ask: true,
             feat_disk_usage: false,
             feat_shelf: false,
             feat_tags: false,
@@ -386,6 +446,10 @@ impl UiConfig {
             feat_convert: true,
             feat_new_file: true,
             feat_open_location: true,
+            feat_open_with: true,
+            feat_timeline: true,
+            disk_rings: false,
+            disk_by_age: false,
             feat_run_as_admin: true,
             feat_pin_start: true,
         }
@@ -426,6 +490,8 @@ pub struct General {
     pub icon_pack: String,
     /// Use FolderFox's own fast context menu on Windows (with "Windows system menu..." & Shift+RMB fallback).
     pub own_context_menu: bool,
+    /// Get the programs of a file type while the pointer rests on a file.
+    pub menu_ahead: bool,
     /// Move local-drive files straight into `$Recycle.Bin` instead of waiting for Shell COM.
     pub fast_recycle: bool,
     /// Serialize concurrent copy/move jobs targeting the same physical disk.
@@ -449,10 +515,41 @@ pub struct General {
     pub middle_autoscroll: bool,
     /// Fine (continuous) view zoom; off = the old whole levels.
     pub smooth_zoom: bool,
+    /// Animations: "system" (as the system says), "on" or "off".
+    pub motion: String,
+    /// Keep the last operations and errors in memory, and crashes in a file,
+    /// for a problem report the user makes by hand.
+    pub keep_log: bool,
+    /// Context menu rows moved ("more") or hidden ("hidden") by id, see `menu::ROWS`.
+    pub menu_rows: std::collections::BTreeMap<String, String>,
+    /// Command of the code editor offered in the context menu (empty = none);
+    /// "{path}" is replaced by the files, else they are appended.
+    pub editor: String,
+    /// What "Create archive" offers and what happens after unpacking.
+    pub archives: crate::archive_dialog::ArchivePrefs,
+    pub plugins: crate::plugins::Prefs,
+    /// The mouse wheel scrolls lists smoothly instead of in steps.
+    pub smooth_scroll: bool,
     /// Custom UI chrome & feature visibility settings.
     pub ui: UiConfig,
     /// "Convert to" options (ffmpeg).
     pub convert: crate::convert::ConvertConfig,
+    /// Folder sizes in the list, like those of files (local drives).
+    pub folder_sizes: bool,
+    /// Columns of the Details view (widths, order).
+    pub columns: crate::columns::Columns,
+    /// File name extensions in the list.
+    pub show_extensions: bool,
+    /// Protected system files (desktop.ini) together with the hidden ones (Windows).
+    pub show_system: bool,
+    /// Folder names as Windows shows them, from desktop.ini.
+    pub localized_names: bool,
+    /// Folders of pictures and videos open as a grid.
+    pub adaptive_view: bool,
+    /// The preview opens by itself on an ultrawide window.
+    pub wide_preview: bool,
+    /// A second pane opens by itself on an ultrawide window.
+    pub wide_dual: bool,
 }
 
 impl Default for General {
@@ -472,6 +569,7 @@ impl Default for General {
             catch_explorer: false,
             icon_pack: String::new(),
             own_context_menu: true,
+            menu_ahead: true,
             fast_recycle: true,
             disk_queue_enabled: true,
             disk_queue_max_per_disk: 1,
@@ -482,8 +580,23 @@ impl Default for General {
             list_scrollbar: true,
             middle_autoscroll: true,
             smooth_zoom: true,
+            motion: "system".into(),
+            smooth_scroll: true,
+            menu_rows: Default::default(),
+            editor: String::new(),
+            archives: Default::default(),
+            plugins: Default::default(),
+            keep_log: true,
             ui: UiConfig::default(),
             convert: Default::default(),
+            folder_sizes: true,
+            columns: Default::default(),
+            show_extensions: true,
+            show_system: false,
+            localized_names: true,
+            adaptive_view: false,
+            wide_preview: true,
+            wide_dual: false,
         }
     }
 }
@@ -525,7 +638,12 @@ pub fn init_general(cx: &mut App) {
     } else if saved.ui.layout_version < 3 {
         saved.ui.layout_version = 3;
     }
+    crate::fs::LOCALIZED_NAMES.store(saved.localized_names, std::sync::atomic::Ordering::Relaxed);
     crate::gesture::set_enabled(saved.mouse_gestures);
+    crate::motion::set_smooth_scroll(saved.smooth_scroll);
+    crate::report::set_enabled(saved.keep_log);
+    crate::motion::apply(&saved.motion, cx);
+    crate::folder_sizes::set_enabled(saved.folder_sizes);
     crate::i18n::set_language(&saved.language);
     crate::pane::configure_list_features(saved.smooth_zoom, saved.list_scrollbar, saved.middle_autoscroll);
     crate::icon_theme::set_active(&saved.icon_pack);
@@ -556,8 +674,21 @@ fn apply_explorer_catch(on: bool) {
     });
 }
 
+static SAVE_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Why the last change of the settings is not on the disk.
+pub fn save_error() -> Option<String> {
+    SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn set_general(g: General, cx: &mut App) {
+    crate::fs::LOCALIZED_NAMES.store(g.localized_names, std::sync::atomic::Ordering::Relaxed);
     crate::gesture::set_enabled(g.mouse_gestures);
+    crate::motion::set_smooth_scroll(g.smooth_scroll);
+    crate::report::set_enabled(g.keep_log);
+    crate::plugins::apply(&g);
+    crate::motion::apply(&g.motion, cx);
+    crate::folder_sizes::set_enabled(g.folder_sizes);
     crate::i18n::set_language(&g.language);
     crate::pane::configure_list_features(g.smooth_zoom, g.list_scrollbar, g.middle_autoscroll);
     crate::icon_theme::set_active(&g.icon_pack);
@@ -571,7 +702,8 @@ pub fn set_general(g: General, cx: &mut App) {
     #[cfg(windows)]
     apply_explorer_catch(g.catch_explorer);
     if let Some(path) = general_file() {
-        let _ = crate::util::write_json_atomic(&path, &g, false);
+        let saved = crate::util::write_json_atomic(&path, &g, false);
+        *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = saved.err().map(|e| e.to_string());
     }
     cx.set_global(g);
     cx.refresh_windows();

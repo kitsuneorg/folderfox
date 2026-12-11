@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
     WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const WM_TRAY: u32 = WM_APP + 42;
 const WM_TRAY_STOP: u32 = WM_APP + 43;
@@ -35,13 +35,22 @@ type TrayHandler = Box<dyn Fn(TrayEvent) + Send>;
 static TRAY_HWND: OnceLock<Mutex<isize>> = OnceLock::new();
 static HANDLER: OnceLock<Mutex<Option<TrayHandler>>> = OnceLock::new();
 
+/// "Open", "Quit" in the language of the program.
+static LABELS: OnceLock<Mutex<[String; 2]>> = OnceLock::new();
+
+/// Names the items of the icon's menu: open a window, quit.
+pub fn set_labels(open: &str, quit: &str) {
+    let cell = LABELS.get_or_init(Default::default);
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = [open.to_string(), quit.to_string()];
+}
+
 /// Shows the FolderFox tray icon (idempotent).
 pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static) {
     let h_cell = HANDLER.get_or_init(|| Mutex::new(None));
-    *h_cell.lock().unwrap() = Some(Box::new(on_event));
+    *h_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_event));
 
     let hwnd_cell = TRAY_HWND.get_or_init(|| Mutex::new(0));
-    if *hwnd_cell.lock().unwrap() != 0 {
+    if *hwnd_cell.lock().unwrap_or_else(|e| e.into_inner()) != 0 {
         return;
     }
 
@@ -71,7 +80,7 @@ pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static) {
         ) else {
             return;
         };
-        *hwnd_cell.lock().unwrap() = hwnd.0 as isize;
+        *hwnd_cell.lock().unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
 
         let icon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::dangling::<u16>()))
             .or_else(|_| LoadIconW(None, IDI_APPLICATION))
@@ -98,14 +107,14 @@ pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static) {
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         let _ = DestroyWindow(hwnd);
-        *hwnd_cell.lock().unwrap() = 0;
+        *hwnd_cell.lock().unwrap_or_else(|e| e.into_inner()) = 0;
     });
 }
 
 /// Removes the tray icon and stops its message thread.
 pub fn stop() {
     if let Some(cell) = TRAY_HWND.get() {
-        let h = *cell.lock().unwrap();
+        let h = *cell.lock().unwrap_or_else(|e| e.into_inner());
         if h != 0 {
             unsafe {
                 let _ = PostMessageW(Some(HWND(h as *mut _)), WM_TRAY_STOP, WPARAM(0), LPARAM(0));
@@ -116,7 +125,7 @@ pub fn stop() {
 
 fn emit(ev: TrayEvent) {
     if let Some(cell) = HANDLER.get()
-        && let Some(f) = cell.lock().unwrap().as_ref()
+        && let Some(f) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
     {
         f(ev);
     }
@@ -136,8 +145,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         if ev == WM_RBUTTONUP {
             unsafe {
                 let Ok(menu) = CreatePopupMenu() else { return LRESULT(0) };
-                let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, w!("Открыть FolderFox"));
-                let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Выход"));
+                let [open, quit] = LABELS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN as usize, &HSTRING::from(open));
+                let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, &HSTRING::from(quit));
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = SetForegroundWindow(hwnd);

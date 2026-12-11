@@ -90,7 +90,7 @@ impl IconCache {
         let (done_tx, mut done_rx) = futures::channel::mpsc::unbounded::<Loaded>();
         let (pack_done_tx, mut pack_done_rx) = futures::channel::mpsc::unbounded::<PackLoaded>();
         let lanes = if imp::SUPPORTED {
-            [spawn_lane(0, done_tx.clone()), spawn_lane(1, done_tx.clone())]
+            [spawn_lane(0, done_tx.clone()), spawn_lane(1, done_tx)]
         } else {
             [None, None]
         };

@@ -89,6 +89,15 @@ pub fn apply_pending(cx: &mut App) {
     }
 }
 
+/// The name as shown: the built-in tags are stored with Russian names, and
+/// one the user has not renamed reads in the current language.
+fn shown_name(def: &TagDef) -> String {
+    match TagStore::default().defs.iter().any(|d| d.id == def.id && d.name == def.name) {
+        true => crate::i18n::label(&def.name).to_string(),
+        false => def.name.clone(),
+    }
+}
+
 pub fn tags_of(path: &Path, cx: &App) -> Vec<TagDef> {
     cx.try_global::<TagsGlobal>()
         .map(|g| g.0.tags_of(path).into_iter().cloned().collect())
@@ -132,7 +141,7 @@ impl Render for TagPickerModal {
                     .cursor_pointer()
                     .child(Checkbox::new(("tag-chk", i)).checked(checked))
                     .child(div().w(crate::ui::s(12.)).h(crate::ui::s(12.)).rounded_full().bg(gpui_kit::rgb(rgb_val)))
-                    .child(div().text_sm().child(def.name))
+                    .child(div().text_sm().child(shown_name(&def)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let paths = this.paths.clone();
                         let all_set = paths.iter().all(|p| {

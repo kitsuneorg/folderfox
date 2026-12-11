@@ -1,0 +1,737 @@
+//! The command bar over the files, the View popover and the operations center.
+
+use super::*;
+use crate::pane::{Group, ViewMode};
+use crate::settings::{General, set_general};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::switch::Switch;
+
+/// Finished operations kept in the operations center.
+const KEEP_FINISHED: usize = 50;
+/// The window counts as ultrawide from this shape and width (logical px) on.
+const WIDE_RATIO: f32 = 2.0;
+const WIDE_MIN: f32 = 1600.;
+
+type PaneFn = fn(&mut FilePane, &mut Window, &mut Context<FilePane>);
+type WorkspaceFn = fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
+
+fn is_wide(size: Size<Pixels>) -> bool {
+    let (w, h) = (f32::from(size.width), f32::from(size.height));
+    h > 0. && w >= WIDE_MIN && w / h >= WIDE_RATIO
+}
+
+fn change_general(f: impl FnOnce(&mut General), cx: &mut App) {
+    let mut g = General::get(cx);
+    f(&mut g);
+    set_general(g, cx);
+}
+
+/// Forgets finished operations, the oldest first, until `keep` are left.
+fn clear_finished(keep: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut jobs = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut extra = jobs.iter().filter(|j| j.finished.load(Relaxed)).count().saturating_sub(keep);
+    jobs.retain(|j| {
+        let forget = extra > 0 && j.finished.load(Relaxed);
+        extra -= usize::from(forget);
+        !forget
+    });
+}
+
+/// Forgets finished operations that need not be shown any more: in the
+/// operations center only those over the limit, in the panel after a moment.
+/// Returns (an operation is running, number of operations).
+pub(super) fn tidy_jobs(center: bool) -> (bool, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if center {
+        clear_finished(KEEP_FINISHED);
+    }
+    let mut jobs = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    if !center {
+        jobs.retain(|j| {
+            let ok = j.error.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+            let expired = j
+                .finished_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(4));
+            !(j.finished.load(Relaxed) && ok && expired)
+        });
+    }
+    (jobs.iter().any(|j| !j.finished.load(Relaxed)), jobs.len())
+}
+
+impl Workspace {
+    /// An icon button that runs `f` on the active pane.
+    fn pane_button(&self, id: &'static str, icon: Lucide, tip: String, on: bool, f: PaneFn) -> Button {
+        let pane = self.pane().clone();
+        Button::new(id).ghost().small().icon(icon).tooltip(tip).disabled(!on).on_click(move |_, window, cx| {
+            pane.update(cx, |p, cx| {
+                p.focus(window, cx);
+                f(p, window, cx);
+            })
+        })
+    }
+
+    pub(super) fn render_command_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _part = crate::perf::part("commands");
+        let pane = self.pane().read(cx);
+        let (trash, home) = (pane.in_trash(), fs::is_home(&pane.path) && !pane.is_search());
+        let (any, empty) = (pane.selection_count() > 0, pane.is_empty());
+        let folder = !home && !trash && !pane.is_search();
+        let ui = General::get(cx).ui;
+        // Words next to the icons only where they fit.
+        let words = f32::from(window.viewport_size().width) / crate::ui::scale() >= 1000.;
+        let border = cx.theme().border;
+        let sep = move || div().w(px(1.)).h(crate::ui::s(16.)).mx_1().flex_shrink_0().bg(border);
+        let tip = |text: &'static str, action: &str, cx: &App| {
+            let key = keymap::shortcut(action, cx);
+            if key.is_empty() { text.to_string() } else { format!("{text}  {key}") }
+        };
+        let bar = h_flex()
+            .id("command-bar")
+            .debug_selector(|| "command-bar".into())
+            .h(crate::ui::s(36.))
+            .flex_shrink_0()
+            .w_full()
+            .px_2()
+            .gap_0p5()
+            .items_center()
+            .border_b_1()
+            .border_color(border);
+        let bar = if trash {
+            let button = |id: &'static str, icon: Lucide, text: &'static str, on: bool, f: PaneFn| {
+                self.pane_button(id, icon, text.into(), on, f).when(words, |b| b.label(text))
+            };
+            bar.child(button("cb-restore", Lucide::Undo2, tr("Восстановить"), any, |p, w, cx| p.trash_restore(false, w, cx)))
+                .child(button("cb-restore-all", Lucide::RotateCcw, tr("Восстановить всё"), !empty, |p, w, cx| {
+                    p.trash_restore(true, w, cx)
+                }))
+                .child(sep())
+                .child(button("cb-delete", Lucide::Trash, tr("Удалить навсегда"), any, |p, w, cx| {
+                    p.on_delete_permanently(&pane::DeletePermanently, w, cx)
+                }))
+                .child(button("cb-empty", Lucide::PackageOpen, tr("Очистить корзину"), !empty, |p, w, cx| {
+                    p.trash_empty(w, cx)
+                }))
+        } else {
+            bar.child(self.render_new_menu(folder, words, ui.feat_new_file))
+                .child(sep())
+                .child(self.pane_button("cb-cut", Lucide::Scissors, tip(tr("Вырезать"), "CutFiles", cx), any, |p, w, cx| {
+                    p.on_cut(&pane::CutFiles, w, cx)
+                }))
+                .child(self.pane_button("cb-copy", Lucide::Copy, tip(tr("Копировать"), "CopyFiles", cx), any, |p, w, cx| {
+                    p.on_copy(&pane::CopyFiles, w, cx)
+                }))
+                .child(self.pane_button(
+                    "cb-paste",
+                    Lucide::ClipboardPaste,
+                    tip(tr("Вставить"), "PasteFiles", cx),
+                    folder,
+                    |p, w, cx| p.on_paste(&pane::PasteFiles, w, cx),
+                ))
+                .child(self.pane_button(
+                    "cb-rename",
+                    Lucide::Pencil,
+                    tip(tr("Переименовать"), "Rename", cx),
+                    any,
+                    |p, w, cx| p.on_rename(&pane::Rename, w, cx),
+                ))
+                .child(self.render_share_menu(any, &ui, cx))
+                .child(self.pane_button("cb-delete", Lucide::Trash, tip(tr("Удалить"), "DeleteToTrash", cx), any, |p, w, cx| {
+                    p.on_delete(&pane::DeleteToTrash, w, cx)
+                }))
+        };
+        bar.child(sep())
+            .child(self.render_sort_menu(!home, words, cx))
+            .child(self.render_view_popover(words, cx))
+            .child(sep())
+            .child(self.render_more_menu(cx))
+            .child(div().flex_1())
+            .child(
+                Button::new("cb-preview")
+                    .ghost()
+                    .small()
+                    .icon(if self.preview_bottom { IconName::PanelBottom } else { IconName::PanelRight })
+                    .selected(self.preview.is_some())
+                    .when(words, |b| b.label(tr("Просмотр")))
+                    .tooltip(tip(tr("Предпросмотр"), "TogglePreview", cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.on_toggle_preview(&TogglePreview, window, cx))),
+            )
+    }
+
+    fn render_new_menu(&self, on: bool, words: bool, files: bool) -> impl IntoElement {
+        let pane = self.pane().clone();
+        Button::new("cb-new")
+            .ghost()
+            .small()
+            .icon(IconName::Plus)
+            .when(words, |b| b.label(tr("Создать")))
+            .tooltip(tr("Новая папка или файл"))
+            .disabled(!on)
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let p = pane.clone();
+                let mut menu = menu.min_w(crate::ui::s(220.)).item(
+                    PopupMenuItem::new(tr("Папка"))
+                        .icon(Lucide::FolderPlus)
+                        .on_click(move |_, window, cx| p.update(cx, |p, cx| p.on_new_folder(&pane::NewFolder, window, cx))),
+                );
+                if !files {
+                    return menu;
+                }
+                let item = |label: SharedString, icon: Lucide, kind: crate::new_file::Kind| {
+                    let p = pane.clone();
+                    PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| {
+                        let kind = kind.clone();
+                        p.update(cx, |p, cx| p.new_file(kind, window, cx))
+                    })
+                };
+                menu = menu.separator();
+                for (i, (label, name, _)) in crate::new_file::BUILTIN.iter().enumerate() {
+                    let text = name.ends_with(".txt") || name.ends_with(".md");
+                    let icon = if text { Lucide::FileText } else { Lucide::File };
+                    menu = menu.item(item(tr(label).into(), icon, crate::new_file::Kind::Builtin(i)));
+                }
+                let templates = crate::new_file::templates();
+                if !templates.is_empty() {
+                    menu = menu.separator();
+                }
+                for t in templates {
+                    let label = crate::new_file::template_label(&t).into();
+                    menu = menu.item(item(label, Lucide::File, crate::new_file::Kind::Template(t)));
+                }
+                menu
+            })
+    }
+
+    fn render_share_menu(&self, on: bool, ui: &crate::settings::UiConfig, cx: &App) -> impl IntoElement {
+        let pane = self.pane().clone();
+        let focus = pane.read(cx).focus_handle();
+        let (localsend, shelf) = (ui.feat_localsend, ui.feat_shelf);
+        Button::new("cb-share")
+            .ghost()
+            .small()
+            .icon(Lucide::Share2)
+            .tooltip(tr("Поделиться"))
+            .disabled(!on)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let mut menu = menu.action_context(focus.clone()).min_w(crate::ui::s(240.));
+                if cfg!(windows) {
+                    let p = pane.clone();
+                    menu = menu.item(PopupMenuItem::new(tr("Окно «Поделиться» Windows")).icon(Lucide::Share2).on_click(
+                        move |_, window, cx| {
+                            let files = p.read(cx).selected_paths();
+                            if let Err(e) = ops::share(&files) {
+                                window.push_notification(crate::i18n::say(&e), cx);
+                            }
+                        },
+                    ));
+                }
+                if localsend {
+                    menu = menu.menu_with_icon(tr("LocalSend (LAN)"), Lucide::Send, Box::new(OpenLocalSend));
+                }
+                menu = menu.menu_with_icon(tr("Копировать путь"), Lucide::Link, Box::new(pane::CopyPath));
+                if shelf {
+                    menu = menu.menu_with_icon(tr("Добавить на полку"), Lucide::Layers, Box::new(pane::AddToShelf));
+                }
+                menu
+            })
+    }
+
+    fn render_sort_menu(&self, on: bool, words: bool, cx: &App) -> impl IntoElement {
+        let pane = self.pane().clone();
+        let p = pane.read(cx);
+        let ((col, desc), group, trash) = (p.shown_sort(), p.group(), p.in_trash());
+        Button::new("cb-sort")
+            .ghost()
+            .small()
+            .icon(Lucide::ArrowUpDown)
+            .when(words, |b| b.label(tr("Сортировка")))
+            .tooltip(tr("Порядок и группы"))
+            .disabled(!on)
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
+                let mut menu = menu.min_w(crate::ui::s(220.));
+                for (c, name) in pane::COLUMNS.iter().enumerate() {
+                    let p = pane.clone();
+                    let name = match c {
+                        pane::COL_MODIFIED if trash => tr("Удалён"),
+                        pane::COL_TYPE if trash => tr("Откуда"),
+                        _ => tr(name),
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(c == col)
+                            .on_click(move |_, _, cx| p.update(cx, |p, cx| p.sort_as(c, desc, cx))),
+                    );
+                }
+                menu = menu.separator();
+                for (label, down) in [(tr("По возрастанию"), false), (tr("По убыванию"), true)] {
+                    let p = pane.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(desc == down)
+                            .on_click(move |_, _, cx| p.update(cx, |p, cx| p.sort_as(col, down, cx))),
+                    );
+                }
+                let pane = pane.clone();
+                let icon = Some(Lucide::Layers.into());
+                menu.separator().submenu_with_icon(icon, tr("Группы"), window, cx, move |mut sub, _, _| {
+                    for g in Group::ALL {
+                        let p = pane.clone();
+                        sub = sub.item(PopupMenuItem::new(g.label()).checked(g == group).on_click(move |_, _, cx| {
+                            p.update(cx, |p, cx| p.update_view(cx, |_, cur| *cur = g))
+                        }));
+                    }
+                    sub
+                })
+            })
+    }
+
+    /// The View button: the kinds of view as tiles, the size and the
+    /// switches that belong to the layout.
+    fn render_view_popover(&self, words: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = cx.entity();
+        Popover::new("view-popover")
+            .default_open(debug_opens("view"))
+            .anchor(Anchor::TopLeft)
+            .trigger(
+                Button::new("cb-view")
+                    .ghost()
+                    .small()
+                    .icon(view_icon(self.pane().read(cx).view_mode()))
+                    .when(words, |b| b.label(tr("Вид")))
+                    .tooltip(tr("Вид, размер и панели"))
+                    .dropdown_caret(true),
+            )
+            .content(move |_, _, cx| ws.update(cx, |this, cx| this.view_options(cx).into_any_element()))
+    }
+
+    fn view_options(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, hover, active, primary, border) =
+            (theme.muted_foreground, theme.list_hover, theme.list_active, theme.primary, theme.border);
+        let g = General::get(cx);
+        let pane = self.pane().read(cx);
+        let (mode, zoom) = (pane.view_mode(), pane.zoom());
+        let tiles = h_flex().gap_1().children(ViewMode::ALL.into_iter().enumerate().map(|(i, m)| {
+            let on = m == mode;
+            v_flex()
+                .id(("view-tile", i))
+                .w(crate::ui::s(66.))
+                .py_2()
+                .gap_1()
+                .items_center()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .when(on, |d| d.bg(active))
+                .when(!on, |d| d.text_color(muted).hover(move |s| s.bg(hover)))
+                .child(Icon::new(view_icon(m)).size_4().when(on, |i| i.text_color(primary)))
+                .child(m.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pane().clone().update(cx, |p, cx| p.set_view_mode(m, cx));
+                    cx.notify();
+                }))
+        }));
+        let max = crate::pane::ZOOM_MAX;
+        let ws = cx.entity().downgrade();
+        let size = h_flex()
+            .gap_2()
+            .px_1()
+            .items_center()
+            .child(div().flex_1().text_sm().child(tr("Размер")))
+            .child(crate::ui::slider(
+                "view-size",
+                zoom / max,
+                crate::ui::s(150.),
+                Rc::new(move |frac, _, cx| {
+                    let level = crate::pane::snap_zoom(frac * max);
+                    let _ = ws.update(cx, |this, cx| {
+                        this.pane().clone().update(cx, |p, cx| p.set_zoom(level, cx));
+                        cx.notify();
+                    });
+                }),
+                None,
+                cx,
+            ))
+            .child(
+                div()
+                    .w(crate::ui::s(40.))
+                    .text_right()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("{}%", crate::pane::zoom_percent(zoom))),
+            );
+        let line = || div().h(px(1.)).w_full().bg(border);
+        let row = |id: &'static str, label: &'static str, on: bool| {
+            let text = h_flex().px_1().h(crate::ui::s(26.)).items_center().child(div().flex_1().text_sm().child(label));
+            (text, Switch::new(id).small().checked(on))
+        };
+        let setting = |id: &'static str, label: &'static str, on: bool, f: fn(&mut General)| {
+            let (text, switch) = row(id, label, on);
+            text.child(switch.on_click(move |_, _, cx| change_general(f, cx)))
+        };
+        let (dual_row, dual) = row("vo-dual", tr("Две панели"), self.tabs[self.active].right.is_some());
+        let (preview_row, preview) = row("vo-preview", tr("Предпросмотр"), self.preview.is_some());
+        v_flex()
+            .w(crate::ui::s(350.))
+            .gap_2()
+            .child(tiles)
+            .child(size)
+            .child(line())
+            .child(
+                v_flex()
+                    .child(setting("vo-hidden", tr("Скрытые файлы"), g.show_hidden, |g| g.show_hidden = !g.show_hidden))
+                    .child(setting("vo-ext", tr("Расширения имён файлов"), g.show_extensions, |g| {
+                        g.show_extensions = !g.show_extensions
+                    }))
+                    .child(setting("vo-sizes", tr("Размеры папок"), g.folder_sizes, |g| g.folder_sizes = !g.folder_sizes))
+                    .child(setting("vo-adaptive", tr("Сетка для папок с фото и видео"), g.adaptive_view, |g| {
+                        g.adaptive_view = !g.adaptive_view
+                    })),
+            )
+            .child(line())
+            .child(
+                v_flex()
+                    .child(dual_row.child(dual.on_click(cx.listener(|this, _, window, cx| {
+                        this.on_toggle_dual(&ToggleDual, window, cx);
+                    }))))
+                    .child(preview_row.child(preview.on_click(cx.listener(|this, _, window, cx| {
+                        this.on_toggle_preview(&TogglePreview, window, cx);
+                    }))))
+                    .child(setting("vo-shelf", tr("Полка"), g.ui.feat_shelf, |g| g.ui.feat_shelf = !g.ui.feat_shelf)),
+            )
+    }
+
+    fn render_more_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = cx.entity().downgrade();
+        let dual = self.tabs[self.active].right.is_some();
+        let (per_pane, filters) = (self.per_pane, self.show_filters);
+        let (previewing, bottom) = (self.preview.is_some(), self.preview_bottom);
+        let focus = self.pane().read(cx).focus_handle();
+        Button::new("cb-more").ghost().small().icon(Lucide::Ellipsis).tooltip(tr("Ещё")).dropdown_menu_with_anchor(
+            Anchor::TopLeft,
+            move |menu, _, cx| {
+                let ui = General::get(cx).ui;
+                let item = |label: &'static str, icon: Lucide, f: WorkspaceFn| {
+                    let ws = ws.clone();
+                    PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| {
+                        let _ = ws.update(cx, |this, cx| f(this, window, cx));
+                    })
+                };
+                let mut menu = menu
+                    .action_context(focus.clone())
+                    .min_w(crate::ui::s(270.))
+                    .menu_with_icon(tr("Отменить"), Lucide::Undo2, Box::new(Undo))
+                    .menu_with_icon(tr("Повторить"), Lucide::Redo2, Box::new(Redo))
+                    .menu_with_icon(tr("Выделить всё"), Lucide::SquareCheck, Box::new(pane::SelectAll))
+                    .separator()
+                    .item(
+                        item(tr("Фильтры и группы"), Lucide::SlidersHorizontal, |this, _, cx| {
+                            this.show_filters = !this.show_filters;
+                            cx.notify();
+                        })
+                        .checked(filters),
+                    );
+                if dual {
+                    menu = menu
+                        .item(item(tr("Сравнить панели"), Lucide::ArrowLeftRight, |this, w, cx| {
+                            this.on_compare(&ComparePanes, w, cx)
+                        }))
+                        .item(
+                            item(tr("Свои вкладки у каждой панели"), Lucide::Columns2, |this, w, cx| {
+                                let on = !this.per_pane;
+                                this.set_per_pane(on, w, cx);
+                            })
+                            .checked(per_pane),
+                        );
+                }
+                if previewing {
+                    menu = menu.item(
+                        item(tr("Предпросмотр снизу"), Lucide::Eye, |this, _, cx| {
+                            this.preview_bottom = !this.preview_bottom;
+                            this.schedule_save(cx);
+                            cx.notify();
+                        })
+                        .checked(bottom),
+                    );
+                }
+                if ui.feat_terminal {
+                    menu = menu.menu_with_icon(tr("Терминал здесь"), Lucide::Terminal, Box::new(OpenTerminal));
+                }
+                menu.separator()
+                    .menu_with_icon(tr("Палитра команд"), Lucide::Command, Box::new(OpenPalette))
+                    .menu_with_icon(tr("Свойства"), Lucide::Info, Box::new(pane::ShowProperties))
+            },
+        )
+    }
+
+    // ---- operations ---------------------------------------------------------
+
+    /// The operations button with the progress of the running ones on it.
+    pub(super) fn render_ops_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use std::sync::atomic::Ordering::Relaxed;
+        let jobs: Vec<std::sync::Arc<ops::Job>> = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let running: Vec<_> = jobs.iter().filter(|j| !j.finished.load(Relaxed)).collect();
+        let failed = jobs.iter().any(|j| j.error.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        let share = running.iter().map(|j| job_share(j)).sum::<f32>() / running.len().max(1) as f32;
+        let danger = cx.theme().danger;
+        let icon = Icon::new(Lucide::ListChecks).when(failed, |i| i.text_color(danger));
+        Popover::new("ops-popover")
+            .default_open(debug_opens("ops"))
+            .anchor(Anchor::TopRight)
+            .trigger(
+                Button::new("tb-ops")
+                    .ghost()
+                    .small()
+                    .icon(icon)
+                    .when(!running.is_empty(), |b| b.label(format!("{}%", (share * 100.) as u32)))
+                    .tooltip(tr("Файловые операции")),
+            )
+            .content(|_, _, cx| ops_center(cx))
+    }
+
+    // ---- ultrawide windows --------------------------------------------------
+
+    /// Opens the preview (and a second pane, when asked for) once the window
+    /// becomes ultrawide; closes the preview it opened when that ends.
+    pub(super) fn sync_wide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::picker::active() {
+            return;
+        }
+        let (want_preview, want_dual) =
+            cx.try_global::<General>().map_or((false, false), |g| (g.wide_preview, g.wide_dual));
+        let wide = is_wide(window.viewport_size()) || debug_opens("wide");
+        let now = (wide, want_preview, want_dual);
+        let before = std::mem::replace(&mut self.wide, now);
+        if before == now {
+            return;
+        }
+        // Switched on in the settings: forget that it was closed by hand.
+        if before.0 && want_preview && !before.1 {
+            self.wide_preview_off = false;
+        }
+        let show = now.0 && want_preview && !self.wide_preview_off;
+        if show && self.preview.is_none() {
+            self.flip_preview(window, cx);
+            self.wide_preview_open = true;
+        } else if !show && std::mem::take(&mut self.wide_preview_open) && self.preview.is_some() {
+            self.flip_preview(window, cx);
+        }
+        if now.0 && want_dual && !(before.0 && before.2) {
+            self.open_wide_dual(window, cx);
+        }
+    }
+
+    /// The second pane of the active tab, when the settings ask for it.
+    pub(super) fn open_wide_dual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wide.0 && self.wide.2 && !self.per_pane && self.tabs[self.active].right.is_none() {
+            self.on_toggle_dual(&ToggleDual, window, cx);
+        }
+    }
+}
+
+/// Development aid: FOLDERFOX_DEBUG_OPEN=view|ops starts with that popover
+/// open, `wide` treats any window as ultrawide.
+fn debug_opens(what: &str) -> bool {
+    cfg!(debug_assertions) && std::env::var("FOLDERFOX_DEBUG_OPEN").is_ok_and(|v| v == what)
+}
+
+fn view_icon(mode: ViewMode) -> Lucide {
+    match mode {
+        ViewMode::Details => Lucide::Table2,
+        ViewMode::List => Lucide::List,
+        ViewMode::Cards => Lucide::LayoutList,
+        ViewMode::Grid => Lucide::LayoutGrid,
+        ViewMode::Columns => Lucide::Columns3,
+        ViewMode::Timeline => Lucide::Images,
+    }
+}
+
+/// How much of a job is done, 0..1.
+fn job_share(job: &ops::Job) -> f32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (done, total) = (job.done_bytes.load(Relaxed), job.total_bytes.load(Relaxed));
+    let (fd, ft) = (job.done_files.load(Relaxed), job.total_files.load(Relaxed));
+    if total > 0 {
+        (done as f32 / total as f32).min(1.)
+    } else if ft > 0 {
+        (fd as f32 / ft as f32).min(1.)
+    } else if job.finished.load(Relaxed) {
+        1.
+    } else {
+        0.
+    }
+}
+
+/// The list in the popover of the operations button.
+fn ops_center(cx: &mut App) -> AnyElement {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut jobs: Vec<std::sync::Arc<ops::Job>> = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Running ones first, then the newest.
+    jobs.reverse();
+    jobs.sort_by_key(|j| j.finished.load(Relaxed));
+    let any_finished = jobs.iter().any(|j| j.finished.load(Relaxed));
+    let muted = cx.theme().muted_foreground;
+    let rows: Vec<AnyElement> = jobs.iter().map(|job| job_row(job, true, cx)).collect();
+    v_flex()
+        .w(crate::ui::s(400.))
+        .gap_3()
+        .child(
+            h_flex()
+                .items_center()
+                .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child(tr("Файловые операции")))
+                .when(any_finished, |d| {
+                    d.child(Button::new("ops-clear").ghost().xsmall().label(tr("Убрать завершённые")).on_click(
+                        |_, window, _| {
+                            clear_finished(0);
+                            window.refresh();
+                        },
+                    ))
+                }),
+        )
+        .map(|d| {
+            if rows.is_empty() {
+                d.child(div().py_4().text_sm().text_color(muted).text_center().child(tr("Сейчас ничего не выполняется")))
+            } else {
+                d.child(v_flex().id("ops-list").max_h(crate::ui::s(420.)).overflow_y_scroll().gap_3().pr_2().children(rows))
+            }
+        })
+        .into_any_element()
+}
+
+/// One operation: what it does, its progress and its buttons. `wrap`: the
+/// text may take several lines.
+pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let (border, muted, primary, danger) = (theme.border, theme.muted_foreground, theme.primary, theme.danger);
+    use std::sync::atomic::Ordering::Relaxed;
+    let (done, total) = (job.done_bytes.load(Relaxed), job.total_bytes.load(Relaxed));
+    let (fd, ft) = (job.done_files.load(Relaxed), job.total_files.load(Relaxed));
+    let secs = job.started.elapsed().as_secs_f64().max(0.001);
+    let speed = done as f64 / secs;
+    let eta = if speed > 0. && total > done { ((total - done) as f64 / speed) as u64 } else { 0 };
+    let finished = job.finished.load(Relaxed);
+    let error = job.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let paused = job.paused.load(Relaxed);
+    let queued = job.queued.load(Relaxed);
+    let title = job.title.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let verb = match (job.kind, job.op) {
+        (ops::JobKind::Plugin, _) => title.as_str(),
+        (ops::JobKind::Extract, _) => tr("Распаковка"),
+        (ops::JobKind::Pack, _) => tr("Архивация"),
+        (ops::JobKind::EmptyTrash, _) => tr("Очистка корзины"),
+        (ops::JobKind::Restore, _) => tr("Восстановление"),
+        (ops::JobKind::Rotate, _) => tr("Поворот"),
+        (ops::JobKind::Convert, _) => tr("Конвертация"),
+        (ops::JobKind::Delete, ops::FileOp::Recycle) => tr("Перенос в корзину"),
+        (_, ops::FileOp::Move) => tr("Перемещение"),
+        (_, ops::FileOp::Recycle | ops::FileOp::DeletePermanently) => tr("Удаление"),
+        _ => tr("Копирование"),
+    };
+    let cancelled = job.cancel.load(Relaxed);
+    let current = job.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let place = match job.kind {
+        ops::JobKind::Plugin if finished => current.clone(),
+        _ => fs::display_name(&job.dest),
+    };
+    let text = match (&error, finished, queued) {
+        (Some(e), _, _) => format!("{verb} → {}: {e}", place),
+        (None, true, _) if cancelled => trf("{} → {}: отменено", &[&verb, &place]),
+        (None, true, _) => trf("{} → {}: готово", &[&verb, &place]),
+        (None, false, true) if job.kind == ops::JobKind::Plugin => trf("{}: в очереди", &[&verb]),
+        (None, false, false) if job.kind == ops::JobKind::Plugin => {
+            let size = match (done, total) {
+                (0, 0) => String::new(),
+                (_, 0) => fs::format_size(done),
+                _ => trf("{} из {}", &[&fs::format_size(done), &fs::format_size(total)]),
+            };
+            let pause = if paused { tr(" · пауза").trim_start_matches(" · ") } else { "" };
+            [verb, &size, &current, pause].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ")
+        }
+        (None, false, true) => trf("{} → {}: в очереди диска…", &[&verb, &fs::display_name(&job.dest)]),
+        (None, false, false) if matches!(job.kind, ops::JobKind::Delete | ops::JobKind::EmptyTrash | ops::JobKind::Rotate | ops::JobKind::Convert) => trf(
+            "{} · {}/{} · {}{}",
+            &[&verb, &fd, &ft, &current, &if paused { tr(" · пауза") } else { "" }],
+        ),
+        (None, false, false) if job.kind != ops::JobKind::Transfer => trf(
+            "{} → {} · {}/{} · {} из {} · {}{}",
+            &[
+                &verb,
+                &fs::display_name(&job.dest),
+                &fd,
+                &ft,
+                &fs::format_size(done),
+                &fs::format_size(total),
+                &current,
+                &if paused { tr(" · пауза") } else { "" },
+            ],
+        ),
+        (None, false, false) => trf("{} → {} · {}/{} · {} из {} · {}/с · ~{}:{}{}", &[&verb, &fs::display_name(&job.dest), &fd, &ft, &fs::format_size(done), &fs::format_size(total), &(fs::format_size(speed as u64)), &(eta / 60), &format!("{:02}", eta % 60), &if paused { tr(" · пауза") } else { "" }]),
+    };
+    let frac = job_share(job);
+    let (j1, j2, j3) = (job.clone(), job.clone(), job.clone());
+    h_flex()
+        .gap_2()
+        .text_xs()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().when(!wrap, |d| d.truncate()).text_color(if error.is_some() { danger } else { muted }).child(text))
+                .child(
+                    div().h(crate::ui::s(3.)).w_full().rounded_full().bg(border).child(
+                        div().h_full().rounded_full().bg(if error.is_some() { danger } else { primary }).w(relative(frac)),
+                    ),
+                ),
+        )
+        .when(!finished, |d| {
+            d.child(
+                Button::new(("job-pause", job.id as usize))
+                    .xsmall()
+                    .ghost()
+                    .icon(if paused { IconName::Play } else { IconName::Pause })
+                    .on_click(move |_, _, _| {
+                        let p = j1.paused.load(Relaxed);
+                        j1.set_paused(!p);
+                    }),
+            )
+            .child(
+                Button::new(("job-cancel", job.id as usize))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .on_click(move |_, _, _| j2.request_cancel()),
+            )
+        })
+        .when(finished, |d| {
+            d.child(
+                Button::new(("job-close", job.id as usize))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .on_click(move |_, _, _| {
+                        ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != j3.id)
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_wide;
+    use gpui_kit::{px, size};
+
+    #[test]
+    fn ultrawide_is_about_shape_and_width() {
+        let wide = |w: f32, h: f32| is_wide(size(px(w), px(h)));
+        assert!(wide(3440., 1392.) && wide(2560., 1032.));
+        assert!(!wide(1920., 1032.) && !wide(2560., 1392.));
+        assert!(!wide(1200., 500.) && !wide(0., 0.));
+    }
+}

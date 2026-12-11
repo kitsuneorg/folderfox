@@ -241,7 +241,7 @@ pub fn set_open_in_menu(enable: bool) -> Result<(), String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let exe_s = exe.display().to_string();
             for (sub, arg) in keys {
-                crate::winutil::reg_set_default_hkcu(sub, "Открыть в FolderFox")?;
+                crate::winutil::reg_set_default_hkcu(sub, crate::i18n::tr("Открыть в FolderFox"))?;
                 crate::winutil::reg_set_default_hkcu(&format!(r"{sub}\command"), &format!("\"{exe_s}\" \"{arg}\""))?;
             }
         } else {

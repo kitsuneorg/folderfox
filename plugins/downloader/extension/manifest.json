@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_name__",
+  "description": "__MSG_about__",
+  "version": "0.3.0",
+  "default_locale": "en",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw6zdTQfyeTi/9GhbXrJF7B18fvnMOYNT2rMeDapbbjVjUQpWU+8KhUqLH5OVIbjyUw73gMKg7tevxHHaQ3s+pFxeUjtcGK4Epz4mUYUF2RMx1nfhWJdBoxYk2clL+HJkjmClBRoZ6U8lCY45tC7Qgx6pLgLc3UGJPDt2iGd727af4Ds+ZSWkiyPPIjl+wrXhUAXkCcxOqVdvMhRFh+CxTn3vohX5ltPEAm0Gcrieon0Nxse3EVoNdVxvMYLT5zrWftuKoWLqWi5DXe//Gp2fek1GVsuClzU89wQrpTiS2MN97Nz5mlXlbBZmcBYEfMFHVwWk6EFX+KhdshXish1UVQIDAQAB",
+  "minimum_chrome_version": "121",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "folderfox@kitsuneorg.github.io",
+      "strict_min_version": "121.0"
+    }
+  },
+  "icons": {
+    "16": "icon16.png",
+    "32": "icon32.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "__MSG_name__",
+    "default_icon": {
+      "16": "icon16.png",
+      "32": "icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "permissions": [
+    "activeTab",
+    "contextMenus",
+    "nativeMessaging",
+    "storage"
+  ],
+  "optional_permissions": [
+    "cookies",
+    "downloads"
+  ],
+  "optional_host_permissions": [
+    "<all_urls>"
+  ]
+}

@@ -24,8 +24,11 @@ pub struct SshHost {
     /// ssh must resolve the alias itself, so URIs are not rewritten.
     pub has_extra: bool,
     /// The block sets ProxyJump or ProxyCommand: the host cannot be reached
-    /// directly, and we cannot hop.
+    /// directly.
     pub needs_proxy: bool,
+    /// Value of ProxyJump: `[user@]host[:port]`, several with commas. None
+    /// with `needs_proxy` = a ProxyCommand, which only ssh itself can run.
+    pub jump: Option<String>,
 }
 
 type Stamp = Vec<(PathBuf, Option<SystemTime>)>;
@@ -119,6 +122,7 @@ fn parse(
                         identity_file: None,
                         has_extra: false,
                         needs_proxy: false,
+                        jump: None,
                     });
                     cur.push(out.len() - 1);
                 }
@@ -152,10 +156,15 @@ fn parse(
                 }
             }
             _ => {
-                let proxy = matches!(key.as_str(), "proxyjump" | "proxycommand") && !value.trim().eq_ignore_ascii_case("none");
+                let proxy = matches!(key.as_str(), "proxyjump" | "proxycommand");
                 for &i in &cur {
                     out[i].has_extra = true;
-                    out[i].needs_proxy |= proxy;
+                    // The first of the two wins, "none" included.
+                    if proxy && !seen.contains(&(i, 16)) {
+                        seen.push((i, 16));
+                        out[i].needs_proxy = !value.trim().eq_ignore_ascii_case("none");
+                        out[i].jump = (out[i].needs_proxy && key == "proxyjump").then(|| value.trim().to_string());
+                    }
                 }
             }
         }
@@ -430,6 +439,9 @@ mod tests {
 
     #[test]
     fn no_rewrite_with_extra_options_or_bad_host() {
+        let hosts = parse_text("Host a\n ProxyJump u@b:2, c\nHost d\n ProxyJump none\n ProxyJump b\nHost e\n ProxyCommand nc\n ProxyJump b\n");
+        let way: Vec<(bool, Option<&str>)> = hosts.iter().map(|h| (h.needs_proxy, h.jump.as_deref())).collect();
+        assert_eq!(way, [(true, Some("u@b:2, c")), (false, None), (true, None)]);
         let hosts = parse_text("Host j\n HostName 10.0.0.5\n ProxyJump bastion\nHost k\n HostName 1.1.1.1\n IdentityFile ~/k\nHost b\n HostName evil/x@y\nHost v\n HostName ::1\n");
         assert_eq!(rewrite_uri("sftp://j/x", &hosts), None);
         assert_eq!(rewrite_uri("sftp://k/x", &hosts), None);

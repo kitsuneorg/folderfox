@@ -154,11 +154,29 @@ mod com {
         result: Option<Vec<String>>,
     }
 
+    /// What only the thread that made the dialog touches. The class is
+    /// registered with `ThreadingModel=Apartment`, so COM brings calls from
+    /// other threads to that one.
+    struct Sta<T>(T);
+
+    // SAFETY: see above.
+    unsafe impl<T> Send for Sta<T> {}
+    // SAFETY: see above.
+    unsafe impl<T> Sync for Sta<T> {}
+
+    impl<T> std::ops::Deref for Sta<T> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+
     #[implement(IFileOpenDialog, IFileSaveDialog, IFileDialog2, IFileDialogCustomize, IOleWindow)]
     pub struct Dialog {
         save: bool,
-        real: IFileDialog,
-        st: RefCell<State>,
+        real: Sta<IFileDialog>,
+        st: Sta<RefCell<State>>,
     }
 
     impl Dialog {
@@ -167,8 +185,8 @@ mod com {
             let options = unsafe { real.GetOptions() }.unwrap_or_default();
             Ok(Self {
                 save,
-                real,
-                st: RefCell::new(State { type_index: 1, options, ..Default::default() }),
+                real: Sta(real),
+                st: Sta(RefCell::new(State { type_index: 1, options, ..Default::default() })),
             })
         }
 

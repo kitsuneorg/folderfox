@@ -12,7 +12,7 @@ pub const PASSWORD_REQUIRED_PREFIX: &str = "PASSWORD_REQUIRED:";
 /// Lists all entries in a ZIP archive.
 pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, String> {
     use chrono::TimeZone as _;
-    let file = std::fs::File::open(arc).map_err(|e| e.to_string())?;
+    let file = crate::volume::open_source(arc).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
@@ -23,7 +23,7 @@ pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, String> {
             chrono::Local.from_local_datetime(&dt).single().map(SystemTime::from)
         });
         out.push(ArchiveItem {
-            path: e.name().to_string(),
+            path: entry_name(&e),
             is_dir: e.is_dir(),
             size: e.size(),
             modified,
@@ -83,6 +83,11 @@ fn write_entry(
     res
 }
 
+/// The name of an entry: UTF-8, or the old DOS code page when it is not.
+fn entry_name<R: io::Read + ?Sized>(e: &zip::read::ZipFile<'_, R>) -> String {
+    e.name().map_or_else(|_| String::from_utf8_lossy(e.name_raw()).into_owned(), |n| n.into_owned())
+}
+
 fn map_zip_err(e: zip::result::ZipError, pw_needed_err: &str, bad_pw_err: &str) -> String {
     match e {
         zip::result::ZipError::InvalidPassword => {
@@ -111,7 +116,7 @@ pub fn unpack(
     bad_pw_err: &str,
     obs: &dyn Observer,
 ) -> Result<(), String> {
-    let file = std::fs::File::open(arc).map_err(|e| e.to_string())?;
+    let file = crate::volume::open_source(arc).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut tasks: Vec<(usize, PathBuf)> = Vec::new();
     let mut any_encrypted = false;
@@ -122,7 +127,7 @@ pub fn unpack(
     let mut first_encrypted = None;
     for i in 0..zip.len() {
         let raw = zip.by_index_raw(i).map_err(|e| e.to_string())?;
-        let Some(p) = wanted(raw.name()) else { continue };
+        let Some(p) = wanted(&entry_name(&raw)) else { continue };
         let Some(out) = place(&p) else { continue };
         if raw.is_dir() {
             dirs.push(out);
@@ -168,7 +173,7 @@ pub fn unpack(
                 let next_idx = &next_idx;
                 let first_err = &first_err;
                 s.spawn(move || {
-                    let Ok(f) = std::fs::File::open(arc) else { return };
+                    let Ok(f) = crate::volume::open_source(arc) else { return };
                     let Ok(mut z) = zip::ZipArchive::new(f) else { return };
                     loop {
                         if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -350,14 +355,14 @@ pub fn rewrite_observed(
     let mut src = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| e.to_string())?;
     let out = std::fs::File::create(tmp).map_err(|e| e.to_string())?;
     let mut w = zip::ZipWriter::new(io::BufWriter::new(out));
-    w.set_raw_comment(src.comment().to_vec().into_boxed_slice());
+    w.set_raw_comment(src.comment().to_vec().into_boxed_slice()).map_err(|e| e.to_string())?;
     for i in 0..src.len() {
         if obs.cancelled() {
             return Err(crate::CANCELLED.into());
         }
         let entry = src.by_index_raw(i).map_err(|e| e.to_string())?;
         let (size, is_dir) = (entry.size(), entry.is_dir());
-        match edit(entry.name()) {
+        match edit(&entry_name(&entry)) {
             // Every zip entry is extracted (a link as a file holding its target).
             crate::Edit::Drop | crate::Edit::DropExtracted => continue,
             crate::Edit::Keep => w.raw_copy_file(entry).map_err(|e| e.to_string())?,
@@ -412,13 +417,13 @@ impl ZipReader {
         Ok(Self(zip))
     }
 
-    pub fn file_names(&self) -> impl Iterator<Item = &str> {
-        self.0.file_names()
+    pub fn file_names(&self) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+        self.0.file_names().filter_map(Result::ok)
     }
 
     pub fn entry_names(&mut self) -> Vec<String> {
         (0..self.0.len())
-            .filter_map(|i| self.0.by_index(i).ok().map(|f| f.name().to_string()))
+            .filter_map(|i| self.0.by_index(i).ok().map(|f| entry_name(&f)))
             .collect()
     }
 

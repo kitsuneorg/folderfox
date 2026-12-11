@@ -129,10 +129,12 @@ pub fn run(mode: Mode) {
                 me
             })
         });
-        if opened.is_err() {
-            cx.quit();
-            return;
-        }
+        cx.spawn(async move |cx| {
+            if opened.await.is_err() {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -273,7 +275,7 @@ impl Setup {
         std::thread::spawn(move || {
             let sh = shared.clone();
             let mut sink = move |f: f32, t: &str| {
-                let mut g = sh.lock().unwrap();
+                let mut g = sh.lock().unwrap_or_else(|e| e.into_inner());
                 g.fraction = f;
                 g.text = t.to_string();
                 !g.cancel
@@ -282,7 +284,7 @@ impl Setup {
                 (Task::Uninstall, Some((dir, all))) => flow::uninstall(&dir, all, !keep, false, &mut sink),
                 _ => flow::install(&opts, lang, false, &mut sink),
             };
-            shared.lock().unwrap().result = Some(r);
+            shared.lock().unwrap_or_else(|e| e.into_inner()).result = Some(r);
         });
         cx.spawn(async move |this, cx| {
             loop {
@@ -300,7 +302,7 @@ impl Setup {
     /// Copies the worker's progress; false once it is finished.
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
         let (f, t, res) = {
-            let g = self.shared.lock().unwrap();
+            let g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (g.fraction, g.text.clone(), g.result.clone())
         };
         self.fraction = f;
@@ -645,7 +647,7 @@ impl Setup {
             )
             .child(
                 div().pt(self.u(10.)).child(self.button("cancel", s.cancel, false).on_click(cx.listener(|this, _, _, cx| {
-                    this.shared.lock().unwrap().cancel = true;
+                    this.shared.lock().unwrap_or_else(|e| e.into_inner()).cancel = true;
                     if flow::is_demo() {
                         this.screen = Screen::Done(Err(this.lang.s().cancelled.into()));
                     }
@@ -684,7 +686,7 @@ impl Setup {
             )
             .child(div().pt(self.u(6.)).text_size(self.u(22.)).font_weight(FontWeight::SEMIBOLD).child(title))
             .when_some(result.as_ref().err(), |d, e| {
-                d.child(div().px(self.u(32.)).text_size(self.u(12.)).text_color(color(MUTED)).child(e.clone()))
+                d.child(div().px(self.u(32.)).text_size(self.u(12.)).text_color(color(MUTED)).child(self.lang.explain(e)))
             })
             .child(
                 h_flex()

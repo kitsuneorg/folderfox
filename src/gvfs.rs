@@ -62,13 +62,19 @@ fn split(path: &Path) -> Option<(String, String)> {
 
 /// A GVfs URI rather than a file system path.
 pub fn is_uri(path: &Path) -> bool {
-    !cfg!(windows)
+    // The Recycle Bin is a virtual folder on every system.
+    crate::trash::is_trash(path)
+        || crate::disk_usage::is_page(path)
+        || !cfg!(windows)
         && split(path).is_some_and(|(s, _)| MOUNTED.contains(&s.as_str()) || BROWSED.contains(&s.as_str()))
 }
 
 /// Listed with `gio list` rather than mounted: browse-only schemes and an
 /// SMB server without a share (its list of shares).
 pub fn is_browsed(path: &Path) -> bool {
+    if crate::disk_usage::is_page(path) {
+        return true;
+    }
     match split(path) {
         Some((s, _)) if BROWSED.contains(&s.as_str()) => true,
         Some((s, rest)) if s == "smb" => !rest.trim_end_matches('/').contains('/'),

@@ -17,6 +17,9 @@ use crate::keymap;
 
 #[path = "settings_schema.rs"]
 mod schema;
+#[path = "settings_pages.rs"]
+mod pages;
+use pages::Page;
 pub use schema::*;
 
 
@@ -68,17 +71,35 @@ struct FontPickers {
 }
 
 pub struct SettingsView {
+    /// Settings next to the program, asked once when the page opens.
+    portable: crate::settings_file::Portable,
+    /// Outcome of the last export, import or move.
+    transfer_note: Option<SharedString>,
+    /// An import waits for the next start.
+    import_ready: bool,
+    /// The problem report just made, or why it was not.
+    report: Option<Result<std::path::PathBuf, String>>,
+    /// A slider of the material has moved since the last save.
+    glass_dirty: Rc<std::cell::Cell<bool>>,
+    /// Scroll position of the page, one per tab.
+    body_scroll: std::collections::HashMap<Page, ScrollHandle>,
+    smooth: crate::motion::SmoothScroll,
     /// Interface / monospace font pickers (installed families are listed once).
     fonts: Option<FontPickers>,
-    /// 0 = keys, 1 = appearance, 2 = preview, 3 = about.
-    tab: usize,
+    tab: Page,
+    /// Editors and terminals found, looked up when their page is opened.
+    dev_tools: Option<(Vec<crate::devtools::Tool>, Vec<crate::devtools::Tool>)>,
+    plugins_page: Option<Entity<crate::plugins_ui::Page>>,
+    /// Command of the code editor.
+    editor_input: Entity<InputState>,
     /// The main window, for folders opened from here.
     workspace: WeakEntity<crate::workspace::Workspace>,
     /// External programs looked up when the about tab is opened.
-    about_tools: Vec<crate::about::Tool>,
-    about_loading: bool,
+    programs_page: Option<Entity<crate::programs_ui::Page>>,
     index_status: Option<crate::index::Status>,
     index_config: Option<crate::index::Config>,
+    /// Drives the index may hold: root and caption.
+    index_drives: Vec<(std::path::PathBuf, String)>,
     mft_status: Option<crate::mft_build::MftState>,
     /// FolderFox is the default file manager (None while checking) and the
     /// outcome of the last set/restore.
@@ -89,9 +110,9 @@ pub struct SettingsView {
     query_input: Entity<InputState>,
     /// While a search runs, `toggle_row` and `settings_card` hand their
     /// matching elements over here instead of drawing them in place.
-    found: std::cell::RefCell<Option<Vec<(usize, AnyElement)>>>,
+    found: std::cell::RefCell<Option<Vec<(Page, AnyElement)>>>,
     /// The section being collected for `found`.
-    found_tab: std::cell::Cell<usize>,
+    found_tab: std::cell::Cell<Page>,
     /// The lowercased query while collecting.
     found_query: std::cell::RefCell<String>,
     /// Terminal command field of the appearance tab.
@@ -134,7 +155,15 @@ impl SettingsView {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Найти команду")));
         let terminal_input = cx.new(|cx| {
             let mut st = InputState::new(window, cx).placeholder(tr("Терминал (пусто — автоматически)"));
-            st.set_value(General::get(cx).terminal, window, cx);
+            let command = General::get(cx).terminal;
+            if !command.starts_with("preset:") {
+                st.set_value(command, window, cx);
+            }
+            st
+        });
+        let editor_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(tr("Команда редактора (пусто — нет пункта в меню)"));
+            st.set_value(General::get(cx).editor, window, cx);
             st
         });
         let mirror_input = cx.new(|cx| {
@@ -162,6 +191,15 @@ impl SettingsView {
                     if general.convert.ffmpeg != text {
                         general.convert.ffmpeg = text;
                         set_general(general, cx);
+                    }
+                }
+            }),
+            cx.subscribe(&editor_input, |_, input, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
+                    let text = input.read(cx).value().to_string();
+                    let general = General::get(cx);
+                    if general.editor != text {
+                        set_general(General { editor: text, ..general }, cx);
                     }
                 }
             }),
@@ -233,33 +271,37 @@ impl SettingsView {
         .detach();
         // Refresh index snapshot off the UI thread so render stays allocation/disk-free.
         cx.spawn(async move |this, cx| {
-            let (st, cfg, mft) = cx
+            let (st, cfg, mft, drives) = cx
                 .background_spawn(async {
-                    (crate::index::status(), crate::index::config(), crate::mft_build::state())
+                    (crate::index::status(), crate::index::config(), crate::mft_build::state(), crate::index::drives())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.index_status = Some(st);
                 this.index_config = Some(cfg);
                 this.mft_status = Some(mft);
+                this.index_drives = drives;
                 cx.notify();
             });
         })
         .detach();
         Self {
-            tab: 0,
+            tab: Page::General,
+            dev_tools: None,
+            plugins_page: None,
+            editor_input,
             workspace,
-            about_tools: Vec::new(),
-            about_loading: false,
+            programs_page: None,
             index_status: None,
             index_config: None,
+            index_drives: Vec::new(),
             mft_status: None,
             default_fm: None,
             default_note: None,
             filter,
             query_input,
             found: Default::default(),
-            found_tab: Default::default(),
+            found_tab: std::cell::Cell::new(Page::General),
             found_query: Default::default(),
             terminal_input,
             mirror_input,
@@ -270,6 +312,13 @@ impl SettingsView {
             message: None,
             pickers: Default::default(),
             scale_pending: Default::default(),
+            glass_dirty: Default::default(),
+            portable: crate::settings_file::portable(),
+            transfer_note: None,
+            import_ready: false,
+            report: None,
+            body_scroll: Default::default(),
+            smooth: Default::default(),
             theme_name,
             look_note: None,
             langs,
@@ -353,40 +402,19 @@ impl SettingsView {
 }
 
 /// Section names by tab, as in the side bar.
-const SECTION_TITLES: [&str; 8] = [
-    "Общие",
-    "Внешний вид",
-    "Интерфейс и модули",
-    "Система и интеграция",
-    "Предпросмотр",
-    "Поиск и индекс",
-    "Горячие клавиши",
-    "О программе",
-];
-
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let danger = theme.danger;
         let (bg, sidebar_bg, border, accent, fg, muted, primary) = (
-            theme.background,
-            theme.sidebar,
+            crate::glass::canvas(cx),
+            crate::glass::panel(cx),
             theme.border,
             theme.accent,
             theme.foreground,
             theme.muted_foreground,
             theme.primary,
         );
-
-        let nav_items: [(usize, &'static str, AnyElement); 8] = [
-            (0, tr("Общие"), Icon::new(Lucide::SlidersHorizontal).size_4().text_color(if self.tab == 0 { primary } else { muted }).into_any_element()),
-            (1, tr("Внешний вид"), Icon::new(Lucide::Eye).size_4().text_color(if self.tab == 1 { primary } else { muted }).into_any_element()),
-            (2, tr("Интерфейс и модули"), Icon::new(Lucide::LayoutGrid).size_4().text_color(if self.tab == 2 { primary } else { muted }).into_any_element()),
-            (3, tr("Система и интеграция"), Icon::new(IconName::Settings).size_4().text_color(if self.tab == 3 { primary } else { muted }).into_any_element()),
-            (4, tr("Предпросмотр"), Icon::new(Lucide::ScanEye).size_4().text_color(if self.tab == 4 { primary } else { muted }).into_any_element()),
-            (5, tr("Поиск и индекс"), Icon::new(Lucide::Search).size_4().text_color(if self.tab == 5 { primary } else { muted }).into_any_element()),
-            (6, tr("Горячие клавиши"), Icon::new(Lucide::Command).size_4().text_color(if self.tab == 6 { primary } else { muted }).into_any_element()),
-            (7, tr("О программе"), Icon::new(Lucide::Info).size_4().text_color(if self.tab == 7 { primary } else { muted }).into_any_element()),
-        ];
 
         let mut nav = v_flex()
             .w(crate::ui::s(240.))
@@ -428,61 +456,38 @@ impl Render for SettingsView {
             .child(div().pb_2().child(Input::new(&self.query_input).small().cleanable(true)));
 
         let searching = !self.query_input.read(cx).value().trim().is_empty();
-        for (ix, label, icon) in nav_items {
-            let active = self.tab == ix && !searching;
+        for page in Page::ALL {
+            let active = self.tab == page && !searching;
+            let icon = page.icon().size_4().text_color(if self.tab == page { primary } else { muted });
             nav = nav.child(
                 h_flex()
-                    .id(("set-nav", ix))
+                    .id(("set-nav", page as usize))
                     .px_2p5()
                     .py_1p5()
                     .gap_2p5()
                     .rounded_md()
                     .items_center()
                     .cursor_pointer()
-                    .border_l_2()
-                    .border_color(if active { primary } else { transparent_black() })
                     .bg(if active { accent } else { transparent_black() })
                     .hover(move |s| s.bg(accent))
                     .text_sm()
                     .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .text_color(if active { fg } else { muted })
                     .child(icon)
-                    .child(div().truncate().child(label))
+                    .child(div().truncate().child(tr(page.title())))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
-                        this.tab = ix;
-                        this.capture = None;
-                        if ix == 7 && this.about_tools.is_empty() && !this.about_loading {
-                            this.about_loading = true;
-                            cx.spawn(async move |this, cx| {
-                                let tools = cx.background_spawn(async { crate::about::detect() }).await;
-                                let _ = this.update(cx, |this, cx| {
-                                    this.about_tools = tools;
-                                    this.about_loading = false;
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
-                        }
-                        cx.notify();
+                        this.open_page(page, cx);
                     })),
             );
         }
 
+        let scroll = self.body_scroll.entry(self.tab).or_default().clone();
         let query = self.query_input.read(cx).value().trim().to_lowercase();
         let (page_title, content): (&'static str, AnyElement) = if !query.is_empty() {
             (tr("Поиск по настройкам"), self.render_search_results(&query, window, cx))
         } else {
-            match self.tab {
-            0 => (tr("Общие"), self.render_general_section(cx).into_any_element()),
-            1 => (tr("Внешний вид"), self.render_appearance(window, cx).into_any_element()),
-            2 => (tr("Интерфейс и модули"), self.render_interface_section(cx).into_any_element()),
-            3 => (tr("Система и интеграция"), self.render_system_section(cx).into_any_element()),
-            4 => (tr("Предпросмотр"), self.render_preview(cx).into_any_element()),
-            5 => (tr("Поиск и индекс"), self.render_search_section(cx).into_any_element()),
-            6 => (tr("Горячие клавиши"), self.render_keys(cx).into_any_element()),
-            _ => (tr("О программе"), crate::about::render(&self.about_tools, cx).into_any_element()),
-            }
+            (tr(self.tab.title()), self.render_page(self.tab, window, cx))
         };
 
         h_flex()
@@ -494,12 +499,13 @@ impl Render for SettingsView {
             .capture_any_mouse_down(|_, window, cx| window.blur(cx))
             .child(nav)
             .child(
+                div().relative().flex_1().min_w_0().h_full().child(self.smooth.layer(&scroll)).child(crate::motion::fade(
+                ("settings-page", self.tab as usize),
                 div()
-                    .id(("settings-body-scroll", self.tab))
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .id(("settings-body-scroll", self.tab as usize))
+                    .size_full()
                     .overflow_y_scroll()
+                    .track_scroll(&scroll)
                     .px_8()
                     .py_6()
                     .child(
@@ -517,14 +523,49 @@ impl Render for SettingsView {
                                     .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(page_title))
                                     .child(div().text_xs().text_color(muted).child("Esc")),
                             )
+                            .when_some(schema::save_error(), |d, e| {
+                                let text = trf("Настройки не сохранены: {}", &[&crate::i18n::say(&e)]);
+                                d.child(div().text_sm().text_color(danger).child(text))
+                            })
                             .child(content),
                     ),
+                )),
             )
             .into_any_element()
     }
 }
 
 impl SettingsView {
+    fn render_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match page {
+            Page::General => self.render_general_section(cx).into_any_element(),
+            Page::Look => self.render_appearance(window, cx).into_any_element(),
+            Page::Layout => self.render_interface_section(cx).into_any_element(),
+            Page::Menu => self.render_menu_section(cx).into_any_element(),
+            Page::Archives => self.render_archives_section(cx).into_any_element(),
+            Page::Preview => self.render_preview(cx).into_any_element(),
+            Page::Search => self.render_search_section(cx).into_any_element(),
+            Page::Plugins => self.render_plugins_section(cx).into_any_element(),
+            Page::Programs => self.render_programs_section(cx).into_any_element(),
+            Page::System => self.render_system_section(cx).into_any_element(),
+            Page::Developer => self.render_developer_section(cx).into_any_element(),
+            Page::Keys => self.render_keys(cx).into_any_element(),
+            Page::About => v_flex()
+                .gap_4()
+                .child(crate::about::header(cx))
+                .child(self.settings_card("Сообщить о проблеме", self.render_report(cx), cx))
+                .child(crate::about::render(cx))
+                .into_any_element(),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn show_tab(&mut self, tab: usize, scrolled: f32, cx: &mut Context<Self>) {
+        let tab = Page::ALL[tab.min(Page::ALL.len() - 1)];
+        self.open_page(tab, cx);
+        self.body_scroll.entry(tab).or_default().set_offset(point(px(0.), px(-scrolled)));
+    }
+
     /// The colour picker of `role` ("accent" or a `themes::ROLES` key),
     /// made with `value` the first time.
     fn picker(&mut self, role: &'static str, value: Hsla, window: &mut Window, cx: &mut Context<Self>) -> Entity<ColorPickerState> {
@@ -536,7 +577,9 @@ impl SettingsView {
             let ColorPickerEvent::Change(Some(c)) = ev else { return };
             let mut a = cx.try_global::<Appearance>().cloned().unwrap_or_default();
             let hex = crate::themes::hex(*c);
-            if role == "accent" {
+            if role == "glass" {
+                a.glass.tint = hex;
+            } else if role == "accent" {
                 a.accent = Some(hex);
             } else {
                 let mode = if cx.theme().mode.is_dark() { "dark" } else { "light" };
@@ -610,7 +653,7 @@ impl SettingsView {
                         this.default_note = Some(match result {
                             Ok(()) if restore => tr("Прежняя программа возвращена.").into(),
                             Ok(()) => tr("Готово: папки будут открываться в FolderFox.").into(),
-                            Err(e) => trf("Не получилось: {}", &[&e]).into(),
+                            Err(e) => trf("Не получилось: {}", &[&crate::i18n::say(&e)]).into(),
                         });
                         cx.notify();
                     });
@@ -659,7 +702,7 @@ impl SettingsView {
                     return;
                 }
             }
-            Err(e) => self.look_note = Some(trf("Не удалось открыть: {}", &[&e]).into()),
+            Err(e) => self.look_note = Some(trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]).into()),
         }
         cx.notify();
     }
@@ -680,11 +723,11 @@ impl SettingsView {
                             let typed = this.theme_name.read(cx).value().trim().to_string();
                             let name = if typed.is_empty() { crate::themes::next_name() } else { typed };
                             let t = cx.theme();
-                            let colors = crate::themes::base_of(t).map(crate::themes::rgb_u32);
+                            let colors = crate::glass::base_of(cx).map(crate::themes::rgb_u32);
                             let accent = Some(crate::themes::rgb_u32(t.primary));
                             this.look_note = Some(match crate::themes::export(&name, dark, colors, accent) {
                                 Ok(p) => trf("Сохранено: {}", &[&p.display()]),
-                                Err(e) => trf("Не удалось сохранить: {}", &[&e]),
+                                Err(e) => trf("Не удалось сохранить: {}", &[&crate::i18n::say(&e)]),
                             }
                             .into());
                             this.scan_errors = crate::themes::scan_user();
@@ -709,7 +752,7 @@ impl SettingsView {
         let theme = cx.theme();
         let (muted, border, primary, fg) = (theme.muted_foreground, theme.border, theme.primary, theme.foreground);
         let dark = theme.mode.is_dark();
-        let base = crate::themes::base_of(theme);
+        let base = crate::glass::base_of(cx);
         let mode_key = if dark { "dark" } else { "light" };
         let mut modes = h_flex().gap_1();
         for (i, (mode, label)) in [("system", tr("Как в системе")), ("light", tr("Светлая")), ("dark", tr("Тёмная"))]
@@ -890,7 +933,7 @@ impl SettingsView {
             None => v_flex(),
         };
 
-        let card_bg = cx.theme().sidebar;
+        let card_bg = crate::glass::panel(cx);
         let card = move |title: &'static str, body: Div| {
             v_flex()
                 .w_full()
@@ -1076,7 +1119,9 @@ impl SettingsView {
                     .child(div().text_xs().text_color(muted).child(tr("Скругление углов")))
                     .child(radii),
             ))
+            .child(card("Стекло и металл", self.render_glass(&current, window, cx)))
             .child(card("Шрифты", fonts_body))
+            .child(card("Движение", self.render_motion(cx)))
             .child(card(
                 "Масштаб и набор иконок",
                 v_flex()
@@ -1122,7 +1167,7 @@ impl SettingsView {
             .p_4()
             .gap_3()
             .rounded_lg()
-            .bg(theme.sidebar)
+            .bg(crate::glass::panel(cx))
             .border_1()
             .border_color(theme.border)
             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr(title)))
@@ -1150,17 +1195,10 @@ impl SettingsView {
         let muted = cx.theme().muted_foreground;
         *self.found_query.borrow_mut() = query.to_string();
         *self.found.borrow_mut() = Some(Vec::new());
-        for tab in 0..6 {
-            self.found_tab.set(tab);
-            // The section's own tree is dropped: only the matches handed over count.
-            let _ = match tab {
-                0 => self.render_general_section(cx).into_any_element(),
-                1 => self.render_appearance(window, cx).into_any_element(),
-                2 => self.render_interface_section(cx).into_any_element(),
-                3 => self.render_system_section(cx).into_any_element(),
-                4 => self.render_preview(cx).into_any_element(),
-                _ => self.render_search_section(cx).into_any_element(),
-            };
+        for page in Page::ALL.into_iter().filter(|p| p.searchable()) {
+            self.found_tab.set(page);
+            // The section's own tree is not kept: only the matches handed over count.
+            let _ = self.render_page(page, window, cx);
         }
         let mut hits = self.found.borrow_mut().take().unwrap_or_default();
         let keys = keymap::rows(cx).iter().filter(|r| r.1.to_lowercase().contains(query)).count();
@@ -1168,7 +1206,7 @@ impl SettingsView {
         if hits.is_empty() && keys == 0 {
             return div().text_sm().text_color(muted).child(tr("Ничего не найдено")).into_any_element();
         }
-        for tab in 0..6 {
+        for tab in Page::ALL {
             let items: Vec<AnyElement> = hits.extract_if(.., |(t, _)| *t == tab).map(|(_, e)| e).collect();
             if items.is_empty() {
                 continue;
@@ -1178,16 +1216,15 @@ impl SettingsView {
                     .gap_1()
                     .child(
                         div()
-                            .id(("set-found-tab", tab))
+                            .id(("set-found-tab", tab as usize))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(muted)
                             .cursor_pointer()
-                            .child(tr(SECTION_TITLES[tab]))
+                            .child(tr(tab.title()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.tab = tab;
-                                cx.notify();
+                                this.open_page(tab, cx);
                             })),
                     )
                     .children(items),
@@ -1204,13 +1241,399 @@ impl SettingsView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.filter.update(cx, |i, cx| i.set_value(q.clone(), window, cx));
                             this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
-                            this.tab = 6;
+                            this.tab = Page::Keys;
                             cx.notify();
                         })),
                 ),
             );
         }
         list.into_any_element()
+    }
+
+    /// Window materials: the switch, samples of the presets, opacity and the
+    /// own material. Every change shows at once in the window around.
+    fn render_glass(&mut self, current: &Appearance, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        use crate::glass;
+        let theme = cx.theme();
+        let (muted, border, primary) = (theme.muted_foreground, theme.border, theme.primary);
+        let g = current.glass.clone();
+        let with = |change: &dyn Fn(&mut glass::Glass)| {
+            let mut next = current.clone();
+            change(&mut next.glass);
+            next
+        };
+        let on = with(&|g| g.on = !g.on);
+        let switch = self.toggle_row(
+            "glass-on",
+            g.on,
+            "Материал окна",
+            Some("Окно становится стеклянным или металлическим. Меню и диалоги остаются непрозрачными."),
+            move |_, cx| apply_appearance(on.clone(), None, cx),
+            cx,
+        );
+        if !g.on {
+            return v_flex().gap_2().child(switch);
+        }
+
+        let mut samples = h_flex().gap_2().flex_wrap();
+        for (i, (key, name)) in glass::presets().chain([("custom", "Своё")]).enumerate() {
+            let chosen = g.preset == key;
+            let next = with(&|g| {
+                g.preset = key.into();
+                g.opacity = None;
+            });
+            let shown = glass::Glass { preset: key.into(), opacity: None, ..g.clone() };
+            samples = samples.child(
+                v_flex()
+                    .id(("glass", i))
+                    .w(crate::ui::s(104.))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_2()
+                    .border_color(if chosen { primary } else { border })
+                    .cursor_pointer()
+                    .child(glass::sample(&shown, cx).w_full().h(crate::ui::s(44.)))
+                    .child(div().px_1p5().py_0p5().text_xs().truncate().child(tr(name)))
+                    .on_click(cx.listener(move |_, _, window, cx| apply_appearance(next.clone(), Some(window), cx))),
+            );
+        }
+
+        let label = |text: &'static str| div().w(crate::ui::s(170.)).flex_shrink_0().text_sm().child(tr(text));
+        let dirty = self.glass_dirty.clone();
+        let slider = move |id: &'static str, value: f32, set: fn(&mut glass::Glass, f32), cx: &App| {
+            let (slid, released) = (dirty.clone(), dirty.clone());
+            crate::ui::slider(
+                id,
+                value,
+                crate::ui::s(260.),
+                Rc::new(move |frac, window, cx| {
+                    let mut next = cx.try_global::<Appearance>().cloned().unwrap_or_default();
+                    set(&mut next.glass, (frac * 100.).round() / 100.);
+                    slid.set(true);
+                    crate::settings::show_appearance(next, Some(window), cx);
+                }),
+                Some(Rc::new(move |_, cx| {
+                    // Every release over the page comes here.
+                    if !released.take() {
+                        return;
+                    }
+                    let shown = cx.try_global::<Appearance>().cloned().unwrap_or_default();
+                    crate::settings::save_appearance(&shown);
+                })),
+                cx,
+            )
+            .into_any_element()
+        };
+
+        let opacity = (!glass::is_metal(&g.preset)).then(|| {
+            let real = glass::look(cx).map_or(1., |l| l.opacity);
+            let wanted = g.opacity.unwrap_or(real);
+            let reset = with(&|g| g.opacity = None);
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(label("Непрозрачность"))
+                        .child(slider("glass-opacity", wanted, |g, v| g.opacity = Some(v), cx))
+                        .child(div().text_sm().child(format!("{}%", (real * 100.).round())))
+                        .when(g.opacity.is_some(), |d| {
+                            d.child(Button::new("glass-opacity-reset").xsmall().ghost().label(tr("Сбросить")).on_click(
+                                cx.listener(move |_, _, window, cx| apply_appearance(reset.clone(), Some(window), cx)),
+                            ))
+                        }),
+                )
+                .when(real > wanted + 0.005, |d| {
+                    d.child(div().text_xs().text_color(muted).child(tr("Прозрачнее нельзя: текст станет нечитаемым на ярком фоне.")))
+                })
+        });
+
+        let own = (g.preset == "custom").then(|| {
+            let state = self.picker(
+                "glass",
+                crate::themes::parse(&g.tint).unwrap_or(primary),
+                window,
+                cx,
+            );
+            let blur = with(&|g| g.blur = !g.blur);
+            v_flex()
+                .gap_2()
+                .child(h_flex().gap_3().items_center().child(label("Цвет")).child(ColorPicker::new(&state)))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(label("Блик"))
+                        .child(slider("glass-shine", g.shine, |g, v| g.shine = v, cx))
+                        .child(div().text_sm().child(format!("{}%", (g.shine * 100.).round()))),
+                )
+                .child(self.toggle_row(
+                    "glass-blur",
+                    g.blur,
+                    "Размывать то, что за окном",
+                    None,
+                    move |_, cx| apply_appearance(blur.clone(), None, cx),
+                    cx,
+                ))
+        });
+
+        let solid = with(&|g| g.solid_files = !g.solid_files);
+        v_flex()
+            .gap_3()
+            .child(switch)
+            .child(samples)
+            .children(opacity)
+            .children(own)
+            .child(self.toggle_row(
+                "glass-solid",
+                g.solid_files,
+                "Список файлов на сплошном фоне",
+                None,
+                move |_, cx| apply_appearance(solid.clone(), None, cx),
+                cx,
+            ))
+            .when(cfg!(target_os = "linux"), |d| {
+                d.child(div().text_xs().text_color(muted).child(tr(
+                    "Размытие делает рабочий стол: оно есть в KDE Plasma. Там, где его нет, стекло просто прозрачное.",
+                )))
+            })
+    }
+
+    /// Export, import, and settings next to the program.
+    fn render_transfer(&self, cx: &mut Context<Self>) -> Div {
+        use crate::settings_file::{self, Portable};
+        let muted = cx.theme().muted_foreground;
+        let export = cx.listener(|_, _: &ClickEvent, _, cx| {
+            let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default();
+            let rx = cx.prompt_for_new_path(&dir, Some(&settings_file::suggested_name()));
+            cx.spawn(async move |this, cx| {
+                let Ok(Ok(Some(to))) = rx.await else { return };
+                let result = cx.background_spawn(async move { settings_file::export(&to).map(|_| to) }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.transfer_note = Some(match result {
+                        Ok(p) => trf("Сохранено: {}", &[&p.display()]).into(),
+                        Err(e) => trf("Не удалось сохранить: {}", &[&crate::i18n::say(&e)]).into(),
+                    });
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+        let import = cx.listener(|_, _: &ClickEvent, window, cx| {
+            let rx = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(tr("Выбрать").into()),
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(Some(paths))) = rx.await else { return };
+                let Some(from) = paths.into_iter().next() else { return };
+                let read = cx.background_spawn(async move { settings_file::read(&from) }).await;
+                let _ = this.update_in(cx, |this, window, cx| match read {
+                    Ok(incoming) => this.ask_import(incoming, window, cx),
+                    Err(e) => {
+                        this.transfer_note = Some(crate::i18n::say(&e).into());
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        });
+        let state = self.portable;
+        let hint = match state {
+            Portable::On | Portable::Off => "Настройки лежат рядом с программой и переезжают вместе с ней, например на флешке. Пароли облаков на другом компьютере придётся ввести снова.",
+            Portable::Fixed => "Папка настроек задана снаружи: переменной FOLDERFOX_CONFIG_DIR или папкой рядом с программой.",
+            Portable::Unavailable => "Недоступно: в папку программы нельзя записывать.",
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Button::new("settings-export").small().label(tr("Экспорт в файл…")).on_click(export))
+                    .child(Button::new("settings-import").small().label(tr("Импорт из файла…")).on_click(import)),
+            )
+            .child(div().text_xs().text_color(muted).child(tr(
+                "В файл входят настройки, темы, клавиши, метки и свои действия. Облака, серверы, пароли и открытые вкладки не входят.",
+            )))
+            .when_some(self.transfer_note.clone(), |d, note| d.child(div().text_xs().child(note)))
+            .when(self.import_ready, |d| {
+                d.child(h_flex().child(
+                    Button::new("settings-restart").small().primary().label(tr("Перезапустить сейчас")).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Err(e) = settings_file::restart(cx) {
+                                this.transfer_note = Some(crate::i18n::say(&e).into());
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                ))
+            })
+            .child(self.toggle_row(
+                "portable-mode",
+                matches!(state, Portable::On | Portable::Fixed),
+                "Портативный режим",
+                Some(hint),
+                move |this, cx| {
+                    if !matches!(state, Portable::On | Portable::Off) {
+                        return;
+                    }
+                    let result = settings_file::set_portable(state == Portable::Off);
+                    this.portable = settings_file::portable();
+                    this.transfer_note = result.err().map(SharedString::from);
+                    cx.notify();
+                },
+                cx,
+            ))
+    }
+
+    /// Own actions run programs, so an import never happens unasked.
+    fn ask_import(&mut self, incoming: crate::settings_file::Incoming, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::CenteredDialog as _;
+        use gpui_kit::component::WindowExt as _;
+        let view = cx.entity().downgrade();
+        let incoming = Rc::new(incoming);
+        window.open_centered(cx, move |dialog, _, _| {
+            let (view, taken) = (view.clone(), incoming.clone());
+            dialog
+                .title(tr("Заменить настройки?"))
+                .w(crate::ui::s(460.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(tr("Настройки из файла вступят в силу при следующем запуске. Нынешние сохранятся в папке настроек."))
+                        .when(incoming.actions > 0, |d| {
+                            d.child(trf(
+                                "В файле есть команды, которые запускают программы: {} (свои действия, терминал, редактор). Берите такой файл только у тех, кому доверяете.",
+                                &[&incoming.actions],
+                            ))
+                        }),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("import-no")
+                                .small()
+                                .label(tr("Отмена"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("import-yes").small().primary().label(tr("Заменить")).on_click(
+                            move |_, window, cx| {
+                                let result = crate::settings_file::stage(&taken);
+                                let _ = view.update(cx, |this, cx| {
+                                    this.import_ready = result.is_ok();
+                                    this.transfer_note = Some(match &result {
+                                        Ok(()) => tr("Готово: применится при следующем запуске.").into(),
+                                        Err(e) => e.clone().into(),
+                                    });
+                                    cx.notify();
+                                });
+                                window.close_dialog(cx);
+                            },
+                        )),
+                )
+        });
+    }
+
+    /// "Report a problem": makes the zip and shows where it is.
+    fn render_report(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let on = General::get(cx).keep_log;
+        let make = cx.listener(|_, _: &ClickEvent, _, cx| {
+            cx.spawn(async move |this, cx| {
+                let made = cx.background_spawn(async { crate::report::make() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.report = Some(made);
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+        v_flex()
+            .gap_2()
+            .child(div().text_sm().child(tr(
+                "Отчёт — архив в «Загрузках»: версия, система, короткий журнал и настройки. Имена файлов, адреса и логины из него убраны. Сам он никуда не отправляется: посмотрите, что внутри, и приложите к описанию на GitHub.",
+            )))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Button::new("report-make").small().label(tr("Собрать отчёт")).on_click(make))
+                    .child(Button::new("report-issue").small().ghost().label(tr("Описать проблему на GitHub")).on_click(
+                        |_, _, _| {
+                            let _ = crate::ops::open(std::path::Path::new(&format!("{}/issues/new", crate::about::REPO)));
+                        },
+                    )),
+            )
+            .when_some(self.report.as_ref(), |d, made| match made {
+                Ok(path) => {
+                    let dir = path.parent().map(std::path::Path::to_path_buf);
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().text_xs().child(trf("Сохранено: {}", &[&path.display()])))
+                            .child(Button::new("report-show").xsmall().ghost().label(tr("Показать в папке")).on_click(
+                                cx.listener(move |this, _, window, cx| this.open_folder(dir.clone(), window, cx)),
+                            )),
+                    )
+                }
+                Err(e) => d.child(div().text_xs().text_color(muted).child(trf("Не удалось сохранить: {}", &[e]))),
+            })
+            .child(self.toggle_row(
+                "keep-log",
+                on,
+                "Вести журнал для отчётов",
+                Some("Последние операции и ошибки хранятся в памяти, сбои — в файле на этом компьютере."),
+                |_, cx| {
+                    let mut g = General::get(cx);
+                    g.keep_log = !g.keep_log;
+                    set_general(g, cx);
+                },
+                cx,
+            ))
+    }
+
+    /// Animations and smooth scrolling.
+    fn render_motion(&self, cx: &mut Context<Self>) -> Div {
+        let general = General::get(cx);
+        let mut modes = h_flex().gap_1();
+        for (i, (key, label)) in
+            [("system", tr("Как в системе")), ("on", tr("Включены")), ("off", tr("Выключены"))].into_iter().enumerate()
+        {
+            let on = general.motion == key || (key == "system" && !matches!(general.motion.as_str(), "on" | "off"));
+            let next = General { motion: key.into(), ..general.clone() };
+            modes = modes.child(
+                Button::new(("motion", i))
+                    .small()
+                    .label(label)
+                    .selected(on)
+                    .on_click(cx.listener(move |_, _, _, cx| set_general(next.clone(), cx))),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().w(crate::ui::s(170.)).flex_shrink_0().text_sm().child(tr("Анимации")))
+                    .child(modes),
+            )
+            .child(self.toggle_row(
+                "smooth-scroll",
+                general.smooth_scroll,
+                "Плавная прокрутка колесом",
+                Some("Тачпад прокручивает плавно всегда."),
+                |_, cx| {
+                    let mut g = General::get(cx);
+                    g.smooth_scroll = !g.smooth_scroll;
+                    set_general(g, cx);
+                },
+                cx,
+            ))
     }
 
     fn toggle_row(
@@ -1227,6 +1650,8 @@ impl SettingsView {
         let row = h_flex()
             .id(id)
             .gap_3()
+            // The highlight reaches past the text edge of the card.
+            .mx_neg_2()
             .px_2()
             .py_1p5()
             .rounded_md()
@@ -1252,216 +1677,6 @@ impl SettingsView {
         row
     }
 
-    fn render_general_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let general = General::get(cx);
-        let muted = cx.theme().muted_foreground;
-
-        let mut lang_row = h_flex().gap_1().flex_wrap();
-        for (i, (code, name)) in crate::i18n::LANGUAGES
-            .iter()
-            .map(|(c, n)| (c.to_string(), n.to_string()))
-            .chain(self.langs.iter().cloned())
-            .enumerate()
-        {
-            let selected = general.language == code;
-            let next = General { language: code, ..general.clone() };
-            lang_row = lang_row.child(
-                Button::new(("language", i))
-                    .small()
-                    .label(name)
-                    .selected(selected)
-                    .on_click(cx.listener(move |_, _, _, cx| set_general(next.clone(), cx))),
-            );
-        }
-
-        let lang_body = v_flex().gap_2().child(lang_row).child(
-            h_flex()
-                .gap_2()
-                .child(Button::new("i18n-template").small().label(tr("Экспорт шаблона перевода")).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.look_note = Some(match crate::i18n::export_template() {
-                            Ok(p) => trf("Сохранено: {}", &[&p.display()]),
-                            Err(e) => trf("Не удалось сохранить: {}", &[&e]),
-                        }
-                        .into());
-                        cx.notify();
-                    },
-                )))
-                .child(Button::new("i18n-folder").small().ghost().label(tr("Открыть папку языков")).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.open_folder(crate::i18n::dir(), window, cx);
-                    }),
-                )),
-        );
-
-        let hover_on = general.ui.hover_cards;
-        let hidden_on = general.show_hidden;
-        let links_on = general.show_link_targets;
-        let scrollbar_on = general.list_scrollbar;
-        let autoscroll_on = general.middle_autoscroll;
-        let smooth_on = general.smooth_zoom;
-        let uri_list_on = general.clipboard_files;
-        let gestures_on = general.mouse_gestures;
-        let layouts_path = crate::util::config_dir().map(|d| d.join("layouts.json"));
-        let date_groups_on = layouts_path
-            .as_ref()
-            .map(|p| crate::util::load_json_resilient::<folderfox_core::layouts::LayoutStore>(p).auto_group_downloads)
-            .unwrap_or(true);
-        let mut target_row = h_flex().gap_1();
-        for (i, (key, label)) in
-            [("tab", tr("в новой вкладке")), ("window", tr("в новом окне"))].into_iter().enumerate()
-        {
-            let next = General { folder_target: key.into(), ..general.clone() };
-            target_row = target_row.child(
-                Button::new(("folder-target", i))
-                    .small()
-                    .label(label)
-                    .selected(general.folder_target == key)
-                    .on_click(cx.listener(move |_, _, _, cx| set_general(next.clone(), cx))),
-            );
-        }
-
-        let files_body = v_flex()
-            .gap_1()
-            .child(self.toggle_row(
-                "ui-hover-cards",
-                hover_on,
-                "Всплывающие карточки файлов у курсора",
-                Some("При наведении показывает тип, размер, дату изменения/создания и расположение."),
-                move |_, cx| {
-                    let mut g = General::get(cx);
-                    g.ui.hover_cards = !g.ui.hover_cards;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "mouse-gestures",
-                gestures_on,
-                "Жесты мыши (правая кнопка)",
-                None,
-                move |_, cx| {
-                    let mut g = General::get(cx);
-                    g.mouse_gestures = !g.mouse_gestures;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(div().px_2().text_xs().text_color(muted).child(crate::gesture::describe()))
-            .child(self.toggle_row(
-                "show-hidden",
-                hidden_on,
-                "Показывать скрытые файлы (Ctrl+H)",
-                None,
-                move |_, cx| {
-                    let mut g = General::get(cx);
-                    g.show_hidden = !g.show_hidden;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "show-link-targets",
-                links_on,
-                "Показывать цель ссылок",
-                None,
-                move |_, cx| {
-                    let mut g = General::get(cx);
-                    g.show_link_targets = !g.show_link_targets;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "list-scrollbar",
-                scrollbar_on,
-                "Полоса прокрутки в списке файлов",
-                None,
-                move |_, cx| {
-                    let mut g = General::get(cx);
-                    g.list_scrollbar = !g.list_scrollbar;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "middle-autoscroll",
-                autoscroll_on,
-                "Автопрокрутка средней кнопкой мыши",
-                None,
-                move |_, cx| {
-                    let mut g = General::get(cx);
-                    g.middle_autoscroll = !g.middle_autoscroll;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "smooth-zoom",
-                smooth_on,
-                "Плавный масштаб файлов",
-                None,
-                move |_, cx| {
-                    let mut g = General::get(cx);
-                    g.smooth_zoom = !g.smooth_zoom;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .when(cfg!(target_os = "linux"), |body| {
-                body.child(self.toggle_row(
-                    "clipboard-uri-list",
-                    uri_list_on,
-                    "Вставлять скопированные файлы как файлы",
-                    Some("Как в Thunar: скопированные в буфер обмена файлы мессенджеры, браузер и другие программы вставят как файлы, а текстовые поля — как путь. Выключите, если какая-то программа вставляет file:// вместо пути."),
-                    move |_, cx| {
-                        let mut g = General::get(cx);
-                        g.clipboard_files = !g.clipboard_files;
-                        set_general(g, cx);
-                    },
-                    cx,
-                ))
-            })
-            .child(self.toggle_row(
-                "date-groups",
-                date_groups_on,
-                "Группировать «Загрузки» по дате",
-                Some("Разделы «Сегодня», «Вчера», «На прошлой неделе». Выключение убирает группировку по дате во всех папках."),
-                move |_, cx| {
-                    if let Some(path) = layouts_path.clone() {
-                        let mut store: folderfox_core::layouts::LayoutStore = crate::util::load_json_resilient(&path);
-                        store.set_date_grouping(!date_groups_on);
-                        let _ = crate::util::write_json_atomic(&path, &store, false);
-                    }
-                    crate::pane::reload_layouts(cx);
-                    cx.refresh_windows();
-                },
-                cx,
-            ))
-            .child(
-                v_flex()
-                    .pt_2()
-                    .gap_1p5()
-                    .child(div().text_xs().text_color(muted).child(tr("Папки из других программ открывать")))
-                    .child(target_row),
-            );
-
-        let term_body = v_flex()
-            .gap_1p5()
-            .child(Input::new(&self.terminal_input).small())
-            .child(div().text_xs().text_color(muted).child(tr(
-                "Команда запуска; {dir} заменяется папкой, без {dir} папка добавляется в конец.",
-            )));
-
-        let convert_body = self.render_convert_body(cx);
-        v_flex()
-            .gap_4()
-            .child(self.settings_card("Язык / Language", lang_body, cx))
-            .child(self.settings_card("Файлы и поведение", files_body, cx))
-            .child(self.settings_card("Терминал (пусто — автоматически)", term_body, cx))
-            .child(self.settings_card("Конвертация", convert_body, cx))
-    }
-
     /// ffmpeg path and quality presets of "Convert to".
     fn render_convert_body(&mut self, cx: &mut Context<Self>) -> Div {
         use crate::convert::ConvertConfig;
@@ -1470,7 +1685,7 @@ impl SettingsView {
         let found = crate::convert::ffmpeg_path(&cfg);
         let status = match &found {
             Some(p) => trf("ffmpeg: {}", &[&p.display()]),
-            None => tr("ffmpeg не найден — аудио и видео конвертироваться не будут. Установите его (Windows: winget install Gyan.FFmpeg, Linux: пакет ffmpeg) или укажите путь.").to_string(),
+            None => tr("ffmpeg не найден — аудио и видео конвертироваться не будут. Его можно получить на странице «Программы» или указать путь.").to_string(),
         };
         fn row(
             id: &'static str,
@@ -1547,222 +1762,6 @@ impl SettingsView {
             )))
     }
 
-    fn render_interface_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let general = General::get(cx);
-        let ui = general.ui.clone();
-        let muted = cx.theme().muted_foreground;
-
-        let presets_body = v_flex()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("ui-preset-min")
-                            .small()
-                            .label(tr("Минимальный UI"))
-                            .selected(ui == UiConfig::minimal())
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                let mut g = General::get(cx);
-                                g.ui = UiConfig::minimal();
-                                set_general(g, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("ui-preset-std")
-                            .small()
-                            .label(tr("Стандартный"))
-                            .selected(ui == UiConfig::standard())
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                let mut g = General::get(cx);
-                                g.ui = UiConfig::standard();
-                                set_general(g, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("ui-preset-all")
-                            .small()
-                            .label(tr("Всё включено"))
-                            .selected(ui == UiConfig::all())
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                let mut g = General::get(cx);
-                                g.ui = UiConfig::all();
-                                set_general(g, cx);
-                            })),
-                    ),
-            )
-            .child(div().text_xs().text_color(muted).child(
-                tr("Скрывайте любые панели, кнопки и модули — горячие клавиши и Палитра команд (Ctrl+K) продолжают работать."),
-            ));
-
-        let panels_body = v_flex()
-            .gap_0p5()
-            .child(self.toggle_row(
-                "ui-sidebar",
-                ui.show_sidebar,
-                "Боковая панель (Места / Дерево)",
-                None,
-                |_, cx| {
-                    let mut g = General::get(cx);
-                    g.ui.show_sidebar = !g.ui.show_sidebar;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "ui-sb-hover",
-                ui.sidebar_hover,
-                "Свёрнутая панель раскрывается при наведении",
-                Some("Свёрнутая панель — полоса значков мест; при наведении полная панель выезжает поверх файлов. Булавка в панели закрепляет её. Выключено — свёрнутая панель показывает инструменты."),
-                |_, cx| {
-                    let mut g = General::get(cx);
-                    g.ui.sidebar_hover = !g.ui.sidebar_hover;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child({
-                let style = ui.tab_style.clone();
-                let mut row = h_flex().gap_2().px_2().py_1p5().items_center().child(
-                    div().text_sm().w(crate::ui::s(170.)).flex_shrink_0().child(tr("Вид вкладок")),
-                );
-                for (i, (key, label)) in [("browser", "Как в браузере"), ("pills", "Капсулы")].into_iter().enumerate() {
-                    row = row.child(
-                        Button::new(("tab-style", i))
-                            .small()
-                            .label(tr(label))
-                            .selected(style == key)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                let mut g = General::get(cx);
-                                g.ui.tab_style = key.into();
-                                set_general(g, cx);
-                            })),
-                    );
-                }
-                row
-            })
-            .child(self.toggle_row(
-                "ui-sb-tools",
-                ui.show_sidebar_tools,
-                "Панель инструментов внизу боковой панели",
-                None,
-                |_, cx| {
-                    let mut g = General::get(cx);
-                    g.ui.show_sidebar_tools = !g.ui.show_sidebar_tools;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "ui-statusbar",
-                ui.show_status_bar,
-                "Строка состояния снизу",
-                None,
-                |_, cx| {
-                    let mut g = General::get(cx);
-                    g.ui.show_status_bar = !g.ui.show_status_bar;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "ui-status-git",
-                ui.show_status_git,
-                "Индикатор ветки Git в строке состояния",
-                None,
-                |_, cx| {
-                    let mut g = General::get(cx);
-                    g.ui.show_status_git = !g.ui.show_status_git;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "show-perf",
-                general.show_perf,
-                "Показывать панель производительности (FPS, кадр, ОЗУ)",
-                None,
-                |_, cx| {
-                    let mut g = General::get(cx);
-                    g.show_perf = !g.show_perf;
-                    set_general(g, cx);
-                },
-                cx,
-            ))
-            .child(self.toggle_row(
-                "fields-open",
-                general.fields_open,
-                "Поля фильтра и поиска всегда раскрыты",
-                Some("Выключено — на панели значки; поле раскрывается по клику, Ctrl+F или Ctrl+E и сворачивается, когда пустое."),
-                |_, cx| {
-                    let mut g = General::get(cx);
-                    g.fields_open = !g.fields_open;
-                    set_general(g, cx);
-                },
-                cx,
-            ));
-
-        macro_rules! feat {
-            ($id:expr, $field:ident, $label:expr) => {
-                self.toggle_row(
-                    $id,
-                    ui.$field,
-                    $label,
-                    None,
-                    |_, cx| {
-                        let mut g = General::get(cx);
-                        g.ui.$field = !g.ui.$field;
-                        set_general(g, cx);
-                    },
-                    cx,
-                )
-            };
-        }
-
-        let modules_body = h_flex()
-            .gap_4()
-            .items_start()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .gap_0p5()
-                    .child(feat!("feat-git", feat_git, "Git-репозиторий"))
-                    .child(feat!("feat-diskusage", feat_disk_usage, "Анализ диска (Treemap)"))
-                    .child(feat!("feat-shelf", feat_shelf, "Полка (накопитель файлов)"))
-                    .child(feat!("feat-tags", feat_tags, "Цветные теги"))
-                    .child(feat!("feat-organizer", feat_organizer, "Автоорганизатор папки"))
-                    .child(feat!("feat-clouds", feat_clouds, "Облака и FTP"))
-                    .child(feat!("feat-localsend", feat_localsend, "LocalSend (LAN)"))
-                    .child(feat!("feat-ftp", feat_ftp, "FTP (небезопасно)")),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .gap_0p5()
-                    .child(feat!("feat-dupes", feat_dupes, "Поиск дубликатов"))
-                    .child(feat!("feat-speedtest", feat_speedtest, "Тест скорости"))
-                    .child(feat!("feat-terminal", feat_terminal, "Терминал"))
-                    .child(feat!("feat-propcols", feat_propcols, "Колонки свойств"))
-                    .child(feat!("feat-recycle", feat_recycle, "Корзина в боковой панели"))
-                    .child(feat!("feat-quicklook", feat_quicklook, "Быстрый просмотр (DirectLook)"))
-                    .when(cfg!(windows), |d| d.child(feat!("feat-wsl", feat_wsl, "Дистрибутивы WSL в боковой панели")))
-                    .child(feat!("feat-convert", feat_convert, "Конвертация файлов (контекстное меню)"))
-                    .child(feat!("feat-new-file", feat_new_file, "Создание файлов (контекстное меню)"))
-                    .child(feat!("feat-open-location", feat_open_location, "«Расположение файла» в контекстном меню"))
-                    .when(cfg!(windows), |d| {
-                        d.child(feat!("feat-run-as-admin", feat_run_as_admin, "«Запуск от имени администратора» в контекстном меню"))
-                            .child(feat!("feat-pin-start", feat_pin_start, "«Закрепить в меню «Пуск»» в контекстном меню"))
-                    }),
-            );
-
-        v_flex()
-            .gap_4()
-            .child(self.settings_card("Пресеты интерфейса", presets_body, cx))
-            .child(self.settings_card("Панели и элементы окна", panels_body, cx))
-            .child(self.settings_card("Видимость модулей и кнопок", modules_body, cx))
-    }
-
     fn render_system_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let general = General::get(cx);
         let muted = cx.theme().muted_foreground;
@@ -1781,9 +1780,6 @@ impl SettingsView {
         ));
 
         let win_card = if cfg!(windows) {
-            let own_menu = general.own_context_menu;
-            let next_own = General { own_context_menu: true, ..general.clone() };
-            let next_sys = General { own_context_menu: false, ..general.clone() };
             let catch_on = general.catch_explorer;
             let open_in_on = crate::defaultfm::is_open_in_menu();
             #[cfg(windows)]
@@ -1792,26 +1788,6 @@ impl SettingsView {
             let dlg_on = false;
             let body = v_flex()
                 .gap_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().text_xs().text_color(muted).child(tr("Контекстное меню (ПКМ):")))
-                        .child(
-                            Button::new("ctx-menu-own")
-                                .small()
-                                .label(tr("Меню FolderFox"))
-                                .selected(own_menu)
-                                .on_click(cx.listener(move |_, _, _, cx| set_general(next_own.clone(), cx))),
-                        )
-                        .child(
-                            Button::new("ctx-menu-sys")
-                                .small()
-                                .label(tr("Системное Windows"))
-                                .selected(!own_menu)
-                                .on_click(cx.listener(move |_, _, _, cx| set_general(next_sys.clone(), cx))),
-                        ),
-                )
                 .child(self.toggle_row(
                     "win-open-in-menu",
                     open_in_on,
@@ -1821,7 +1797,7 @@ impl SettingsView {
                         let res = crate::defaultfm::set_open_in_menu(!open_in_on);
                         this.default_note = Some(match res {
                             Ok(()) => tr("Пункт меню Проводника обновлён.").into(),
-                            Err(e) => trf("Ошибка: {}", &[&e]).into(),
+                            Err(e) => trf("Ошибка: {}", &[&crate::i18n::say(&e)]).into(),
                         });
                         cx.notify();
                     },
@@ -1869,7 +1845,7 @@ impl SettingsView {
                                         };
                                         this.default_note = Some(match res {
                                             Ok(()) => tr("Настройка системных диалогов обновлена.").into(),
-                                            Err(e) => trf("Ошибка: {}", &[&e]).into(),
+                                            Err(e) => trf("Ошибка: {}", &[&crate::i18n::say(&e)]).into(),
                                         });
                                         cx.notify();
                                     }
@@ -1916,7 +1892,6 @@ impl SettingsView {
             let mut slots = h_flex()
                 .gap_1p5()
                 .items_center()
-                .px_2()
                 .child(div().text_xs().text_color(muted).child(tr("Одновременных операций на один диск:")));
             for n in [1usize, 2, 4] {
                 let next = General { disk_queue_max_per_disk: n, ..general.clone() };
@@ -1939,8 +1914,8 @@ impl SettingsView {
             .child(self.toggle_row(
                 "auto-update",
                 general.auto_update,
-                "Тихие фоновые обновления (minisign)",
-                Some("Проверка цифровой подписи minisign, автооткат, если новая версия не запустилась; пауза во время копирования и на лимитном интернете. Работает в Windows, для tar.gz и AppImage в доступной для записи папке."),
+                "Тихие фоновые обновления",
+                Some("Проверка цифровой подписи, автооткат, если новая версия не запустилась; пауза во время копирования и на лимитном интернете. Работает в Windows, для tar.gz и AppImage в доступной для записи папке."),
                 |_, cx| {
                     let mut g = General::get(cx);
                     g.auto_update = !g.auto_update;
@@ -1952,7 +1927,6 @@ impl SettingsView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .px_2()
                     .child(div().w(crate::ui::s(340.)).child(Input::new(&self.mirror_input).small()))
                     .child(
                         Button::new("check-updates-now")
@@ -1992,7 +1966,7 @@ impl SettingsView {
                                                 tr("Отложено: лимитное подключение к интернету.").into()
                                             }
                                             crate::updater::CheckOutcome::Error(e) => {
-                                                trf("Ошибка проверки обновлений: {}", &[&e]).into()
+                                                trf("Ошибка проверки обновлений: {}", &[&crate::i18n::say(&e)]).into()
                                             }
                                         });
                                         cx.notify();
@@ -2003,7 +1977,7 @@ impl SettingsView {
                     ),
             )
             .when_some(update_note, |d, note| {
-                d.child(div().px_2().text_xs().text_color(muted).child(note))
+                d.child(div().text_xs().text_color(muted).child(note))
             });
 
         let tools_body = h_flex()
@@ -2013,7 +1987,7 @@ impl SettingsView {
                     crate::speedtest::open(window, cx);
                 }),
             ))
-            .child(Button::new("open-config-dir").small().ghost().label(tr("Папка конфигов")).on_click(
+            .child(Button::new("open-config-dir").small().ghost().label(tr("Папка настроек")).on_click(
                 cx.listener(|this, _, window, cx| {
                     this.open_folder(crate::util::config_dir(), window, cx);
                 }),
@@ -2022,11 +1996,16 @@ impl SettingsView {
         v_flex()
             .gap_4()
             .child(self.settings_card("Файловые операции и очередь дисков", ops_body, cx))
-            .child(self.settings_card("Обновления (minisign)", updates_body, cx))
+            .child(self.settings_card("Обновления", updates_body, cx))
+            .child(self.settings_card("Перенос настроек", self.render_transfer(cx), cx))
             .child(self.settings_card("Фоновый режим", tray_body, cx))
             .children(win_card)
             .child(self.settings_card("Файловый менеджер по умолчанию", fm_body, cx))
-            .child(self.settings_card("Диагностика и конфиги", tools_body, cx))
+            .child(self.settings_card("Диагностика", tools_body, cx))
+            .child(self.related(
+                &[(Page::Menu, "своё или системное меню"), (Page::About, "версия и отчёт о проблеме")],
+                cx,
+            ))
     }
 
     fn render_search_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2060,11 +2039,14 @@ impl SettingsView {
                 tr("«Авто»: сначала индекс FolderFox (если построен), затем Everything (Windows) или locate (Linux), иначе fzf или обход папки."),
             ));
         let idx_body = v_flex().child(self.render_index(cx));
+        let drives_empty = self.index_drives.is_empty();
+        let drives = self.settings_card("Диски в индексе", self.render_index_drives(cx), cx);
 
         v_flex()
             .gap_4()
             .child(self.settings_card("Поиск по диску (Ctrl+E)", engine_body, cx))
             .child(self.settings_card("Индекс FolderFox (встроенный аналог Everything)", idx_body, cx))
+            .when(!drives_empty, |d| d.child(drives))
     }
 
     /// Refreshes cached `index::status()` / `index::config()` / `mft_build::state()` asynchronously.
@@ -2119,6 +2101,40 @@ impl SettingsView {
     }
 
     /// "Индекс FolderFox": status, live tracking, build buttons, exclusions.
+    /// A switch per drive. Leaving one out takes its files out of the index.
+    fn render_index_drives(&self, cx: &mut Context<Self>) -> Div {
+        let excluded = self.index_config.clone().unwrap_or_default().excluded;
+        let busy = crate::index::is_building();
+        let muted = cx.theme().muted_foreground;
+        let mut list = v_flex().gap_0p5().child(div().text_xs().text_color(muted).child(tr(
+            "Выключите диски, на которых не нужен поиск: индекс станет меньше и обновляться будет быстрее.",
+        )));
+        for (i, (path, label)) in self.index_drives.iter().enumerate() {
+            let on = !excluded.iter().any(|e| crate::util::path_eq(e, path));
+            let dir = path.clone();
+            list = list.child(
+                h_flex()
+                    .id(("index-drive", i))
+                    .gap_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .child(Checkbox::new(("index-drive-box", i)).checked(on).disabled(busy))
+                    .child(div().text_sm().child(label.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if crate::index::is_building() {
+                            return;
+                        }
+                        if let Err(e) = crate::index::set_excluded(&dir, on) {
+                            gpui_kit::component::WindowExt::push_notification(window, crate::i18n::say(&e), cx);
+                        }
+                        this.refresh_index_state(cx);
+                        this.poll_index_briefly(cx);
+                    })),
+            );
+        }
+        list
+    }
+
     fn render_index(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let primary = cx.theme().primary;
@@ -2152,12 +2168,14 @@ impl SettingsView {
         let building = st.building.is_some();
         let report = |r: Result<(), String>, window: &mut Window, cx: &mut App| {
             if let Err(e) = r {
-                gpui_kit::component::WindowExt::push_notification(window, e, cx);
+                gpui_kit::component::WindowExt::push_notification(window, crate::i18n::say(&e), cx);
             }
         };
         let mut excluded = v_flex().gap_0p5();
         let has_excluded = !cfg.excluded.is_empty();
-        for (i, dir) in cfg.excluded.into_iter().enumerate() {
+        let drives = &self.index_drives;
+        let folders = cfg.excluded.into_iter().filter(|e| !drives.iter().any(|d| crate::util::path_eq(&d.0, e)));
+        for (i, dir) in folders.enumerate() {
             excluded = excluded.child(
                 h_flex()
                     .gap_2()
@@ -2185,10 +2203,10 @@ impl SettingsView {
                 )))
             })
             .when(mft.running, |d| d.child(div().text_xs().text_color(primary).child(tr("Индекс строится через MFT…"))))
-            .when_some(mft.error.clone(), |d, e| {
-                d.child(div().text_xs().text_color(cx.theme().danger).child(trf("Постройка через MFT не удалась: {}", &[&e])))
+            .when_some(mft.error, |d, e| {
+                d.child(div().text_xs().text_color(cx.theme().danger).child(trf("Постройка через MFT не удалась: {}", &[&crate::i18n::say(&e)])))
             })
-            .when_some(st.error, |d, e| d.child(div().text_xs().text_color(cx.theme().danger).child(e)))
+            .when_some(st.error, |d, e| d.child(div().text_xs().text_color(cx.theme().danger).child(crate::i18n::say(&e))))
             .child(
                 h_flex()
                     .gap_1()
@@ -2250,6 +2268,7 @@ impl SettingsView {
                     .id(("preview-kind", i))
                     .gap_3()
                     .py_1()
+                    .mx_neg_2()
                     .px_2()
                     .rounded_md()
                     .cursor_pointer()
@@ -2282,6 +2301,7 @@ impl SettingsView {
                 .id(id)
                 .gap_3()
                 .py_1()
+                .mx_neg_2()
                 .px_2()
                 .rounded_md()
                 .cursor_pointer()
@@ -2292,7 +2312,7 @@ impl SettingsView {
                 .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(tr(hint)))
                 .on_click(cx.listener(move |_, _, _, cx| set_preview_settings(next.clone(), cx)))
         };
-        let c = current.clone();
+        let c = current;
         // Properties and file details fold with a chevron in the preview.
         let parts = v_flex()
             .gap_0p5()
@@ -2316,8 +2336,24 @@ impl SettingsView {
                 "preview-player",
                 c.player,
                 "Видеоплеер",
-                "видео играет прямо в предпросмотре; нужен mpv (libmpv-2.dll рядом с FolderFox или в папке mpv, на Linux — пакет libmpv2)",
+                "видео играет прямо в предпросмотре; нужен mpv (libmpv), его можно получить на странице «Программы»",
                 PreviewSettings { player: !c.player, ..c.clone() },
+                cx,
+            ))
+            .child(option(
+                "look-autoplay",
+                c.look_autoplay,
+                "Быстрый просмотр: автозапуск",
+                "видео и музыка в окне по пробелу начинают играть сами",
+                PreviewSettings { look_autoplay: !c.look_autoplay, ..c.clone() },
+                cx,
+            ))
+            .child(option(
+                "look-fit",
+                c.look_fit,
+                "Быстрый просмотр: окно по размеру файла",
+                "без полей вокруг фото и видео; выключено — окно одного размера",
+                PreviewSettings { look_fit: !c.look_fit, ..c },
                 cx,
             ));
         v_flex()

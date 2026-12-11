@@ -55,7 +55,7 @@ fn valid_name(name: &str) -> bool {
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn parse_wsl_list(bytes: &[u8]) -> Vec<String> {
     let zeros = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
-    let utf16 = bytes.len() >= 2 && bytes.len() % 2 == 0 && zeros * 2 >= bytes.len() / 2;
+    let utf16 = bytes.len() >= 2 && bytes.len().is_multiple_of(2) && zeros * 2 >= bytes.len() / 2;
     let text = if utf16 {
         let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)

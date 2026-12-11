@@ -11,7 +11,9 @@ macro_rules! prof_scope {
 }
 
 mod about;
+mod parent_columns;
 mod recent_files;
+mod trash;
 #[cfg(target_os = "linux")]
 mod clipboard_serve;
 mod api;
@@ -19,23 +21,32 @@ mod apps;
 mod cloud_ui;
 mod cloud_vfs;
 mod collections_ui;
+mod archive_dialog;
+mod askpass;
+mod columns;
+mod folder_sizes;
 mod convert_craft;
 mod convert_ui;
 mod compare_ui;
 mod custom_actions_ui;
 mod defaultfm;
+mod deps;
 mod design;
 mod connect;
 #[cfg(feature = "dev")]
 mod devdata;
+mod devtools;
+mod disk_tree;
 mod disk_usage;
 mod dragout;
 mod dupes;
 mod everything;
 mod fs;
 mod gesture;
+mod git_data;
 mod git_ui;
 mod gitcmd;
+mod glass;
 mod gvfs;
 mod hash;
 mod history;
@@ -56,6 +67,7 @@ mod menu;
 mod mft_build;
 mod new_file;
 mod model3d;
+mod motion;
 mod nav_touch;
 mod netcache;
 mod ops;
@@ -67,6 +79,9 @@ mod place_names;
 mod portal;
 mod palette;
 mod perf;
+mod plugins;
+mod plugins_ui;
+mod programs_ui;
 mod portable_props;
 mod prop_chooser;
 mod props;
@@ -74,10 +89,11 @@ mod player;
 mod prevhandler;
 mod preview;
 mod preview_client;
-mod recycle_ui;
+mod report;
 mod rotate;
 mod session;
 mod settings;
+mod settings_file;
 mod shelf;
 mod sysaccent;
 mod wsl;
@@ -118,6 +134,12 @@ fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clipboard-serve")) {
         std::process::exit(clipboard_serve::run());
     }
+    // Git or ssh asks for a password: show the question, print the answer, exit.
+    if let Some(question) = askpass::question() {
+        std::process::exit(askpass::run(question));
+    }
+    settings_file::wait_for_old();
+    report::install_hook();
     updater::startup_guard();
     #[cfg(windows)]
     folderfox_win::ownfolder::leave();
@@ -192,6 +214,9 @@ fn main() {
             api::start_wm_copydata_listener(api_tx);
             #[cfg(not(windows))]
             let _ = api_tx;
+            // Only here: no other window is running that could write its old
+            // settings over the imported ones.
+            settings_file::apply_staged();
             (Some(rx), Some(api_rx))
         }
         instance::Role::Alone => (None, None),
@@ -209,7 +234,7 @@ fn main() {
     }
     run_app(move |cx: &mut App| {
         if !start_hidden {
-            assert!(workspace::open_main_window(cx), "failed to open the main window");
+            workspace::open_main_window(cx);
         }
         // A day-old own index is rebuilt in the background.
         index::refresh_if_stale();
@@ -234,8 +259,8 @@ fn main() {
                     match ev {
                         folderfox_win::tray::TrayEvent::OpenWindow => {
                             cx.update(|cx| {
-                                if cx.windows().is_empty() {
-                                    let _ = workspace::open_main_window(cx);
+                                if workspace::no_windows(cx) {
+                                    workspace::open_main_window(cx);
                                 }
                                 cx.activate(true);
                             });
@@ -273,8 +298,8 @@ fn main() {
                     match ev {
                         linux_ext::TrayEvent::OpenWindow => {
                             cx.update(|cx| {
-                                if cx.windows().is_empty() {
-                                    let _ = workspace::open_main_window(cx);
+                                if workspace::no_windows(cx) {
+                                    workspace::open_main_window(cx);
                                 }
                                 cx.activate(true);
                             });
@@ -293,7 +318,7 @@ fn main() {
         }
 
         cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+            if workspace::no_windows(cx) {
                 #[cfg(windows)]
                 if settings::General::get(cx).keep_in_tray {
                     // Trim caches & working set so background tray mode uses minimal RAM.
@@ -325,6 +350,13 @@ fn main() {
         if let Some(rx) = requests {
             workspace::serve_requests(rx, cx);
         }
+        workspace::serve_plugins(cx);
+        let general = settings::General::get(cx);
+        plugins::apply(&general);
+        // Started by a plugin's helper with nothing else to show.
+        if let Some(id) = instance::plugin_arg() {
+            plugins::wake(&id);
+        }
         if let Some(rx) = api_rx {
             workspace::serve_api(rx, cx);
         }
@@ -338,6 +370,7 @@ fn main() {
     });
 }
 
+/// Every line is kept in memory for a problem report (`report::note`). With
 /// FOLDERFOX_DEBUG=1: a line to stderr and, since a Windows release build has
 /// no console, also to `%TEMP%\\folderfox-debug.log`.
 pub(crate) fn debug_enabled() -> bool {
@@ -346,6 +379,7 @@ pub(crate) fn debug_enabled() -> bool {
 }
 
 pub(crate) fn write_debug_log(line: std::fmt::Arguments) {
+    report::note(line.to_string());
     if !debug_enabled() {
         return;
     }
@@ -386,37 +420,49 @@ gpui_kit::assets::icon_assets!(
         Archive,
         ArrowLeftRight,
         ArrowRightLeft,
+        ArrowUp,
+        ArrowUpDown,
+        CalendarClock,
         ChartPie,
+        CirclePlus,
         Clipboard,
         ClipboardPaste,
         Clock,
         Cloud,
+        Code,
         Columns2,
         Columns3,
         Command,
         Copy,
         CopyPlus,
+        Disc3,
         Download,
         ExternalLink,
         Eye,
         EyeOff,
+        File,
         FilePlus,
         FileText,
         Files,
+        Folder,
         FolderInput,
         FolderPlus,
         FolderSearch,
         FolderTree,
         Gauge,
         GitBranch,
+        HardDrive,
         House,
         Image,
+        Images,
         Info,
         Layers,
         LayoutDashboard,
         LayoutGrid,
+        LayoutList,
         Link,
         List,
+        ListChecks,
         ListFilter,
         Monitor,
         Music,
@@ -426,16 +472,23 @@ gpui_kit::assets::icon_assets!(
         PencilLine,
         Pin,
         PinOff,
+        Puzzle,
         Redo2,
+        RefreshCw,
         RotateCcw,
         RotateCw,
         ScanEye,
         Scissors,
         Search,
         Send,
+        Shapes,
+        Share2,
         ShieldCheck,
         SlidersHorizontal,
         SquareArrowOutUpRight,
+        SquareCheck,
+        SquareMenu,
+        Table2,
         Tag,
         Terminal,
         Trash,
@@ -443,6 +496,7 @@ gpui_kit::assets::icon_assets!(
         User,
         Video,
         WandSparkles,
+        X,
     ]
 );
 
@@ -471,6 +525,7 @@ pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
         settings::init_appearance(cx);
         settings::init_preview_settings(cx);
         settings::init_general(cx);
+        motion::init(cx);
         place_names::init(cx);
         tags::init(cx);
         shelf::init(cx);

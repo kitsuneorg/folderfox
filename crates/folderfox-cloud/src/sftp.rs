@@ -6,7 +6,8 @@
 //! Without a key file and password the ssh-agent and the default keys in
 //! `~/.ssh` are tried. The host key is checked against `~/.ssh/known_hosts`:
 //! an unknown host goes to the registered prompt (trust on first use), a
-//! changed or revoked key is always refused.
+//! changed or revoked key is always refused. `jumps` are the servers to go
+//! through (`ProxyJump`), each checked the same way.
 //!
 //! All calls block; they run on a private tokio runtime. Logged-in sessions
 //! are kept for a short while and reused by the next call.
@@ -71,7 +72,7 @@ fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len() + 0
+            && i + 2 < b.len()
             && let (Some(h), Some(l)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16))
         {
             out.push((h * 16 + l) as u8);
@@ -217,12 +218,14 @@ fn rt() -> &'static tokio::runtime::Runtime {
 struct Conn {
     handle: client::Handle<Handler>,
     sftp: Arc<SftpSession>,
+    /// The connections this one goes through.
+    _hops: Vec<client::Handle<Handler>>,
 }
 
 static POOL: Mutex<Vec<(String, Instant, Conn)>> = Mutex::new(Vec::new());
 
 fn pool_key(p: &CloudProfile) -> String {
-    format!("{}\0{}\0{}\0{}\0{}", p.endpoint, p.username, p.secret, p.key_file, p.root_path)
+    format!("{}\0{}\0{}\0{}\0{}\0{:?}", p.endpoint, p.username, p.secret, p.key_file, p.root_path, p.jumps)
 }
 
 fn default_keys() -> Vec<std::path::PathBuf> {
@@ -306,15 +309,25 @@ fn preferred_algorithms(types: &[String]) -> Option<Vec<russh::keys::Algorithm>>
     (!keys.is_empty()).then_some(keys)
 }
 
-async fn open(p: &CloudProfile) -> Result<Conn, String> {
-    let (host, port) = parse_endpoint(&p.endpoint);
+/// Where to log in and with what.
+struct Login<'a> {
+    endpoint: &'a str,
+    username: &'a str,
+    /// Password, or the passphrase of `key_file`.
+    secret: &'a str,
+    key_file: &'a str,
+}
+
+/// Logs in to a server, directly or through the one logged in to before.
+async fn log_in(to: Login<'_>, via: Option<&client::Handle<Handler>>) -> Result<client::Handle<Handler>, String> {
+    let (host, port) = parse_endpoint(to.endpoint);
     if host.is_empty() {
         return Err("SFTP: не указан сервер".into());
     }
-    let user = if p.username.is_empty() {
+    let user = if to.username.is_empty() {
         std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default()
     } else {
-        p.username.clone()
+        to.username.to_string()
     };
     let refusal = Arc::new(Mutex::new(None));
     let handler = Handler { host: host.clone(), port, refusal: refusal.clone() };
@@ -331,17 +344,23 @@ async fn open(p: &CloudProfile) -> Result<Conn, String> {
         preferred,
         ..Default::default()
     });
+    let late = || format!("SFTP: {host}:{port}: время ожидания подключения истекло");
     // The 20 s limit covers the TCP connect only: the trust prompt inside the
     // handshake can legitimately wait much longer.
-    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
-        Err(_) => return Err(format!("SFTP: {host}:{port}: время ожидания подключения истекло")),
-        Ok(Err(e)) => return Err(format!("SFTP connect {host}:{port}: {e}")),
-        Ok(Ok(s)) => s,
+    let connected = if let Some(via) = via {
+        let open = via.channel_open_direct_tcpip(host.clone(), port as u32, "127.0.0.1", 0);
+        let channel = tokio::time::timeout(CONNECT_TIMEOUT, open).await.map_err(|_| late())?;
+        let stream = channel.map_err(|e| format!("SFTP connect {host}:{port}: {e}"))?.into_stream();
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, client::connect_stream(config, stream, handler)).await
+    } else {
+        let open = tokio::net::TcpStream::connect((host.as_str(), port));
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, open).await.map_err(|_| late())?;
+        let stream = stream.map_err(|e| format!("SFTP connect {host}:{port}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, client::connect_stream(config, stream, handler)).await
     };
-    let _ = stream.set_nodelay(true);
-    let connected = tokio::time::timeout(HANDSHAKE_TIMEOUT, client::connect_stream(config, stream, handler)).await;
     let mut h = match connected {
-        Err(_) => return Err(format!("SFTP: {host}:{port}: время ожидания подключения истекло")),
+        Err(_) => return Err(late()),
         Ok(Err(e)) => {
             let why = refusal.lock().unwrap_or_else(|e| e.into_inner()).clone();
             return Err(why.unwrap_or_else(|| format!("SFTP connect {host}:{port}: {e}")));
@@ -349,9 +368,10 @@ async fn open(p: &CloudProfile) -> Result<Conn, String> {
         Ok(Ok(h)) => h,
     };
     let login = async {
-        let pass = (!p.secret.is_empty()).then_some(p.secret.as_str());
-        if !p.key_file.is_empty() {
-            let key = russh::keys::load_secret_key(&p.key_file, pass).map_err(|e| format!("SFTP: ключ {}: {e}", p.key_file))?;
+        let pass = (!to.secret.is_empty()).then_some(to.secret);
+        if !to.key_file.is_empty() {
+            let key =
+                russh::keys::load_secret_key(to.key_file, pass).map_err(|e| format!("SFTP: ключ {}: {e}", to.key_file))?;
             return auth_key(&mut h, &user, key).await;
         }
         if let Some(pw) = pass
@@ -373,16 +393,27 @@ async fn open(p: &CloudProfile) -> Result<Conn, String> {
         Ok::<bool, String>(false)
     };
     match tokio::time::timeout(CONNECT_TIMEOUT, login).await {
-        Err(_) => return Err("SFTP: время ожидания входа истекло".into()),
-        Ok(Err(e)) => return Err(e),
-        Ok(Ok(false)) => return Err(format!("SFTP: вход на {host} отклонён (проверьте логин, пароль или ключ)")),
-        Ok(Ok(true)) => {}
+        Err(_) => Err("SFTP: время ожидания входа истекло".into()),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(false)) => Err(format!("SFTP: вход на {host} отклонён (проверьте логин, пароль или ключ)")),
+        Ok(Ok(true)) => Ok(h),
     }
+}
+
+async fn open(p: &CloudProfile) -> Result<Conn, String> {
+    let mut hops: Vec<client::Handle<Handler>> = Vec::new();
+    for j in &p.jumps {
+        let to = Login { endpoint: &j.endpoint, username: &j.username, secret: "", key_file: &j.key_file };
+        let hop = log_in(to, hops.last()).await?;
+        hops.push(hop);
+    }
+    let to = Login { endpoint: &p.endpoint, username: &p.username, secret: &p.secret, key_file: &p.key_file };
+    let h = log_in(to, hops.last()).await?;
     let chan = h.channel_open_session().await.map_err(|e| format!("SFTP: {e}"))?;
     chan.request_subsystem(true, "sftp").await.map_err(|e| format!("SFTP: {e}"))?;
     let sftp = SftpSession::new(chan.into_stream()).await.map_err(|e| format!("SFTP: {e}"))?;
     sftp.set_timeout(IO_TIMEOUT.as_secs());
-    Ok(Conn { handle: h, sftp: Arc::new(sftp) })
+    Ok(Conn { handle: h, sftp: Arc::new(sftp), _hops: hops })
 }
 
 async fn acquire(p: &CloudProfile) -> Result<Conn, String> {
@@ -463,6 +494,7 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
                 remote_id: None,
                 thumbnail_url: None,
                 parent_id: None,
+                media: None,
             });
         }
         Ok(out)
@@ -664,6 +696,7 @@ mod tests {
             root_path: root.into(),
             insecure_tls: false,
             key_file: String::new(),
+            jumps: Vec::new(),
         }
     }
 
@@ -715,5 +748,146 @@ mod tests {
     fn names() {
         assert!(bad_name("a/b") && bad_name("..") && bad_name(""));
         assert!(!bad_name("a b.txt"));
+    }
+
+    /// A small SSH server: the gate forwards "inner.invalid" to `inner`,
+    /// the inner one has an (empty) SFTP service.
+    struct Server {
+        inner: Option<u16>,
+        log: Arc<Mutex<Vec<String>>>,
+        channel: Option<russh::Channel<russh::server::Msg>>,
+    }
+
+    struct NoFiles;
+
+    impl russh_sftp::server::Handler for NoFiles {
+        type Error = russh_sftp::protocol::StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            russh_sftp::protocol::StatusCode::OpUnsupported
+        }
+    }
+
+    impl Server {
+        fn note(&self, what: String) {
+            let name = if self.inner.is_some() { "gate" } else { "inner" };
+            self.log.lock().unwrap().push(format!("{name}: {what}"));
+        }
+    }
+
+    impl russh::server::Handler for Server {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, user: &str, password: &str) -> Result<russh::server::Auth, russh::Error> {
+            self.note(format!("password {user} {password}"));
+            Ok(if self.inner.is_none() { russh::server::Auth::Accept } else { russh::server::Auth::reject() })
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            _: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, russh::Error> {
+            self.note(format!("key {user}"));
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut russh::server::Session,
+        ) -> Result<(), russh::Error> {
+            self.channel = Some(channel);
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn channel_open_direct_tcpip(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            host: &str,
+            port: u32,
+            _: &str,
+            _: u32,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut russh::server::Session,
+        ) -> Result<(), russh::Error> {
+            self.note(format!("forward {host}:{port}"));
+            let mut to = tokio::net::TcpStream::connect(("127.0.0.1", self.inner.unwrap())).await?;
+            reply.accept().await;
+            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut to).await });
+            Ok(())
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            id: russh::ChannelId,
+            _: &str,
+            session: &mut russh::server::Session,
+        ) -> Result<(), russh::Error> {
+            session.channel_success(id)?;
+            russh_sftp::server::run(self.channel.take().unwrap().into_stream(), NoFiles).await;
+            Ok(())
+        }
+    }
+
+    fn key(seed: u8) -> russh::keys::PrivateKey {
+        russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]).into()
+    }
+
+    async fn serve(seed: u8, inner: Option<u16>, log: Arc<Mutex<Vec<String>>>) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = Arc::new(russh::server::Config { keys: vec![key(seed)], ..Default::default() });
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let server = Server { inner, log: log.clone(), channel: None };
+                let config = config.clone();
+                tokio::spawn(async move {
+                    if let Ok(s) = russh::server::run_stream(config, stream, server).await {
+                        let _ = s.await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn goes_through_a_jump_host() {
+        static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        set_host_key_prompt(|q| {
+            ASKED.lock().unwrap().push(q.host.clone());
+            true
+        });
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let file = std::env::temp_dir().join(format!("folderfox-jump-key-{}", std::process::id()));
+        std::fs::write(&file, key(3).to_openssh(Default::default()).unwrap().as_bytes()).unwrap();
+        rt().block_on(async {
+            let inner = serve(1, None, log.clone()).await;
+            let gate = serve(2, Some(inner), log.clone()).await;
+            let mut p = prof("");
+            p.endpoint = "inner.invalid:2022".into();
+            (p.username, p.secret) = ("bob".into(), "secret".into());
+            p.jumps = vec![crate::Jump {
+                endpoint: format!("127.0.0.1:{gate}"),
+                username: "al".into(),
+                key_file: file.to_string_lossy().into_owned(),
+            }];
+            open(&p).await.unwrap();
+            // The password is for the server itself, the gate never sees it.
+            assert_eq!(*log.lock().unwrap(), ["gate: key al", "gate: forward inner.invalid:2022", "inner: password bob secret"]);
+            assert_eq!(*ASKED.lock().unwrap(), ["127.0.0.1", "inner.invalid"]);
+            // Both keys are remembered, and another key behind the gate is refused.
+            open(&p).await.unwrap();
+            assert_eq!(ASKED.lock().unwrap().len(), 2);
+            let other = serve(4, None, log.clone()).await;
+            let gate = serve(2, Some(other), log.clone()).await;
+            p.jumps[0].endpoint = format!("127.0.0.1:{gate}");
+            assert!(open(&p).await.err().unwrap().contains("изменился"));
+        });
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(known_hosts::default_path().unwrap()).unwrap();
     }
 }

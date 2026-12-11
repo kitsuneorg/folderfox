@@ -48,9 +48,14 @@ fn parse(text: &'static str) -> HashMap<&'static str, &'static str> {
         .collect()
 }
 
+/// Every text of the program, Russian and English, `{}` unfilled.
+pub fn templates() -> impl Iterator<Item = &'static str> {
+    EN.iter().flat_map(|(ru, en)| [*ru, *en])
+}
+
 /// `<config>/FolderFox/i18n`.
 pub fn dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("FolderFox").join("i18n"))
+    crate::util::config_dir().map(|d| d.join("i18n"))
 }
 
 /// A language file: its display name and the translations.
@@ -209,6 +214,10 @@ pub fn set_language(code: &str) {
         },
     };
     MODE.store(mode, Ordering::Relaxed);
+    // The ready-made components have their own words.
+    gpui_kit::component::set_locale(if mode == 0 { "ru" } else { "en" });
+    #[cfg(windows)]
+    folderfox_win::tray::set_labels(tr("Открыть FolderFox"), tr("Выход"));
 }
 
 #[allow(dead_code)]
@@ -245,6 +254,153 @@ pub fn export_template() -> Result<PathBuf, String> {
 /// `tr` with values put into `{}` / `{N}`.
 pub fn trf(ru: &'static str, args: &[&dyn Display]) -> String {
     fill(tr(ru), args)
+}
+
+/// A text of ours that is not in the code as a literal here (a label kept in
+/// the settings, an error of a library crate) in the current language.
+fn exact(text: &str) -> Option<&'static str> {
+    let (ru, _) = EN.get_key_value(text)?;
+    Some(tr(ru))
+}
+
+/// `text` translated when it is one of ours, else as it is.
+pub fn label(text: &str) -> &str {
+    exact(text).or_else(|| RU_OF.get(text).map(|ru| tr(ru))).unwrap_or(text)
+}
+
+/// " (copy)", " (copy 2)"... for a copy put next to the original.
+pub fn copy_suffix(n: usize) -> String {
+    if n == 1 { format!(" ({})", tr("копия")) } else { format!(" ({} {n})", tr("копия")) }
+}
+
+/// English text => its Russian key; the first line of the file wins.
+static RU_OF: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    let mut out = HashMap::new();
+    for (ru, en) in include_str!("../i18n/en.tsv").lines().filter(|l| !l.trim_start().starts_with('#')).filter_map(|l| l.split_once('\t')) {
+        out.entry(en).or_insert(ru);
+    }
+    out
+});
+
+/// A text with values, cut at them: what stands between, and which value
+/// goes where.
+struct Shape {
+    ru: &'static str,
+    parts: Vec<&'static str>,
+    order: Vec<usize>,
+    letters: usize,
+}
+
+static SHAPES: LazyLock<Vec<Shape>> = LazyLock::new(|| {
+    let mut out: Vec<Shape> =
+        EN.iter().flat_map(|(ru, en)| [(*ru, *ru), (*ru, *en)]).filter_map(|(ru, text)| shape(ru, text)).collect();
+    // The text that says the most is tried first.
+    out.sort_by(|a, b| b.letters.cmp(&a.letters).then(a.ru.cmp(b.ru)));
+    out
+});
+
+fn shape(ru: &'static str, text: &'static str) -> Option<Shape> {
+    let (mut parts, mut order, mut rest) = (Vec::new(), Vec::new(), text);
+    while let Some(open) = rest.find('{') {
+        let close = open + rest[open..].find('}')?;
+        let inner = &rest[open + 1..close];
+        order.push(if inner.is_empty() { order.len() } else { inner.parse().ok()? });
+        parts.push(&rest[..open]);
+        rest = &rest[close + 1..];
+    }
+    parts.push(rest);
+    let letters = parts.iter().flat_map(|p| p.chars()).filter(|c| c.is_alphabetic()).count();
+    // "{}: {}" would fit anything, and so would a text that is one short word.
+    (!order.is_empty() && (letters >= 3 || ru == "{} × {} мм")).then_some(Shape { ru, parts, order, letters })
+}
+
+/// The values `text` has in the places of `s`.
+fn values<'a>(s: &Shape, text: &'a str) -> Option<Vec<&'a str>> {
+    let (last, first) = (s.parts.last()?, s.parts.first()?);
+    let mut rest = text.strip_prefix(first)?;
+    let mut out = vec![""; s.order.len()];
+    for (i, slot) in s.order.iter().enumerate() {
+        let end = if i + 1 == s.order.len() {
+            rest.ends_with(last).then(|| rest.len() - last.len())?
+        } else {
+            rest.find(s.parts[i + 1])?
+        };
+        if end == 0 {
+            return None;
+        }
+        *out.get_mut(*slot)? = &rest[..end];
+        rest = &rest[(end + s.parts[i + 1].len()).min(rest.len())..];
+    }
+    Some(out)
+}
+
+/// An error in the current language. Errors come as ready text: from the
+/// library crates (which know no languages), from the system, or as
+/// "name: cause" with a cause of either kind. What is not ours stays.
+pub fn say(error: impl Display) -> String {
+    say_text(&error.to_string(), 0)
+}
+
+fn say_text(text: &str, depth: usize) -> String {
+    if depth > 6 || text.len() > 4096 {
+        return text.into();
+    }
+    if let Some(known) = exact(text).or_else(|| RU_OF.get(text).map(|ru| tr(ru))) {
+        return known.into();
+    }
+    for s in SHAPES.iter() {
+        if let Some(mut got) = values(s, text).map(|v| v.into_iter().map(str::to_string).collect::<Vec<_>>()) {
+            // The value after the last colon is the cause; others are names.
+            if let Some(slot) = s.ru.ends_with(": {}").then(|| got.len() - 1) {
+                got[slot] = say_text(&got[slot], depth + 1);
+            }
+            let args: Vec<&dyn Display> = got.iter().map(|v| v as &dyn Display).collect();
+            return trf(s.ru, &args);
+        }
+    }
+    if let Some(known) = system(text) {
+        return known;
+    }
+    match text.split_once(": ") {
+        Some((name, cause)) => format!("{name}: {}", say_text(cause, depth + 1)),
+        None => text.into(),
+    }
+}
+
+/// "Permission denied (os error 13)": the system says it in its own language.
+fn system(text: &str) -> Option<String> {
+    use std::io::ErrorKind as K;
+    let number = text.strip_suffix(')')?.rsplit_once("(os error ")?.1;
+    let code: i32 = number.parse().ok()?;
+    // "file.txt: Permission denied (os error 13)" keeps its name.
+    if text.split_once(": ").is_some_and(|(_, cause)| cause.contains("(os error ")) {
+        return None;
+    }
+    let what = match std::io::Error::from_raw_os_error(code).kind() {
+        K::NotFound => tr("файл или папка не найдены"),
+        K::PermissionDenied => tr("нет доступа"),
+        K::AlreadyExists => tr("такое имя уже есть"),
+        K::StorageFull => tr("на диске не осталось места"),
+        K::QuotaExceeded => tr("превышена квота диска"),
+        K::ReadOnlyFilesystem => tr("диск только для чтения"),
+        K::DirectoryNotEmpty => tr("папка не пуста"),
+        K::IsADirectory => tr("это папка, а не файл"),
+        K::NotADirectory => tr("это не папка"),
+        K::InvalidFilename => tr("недопустимое имя"),
+        K::FileTooLarge => tr("файл слишком большой для этого диска"),
+        K::ResourceBusy | K::ExecutableFileBusy => tr("занято другой программой"),
+        K::CrossesDevices => tr("это другой диск"),
+        K::TooManyLinks => tr("слишком много ссылок на файл"),
+        K::TimedOut => tr("время ожидания истекло"),
+        K::ConnectionRefused => tr("сервер отклонил подключение"),
+        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => tr("соединение оборвалось"),
+        K::NotConnected | K::NetworkDown | K::NetworkUnreachable => tr("нет сети"),
+        K::HostUnreachable => tr("сервер недоступен"),
+        K::AddrInUse => tr("порт занят другой программой"),
+        _ if cfg!(windows) && matches!(code, 32 | 33) => tr("занято другой программой"),
+        _ => return None,
+    };
+    Some(format!("{what} (os error {code})"))
 }
 
 fn fill(template: &str, args: &[&dyn Display]) -> String {
@@ -350,6 +506,171 @@ mod tests {
                 }
             }
         }
+        assert!(missing.is_empty(), "no English for:\n{}", missing.join("\n"));
+    }
+
+    /// The sources of the program and its crates without their tests.
+    fn sources() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut stack = vec![root.join("src"), root.join("crates")];
+        let mut out = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for p in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    if !p.ends_with("tests") {
+                        stack.push(p);
+                    }
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+                    let code: String =
+                        code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+                    let name = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.push((name, code));
+                }
+            }
+        }
+        out
+    }
+
+    /// `format!` places ("{e:?}") as the table has them ("{}").
+    fn as_key(literal: &str) -> String {
+        let place = regex::Regex::new(r"\{[^{}]*\}").unwrap();
+        let joined = regex::Regex::new(r"\\\n\s*").unwrap().replace_all(literal, "").into_owned();
+        place.replace_all(&joined.replace("\\\"", "\"").replace("\\\\", "\\"), "{}").into_owned()
+    }
+
+    #[test]
+    fn ready_texts_are_translated() {
+        let ru = |text: &str| say_text(text, 0);
+        // The test runs in Russian: English texts become Russian ones.
+        assert_eq!(ru("SFTP connect nas:22: the shell does not respond"), "SFTP, подключение к nas:22: Проводник не отвечает");
+        assert_eq!(ru("a.txt: file not found"), "a.txt: файл не найден");
+        assert_eq!(ru("v1.0 is not newer than v2.0"), "v1.0 не новее v2.0");
+        // Ours already, a name, nothing known: as it was.
+        assert_eq!(ru("S3: получено 1 из 2 байт"), "S3: получено 1 из 2 байт");
+        assert_eq!(ru("Archive: boom"), "Archive: boom");
+        assert_eq!(ru(""), "");
+        assert_eq!(label("Image"), RU_OF.get("Image").copied().unwrap_or("Image"));
+        assert_eq!((copy_suffix(1), copy_suffix(3)), (" (копия)".into(), " (копия 3)".into()));
+        #[cfg(unix)]
+        {
+            assert_eq!(ru("a.txt: Permission denied (os error 13)"), "a.txt: нет доступа (os error 13)");
+            assert_eq!(ru("odd (os error 9999)"), "odd (os error 9999)");
+        }
+    }
+
+    #[test]
+    fn values_follow_their_numbers() {
+        let s = shape("k", "{1} of {0}, all").unwrap();
+        assert_eq!(values(&s, "b of a, all"), Some(vec!["a", "b"]));
+        assert_eq!(values(&s, "b of , all"), None);
+        assert_eq!(values(&s, "b for a, all"), None);
+        assert!(shape("k", "{}: {}").is_none());
+    }
+
+    /// A Russian text anywhere in the code has an English one: a library
+    /// crate cannot call `tr`, its texts go through `say` / `label`.
+    #[test]
+    fn no_russian_without_english() {
+        // Not texts of the window: sample data, input in both languages,
+        // tables that hold every language themselves.
+        const OWN: &[&str] = &[
+            "src/i18n.rs",
+            "src/devdata.rs",
+            "src/disk_tree.rs",
+            "src/viewers/numfmt.rs",
+            "src/viewers/font.rs",
+            "crates/folderfox-setup/src/i18n.rs",
+            "crates/folderfox-core/src/layouts.rs",
+        ];
+        const PARTS: &[&str] = &["парол"];
+        let keys: std::collections::HashSet<String> = EN.keys().map(|k| as_key(k)).collect();
+        let re = regex::Regex::new(r#""((?:[^"\\]|\\[\s\S])*)""#).unwrap();
+        let cyrillic = |s: &str| s.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c));
+        let mut missing = Vec::new();
+        for (name, code) in sources().iter().filter(|(n, _)| !OWN.contains(&n.as_str())) {
+            for c in re.captures_iter(code).filter(|c| cyrillic(&c[1])) {
+                let key = as_key(&c[1]);
+                if !keys.contains(&key) && !PARTS.contains(&key.as_str()) {
+                    missing.push(format!("{name}: {key}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no English for:\n{}", missing.join("\n"));
+    }
+
+    /// An English error has a Russian text, so that a Russian window does
+    /// not show it as it is.
+    #[test]
+    fn no_english_error_without_russian() {
+        // Programs without a window of the app, and talk between processes.
+        const OWN: &[&str] = &[
+            "crates/folderfox-setup/",
+            "crates/folderfox-preview-protocol/",
+            "crates/folderfox-win/src/lockers.rs",
+            "src/instance.rs",
+            "src/api.rs",
+        ];
+        // Names of system calls and protocols: the same in every language.
+        const AS_IS: &[&str] = &[
+            "LIMIT_EXCEEDED",
+            "{} wrong password",
+            "mpv_create",
+            "null pidl",
+            "null IStream",
+            "empty HGLOBAL",
+            "unsupported TYMED",
+            "GetData: {}",
+            "OleGetClipboard: {}",
+            "IStream::Read failed: {}",
+            "CryptProtectData failed: {}",
+            "CryptUnprotectData failed: {}",
+            "FSCTL_QUERY_USN_JOURNAL: {}",
+            "STA error: {}",
+            "RegCreateKeyExW({}): {}",
+            "RegSetValueExW({}): {}",
+            "SFTP: {}",
+            "Cloudreve: {}",
+            "Cloudreve {}: {}",
+            "Immich ({}): {}",
+            "rar: {}",
+            "{} (gio: {})",
+        ];
+        let known: std::collections::HashSet<String> =
+            templates().map(as_key).collect();
+        let res = [
+            r#"(?:\bErr|\bok_or|\bbail)\(\s*(?:format!\(\s*)?"((?:[^"\\]|\\.)*)""#,
+            r#"\bok_or_else\(\|\|\s*(?:format!\(\s*)?"((?:[^"\\]|\\.)*)""#,
+            r#"\bmap_err\(\|\w+(?::[^|]*)?\|\s*format!\(\s*"((?:[^"\\]|\\.)*)""#,
+        ]
+        .map(|r| regex::Regex::new(r).unwrap());
+        let mut missing = Vec::new();
+        for (name, code) in sources().iter().filter(|(n, _)| !OWN.iter().any(|o| n.starts_with(o))) {
+            for c in res.iter().flat_map(|r| r.captures_iter(code)) {
+                let key = as_key(&c[1]);
+                let words = key.split(|c: char| !c.is_ascii_alphabetic()).any(|w| w.len() > 2);
+                if words && !known.contains(&key) && !AS_IS.contains(&key.as_str()) {
+                    missing.push(format!("{name}: {key}"));
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "no Russian for:\n{}", missing.join("\n"));
+    }
+
+    /// The switches of the settings take their texts as plain arguments.
+    #[test]
+    fn english_covers_the_settings_pages() {
+        let en = parse(include_str!("../i18n/en.tsv"));
+        let re = regex::Regex::new(r#""((?:[^"\\\n]|\\.)*[а-яё](?:[^"\\\n]|\\.)*)""#).unwrap();
+        let missing: Vec<String> = [include_str!("settings_pages.rs"), include_str!("settings.rs")]
+            .iter()
+            .flat_map(|text| re.captures_iter(text))
+            .map(|c| c[1].replace("\\\"", "\"").replace("\\\\", "\\"))
+            .filter(|key| !en.contains_key(key.as_str()))
+            .collect();
         assert!(missing.is_empty(), "no English for:\n{}", missing.join("\n"));
     }
 

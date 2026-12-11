@@ -28,6 +28,33 @@ impl Lang {
         Lang::pick(crate::win::ui_language(), env.as_deref())
     }
 
+    /// An error in this language. Errors are worded in English where they
+    /// happen (a silent install prints them); the window shows them this way.
+    pub fn explain(self, error: &str) -> String {
+        if self == Lang::En {
+            return error.into();
+        }
+        // "folder" is a problem: the problem may have its own line below.
+        let (subject, problem) = match error.strip_prefix('"').and_then(|e| e.split_once("\" ")) {
+            Some((path, rest)) => (format!("«{path}»: "), rest),
+            None => (String::new(), error),
+        };
+        for (en, ru) in ERRORS_RU {
+            match en.split_once("{}") {
+                None if *en == problem => return format!("{subject}{ru}"),
+                None => {}
+                Some((head, tail)) => {
+                    let value = problem.strip_prefix(head).and_then(|p| p.strip_suffix(tail));
+                    if let Some(value) = value {
+                        let value = ERRORS_RU.iter().find(|(en, _)| *en == value).map_or(value, |(_, ru)| ru);
+                        return format!("{subject}{}", ru.replace("{}", value));
+                    }
+                }
+            }
+        }
+        error.into()
+    }
+
     pub fn s(self) -> &'static Strings {
         match self {
             Lang::Ru => &RU,
@@ -35,6 +62,31 @@ impl Lang {
         }
     }
 }
+
+const ERRORS_RU: &[(&str, &str)] = &[
+    ("cancelled", "отменено"),
+    ("is not a usable folder: {}", "эта папка не подходит: {}"),
+    ("it contains forbidden characters", "в имени есть недопустимые символы"),
+    ("network and device paths are not supported", "сетевые пути и пути устройств не поддерживаются"),
+    ("it must be an absolute path like C:\\Folder", "нужен полный путь вида C:\\Папка"),
+    ("it contains empty, \".\" or \"..\" parts", "в пути есть пустые части, «.» или «..»"),
+    ("a part of it ends with a space or dot, or contains a colon", "часть пути кончается пробелом или точкой либо содержит двоеточие"),
+    ("is a drive root; pick a folder", "это корень диска, выберите папку"),
+    ("is a system or profile folder; pick a subfolder (for example {})", "это системная папка или папка профиля, выберите вложенную (например, {})"),
+    ("contains system or profile folders; pick a subfolder", "внутри есть системные папки или папки профиля, выберите вложенную"),
+    ("is inside the Windows folder", "это папка внутри Windows"),
+    ("does not contain a FolderFox install", "здесь нет установленного FolderFox"),
+    ("is not the all-users install of FolderFox", "это не установка FolderFox для всех пользователей"),
+    ("an all-users install must be inside {}", "установка для всех пользователей должна быть внутри {}"),
+    ("the administrator step failed (exit code {})", "шаг с правами администратора не удался (код {})"),
+    ("could not start the administrator step: {}", "шаг с правами администратора не запустился: {}"),
+    ("the elevated process did not start", "процесс с правами администратора не запустился"),
+    ("no exit code from the elevated process", "процесс с правами администратора не сообщил результат"),
+    ("could not create a temporary folder", "не удалось создать временную папку"),
+    ("not supported on this system", "не поддерживается в этой системе"),
+    ("registry {}", "реестр {}"),
+    ("folderfox.exe: access denied", "folderfox.exe: нет доступа"),
+];
 
 pub struct Strings {
     pub tagline: &'static str,
@@ -170,6 +222,24 @@ mod tests {
         assert_eq!(Lang::pick(Some(0x0419), Some("en_US")), Lang::Ru);
         assert_eq!(Lang::pick(Some(0x0809), Some("ru_RU")), Lang::En);
         assert_eq!(Lang::pick(Some(0x0422), None), Lang::En);
+    }
+
+    #[test]
+    fn errors_are_explained() {
+        let ru = |e: &str| Lang::Ru.explain(e);
+        assert_eq!(ru("\"C:\\\" is a drive root; pick a folder"), "«C:\\»: это корень диска, выберите папку");
+        assert_eq!(
+            ru("\"x\" is not a usable folder: it contains forbidden characters"),
+            "«x»: эта папка не подходит: в имени есть недопустимые символы"
+        );
+        assert_eq!(ru("the administrator step failed (exit code 5)"), "шаг с правами администратора не удался (код 5)");
+        assert_eq!(ru("something else"), "something else");
+        assert_eq!(Lang::En.explain("cancelled"), "cancelled");
+        // Every folder error of the safety check has a line.
+        for dir in ["C:\\", "C:\\Windows\\x", "C:\\Users", "\\\\nas\\x", "x", "C:\\a..\\b", "C:\\a\\..\\b", "C:\\a?b"] {
+            let error = crate::safety::check_install_dir_in(dir, &Default::default()).unwrap_err();
+            assert!(!ru(&error).contains(" is ") && !ru(&error).contains(" it "), "{error}");
+        }
     }
 
     #[test]

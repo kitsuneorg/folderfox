@@ -1,0 +1,908 @@
+//! Plugins: separate programs FolderFox starts when one of their actions is
+//! used. This file has the installed list, installing and removing, and the
+//! running processes; the words exchanged are in `crates/folderfox-plugin`,
+//! the dialogs and the settings page in `plugins_ui`.
+//!
+//! Jobs of a plugin are ordinary jobs of the operations list. A plugin leaves
+//! when it has nothing to do and is started again when needed.
+//!
+//! Only packages signed with the release key are installed. The package and
+//! its signature stay next to the files, and before every start the files are
+//! compared with them: a replaced program or an added library is not run.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+
+use folderfox_plugin::{API, Field, FromPlugin, MAX_LINE, Manifest, Permission, Phase, RESUME_FILE, ToPlugin, Values};
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::{tr, trf};
+use crate::ops::Job;
+
+/// Largest package and its contents.
+const MAX_PACKAGE: u64 = 64 * 1024 * 1024;
+const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
+const MAX_FILES: usize = 64;
+/// The package a plugin was installed from and its signature, in its folder.
+/// Names in a package never start with a dot.
+const PACKAGE: &str = ".package.zip";
+const SIGNATURE: &str = ".package.minisig";
+/// Time a plugin has to save its state after its input is closed.
+const LEAVE: Duration = Duration::from_secs(5);
+const MAX_JOBS: usize = 2000;
+
+/// Saved in the general settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub on: bool,
+    /// Installed plugins that are switched off.
+    pub off: BTreeSet<String>,
+    /// Options by plugin.
+    pub values: BTreeMap<String, Values>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { on: true, off: BTreeSet::new(), values: BTreeMap::new() }
+    }
+}
+
+impl Prefs {
+    pub fn active(&self, id: &str) -> bool {
+        self.on && !self.off.contains(id)
+    }
+}
+
+/// A plugin FolderFox offers to install. The package is an asset of the
+/// release of this very version, signed like the program itself.
+pub struct Offer {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub about: &'static str,
+    pub permissions: &'static [Permission],
+}
+
+pub const CATALOG: [Offer; 1] = [Offer {
+    id: "downloader",
+    name: "Загрузчик",
+    about: "Скачивает файлы в несколько потоков с докачкой, торренты, видео и галереи с сайтов. Принимает ссылки из браузера.",
+    permissions: &[Permission::Network, Permission::Files, Permission::Programs, Permission::Browser],
+}];
+
+#[derive(Clone, Debug)]
+pub struct Installed {
+    pub manifest: Manifest,
+    pub dir: PathBuf,
+    /// The files are those of a package we signed. Checked again before every
+    /// start; here for the interface.
+    pub sound: bool,
+}
+
+impl Installed {
+    /// Can be run by this FolderFox.
+    pub fn usable(&self) -> bool {
+        self.sound && fits(&self.manifest)
+    }
+}
+
+pub enum Event {
+    /// A message of a plugin: its name and the text.
+    Say(String, String),
+    Open(PathBuf),
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where plugins and downloaded programs live.
+pub fn local_dir() -> Option<PathBuf> {
+    let portable = matches!(crate::settings_file::portable(), crate::settings_file::Portable::On);
+    if portable || std::env::var_os("FOLDERFOX_CONFIG_DIR").is_some() {
+        crate::util::config_dir()
+    } else {
+        dirs::data_local_dir().map(|d| d.join("FolderFox"))
+    }
+}
+
+fn root() -> Option<PathBuf> {
+    local_dir().map(|d| d.join("plugins"))
+}
+
+/// Files of the plugin itself: lists, tools it downloaded.
+fn data_dir(id: &str) -> Option<PathBuf> {
+    root().map(|r| r.join("data").join(id))
+}
+
+static LIST: Mutex<Option<Arc<Vec<Installed>>>> = Mutex::new(None);
+
+fn scan() -> Vec<Installed> {
+    let Some(entries) = root().and_then(|r| std::fs::read_dir(r).ok()) else { return Vec::new() };
+    let mut out: Vec<Installed> = entries
+        .flatten()
+        .filter_map(|e| {
+            let dir = e.path();
+            let text = crate::util::read_limited(&dir.join("plugin.json"), MAX_LINE as u64).ok()?;
+            let manifest = Manifest::parse(std::str::from_utf8(&text).ok()?).ok()?;
+            if e.file_name().to_str() != Some(manifest.id.as_str()) {
+                return None;
+            }
+            // What it says about itself is taken only from the signed package.
+            Some(match check_files(&dir, &crate::updater::plugin_key()) {
+                Ok((signed, _)) if signed.id == manifest.id => Installed { manifest: signed, dir, sound: true },
+                _ => Installed { manifest, dir, sound: false },
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    out
+}
+
+/// The installed plugins.
+pub fn list() -> Arc<Vec<Installed>> {
+    lock(&LIST).get_or_insert_with(|| Arc::new(scan())).clone()
+}
+
+fn find(id: &str) -> Option<Installed> {
+    list().iter().find(|p| p.manifest.id == id).cloned()
+}
+
+fn reload() {
+    let fresh = Arc::new(scan());
+    *lock(&LIST) = Some(fresh);
+}
+
+/// A plugin this FolderFox can talk to.
+pub fn fits(m: &Manifest) -> bool {
+    m.api == API
+}
+
+/// Values of `fields`: the saved ones, else the defaults.
+pub fn filled(fields: &[Field], saved: Option<&Values>) -> Values {
+    fields
+        .iter()
+        .map(|f| (f.id.clone(), saved.and_then(|s| s.get(&f.id)).unwrap_or(&f.default).clone()))
+        .collect()
+}
+
+// ---- Packages ----
+
+/// `folderfox-v0.2.0-plugin-downloader-windows-x64.zip`, as CI names it.
+pub fn asset(id: &str, version: &str) -> String {
+    let os = if cfg!(windows) { "windows" } else { "linux" };
+    format!("folderfox-v{version}-plugin-{id}-{os}-x64.zip")
+}
+
+/// Installs a plugin of the catalogue: from the `plugins` folder next to the
+/// program when the package is there, else from the release.
+pub fn install_offer(id: &str, mirror: &str) -> Result<(), String> {
+    let version = crate::updater::CURRENT_VERSION;
+    let name = asset(id, version);
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("plugins").join(&name)));
+    let (zip, sig) = match beside.filter(|p| p.is_file()) {
+        Some(p) => read_package(&p)?,
+        None => crate::updater::download_with_signature(mirror, version, &name, MAX_PACKAGE)?,
+    };
+    install(&zip, &sig, Some(id))
+}
+
+/// Installs a package the user picked. It needs our signature like any other.
+pub fn install_file(path: &Path) -> Result<(), String> {
+    let (zip, sig) = read_package(path)?;
+    install(&zip, &sig, None)
+}
+
+/// A package on disk and the signature next to it (`<package>.minisig`).
+fn read_package(path: &Path) -> Result<(Vec<u8>, String), String> {
+    let mut sig = path.as_os_str().to_owned();
+    sig.push(".minisig");
+    let sig = crate::util::read_limited(Path::new(&sig), 16 * 1024)
+        .map_err(|_| tr("Рядом с плагином нет файла подписи (.minisig). Без неё плагин не ставится.").to_string())?;
+    Ok((crate::util::read_limited(path, MAX_PACKAGE)?, String::from_utf8_lossy(&sig).into_owned()))
+}
+
+struct Package {
+    manifest: Manifest,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+/// Checks the signature and reads the package. Nothing of it is looked at
+/// before the signature is known to be ours.
+fn open_package(zip: &[u8], sig: &str, key: &str) -> Result<Package, String> {
+    let (version, name) = crate::updater::signed_for(zip, sig, key)
+        .map_err(|e| trf("Подпись плагина не подходит, он не установлен: {}", &[&e]))?;
+    let files = unpack(zip)?;
+    let manifest = files.iter().find(|(n, _)| n == "plugin.json").ok_or("no plugin.json in the package")?;
+    let manifest = Manifest::parse(std::str::from_utf8(&manifest.1).map_err(|e| e.to_string())?)?;
+    // Another file of a release, renamed, is not a plugin.
+    if version != manifest.version || name != asset(&manifest.id, &version) {
+        return Err(format!("signed as {name} {version}"));
+    }
+    let program = manifest.program_file();
+    if !files.iter().any(|(n, _)| *n == program) {
+        return Err(format!("{program} is not in the package"));
+    }
+    Ok(Package { manifest, files })
+}
+
+/// Opens a file so that, on Windows, nobody can change or replace it while
+/// the handle lives.
+fn open_held(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        how.share_mode(1); // FILE_SHARE_READ
+    }
+    // Another program may be reading or scanning a fresh file.
+    for _ in 0..10 {
+        match how.open(path) {
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => std::thread::sleep(Duration::from_millis(100)),
+            result => return result,
+        }
+    }
+    how.open(path)
+}
+
+/// Compares the folder of a plugin with its signed package: the same files
+/// with the same contents and nothing else (a library next to the program
+/// would be loaded by it). Keep the handles until the program has started.
+fn check_files(dir: &Path, key: &str) -> Result<(Manifest, Vec<std::fs::File>), String> {
+    let changed = || tr("Файлы плагина изменены или не подписаны. Установите его заново.").to_string();
+    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    let real_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    if !real_dir || !plain(&dir.join(PACKAGE)) || !plain(&dir.join(SIGNATURE)) {
+        return Err(changed());
+    }
+    let zip = crate::util::read_limited(&dir.join(PACKAGE), MAX_PACKAGE)?;
+    let sig = crate::util::read_limited(&dir.join(SIGNATURE), 16 * 1024)?;
+    let package = open_package(&zip, &String::from_utf8_lossy(&sig), key).map_err(|_| changed())?;
+    let mut held = Vec::new();
+    for (name, data) in &package.files {
+        let path = dir.join(name);
+        if !plain(&path) {
+            return Err(changed());
+        }
+        let file = open_held(&path).map_err(|e| e.to_string())?;
+        let mut now = Vec::with_capacity(data.len() + 1);
+        (&file).take(data.len() as u64 + 1).read_to_end(&mut now).map_err(|e| e.to_string())?;
+        if now != *data {
+            return Err(changed());
+        }
+        held.push(file);
+    }
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        if name != PACKAGE && name != SIGNATURE && !package.files.iter().any(|(n, _)| name == n.as_str()) {
+            return Err(changed());
+        }
+    }
+    Ok((package.manifest, held))
+}
+
+/// Reads the files of a package. They all lie at its top.
+fn unpack(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut arc = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| e.to_string())?;
+    if arc.len() > MAX_FILES {
+        return Err("too many files in the package".into());
+    }
+    let mut left = MAX_UNPACKED;
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..arc.len() {
+        let f = arc.by_index(i).map_err(|e| e.to_string())?;
+        let name = f.name().map_err(|e| e.to_string())?.into_owned();
+        if !f.is_file() || !folderfox_plugin::plain_name(&name) {
+            return Err(format!("unexpected entry in the package: {name}"));
+        }
+        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+            return Err(format!("duplicate {name} in the package"));
+        }
+        let mut data = Vec::new();
+        f.take(left + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        left = left.checked_sub(data.len() as u64).ok_or("the package is too large")?;
+        out.push((name, data));
+    }
+    Ok(out)
+}
+
+fn install(zip: &[u8], sig: &str, expected: Option<&str>) -> Result<(), String> {
+    let root = root().ok_or("no folder for plugins")?;
+    let package = open_package(zip, sig, &crate::updater::plugin_key())?;
+    // An old package with a known hole has a good signature too.
+    if package.manifest.version != crate::updater::CURRENT_VERSION {
+        return Err(tr("Плагин сделан для другой версии FolderFox").into());
+    }
+    let id = install_into(&root, &package, zip, sig, expected)?;
+    crate::report::note(format!("plugin {id} installed"));
+    reload();
+    Ok(())
+}
+
+fn install_into(
+    root: &Path,
+    package: &Package,
+    zip: &[u8],
+    sig: &str,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    let Package { manifest, files } = package;
+    if !fits(manifest) {
+        return Err(tr("Плагин сделан для другой версии FolderFox").into());
+    }
+    if expected.is_some_and(|id| id != manifest.id) || manifest.id == "data" {
+        return Err(format!("unexpected plugin: {}", manifest.id));
+    }
+    let io = |e: std::io::Error| e.to_string();
+    let (fresh, old) = (root.join(format!(".new-{}", manifest.id)), root.join(format!(".old-{}", manifest.id)));
+    for dir in [&fresh, &old] {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).map_err(io)?;
+        }
+    }
+    let made = (|| {
+        std::fs::create_dir_all(&fresh).map_err(io)?;
+        std::fs::write(fresh.join(PACKAGE), zip).map_err(io)?;
+        std::fs::write(fresh.join(SIGNATURE), sig).map_err(io)?;
+        for (name, data) in files {
+            let path = fresh.join(name);
+            std::fs::write(&path, data).map_err(io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = if *name == manifest.program_file() { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).map_err(io)?;
+            }
+        }
+        stop(&manifest.id);
+        let home = root.join(&manifest.id);
+        if home.exists() {
+            std::fs::rename(&home, &old).map_err(io)?;
+        }
+        if let Err(e) = std::fs::rename(&fresh, &home) {
+            let _ = std::fs::rename(&old, &home);
+            return Err(e.to_string());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&fresh);
+    let _ = std::fs::remove_dir_all(&old);
+    made.map(|_| manifest.id.clone())
+}
+
+/// Removes a plugin with its own files. What it downloaded for the user stays.
+pub fn remove(id: &str) -> Result<(), String> {
+    let plugin = find(id).ok_or("no such plugin")?;
+    stop(id);
+    // Lets the plugin undo what it did outside its folder (browser link).
+    if let Ok((manifest, _held)) = check_files(&plugin.dir, &crate::updater::plugin_key()) {
+        let program = plugin.dir.join(manifest.program_file());
+        let mut cmd = Command::new(&program);
+        cmd.arg("--uninstall").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        quiet(&mut cmd);
+        if let Ok(mut child) = cmd.spawn() {
+            leave(&mut child);
+        }
+    }
+    // Renamed first: a plugin a browser still runs stays whole then.
+    let gone = plugin.dir.with_file_name(format!(".old-{id}"));
+    let _ = std::fs::remove_dir_all(&gone);
+    std::fs::rename(&plugin.dir, &gone)
+        .map_err(|e| trf("Плагин занят, закройте браузер и повторите: {}", &[&e]))?;
+    let _ = std::fs::remove_dir_all(&gone);
+    if let Some(data) = data_dir(id) {
+        let _ = std::fs::remove_dir_all(data);
+    }
+    crate::report::note(format!("plugin {id} removed"));
+    reload();
+    Ok(())
+}
+
+// ---- Running ----
+
+struct Track {
+    job: Arc<Job>,
+    paused: bool,
+    cancelled: bool,
+    phase: Phase,
+}
+
+type Jobs = Arc<Mutex<HashMap<String, Track>>>;
+
+struct Session {
+    tx: mpsc::Sender<ToPlugin>,
+    sent: Arc<AtomicU64>,
+    child: Arc<Mutex<Child>>,
+    serial: u64,
+}
+
+static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+static EVENTS: OnceLock<futures::channel::mpsc::UnboundedSender<Event>> = OnceLock::new();
+/// What a plugin is told when it starts; kept in step with the settings.
+static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
+
+#[derive(Clone, PartialEq)]
+struct Setup {
+    language: String,
+    prefs: Prefs,
+    convert: crate::convert::ConvertConfig,
+}
+
+fn quiet(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
+/// Waits for a process that was asked to leave, then ends it.
+fn leave(child: &mut Child) {
+    let until = Instant::now() + LEAVE;
+    while Instant::now() < until {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Closes the input of a running plugin and waits for it to leave.
+pub fn stop(id: &str) {
+    let Some(session) = lock(&SESSIONS).remove(id) else { return };
+    drop(session.tx);
+    leave(&mut lock(&session.child));
+}
+
+/// Applies the settings: stops what was switched off, tells the others their
+/// options, starts those with unfinished work.
+pub fn apply(g: &crate::settings::General) {
+    let new = Setup { language: g.language.clone(), prefs: g.plugins.clone(), convert: g.convert.clone() };
+    {
+        let mut setup = lock(&SETUP);
+        if setup.as_ref() == Some(&new) {
+            return;
+        }
+        *setup = Some(new);
+    }
+    std::thread::spawn(|| {
+        let Some(Setup { prefs, .. }) = lock(&SETUP).clone() else { return };
+        for p in list().iter() {
+            let id = p.manifest.id.as_str();
+            if !prefs.active(id) {
+                stop(id);
+            } else if !tell(id, ToPlugin::Settings { settings: filled(&p.manifest.settings, prefs.values.get(id)) })
+                && data_dir(id).is_some_and(|d| d.join(RESUME_FILE).is_file())
+            {
+                let _ = start(p);
+            }
+        }
+    });
+}
+
+/// Sends to a plugin that is running.
+fn tell(id: &str, msg: ToPlugin) -> bool {
+    let sessions = lock(&SESSIONS);
+    let Some(s) = sessions.get(id) else { return false };
+    s.sent.fetch_add(1, Ordering::SeqCst);
+    s.tx.send(msg).is_ok()
+}
+
+/// Sends to a plugin, starting it when needed. Not for the UI thread.
+fn deliver(id: &str, msg: ToPlugin) -> Result<(), String> {
+    if tell(id, msg.clone()) {
+        return Ok(());
+    }
+    let plugin = find(id).ok_or_else(|| tr("Плагин не установлен").to_string())?;
+    if !lock(&SETUP).as_ref().is_some_and(|s| s.prefs.active(id)) {
+        return Err(tr("Плагин выключен").into());
+    }
+    start(&plugin)?;
+    if tell(id, msg) { Ok(()) } else { Err(tr("Плагин не отвечает").into()) }
+}
+
+/// Runs an action; a failure is shown as a message.
+pub fn run(id: &str, action: &str, dir: Option<PathBuf>, paths: Vec<PathBuf>, values: Values) {
+    let (id, action) = (id.to_string(), action.to_string());
+    std::thread::spawn(move || {
+        if let Err(e) = deliver(&id, ToPlugin::Run { action, dir, paths, values }) {
+            say(&id, trf("Не удалось запустить плагин: {}", &[&crate::i18n::say(&e)]));
+        }
+    });
+}
+
+/// Another program left something for the plugin in its data folder.
+pub fn wake(id: &str) {
+    if folderfox_plugin::valid_id(id) {
+        let id = id.to_string();
+        std::thread::spawn(move || deliver(&id, ToPlugin::Wake));
+    }
+}
+
+fn say(id: &str, text: String) {
+    let lang = lock(&SETUP).as_ref().map(|s| s.language.clone()).unwrap_or_default();
+    let name = find(id).map_or_else(|| id.to_string(), |p| p.manifest.name.get(&lang).to_string());
+    if let Some(tx) = EVENTS.get() {
+        let _ = tx.unbounded_send(Event::Say(name, text));
+    }
+}
+
+/// Messages of the plugins, for the UI thread. Taken once.
+pub fn events() -> futures::channel::mpsc::UnboundedReceiver<Event> {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let _ = EVENTS.set(tx);
+    rx
+}
+
+/// The file to start FolderFox with later: inside an AppImage the program
+/// itself lies in a folder that goes away.
+fn own_program() -> PathBuf {
+    let image = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file());
+    image.or_else(|| std::env::current_exe().ok()).unwrap_or_default()
+}
+
+fn start(plugin: &Installed) -> Result<(), String> {
+    let mut sessions = lock(&SESSIONS);
+    if sessions.contains_key(&plugin.manifest.id) {
+        return Ok(());
+    }
+    // `held` keeps the files from being replaced until the program runs.
+    let (manifest, held) = check_files(&plugin.dir, &crate::updater::plugin_key())?;
+    let m = &manifest;
+    if m.id != plugin.manifest.id {
+        return Err(format!("unexpected plugin: {}", m.id));
+    }
+    if !fits(m) {
+        return Err(tr("Плагин сделан для другой версии FolderFox").into());
+    }
+    let data = data_dir(&m.id).ok_or("no data folder")?;
+    std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(plugin.dir.join(m.program_file()));
+    cmd.current_dir(&data).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    quiet(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    drop(held);
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("no pipes".into());
+    };
+    let Some(Setup { language, prefs, convert }) = lock(&SETUP).clone() else { return Err("not set up yet".into()) };
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send(ToPlugin::Hello {
+        lang: language,
+        data,
+        host: own_program(),
+        downloads: dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default(),
+        settings: filled(&m.settings, prefs.values.get(&m.id)),
+        ffmpeg: crate::convert::ffmpeg_path(&convert),
+    });
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let (jobs, sent): (Jobs, _) = (Arc::default(), Arc::new(AtomicU64::new(1)));
+    let gone = Arc::new(AtomicBool::new(false));
+    std::thread::spawn({
+        let (jobs, gone, sent) = (jobs.clone(), gone.clone(), sent.clone());
+        move || write_loop(stdin, rx, &jobs, &gone, &sent)
+    });
+    std::thread::spawn({
+        let (id, sent) = (m.id.clone(), sent.clone());
+        move || {
+            read_loop(&id, stdout, &jobs, &sent, serial);
+            gone.store(true, Ordering::Relaxed);
+            let was_running = lock(&SESSIONS).get(&id).is_some_and(|s| s.serial == serial);
+            let ended = if was_running { lock(&SESSIONS).remove(&id) } else { None };
+            if let Some(s) = ended {
+                leave(&mut lock(&s.child));
+            }
+            for (_, t) in lock(&jobs).drain() {
+                let why = was_running.then(|| tr("плагин неожиданно завершился").to_string());
+                crate::ops::finish_plugin_job(&t.job, why);
+            }
+        }
+    });
+    sessions.insert(m.id.clone(), Session { tx, sent, child: Arc::new(Mutex::new(child)), serial });
+    Ok(())
+}
+
+/// Writes the messages, and the pauses and cancels pressed on the jobs.
+fn write_loop(mut to: impl std::io::Write, rx: mpsc::Receiver<ToPlugin>, jobs: &Jobs, gone: &AtomicBool, sent: &AtomicU64) {
+    let mut write = |msg: &ToPlugin| {
+        let Ok(mut line) = serde_json::to_string(msg) else { return true };
+        line.push('\n');
+        to.write_all(line.as_bytes()).and_then(|_| to.flush()).is_ok()
+    };
+    while !gone.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(msg) => {
+                if !write(&msg) {
+                    return;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        let mut news = Vec::new();
+        for (id, t) in lock(jobs).iter_mut() {
+            if t.job.cancel.load(Ordering::Relaxed) && !std::mem::replace(&mut t.cancelled, true) {
+                news.push(ToPlugin::Cancel { job: id.clone() });
+            }
+            let paused = t.job.paused.load(Ordering::Relaxed);
+            if std::mem::replace(&mut t.paused, paused) != paused {
+                news.push(ToPlugin::Pause { job: id.clone(), on: paused });
+            }
+        }
+        sent.fetch_add(news.len() as u64, Ordering::SeqCst);
+        if !news.iter().all(&mut write) {
+            return;
+        }
+    }
+}
+
+fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, serial: u64) {
+    let mut from = BufReader::new(from);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match from.by_ref().take(MAX_LINE as u64).read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 && line.ends_with(b"\n") => {}
+            _ => return,
+        }
+        match serde_json::from_slice(&line) {
+            Ok(FromPlugin::Job { job }) => show_job(jobs, job),
+            Ok(FromPlugin::Say { text }) => say(id, text.chars().take(500).collect()),
+            Ok(FromPlugin::Open { path }) => {
+                if let Some(tx) = EVENTS.get().filter(|_| path.is_absolute() && path.is_dir()) {
+                    let _ = tx.unbounded_send(Event::Open(path));
+                }
+            }
+            Ok(FromPlugin::Idle { seen }) => {
+                let mut sessions = lock(&SESSIONS);
+                let idle = sessions.get(id).is_some_and(|s| s.serial == serial) && seen == sent.load(Ordering::SeqCst);
+                let session = if idle { sessions.remove(id) } else { None };
+                drop(sessions);
+                if let Some(s) = session {
+                    drop(s.tx);
+                    leave(&mut lock(&s.child));
+                    return;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Puts the state a plugin reports on the job of the operations list.
+fn show_job(jobs: &Jobs, state: folderfox_plugin::Job) {
+    let mut jobs = lock(jobs);
+    if !jobs.contains_key(&state.id) {
+        // A plugin has no say over how much the list can take.
+        if state.phase.is_over() && state.error.is_empty() || jobs.len() >= MAX_JOBS {
+            return;
+        }
+        let job = crate::ops::plugin_job(state.dest.clone());
+        let t = Track { job, paused: false, cancelled: false, phase: Phase::Running };
+        jobs.insert(state.id.clone(), t);
+    }
+    let Some(t) = jobs.get_mut(&state.id) else { return };
+    let short = |s: &str| s.chars().take(300).collect::<String>();
+    *lock(&t.job.title) = short(&state.title);
+    *lock(&t.job.current) = short(&state.note);
+    t.job.done_bytes.store(state.done, Ordering::Relaxed);
+    t.job.total_bytes.store(state.total, Ordering::Relaxed);
+    t.job.queued.store(state.phase == Phase::Queued, Ordering::Relaxed);
+    let (was, now) = (t.phase == Phase::Paused, state.phase == Phase::Paused);
+    if was != now {
+        t.paused = now;
+        t.job.paused.store(now, Ordering::Relaxed);
+    }
+    t.phase = state.phase;
+    if state.phase.is_over() {
+        if state.phase == Phase::Cancelled {
+            t.job.cancel.store(true, Ordering::Relaxed);
+        }
+        // The job was made before the plugin knew the folder.
+        *lock(&t.job.current) = crate::fs::display_name(&state.dest);
+        let error = (state.phase == Phase::Failed)
+            .then(|| if state.error.is_empty() { tr("ошибка").to_string() } else { short(&state.error) });
+        crate::ops::finish_plugin_job(&t.job, error);
+        jobs.remove(&state.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn the_catalogue_tells_what_the_plugin_says() {
+        let m = Manifest::parse(include_str!("../plugins/downloader/plugin.json")).unwrap();
+        let offer = CATALOG.iter().find(|o| o.id == m.id).unwrap();
+        assert_eq!(m.version, crate::updater::CURRENT_VERSION);
+        assert_eq!(m.permissions, offer.permissions);
+        assert_eq!((m.name.get("ru"), m.about.get("ru")), (offer.name, offer.about));
+        let english = include_str!("../i18n/en.tsv");
+        for (ru, en) in [(offer.name, m.name.get("en")), (offer.about, m.about.get("en"))] {
+            assert!(english.lines().any(|l| l.split_once('\t') == Some((ru, en))), "{ru}");
+        }
+    }
+
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in files {
+            w.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn manifest(id: &str, api: u32) -> String {
+        format!(r#"{{"api":{api},"id":"{id}","version":"1","name":{{"en":"X"}},"about":{{"en":"x"}},"program":"prog"}}"#)
+    }
+
+    /// A key made for the test, as minisign writes it.
+    fn key(seed: u8) -> (ed25519_dalek::SigningKey, String) {
+        use base64::Engine as _;
+        let secret = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let mut public = b"Ed\x01\x02\x03\x04\x05\x06\x07\x08".to_vec();
+        public.extend(secret.verifying_key().to_bytes());
+        (secret, base64::engine::general_purpose::STANDARD.encode(public))
+    }
+
+    /// What `minisign -S -t <comment>` makes.
+    fn sign(secret: &ed25519_dalek::SigningKey, data: &[u8], comment: &str) -> String {
+        use base64::Engine as _;
+        use blake2::Digest as _;
+        use ed25519_dalek::Signer as _;
+        let b64 = |d: &[u8]| base64::engine::general_purpose::STANDARD.encode(d);
+        let sig = secret.sign(&blake2::Blake2b512::digest(data)).to_bytes();
+        let mut line = b"ED\x01\x02\x03\x04\x05\x06\x07\x08".to_vec();
+        line.extend(sig);
+        let all = secret.sign(&[&sig[..], comment.as_bytes()].concat()).to_bytes();
+        format!("untrusted comment: x\n{}\ntrusted comment: {comment}\n{}\n", b64(&line), b64(&all))
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("folderfox-plugins-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    fn comment(id: &str) -> String {
+        format!("folderfox 1 {}", asset(id, "1"))
+    }
+
+    #[test]
+    fn installs_and_replaces_a_package() {
+        let root = temp("install");
+        let (secret, public) = key(1);
+        let program = format!("prog{}", std::env::consts::EXE_SUFFIX);
+        let put = |id: &str, files: &[(&str, &[u8])], expected: Option<&str>| {
+            let zip = zip_of(files);
+            let sig = sign(&secret, &zip, &comment(id));
+            let package = open_package(&zip, &sig, &public)?;
+            install_into(&root, &package, &zip, &sig, expected)
+        };
+        let m = manifest("demo", API);
+        let with = |body: &'static [u8]| [("plugin.json", m.as_bytes()), (program.as_str(), body)];
+        assert_eq!(put("demo", &with(b"one"), Some("demo")).unwrap(), "demo");
+        assert_eq!(put("demo", &with(b"two"), None).unwrap(), "demo");
+        assert_eq!(std::fs::read(root.join("demo").join(&program)).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+        // Another plugin than the one asked for, another API, no program, a path.
+        let pack = |m: &str| zip_of(&[("plugin.json", m.as_bytes()), (&program, b"x")]);
+        let bad = |id: &str, m: &str, expected| {
+            let zip = pack(m);
+            let sig = sign(&secret, &zip, &comment(id));
+            open_package(&zip, &sig, &public).and_then(|p| install_into(&root, &p, &zip, &sig, expected)).is_err()
+        };
+        assert!(bad("other", &manifest("other", API), Some("demo")));
+        assert!(bad("data", &manifest("data", API), None));
+        assert!(bad("demo", &manifest("demo", API + 1), None));
+        assert!(put("demo", &[("plugin.json", m.as_bytes())], None).is_err());
+        assert!(put("demo", &[("plugin.json", m.as_bytes()), (&program, b"x"), ("../evil", b"x")], None).is_err());
+        assert_eq!(std::fs::read(root.join("demo").join(&program)).unwrap(), b"two");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_our_signature_opens_a_package() {
+        let ((ours, public), (theirs, _)) = (key(1), key(2));
+        let program = format!("prog{}", std::env::consts::EXE_SUFFIX);
+        let zip = zip_of(&[("plugin.json", manifest("demo", API).as_bytes()), (&program, b"x")]);
+        let good = sign(&ours, &zip, &comment("demo"));
+        assert!(open_package(&zip, &good, &public).is_ok());
+        assert!(open_package(&zip, "", &public).is_err());
+        assert!(open_package(&zip, &sign(&theirs, &zip, &comment("demo")), &public).is_err());
+        // One more byte; signed as another plugin, version or file of the release.
+        assert!(open_package(&[&zip[..], b"x"].concat(), &good, &public).is_err());
+        for name in [comment("other"), comment("demo").replace(" 1 ", " 2 "), "folderfox 1 folderfox-v1.zip".into()] {
+            assert!(open_package(&zip, &sign(&ours, &zip, &name), &public).is_err(), "{name}");
+        }
+        // The comment cannot be changed under a good signature.
+        assert!(open_package(&zip, &good.replace("folderfox 1 ", "folderfox 2 "), &public).is_err());
+    }
+
+    #[test]
+    fn a_changed_plugin_is_not_run() {
+        let root = temp("changed");
+        let (secret, public) = key(1);
+        let program = format!("prog{}", std::env::consts::EXE_SUFFIX);
+        let zip = zip_of(&[("plugin.json", manifest("demo", API).as_bytes()), (&program, b"good")]);
+        let sig = sign(&secret, &zip, &comment("demo"));
+        let home = root.join("demo");
+        let fresh = || {
+            let package = open_package(&zip, &sig, &public).unwrap();
+            install_into(&root, &package, &zip, &sig, None).unwrap();
+            assert!(check_files(&home, &public).is_ok());
+        };
+        fresh();
+        assert!(check_files(&home, &key(2).1).is_err());
+        for (name, data) in [(program.as_str(), &b"evil"[..]), (&program, b"good and more"), ("version.dll", b"x")] {
+            std::fs::write(home.join(name), data).unwrap();
+            assert!(check_files(&home, &public).is_err(), "{name}");
+            fresh();
+        }
+        for name in [PACKAGE, SIGNATURE, program.as_str()] {
+            std::fs::remove_file(home.join(name)).unwrap();
+            assert!(check_files(&home, &public).is_err(), "{name}");
+            fresh();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jobs_follow_the_plugin() {
+        let jobs: Jobs = Arc::default();
+        let state = |phase| folderfox_plugin::Job {
+            id: "1".into(),
+            title: "file.zip".into(),
+            phase,
+            done: 5,
+            total: 10,
+            ..Default::default()
+        };
+        show_job(&jobs, state(Phase::Running));
+        let job = lock(&jobs)["1"].job.clone();
+        assert_eq!((job.done_bytes.load(Ordering::Relaxed), lock(&job.title).as_str()), (5, "file.zip"));
+        show_job(&jobs, state(Phase::Paused));
+        assert!(job.paused.load(Ordering::Relaxed) && lock(&jobs)["1"].paused);
+        show_job(&jobs, state(Phase::Failed));
+        assert!(job.finished.load(Ordering::Relaxed) && lock(&job.error).is_some());
+        assert!(lock(&jobs).is_empty());
+        // A late repeat of the end makes no new job.
+        show_job(&jobs, state(Phase::Done));
+        assert!(lock(&jobs).is_empty());
+        lock(&crate::ops::JOBS).retain(|j| j.id != job.id);
+    }
+
+    #[test]
+    fn pauses_and_cancels_reach_the_plugin() {
+        let jobs: Jobs = Arc::default();
+        show_job(&jobs, folderfox_plugin::Job { id: "1".into(), ..Default::default() });
+        let job = lock(&jobs)["1"].job.clone();
+        job.set_paused(true);
+        job.request_cancel();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ToPlugin::Wake).unwrap();
+        drop(tx);
+        let mut out = Vec::new();
+        write_loop(&mut out, rx, &jobs, &AtomicBool::new(false), &AtomicU64::new(1));
+        let lines: Vec<ToPlugin> =
+            String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines[0], ToPlugin::Wake);
+        assert!(lines.contains(&ToPlugin::Cancel { job: "1".into() }));
+        assert!(lines.contains(&ToPlugin::Pause { job: "1".into(), on: true }));
+        lock(&crate::ops::JOBS).retain(|j| j.id != job.id);
+    }
+}

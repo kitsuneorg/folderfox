@@ -18,27 +18,29 @@ const RECENT_MAX: usize = 10;
 const SHOWN_MAX: usize = 60;
 
 /// Ids of the commands run last, newest first.
-static RECENT: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static RECENT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn remember(id: &'static str) {
+fn remember(id: &str) {
     if let Ok(mut r) = RECENT.lock() {
         r.retain(|x| *x != id);
-        r.insert(0, id);
+        r.insert(0, id.to_string());
         r.truncate(RECENT_MAX);
     }
 }
 
-fn recent() -> Vec<&'static str> {
+fn recent() -> Vec<String> {
     RECENT.lock().map(|r| r.clone()).unwrap_or_default()
 }
 
 struct Item {
-    id: &'static str,
-    label: &'static str,
+    id: String,
+    label: SharedString,
     group: &'static str,
     keys: String,
     /// Lowercased "label russian-label id group" searched by the query.
     haystack: Vec<char>,
+    /// An action of a plugin instead of a command.
+    plugin: Option<crate::plugins_ui::Offered>,
 }
 
 /// Subsequence match of `q` (lowercased) in `text`; consecutive characters
@@ -60,7 +62,7 @@ fn score(q: &[char], text: &[char]) -> Option<i64> {
 
 /// Indices of `items` matching `query`, best first; with no query the
 /// recently used first, then the registry order.
-fn filter(items: &[Item], query: &str, recent: &[&str]) -> Vec<usize> {
+fn filter(items: &[Item], query: &str, recent: &[String]) -> Vec<usize> {
     let q: Vec<char> = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
     let recency = |id: &str| recent.iter().position(|r| *r == id).map_or(0, |p| (RECENT_MAX - p) as i64);
     let mut scored: Vec<(i64, usize)> = items
@@ -70,7 +72,7 @@ fn filter(items: &[Item], query: &str, recent: &[&str]) -> Vec<usize> {
             let base = if q.is_empty() { 0 } else { score(&q, &it.haystack)? * 10 };
             // A whole-substring hit beats a scattered one.
             let bonus = if !q.is_empty() && it.haystack.windows(q.len()).any(|w| w == &q[..]) { 200 } else { 0 };
-            Some((base + bonus + recency(it.id) * 1000 - i as i64 / 4, i))
+            Some((base + bonus + recency(&it.id) * 1000 - i as i64 / 4, i))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -79,6 +81,16 @@ fn filter(items: &[Item], query: &str, recent: &[&str]) -> Vec<usize> {
 
 fn items(cx: &App) -> Vec<Item> {
     let defs = keymap::actions();
+    let general = crate::settings::General::get(cx);
+    let plugins = crate::plugins_ui::actions(&general, folderfox_plugin::Place::Background, &[]);
+    let plugins = plugins.into_iter().map(|a| Item {
+        id: a.row(),
+        label: a.label.clone(),
+        group: "Плагины",
+        keys: String::new(),
+        haystack: format!("{} {}", a.label, a.row()).to_lowercase().chars().collect(),
+        plugin: Some(a),
+    });
     keymap::rows(cx)
         .into_iter()
         .filter(|(id, ..)| *id != "OpenPalette")
@@ -86,8 +98,16 @@ fn items(cx: &App) -> Vec<Item> {
             let ru = defs.iter().find(|d| d.id == id).map(|d| d.label).unwrap_or(label);
             // Both the shown and the Russian label are searchable.
             let haystack = format!("{label} {ru} {id} {}", tr(group)).to_lowercase().chars().collect();
-            Item { id, label, group, keys: keys.iter().map(|k| keymap::display(k)).collect::<Vec<_>>().join(" / "), haystack }
+            Item {
+                id: id.to_string(),
+                label: label.into(),
+                group,
+                keys: keys.iter().map(|k| keymap::display(k)).collect::<Vec<_>>().join(" / "),
+                haystack,
+                plugin: None,
+            }
         })
+        .chain(plugins)
         .collect()
 }
 
@@ -155,11 +175,16 @@ impl Palette {
     }
 
     fn run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.items[ix].id;
-        remember(id);
+        let id = self.items[ix].id.clone();
+        remember(&id);
         window.close_dialog(cx);
         // Pane commands act where the focus is: give it to the active pane.
         let _ = self.workspace.update(cx, |ws, cx| ws.focus_active(window, cx));
+        if let Some(offered) = self.items[ix].plugin.clone() {
+            let dir = self.workspace.update(cx, |ws, cx| ws.active_pane().read(cx).local_folder()).ok().flatten();
+            crate::plugins_ui::run(offered, dir, Vec::new(), window, cx);
+            return;
+        }
         if let Some(def) = keymap::actions().into_iter().find(|d| d.id == id) {
             window.dispatch_action((def.make)(), cx);
         }
@@ -224,7 +249,7 @@ impl Render for Palette {
                             .rounded_md()
                             .cursor_pointer()
                             .when(row == self.selected, |d| d.bg(active))
-                            .child(div().text_sm().flex_shrink_0().child(it.label))
+                            .child(div().text_sm().flex_shrink_0().child(it.label.clone()))
                             .child(div().text_xs().text_color(muted).truncate().child(tr(it.group)))
                             .child(div().flex_1())
                             .when(!it.keys.is_empty(), |d| {
@@ -242,7 +267,8 @@ mod tests {
     use super::{Item, filter};
 
     fn item(id: &'static str, label: &'static str) -> Item {
-        Item { id, label, group: "", keys: String::new(), haystack: format!("{label} {id}").to_lowercase().chars().collect() }
+        let haystack = format!("{label} {id}").to_lowercase().chars().collect();
+        Item { id: id.into(), label: label.into(), group: "", keys: String::new(), haystack, plugin: None }
     }
 
     #[test]
@@ -253,6 +279,6 @@ mod tests {
         assert_eq!(filter(&items, "обнов", &[]), vec![0]);
         assert!(filter(&items, "zzz", &[]).is_empty());
         // Recently used first with an empty query.
-        assert_eq!(filter(&items, "", &["NewTab"])[0], 2);
+        assert_eq!(filter(&items, "", &["NewTab".to_string()])[0], 2);
     }
 }

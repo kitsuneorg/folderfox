@@ -62,10 +62,7 @@ impl LoginView {
             .and_then(|r| r.split('/').next())
             .and_then(|a| a.rsplit_once('@').map(|(u, _)| u));
         let (prefill_domain, prefill_user) = match auth_user {
-            Some(u) if smb && u.contains(';') => {
-                let (d, usr) = u.split_once(';').unwrap();
-                (d.to_string(), usr.to_string())
-            }
+            Some(u) if smb && let Some((domain, name)) = u.split_once(';') => (domain.to_string(), name.to_string()),
             Some(u) if !u.is_empty() => ("WORKGROUP".to_string(), u.to_string()),
             _ => ("WORKGROUP".to_string(), std::env::var("USER").unwrap_or_default()),
         };

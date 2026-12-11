@@ -157,16 +157,16 @@ pub fn startup_guard() {
                 }
                 crate::debug_log!("updater: staged package rejected: {e}");
                 state.stage = "rolled_back".into();
-                state.rollback_reason = Some(trf("Обновление не установлено, выполнен откат: {}", &[&e]));
+                state.rollback_reason = Some(trf("Обновление не установлено, выполнен откат: {}", &[&crate::i18n::say(&e)]));
                 save_state(&state);
-                set_status_banner(state.rollback_reason.clone());
+                set_status_banner(state.rollback_reason);
             }
         }
         return;
     }
 
     if state.stage == "rolled_back" {
-        set_status_banner(state.rollback_reason.clone());
+        set_status_banner(state.rollback_reason);
     }
 }
 
@@ -232,14 +232,63 @@ pub fn verify_package(kind: PackageKind, zip: &[u8], sig_text: &str, version: &s
     if !is_newer_version(CURRENT_VERSION, version) {
         return Err(format!("v{version} is not newer than v{CURRENT_VERSION}"));
     }
-    let pk = minisign_verify::PublicKey::from_base64(pubkey.trim()).map_err(|e| format!("invalid public key: {e}"))?;
-    let sig = minisign_verify::Signature::decode(sig_text.trim()).map_err(|e| format!("invalid signature: {e}"))?;
-    pk.verify(zip, &sig, false).map_err(|e| format!("signature mismatch: {e}"))?;
-    let want = expected_comment(kind, version);
-    if sig.trusted_comment().trim() != want {
-        return Err(format!("signed for '{}', expected '{want}'", sig.trusted_comment().trim()));
+    check_signature(zip, sig_text, &expected_comment(kind, version), pubkey)
+}
+
+/// The key plugins are signed with: the one of the releases. A build made to
+/// try plugins out takes its own from `FOLDERFOX_PLUGIN_PUBKEY` when it is
+/// compiled; nothing can change it later. Never set it for a release.
+pub fn plugin_key() -> String {
+    match option_env!("FOLDERFOX_PLUGIN_PUBKEY") {
+        Some(key) if !key.is_empty() => key.to_string(),
+        _ => release_key(),
+    }
+}
+
+/// The version and the file name `data` was signed for.
+pub fn signed_for(data: &[u8], sig_text: &str, pubkey: &str) -> Result<(String, String), String> {
+    let comment = signed_comment(data, sig_text, pubkey)?;
+    match comment.split(' ').collect::<Vec<_>>()[..] {
+        ["folderfox", version, name] => Ok((version.to_string(), name.to_string())),
+        _ => Err(format!("signed for '{comment}'")),
+    }
+}
+
+/// The signature of `data` is ours and was made for `want` (its trusted comment).
+fn check_signature(data: &[u8], sig_text: &str, want: &str, pubkey: &str) -> Result<(), String> {
+    let comment = signed_comment(data, sig_text, pubkey)?;
+    if comment != want {
+        return Err(format!("signed for '{comment}', expected '{want}'"));
     }
     Ok(())
+}
+
+/// Checks the signature; the trusted comment is covered by it too.
+fn signed_comment(data: &[u8], sig_text: &str, pubkey: &str) -> Result<String, String> {
+    let pk = minisign_verify::PublicKey::from_base64(pubkey.trim()).map_err(|e| format!("invalid public key: {e}"))?;
+    let sig = minisign_verify::Signature::decode(sig_text.trim()).map_err(|e| format!("invalid signature: {e}"))?;
+    pk.verify(data, &sig, false).map_err(|e| format!("signature mismatch: {e}"))?;
+    Ok(sig.trusted_comment().trim().to_string())
+}
+
+/// Downloads a file of the release `version` with its signature. The caller
+/// checks them.
+pub fn download_with_signature(
+    mirror: &str,
+    version: &str,
+    name: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, String), String> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .https_only(true)
+        .build()
+        .new_agent();
+    let url = format!("https://github.com/kitsuneorg/folderfox/releases/download/v{version}/{name}");
+    let sig = download_text(&agent, &apply_mirror(mirror, &format!("{url}.minisig")), 16 * 1024)?;
+    let data = download_bytes(&agent, &apply_mirror(mirror, &url), max_bytes)?;
+    Ok((data, sig))
 }
 
 /// Reads the package files that this install kind replaces. AppImages have no
@@ -268,7 +317,7 @@ fn zip_entries(zip: &[u8], known: &[&'static str]) -> Result<Vec<(&'static str, 
         if !f.is_file() {
             continue;
         }
-        let name = f.name().rsplit(['/', '\\']).next().unwrap_or("").to_string();
+        let name = f.name().map_err(|e| e.to_string())?.rsplit(['/', '\\']).next().unwrap_or("").to_string();
         let Some(known) = known.iter().find(|k| k.eq_ignore_ascii_case(&name)) else { continue };
         if out.iter().any(|(n, _)| n == known) {
             return Err(format!("duplicate {name} in package"));
@@ -692,7 +741,7 @@ pub fn build_api_url(mirror: &str) -> String {
     }
 }
 
-fn apply_mirror(mirror: &str, url: &str) -> String {
+pub fn apply_mirror(mirror: &str, url: &str) -> String {
     let m = mirror.trim().trim_end_matches('/');
     if m.is_empty() || !m.starts_with("https://") || m.ends_with(".json") || url.starts_with(m) {
         url.to_string()

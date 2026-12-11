@@ -141,6 +141,10 @@ pub fn recorded_types(file: &str, host: &str, port: u16) -> Vec<String> {
 
 /// `~/.ssh/known_hosts` (`%USERPROFILE%` on Windows).
 pub fn default_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        // Tests leave the keys of the user alone.
+        return Some(std::env::temp_dir().join(format!("folderfox-known-hosts-{}", std::process::id())));
+    }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".ssh").join("known_hosts"))
 }
@@ -153,8 +157,8 @@ pub fn record_line(host: &str, port: u16, key_type: &str, key_b64: &str) -> Stri
 /// Appends a trusted key to `path` (created with its folder if needed).
 pub fn append(path: &Path, host: &str, port: u16, key_type: &str, key_b64: &str) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(dir) = path.parent() {
-        if !dir.exists() {
+    if let Some(dir) = path.parent()
+        && !dir.exists() {
             std::fs::create_dir_all(dir)?;
             #[cfg(unix)]
             {
@@ -162,7 +166,6 @@ pub fn append(path: &Path, host: &str, port: u16, key_type: &str, key_b64: &str)
                 let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             }
         }
-    }
     let mut text = String::new();
     if std::fs::read_to_string(path).is_ok_and(|t| !t.is_empty() && !t.ends_with('\n')) {
         text.push('\n');
