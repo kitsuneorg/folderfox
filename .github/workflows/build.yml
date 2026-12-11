@@ -145,7 +145,6 @@ jobs:
           mkdir -p "dist/$name"
           cp target/release/folderfox.exe target/release/folderfox-look.exe target/release/folderfox-preview-worker.exe target/release/folderfox_dialog.dll README.md LICENSE CHANGELOG.md CHANGELOG.ru.md "dist/$name/"
           (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null && rm -r "$name")
-          cp target/release/folderfox.exe "dist/$name.exe"
           mv dist/folderfox-setup.exe "dist/$name-setup.exe"
           # The program looks for this very name (`plugins::asset`).
           # Its files have to lie at the top of the archive.
@@ -228,11 +227,20 @@ jobs:
       - name: Release notes from CHANGELOG
         run: |
           version="${GITHUB_REF_NAME#v}"
-          awk -v v="$version" '
-            /^## / { if (found) exit; if (index($0, "[" v "]")) { found = 1; next } }
-            found { print }
-          ' CHANGELOG.md > notes.md
+          section() {
+            awk -v v="$version" '
+              /^## / { if (found) exit; if (index($0, "[" v "]")) { found = 1; next } }
+              found { print }
+            ' "$1"
+          }
+          section CHANGELOG.md > notes.md
           test -s notes.md || echo "FolderFox $GITHUB_REF_NAME" > notes.md
+          section CHANGELOG.ru.md > notes.ru.md
+          if [ -s notes.ru.md ]; then
+            { printf '\n<details>\n<summary><b>Что нового на русском</b></summary>\n\n'; cat notes.ru.md; printf '\n</details>\n'; } >> notes.md
+          fi
+          # Which of the files below is for whom.
+          sed "s/@TAG@/$GITHUB_REF_NAME/g" packaging/release-files.md >> notes.md
       # Signs every package with the trusted comment `folderfox <version> <file>`;
       # the updater checks it, so a signature cannot be reused for another
       # version or file. The secret key (unencrypted, minisign -W) lives in the

@@ -30,6 +30,8 @@ pub struct ConvertConfig {
     pub gif_fps: u32,
     /// Last choices of the "Convert…" dialog.
     pub advanced: Advanced,
+    /// The same for pictures.
+    pub photo: Photo,
 }
 
 impl Default for ConvertConfig {
@@ -42,6 +44,7 @@ impl Default for ConvertConfig {
             gif_width: 480,
             gif_fps: 12,
             advanced: Advanced::default(),
+            photo: Photo::default(),
         }
     }
 }
@@ -91,6 +94,62 @@ impl Default for Advanced {
             start: String::new(),
             end: String::new(),
         }
+    }
+}
+
+/// The "Convert…" dialog for pictures.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Photo {
+    /// One of `PHOTO_FORMATS`.
+    pub format: String,
+    /// Quality of the lossy formats, 1..=100.
+    pub quality: u8,
+    /// WebP and JPEG XL: every pixel as it was.
+    pub lossless: bool,
+    /// PNG: "fast" | "medium" | "best"; the picture is the same.
+    pub packing: String,
+    /// Longest side in pixels; 0 = as it is. Never made larger.
+    pub side: u32,
+    /// Clockwise: 0, 90, 180 or 270.
+    pub turn: u16,
+    pub gray: bool,
+    /// Behind transparent parts in a JPEG.
+    pub black: bool,
+    /// Keep date, camera and place (EXIF).
+    pub exif: bool,
+}
+
+impl Default for Photo {
+    fn default() -> Self {
+        Self {
+            format: "jpg".into(),
+            quality: 85,
+            lossless: false,
+            packing: "medium".into(),
+            side: 0,
+            turn: 0,
+            gray: false,
+            black: false,
+            exif: false,
+        }
+    }
+}
+
+pub const PHOTO_FORMATS: &[&str] = &["jpg", "png", "webp", "avif", "jxl", "tiff", "bmp", "ico"];
+
+impl Photo {
+    /// A settings file can hold anything.
+    pub fn normalize(&mut self) {
+        if !PHOTO_FORMATS.contains(&self.format.as_str()) {
+            self.format = "jpg".into();
+        }
+        self.quality = self.quality.clamp(1, 100);
+    }
+
+    /// EXIF has a place in these formats.
+    pub fn takes_exif(&self) -> bool {
+        matches!(self.format.as_str(), "jpg" | "png" | "webp" | "avif" | "jxl")
     }
 }
 
@@ -334,6 +393,7 @@ pub fn advanced_args(a: &Advanced, cfg: &ConvertConfig) -> Result<Recipe, String
 #[derive(Clone, Debug)]
 pub enum Plan {
     Craft { ext: &'static str },
+    Photo(Photo),
     Ffmpeg(Recipe),
 }
 
@@ -341,6 +401,7 @@ impl Plan {
     pub fn ext(&self) -> &str {
         match self {
             Plan::Craft { ext } => ext,
+            Plan::Photo(o) => &o.format,
             Plan::Ffmpeg(r) => &r.ext,
         }
     }

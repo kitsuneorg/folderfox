@@ -88,6 +88,27 @@ pub fn is_home(path: &Path) -> bool {
     path.as_os_str() == HOME
 }
 
+/// The folder on this computer a program is started in from `path`: disk
+/// usage stands for the folder it measures, an archive for the one it lies in,
+/// pages without a folder for the home folder. None = it is elsewhere
+/// (cloud, phone, network address).
+pub fn local_folder(path: &Path) -> Option<PathBuf> {
+    if crate::disk_usage::is_page(path) {
+        return crate::disk_usage::target(path).filter(|d| d.is_dir()).or_else(dirs::home_dir);
+    }
+    if is_home(path) || crate::trash::is_trash(path) || crate::recent_files::is_recent(path) {
+        return dirs::home_dir();
+    }
+    if is_shell_path(path) || crate::gvfs::is_uri(path) || crate::cloud_vfs::is_cloud(path) {
+        return None;
+    }
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    let (archive, _) = archive::split(path)?;
+    archive.parent().filter(|d| d.is_dir()).map(PathBuf::from)
+}
+
 pub fn is_shell_path(path: &Path) -> bool {
     path.to_string_lossy().starts_with("::")
 }
@@ -181,7 +202,8 @@ impl Category {
     pub fn of_ext(ext: &str) -> Category {
         match ext {
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "svg" | "heic"
-            | "heif" | "avif" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "psd" | "tga" | "qoi" => {
+            | "heif" | "avif" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "psd" | "tga" | "qoi" | "jxl" | "jp2" | "j2k"
+            | "jpx" | "jfif" | "exr" | "hdr" | "dds" | "orf" | "rw2" | "raf" | "pef" | "srw" | "nrw" => {
                 Category::Image
             }
             "mp4" | "mkv" | "avi" | "mov" | "wmv" | "webm" | "flv" | "m4v" | "mpg" | "mpeg"
@@ -1723,5 +1745,28 @@ mod lsblk_tests {
         use super::imp::unescape_mount;
         assert_eq!(unescape_mount("/mnt/a\\040b\\011c\\134d\\012e"), std::ffi::OsString::from("/mnt/a b\tc\\d\ne"));
         assert_eq!(unescape_mount("/mnt/x\\9"), std::ffi::OsString::from("/mnt/x\\9"));
+    }
+}
+
+#[cfg(test)]
+mod local_folder_tests {
+    use super::*;
+
+    #[test]
+    fn programs_start_in_real_folders() {
+        let dir = std::env::temp_dir().join(format!("folderfox-local-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("a.zip");
+        std::fs::write(&zip, b"x").unwrap();
+        assert_eq!(local_folder(&dir).as_deref(), Some(&*dir));
+        assert_eq!(local_folder(&crate::disk_usage::page(&dir)).as_deref(), Some(&*dir));
+        assert_eq!(local_folder(&zip.join("inner")).as_deref(), Some(&*dir));
+        for page in [HOME, crate::trash::URI, crate::disk_usage::URI] {
+            assert_eq!(local_folder(Path::new(page)), dirs::home_dir(), "{page}");
+        }
+        assert_eq!(local_folder(Path::new("cloud://x/y")), None);
+        assert_eq!(local_folder(Path::new("sftp://host/dir")), None);
+        assert_eq!(local_folder(&dir.join("none")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -16,6 +16,14 @@ use crate::convert::{self, AUDIO_CONTAINERS, Advanced, VIDEO_CONTAINERS};
 use crate::i18n::{tr, trf};
 use crate::pane::FilePane;
 
+/// A form made of rows of choices, with a folder for the results.
+pub trait Choices: Sized + 'static {
+    type Options;
+    fn set(&mut self, f: impl FnOnce(&mut Self::Options), cx: &mut Context<Self>);
+    /// None = next to each source file.
+    fn out_dir(&mut self) -> &mut Option<PathBuf>;
+}
+
 struct ConvertForm {
     video_source: bool,
     adv: Advanced,
@@ -26,26 +34,69 @@ struct ConvertForm {
     _subs: Vec<Subscription>,
 }
 
-impl ConvertForm {
-    fn pick_folder(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(tr("Выбрать").into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |f, cx| {
-                    f.out_dir = Some(dir);
+pub fn pick_folder<F: Choices>(cx: &mut Context<F>) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some(tr("Выбрать").into()),
+    });
+    cx.spawn(async move |this, cx| {
+        if let Ok(Ok(Some(paths))) = rx.await
+            && let Some(dir) = paths.into_iter().next()
+        {
+            let _ = this.update(cx, |f, cx| {
+                *f.out_dir() = Some(dir);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
+/// "Save to": the folder, "Folder…" and back to the folders of the sources.
+pub fn folder_row<F: Choices>(out_dir: &Option<PathBuf>, cx: &mut Context<F>) -> Div {
+    let where_to = match out_dir {
+        Some(d) => d.display().to_string(),
+        None => tr("Рядом с исходными файлами").to_string(),
+    };
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(div().text_sm().w(crate::ui::s(130.)).flex_shrink_0().child(tr("Сохранить в")))
+        .child(div().flex_1().min_w_0().text_sm().truncate().child(where_to))
+        .child(Button::new("cv-pick-dir").small().label(tr("Папка…")).on_click(cx.listener(|_, _, _, cx| pick_folder(cx))))
+        .when(out_dir.is_some(), |d| {
+            d.child(Button::new("cv-same-dir").small().ghost().label(tr("Рядом с исходными")).on_click(cx.listener(
+                |this, _, _, cx| {
+                    *this.out_dir() = None;
                     cx.notify();
-                });
-            }
+                },
+            )))
         })
-        .detach();
-    }
+}
+
+/// A row with one checkbox under the choices.
+pub fn check_row<F: Choices>(
+    id: &'static str,
+    label: &'static str,
+    on: bool,
+    flip: fn(&mut F::Options),
+    cx: &mut Context<F>,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .gap_2()
+        .items_center()
+        .cursor_pointer()
+        .child(div().w(crate::ui::s(130.)).flex_shrink_0())
+        .child(Checkbox::new((id, 0usize)).checked(on))
+        .child(div().text_sm().child(label))
+        .on_click(cx.listener(move |this, _, _, cx| this.set(flip, cx)))
+}
+
+impl Choices for ConvertForm {
+    type Options = Advanced;
 
     fn set(&mut self, f: impl FnOnce(&mut Advanced), cx: &mut Context<Self>) {
         f(&mut self.adv);
@@ -53,6 +104,12 @@ impl ConvertForm {
         cx.notify();
     }
 
+    fn out_dir(&mut self) -> &mut Option<PathBuf> {
+        &mut self.out_dir
+    }
+}
+
+impl ConvertForm {
     /// The current choices with the trim fields read from the inputs.
     fn current(&self, cx: &App) -> Advanced {
         let mut a = self.adv.clone();
@@ -63,13 +120,13 @@ impl ConvertForm {
 }
 
 /// One labelled row of choice chips.
-fn chips<T: Clone + PartialEq + 'static>(
+pub fn chips<F: Choices, T: Clone + PartialEq + 'static>(
     id: &'static str,
     label: String,
     options: Vec<(T, String)>,
     current: &T,
-    set: fn(&mut Advanced, T),
-    cx: &mut Context<ConvertForm>,
+    set: fn(&mut F::Options, T),
+    cx: &mut Context<F>,
 ) -> Div {
     let mut row = h_flex()
         .gap_1()
@@ -218,17 +275,13 @@ impl Render for ConvertForm {
                 ));
         }
         if a.container == "mkv" {
-            body = body.child(
-                h_flex()
-                    .id("cv-subs")
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .child(div().w(crate::ui::s(130.)).flex_shrink_0())
-                    .child(Checkbox::new("cv-subs-box").checked(a.keep_subs))
-                    .child(div().text_sm().child(tr("Сохранить субтитры и все дорожки")))
-                    .on_click(cx.listener(|this, _, _, cx| this.set(|a| a.keep_subs = !a.keep_subs, cx))),
-            );
+            body = body.child(check_row(
+                "cv-subs",
+                tr("Сохранить субтитры и все дорожки"),
+                a.keep_subs,
+                |a| a.keep_subs = !a.keep_subs,
+                cx,
+            ));
         }
         body = body.child(
             h_flex()
@@ -240,31 +293,7 @@ impl Render for ConvertForm {
                 .child(div().w(crate::ui::s(110.)).child(Input::new(&self.end).small()))
                 .child(div().text_xs().text_color(muted).child(tr("ч:мм:сс, пусто = целиком"))),
         );
-        let where_to = match &self.out_dir {
-            Some(d) => d.display().to_string(),
-            None => tr("Рядом с исходными файлами").to_string(),
-        };
-        body = body.child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(div().text_sm().w(crate::ui::s(130.)).flex_shrink_0().child(tr("Сохранить в")))
-                .child(div().flex_1().min_w_0().text_sm().truncate().child(where_to))
-                .child(
-                    Button::new("cv-pick-dir")
-                        .small()
-                        .label(tr("Папка…"))
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
-                )
-                .when(self.out_dir.is_some(), |d| {
-                    d.child(Button::new("cv-same-dir").small().ghost().label(tr("Рядом с исходными")).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.out_dir = None;
-                            cx.notify();
-                        }),
-                    ))
-                }),
-        );
+        body = body.child(folder_row(&self.out_dir, cx));
         let current = self.current(cx);
         let preview = match convert::advanced_args(&current, &crate::settings::General::get(cx).convert) {
             Ok(r) => div().text_xs().text_color(muted).font_family(mono).child(convert::command_preview(&r)),

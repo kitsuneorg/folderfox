@@ -2070,3 +2070,41 @@ Git спрашивает	Git is asking
 Весь файл из ветки, на которую переносятся коммиты	The whole file of the branch the commits are moved onto
 Весь файл из переносимого коммита	The whole file of the commit being moved
 Этот вопрос мог прислать сервер. Не вводите здесь пароль ключа SSH и пароли от других сайтов.	The server may have sent this question. Do not type the passphrase of an SSH key or passwords of other sites here.
+Загрузка обновления: {} из {}	Downloading the update: {} of {}
+Сначала дождитесь конца файловых операций	Wait for the file operations to finish first
+Перезапустить и обновить до v{}	Restart and update to v{}
+Перезапустить и обновить	Restart and update
+Скачать v{}	Download v{}
+Обновление v{} готово	Update v{} is ready
+Доступна v{}	v{} is available
+Открыть страницу загрузки	Open the download page
+Меньше всего места для фотографий. Прозрачности нет.	Smallest for photos. No transparency.
+Без потерь: файл больше, прозрачность сохраняется.	Lossless: a larger file, transparency is kept.
+Без сжатия: файл большой.	Not compressed: a large file.
+Значок: не больше 256 точек по длинной стороне.	An icon: at most 256 pixels on the longer side.
+Почти без потерь (95)	Nearly lossless (95)
+Хорошее (85)	Good (85)
+Среднее (75)	Medium (75)
+Компактное (60)	Compact (60)
+Длинная сторона	Longer side
+Повернуть	Rotate
+Вправо на 90°	Right by 90°
+Влево на 90°	Left by 90°
+Цветное	In color
+Чёрно-белое	Black and white
+Белый	White
+Чёрный	Black
+Сохранить дату, камеру и место съёмки (EXIF)	Keep the date, camera and place of the shot (EXIF)
+Неверный размер пакета в выпуске: {}	wrong package size in the release: {}
+Пакет не прошёл проверку подписи: {}	verification failed: {}
+Пакет обновления повреждён: {}	bad package: {}
+Не удалось подготовить обновление рядом с программой: {}	cannot stage update beside the install: {}
+Терминал открывается только в папках на этом компьютере	A terminal opens only in folders on this computer
+Меньше JPEG, прозрачность сохраняется. Открывается почти везде.	Smaller than JPEG, transparency is kept. Opens almost everywhere.
+Намного меньше JPEG, прозрачность сохраняется. Сохраняется дольше.	Much smaller than JPEG, transparency is kept. Takes longer to save.
+Меньше JPEG, прозрачность сохраняется. Открывают не все программы.	Smaller than JPEG, transparency is kept. Not every program opens it.
+Без потерь. Для сжатия с потерями установите ffmpeg: Настройки → Конвертация.	Lossless. For lossy compression install ffmpeg: Settings → Conversion.
+Без потерь	Lossless
+WebP не бывает больше 16383 точек по стороне	WebP cannot be larger than 16383 pixels per side
+файл повреждён или не поддерживается	the file is damaged or not supported
+libwebp не записал файл	libwebp did not write the file

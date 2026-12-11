@@ -250,7 +250,8 @@ pub(super) const PAGE_PX: u32 = 1100;
 
 /// Raster images Windows thumbnails well (decoded here elsewhere).
 pub(super) const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "heif", "avif", "jxl",
+    "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "heif", "avif", "jxl", "jp2", "j2k",
+    "jpx", "jpf", "j2c", "jpc",
 ];
 /// Raster images FolderFox decodes itself on every system.
 pub(super) const DECODED_EXTS: &[&str] = &["exr", "hdr", "dds", "tga", "qoi", "pnm", "pbm", "pgm", "ppm", "pam"];

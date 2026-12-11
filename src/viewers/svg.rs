@@ -81,6 +81,15 @@ pub fn render(path: &Path, side: u32) -> Result<(Bgra, Info), String> {
     Ok(((pw, ph, px), info))
 }
 
+/// The drawing as a picture: in its own size, or `side` px long.
+pub fn picture(path: &Path, side: u32) -> Result<image::RgbaImage, String> {
+    let size = load(path)?.size();
+    let own = size.width().max(size.height()).ceil() as u32;
+    let ((w, h, mut px), _) = render(path, if side == 0 { own } else { side }.clamp(1, 16_384))?;
+    super::util::swap_rb_in_place(&mut px);
+    image::RgbaImage::from_raw(w, h, px).ok_or_else(|| tr("Пустой рисунок").to_string())
+}
+
 /// Renders the part `r` of the drawing (left, top, right, bottom as
 /// fractions) into `out_w` × `out_h` pixels, for the loupe.
 pub fn render_region(path: &Path, r: [f32; 4], out_w: u32, out_h: u32) -> Result<Bgra, String> {

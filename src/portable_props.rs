@@ -165,7 +165,7 @@ pub fn read_portable_properties(path: &Path, canonicals: &[String]) -> Vec<PropV
 
     let is_image = matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "ico" | "qoi" | "tga"
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "ico" | "qoi" | "tga" | "jxl" | "avif" | "heic" | "heif"
     );
     let is_audio = matches!(
         ext.as_str(),

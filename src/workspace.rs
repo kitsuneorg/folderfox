@@ -959,6 +959,10 @@ impl Workspace {
                 },
             }
         };
+        let Some(dir) = fs::local_folder(&dir) else {
+            window.push_notification(tr("Терминал открывается только в папках на этом компьютере"), cx);
+            return;
+        };
         let custom = crate::settings::General::get(cx).terminal;
         if let Err(e) = ops::open_terminal(&dir, Some(&custom)) {
             window.push_notification(trf("Терминал: {}", &[&crate::i18n::say(&e)]), cx);
@@ -1303,6 +1307,26 @@ impl Workspace {
         window.defer(cx, move |window, cx| match what.as_str() {
             "connect" => crate::connect::ask_server(pane, window, cx),
             "cloud" => crate::cloud_ui::open(Rc::new(|_, _, _| {}), window, cx),
+            "update" | "update-page" => {
+                crate::updater::set_offer(Some(match what.as_str() {
+                    "update" => crate::updater::Offer::Ready("9.9.9".into()),
+                    _ => crate::updater::Offer::Page("9.9.9".into()),
+                }));
+                cx.refresh_windows();
+            }
+            "photo" => {
+                let files = std::fs::read_dir(&pane.read(cx).path).into_iter().flatten().flatten().map(|e| e.path()).collect();
+                crate::convert_photo_ui::open(files, pane.downgrade(), window, cx);
+            }
+            // Restarts as soon as a real update has been loaded.
+            "update-go" => cx
+                .spawn(async move |cx| {
+                    while !matches!(crate::updater::offer(), Some(crate::updater::Offer::Ready(_))) {
+                        cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                    }
+                    cx.update(|cx| crate::updater::restart(cx))
+                })
+                .detach(),
             // "git:history": the Git window of the folder shown, on that tab.
             git if git.starts_with("git:") => {
                 let dir = pane.read(cx).path.clone();
@@ -1793,6 +1817,7 @@ impl Workspace {
                 }
                 // 3. Built-in address-bar commands (`cmd`, `wt`, `powershell`, `code .`, `git ...`).
                 let cwd = self.pane().read(cx).path.clone();
+                let cwd = fs::local_folder(&cwd).unwrap_or(cwd);
                 if let Some(cmd) = folderfox_core::addrcmd::parse_if_command(&raw, &cwd, |p| p.exists()) {
                     self.address_editing = false;
                     let mut proc = std::process::Command::new(&cmd.program);
@@ -2679,6 +2704,9 @@ impl Workspace {
                         .min_w(crate::ui::s(70.))
                         .flex_shrink(1.)
                         .overflow_hidden()
+                        // Room for the focus ring, which is drawn around the field.
+                        .p(px(3.))
+                        .m(px(-3.))
                         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                             if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
                                 // The filter stays as typed.
@@ -2719,6 +2747,9 @@ impl Workspace {
                         .min_w(crate::ui::s(80.))
                         .flex_shrink(1.)
                         .overflow_hidden()
+                        // Room for the focus ring, which is drawn around the field.
+                        .p(px(3.))
+                        .m(px(-3.))
                         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                             if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
                                 cx.stop_propagation();
@@ -3805,6 +3836,7 @@ impl Render for Workspace {
                                         })),
                                 )
                                 .child(div().flex_1().min_w_0().truncate().child(summary))
+                                .children(crate::updater_ui::badge())
                                 .when_some(
                                     (ui.show_status_git && ui.feat_git)
                                         .then(|| self.pane().read(cx).git_branch())

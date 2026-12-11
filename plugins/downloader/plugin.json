@@ -1,7 +1,7 @@
 {
   "api": 1,
   "id": "downloader",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "name": { "en": "Downloader", "ru": "Загрузчик" },
   "about": {
     "en": "Downloads files in several connections with resume, torrents, videos and galleries from sites. Takes links from a browser.",

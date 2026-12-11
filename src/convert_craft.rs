@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use craft_xlsx::Value;
 
+use crate::convert::Photo;
 use crate::i18n::{tr, trf};
 
 /// Largest document or spreadsheet read into memory.
@@ -48,7 +49,11 @@ enum Kind {
 fn canon(ext: &str) -> String {
     let e = ext.trim_start_matches('.').to_ascii_lowercase();
     match e.as_str() {
-        "jpeg" | "jpe" => "jpg".into(),
+        "jpeg" | "jpe" | "jfif" => "jpg".into(),
+        "j2k" | "jpx" | "jpf" | "j2c" | "jpc" => "jp2".into(),
+        "pbm" | "pgm" | "ppm" | "pam" => "pnm".into(),
+        "svgz" => "svg".into(),
+        _ if crate::viewers::raw::EXTS.contains(&e.as_str()) => CAMERA.into(),
         "tif" => "tiff".into(),
         "htm" => "html".into(),
         "markdown" => "md".into(),
@@ -58,11 +63,15 @@ fn canon(ext: &str) -> String {
     }
 }
 
+/// Every camera RAW format; the picture the camera embedded is taken.
+const CAMERA: &str = "camera raw";
+
 fn kind_of(canon_ext: &str) -> Option<Kind> {
     match canon_ext {
         "docx" | "odt" | "rtf" | "md" | "html" | "doc" | "epub" => Some(Kind::Text),
         "xlsx" | "ods" | "xls" | "csv" => Some(Kind::Sheet),
-        "png" | "jpg" | "webp" | "gif" | "bmp" | "tiff" | "ico" | "heic" | "psd" | "tga" | "qoi" => Some(Kind::Image),
+        "png" | "jpg" | "webp" | "gif" | "bmp" | "tiff" | "ico" | "heic" | "psd" | "tga" | "qoi"
+        | "jxl" | "avif" | "jp2" | "svg" | "exr" | "hdr" | "dds" | "pnm" | CAMERA => Some(Kind::Image),
         _ => None,
     }
 }
@@ -89,6 +98,8 @@ fn label_of(ext: &str) -> &'static str {
         "png" => "PNG",
         "jpg" => "JPEG",
         "webp" => "WebP",
+        "avif" => "AVIF",
+        "jxl" => "JPEG XL",
         "bmp" => "BMP",
         "tiff" => "TIFF",
         "ico" => "ICO",
@@ -109,6 +120,8 @@ fn static_ext(ext: &str) -> &'static str {
         "png" => "png",
         "jpg" => "jpg",
         "webp" => "webp",
+        "avif" => "avif",
+        "jxl" => "jxl",
         "bmp" => "bmp",
         "tiff" => "tiff",
         "ico" => "ico",
@@ -123,7 +136,7 @@ pub fn targets(src_ext: &str) -> Vec<Target> {
     let list: &[&str] = match kind {
         Kind::Text => &["docx", "odt", "rtf", "md", "html"],
         Kind::Sheet => &["xlsx", "ods", "csv"],
-        Kind::Image => &["png", "jpg", "webp", "bmp", "tiff", "ico"],
+        Kind::Image => &["png", "jpg", "webp", "avif", "jxl", "bmp", "tiff", "ico"],
     };
     list.iter()
         .filter(|t| **t != src)
@@ -133,9 +146,9 @@ pub fn targets(src_ext: &str) -> Vec<Target> {
                 // Values only: formulas, styles, number formats and all but the first sheet (csv) are dropped.
                 Kind::Sheet => src != "csv",
                 Kind::Image => {
-                    matches!(*t, "jpg" | "ico")
+                    matches!(*t, "jpg" | "ico" | "avif")
                         // Animation / layers are flattened into one picture.
-                        || matches!(src.as_str(), "gif" | "psd")
+                        || matches!(src.as_str(), "gif" | "psd" | "svg" | "exr" | "hdr" | CAMERA)
                 }
             };
             Target { ext: static_ext(t), label: label_of(t), lossy }
@@ -178,6 +191,21 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 /// on error or when `cancel` becomes true, removes the temp file and returns Err. Must not overwrite an existing dst
 /// (caller picks a free name; return Err if it exists).
 pub fn convert(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    run(src, dst, None, None, cancel)
+}
+
+/// A picture into a picture with the choices of the dialog; into its own
+/// format as well, for a smaller copy. `ffmpeg` writes lossy JPEG XL.
+pub fn convert_photo(src: &Path, dst: &Path, options: &Photo, ffmpeg: Option<&Path>, cancel: &AtomicBool) -> Result<(), String> {
+    run(src, dst, Some(options), ffmpeg, cancel)
+}
+
+/// Can be opened as a picture here.
+pub fn is_photo(ext: &str) -> bool {
+    kind_of(&canon(ext)) == Some(Kind::Image)
+}
+
+fn run(src: &Path, dst: &Path, photo: Option<&Photo>, ffmpeg: Option<&Path>, cancel: &AtomicBool) -> Result<(), String> {
     check_cancel(cancel)?;
     if dst.symlink_metadata().is_ok() {
         return Err(tr("Файл назначения уже существует").to_string());
@@ -187,7 +215,8 @@ pub fn convert(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), String
     let Some(kind) = kind_of(&src_ext) else {
         return Err(trf("Формат «{}» не поддерживается для конвертации", &[&src_ext]));
     };
-    if !targets(&src_ext).iter().any(|t| t.ext == dst_ext) {
+    let again = photo.is_some() && kind == Kind::Image && src_ext == dst_ext;
+    if !again && !targets(&src_ext).iter().any(|t| t.ext == dst_ext) {
         return Err(trf("Конвертация «{}» → «{}» не поддерживается", &[&src_ext, &dst_ext]));
     }
     let tmp = tmp_path(dst);
@@ -195,7 +224,7 @@ pub fn convert(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), String
     let result = catch_unwind(AssertUnwindSafe(|| match kind {
         Kind::Text => convert_text(src, &src_ext, &tmp, &dst_ext, cancel),
         Kind::Sheet => convert_sheet(src, &src_ext, &tmp, &dst_ext, cancel),
-        Kind::Image => convert_image(src, &src_ext, &tmp, &dst_ext, cancel),
+        Kind::Image => convert_image(src, &src_ext, &tmp, &dst_ext, photo, ffmpeg, cancel),
     }));
     match result {
         Ok(r) => r?,
@@ -668,30 +697,69 @@ fn pixel_guard(w: u32, h: u32) -> Result<(), String> {
     }
 }
 
-fn convert_image(src: &Path, src_ext: &str, tmp: &Path, dst_ext: &str, cancel: &AtomicBool) -> Result<(), String> {
-    let img = decode_image(src, src_ext)?;
+/// A decoded picture with what its file said about it.
+struct Picture {
+    img: image::DynamicImage,
+    icc: Option<Vec<u8>>,
+    /// Without the orientation, which is applied already.
+    exif: Option<Vec<u8>>,
+}
+
+impl From<image::DynamicImage> for Picture {
+    fn from(img: image::DynamicImage) -> Self {
+        Picture { img, icc: None, exif: None }
+    }
+}
+
+fn convert_image(
+    src: &Path,
+    src_ext: &str,
+    tmp: &Path,
+    dst_ext: &str,
+    photo: Option<&Photo>,
+    ffmpeg: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut pic = decode_image(src, src_ext, photo.map_or(0, |o| o.side))?;
     check_cancel(cancel)?;
-    encode_image(img, tmp, dst_ext)?;
+    if let Some(o) = photo {
+        pic = change(pic, o);
+        check_cancel(cancel)?;
+    } else {
+        pic.exif = None;
+    }
+    encode_image(pic, tmp, dst_ext, photo, ffmpeg, cancel)?;
     check_cancel(cancel)
 }
 
-fn decode_image(src: &Path, ext: &str) -> Result<image::DynamicImage, String> {
+/// Turn, size and colour as chosen in the dialog.
+fn change(mut pic: Picture, o: &Photo) -> Picture {
+    pic.img = match o.turn {
+        90 => pic.img.rotate90(),
+        180 => pic.img.rotate180(),
+        270 => pic.img.rotate270(),
+        _ => pic.img,
+    };
+    if o.side > 0 && pic.img.width().max(pic.img.height()) > o.side {
+        pic.img = pic.img.resize(o.side, o.side, image::imageops::FilterType::Lanczos3);
+    }
+    if o.gray {
+        pic.img = pic.img.grayscale();
+        // The profile is one for colours.
+        pic.icc = None;
+    }
+    if !o.exif {
+        pic.exif = None;
+    }
+    pic
+}
+
+/// `side`: how long a drawing becomes, 0 = its own size.
+fn decode_image(src: &Path, ext: &str, side: u32) -> Result<Picture, String> {
     let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", tr("Не удалось прочитать файл"));
     match ext {
-        "heic" => {
-            let bytes = read_limited(src)?;
-            let info = craft_heif::probe(&bytes).map_err(|e| bad(&format!("{e:?}")))?;
-            pixel_guard(info.width, info.height)?;
-            let opts = craft_heif::Options { max_pixels: MAX_PIXELS, ..Default::default() };
-            let d = craft_heif::decode(&bytes, &opts).map_err(|e| bad(&format!("{e:?}")))?;
-            let px: Vec<u8> = d.data.iter().map(|v| (v >> 8) as u8).collect();
-            let img = if d.has_alpha {
-                image::RgbaImage::from_raw(d.width, d.height, px).map(image::DynamicImage::ImageRgba8)
-            } else {
-                image::RgbImage::from_raw(d.width, d.height, px).map(image::DynamicImage::ImageRgb8)
-            };
-            img.ok_or_else(|| tr("Не удалось прочитать файл: неверные данные изображения").to_string())
-        }
+        "svg" => crate::viewers::svg::picture(src, side).map(|i| image::DynamicImage::ImageRgba8(i).into()).map_err(|e| bad(&e)),
+        CAMERA => crate::viewers::raw::picture(src).map(|(img, _)| img.into()).map_err(|e| bad(&e)),
         "psd" => {
             let bytes = read_limited(src)?;
             let head = craft_psd::Header::from_bytes(&bytes).map_err(|e| bad(&e))?;
@@ -699,72 +767,174 @@ fn decode_image(src: &Path, ext: &str) -> Result<image::DynamicImage, String> {
             let file = craft_psd::PsdFile::from_bytes(&bytes).map_err(|e| bad(&e))?;
             let c = file.composite_rgba8().map_err(|e| bad(&e))?;
             image::RgbaImage::from_raw(c.width, c.height, c.data)
-                .map(image::DynamicImage::ImageRgba8)
+                .map(|i| image::DynamicImage::ImageRgba8(i).into())
                 .ok_or_else(|| tr("Не удалось прочитать файл: неверные данные изображения").to_string())
         }
         _ => {
             use image::ImageDecoder;
-            let mut reader = image::ImageReader::open(src).map_err(|e| bad(&e))?.with_guessed_format().map_err(|e| bad(&e))?;
-            if reader.format().is_none() {
-                let fmt = image::ImageFormat::from_extension(ext).ok_or_else(|| tr("Формат изображения не распознан").to_string())?;
-                reader.set_format(fmt);
-            }
+            crate::photo_codecs::register();
+            let reader = image::ImageReader::open(src).map_err(|e| bad(&e))?.with_guessed_format().map_err(|e| bad(&e))?;
             let mut decoder = reader.into_decoder().map_err(|e| bad(&e))?;
             let (w, h) = decoder.dimensions();
             pixel_guard(w, h)?;
             let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+            // One for CMYK does not fit the RGB numbers that come out.
+            let icc = decoder.icc_profile().ok().flatten().filter(|p| p.get(16..20) == Some(b"RGB "));
+            let mut exif = decoder.exif_metadata().ok().flatten();
+            if let Some(e) = &mut exif {
+                let _ = image::metadata::Orientation::remove_from_exif_chunk(e);
+            }
             let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| bad(&e))?;
             img.apply_orientation(orientation);
-            Ok(img)
+            if matches!(ext, "exr" | "hdr") {
+                img = from_linear(&img);
+            }
+            Ok(Picture { img, icc, exif })
         }
     }
 }
 
-/// Alpha composited over white.
-fn flatten_on_white(img: &image::DynamicImage) -> image::RgbImage {
+/// EXR and HDR hold amounts of light; screens want sRGB numbers.
+fn from_linear(img: &image::DynamicImage) -> image::DynamicImage {
+    let mut px = img.to_rgba32f();
+    for p in px.pixels_mut() {
+        for c in &mut p.0[..3] {
+            let v = c.clamp(0., 1.);
+            *c = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+        }
+    }
+    let out = image::DynamicImage::ImageRgba32F(px);
+    if img.color().has_alpha() { out.to_rgba16().into() } else { out.to_rgb16().into() }
+}
+
+/// Alpha composited over a gray level: 255 white, 0 black.
+fn flatten_on(img: &image::DynamicImage, back: u8) -> image::RgbImage {
     let rgba = img.to_rgba8();
     let mut out = image::RgbImage::new(rgba.width(), rgba.height());
     for (o, p) in out.pixels_mut().zip(rgba.pixels()) {
         let a = u32::from(p[3]);
-        let mix = |c: u8| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8;
+        let mix = |c: u8| ((u32::from(c) * a + u32::from(back) * (255 - a) + 127) / 255) as u8;
         *o = image::Rgb([mix(p[0]), mix(p[1]), mix(p[2])]);
     }
     out
 }
 
-fn encode_image(img: image::DynamicImage, tmp: &Path, dst_ext: &str) -> Result<(), String> {
+/// The colour profile always goes along: without it the numbers of a photo
+/// with a wide gamut mean other colours.
+fn describe(encoder: &mut impl image::ImageEncoder, icc: Option<Vec<u8>>, exif: Option<Vec<u8>>) {
+    // A format that has no place for it is no reason to fail.
+    if let Some(icc) = icc {
+        let _ = encoder.set_icc_profile(icc);
+    }
+    if let Some(exif) = exif {
+        let _ = encoder.set_exif_metadata(exif);
+    }
+}
+
+/// Lossy JPEG XL through ffmpeg: there is no free encoder to build in.
+fn jxl_by_ffmpeg(ffmpeg: &Path, img: &image::DynamicImage, quality: u8, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("folderfox-jxl-{}-{n}", std::process::id()));
+    let (png, jxl) = (TempGuard { path: base.with_extension("png"), armed: true }, TempGuard { path: base.with_extension("jxl"), armed: true });
+    // A new file only: the folder may be shared with other users.
+    let file = std::fs::File::create_new(&png.path).map_err(|e| e.to_string())?;
+    let mut file = std::io::BufWriter::new(file);
+    img.write_to(&mut file, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    file.into_inner().map_err(|e| e.to_string())?;
+    // The scale of libjxl's own tools.
+    let distance = if quality >= 30 { 0.1 + f32::from(100 - quality.min(100)) * 0.09 } else { 6.4 + f32::from(30 - quality) * 0.3 };
+    let recipe = crate::convert::Recipe {
+        ext: "jxl".into(),
+        pre: Vec::new(),
+        args: ["-c:v", "libjxl", "-distance", &format!("{distance:.2}"), "-frames:v", "1"].map(String::from).to_vec(),
+        length_ms: None,
+    };
+    crate::convert::run_ffmpeg(ffmpeg, &png.path, &jxl.path, &recipe, cancel, |_| {})?;
+    std::fs::read(&jxl.path).map_err(|e| e.to_string())
+}
+
+fn encode_image(
+    pic: Picture,
+    tmp: &Path,
+    dst_ext: &str,
+    photo: Option<&Photo>,
+    ffmpeg: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType as PngFilter};
     use image::codecs::{bmp::BmpEncoder, ico::IcoEncoder, jpeg::JpegEncoder, png::PngEncoder, tiff::TiffEncoder, webp::WebPEncoder};
     use image::{ColorType, DynamicImage, ExtendedColorType};
 
     let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", tr("Не удалось сохранить изображение"));
     let file = File::create(tmp).map_err(|e| format!("{}: {e}", tr("Не удалось записать файл")))?;
     let mut w = BufWriter::new(file);
+    let Picture { mut img, mut icc, exif } = pic;
+    // These cannot carry a profile here.
+    if matches!(dst_ext, "avif" | "jxl" | "bmp" | "ico")
+        && let Some(icc) = icc.take()
+        && img.color().has_color()
+    {
+        img = crate::photo_codecs::to_srgb(img, &icc);
+    }
+    let quality = photo.map_or(85, |o| o.quality.clamp(1, 100));
     // Pixel layouts every target encoder takes; anything exotic (float, 16-bit for 8-bit-only
     // formats) is brought down to 8 bits.
     let eight = |img: DynamicImage| if img.color().has_alpha() { DynamicImage::ImageRgba8(img.to_rgba8()) } else { DynamicImage::ImageRgb8(img.to_rgb8()) };
     match dst_ext {
         "png" | "tiff" => {
+            let icc = icc.filter(|_| img.color().has_color());
             let img = match img.color() {
                 ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8 | ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16 => img,
                 _ => eight(img),
             };
             if dst_ext == "png" {
-                PngEncoder::new(&mut w).write_image(img.as_bytes(), img.width(), img.height(), img.color().into()).map_err(|e| bad(&e))?;
+                let mut enc = match photo.map(|o| o.packing.as_str()) {
+                    Some("medium") => PngEncoder::new_with_quality(&mut w, CompressionType::Default, PngFilter::Adaptive),
+                    Some("best") => PngEncoder::new_with_quality(&mut w, CompressionType::Best, PngFilter::Adaptive),
+                    _ => PngEncoder::new(&mut w),
+                };
+                describe(&mut enc, icc, exif);
+                enc.write_image(img.as_bytes(), img.width(), img.height(), img.color().into()).map_err(|e| bad(&e))?;
             } else {
                 // The TIFF encoder needs a seekable sink.
                 let mut cur = std::io::Cursor::new(Vec::new());
-                TiffEncoder::new(&mut cur).write_image(img.as_bytes(), img.width(), img.height(), img.color().into()).map_err(|e| bad(&e))?;
+                let mut enc = TiffEncoder::new(&mut cur);
+                describe(&mut enc, icc, None);
+                enc.write_image(img.as_bytes(), img.width(), img.height(), img.color().into()).map_err(|e| bad(&e))?;
                 w.write_all(cur.get_ref()).map_err(|e| bad(&e))?;
             }
         }
         "jpg" => {
-            let rgb = flatten_on_white(&img);
-            JpegEncoder::new_with_quality(&mut w, 92).write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8).map_err(|e| bad(&e))?;
+            let rgb = flatten_on(&img, if photo.is_some_and(|o| o.black) { 0 } else { 255 });
+            let mut enc = JpegEncoder::new_with_quality(&mut w, photo.map_or(92, |o| o.quality.clamp(1, 100)));
+            describe(&mut enc, icc, exif);
+            enc.write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8).map_err(|e| bad(&e))?;
+        }
+        "avif" => {
+            let bytes = crate::photo_codecs::write_avif(&img, quality, exif.as_deref()).map_err(|e| bad(&e))?;
+            w.write_all(&bytes).map_err(|e| bad(&e))?;
+        }
+        "jxl" => {
+            let bytes = match (photo, ffmpeg) {
+                (Some(o), Some(ffmpeg)) if !o.lossless => {
+                    let jxl = jxl_by_ffmpeg(ffmpeg, &img, quality, cancel).map_err(|e| bad(&e))?;
+                    crate::photo_codecs::jxl_with_exif(jxl, exif.as_deref())
+                }
+                _ => crate::photo_codecs::write_jxl(&img, exif.as_deref()).map_err(|e| bad(&e))?,
+            };
+            w.write_all(&bytes).map_err(|e| bad(&e))?;
+        }
+        "webp" if photo.is_some_and(|o| !o.lossless) => {
+            let icc = icc.filter(|_| img.color().has_color());
+            let bytes = crate::photo_codecs::write_webp(&img, quality, icc.as_deref(), exif.as_deref()).map_err(|e| bad(&e))?;
+            w.write_all(&bytes).map_err(|e| bad(&e))?;
         }
         "webp" => {
             let img = eight(img);
-            WebPEncoder::new_lossless(&mut w).write_image(img.as_bytes(), img.width(), img.height(), img.color().into()).map_err(|e| bad(&e))?;
+            let mut enc = WebPEncoder::new_lossless(&mut w);
+            describe(&mut enc, icc, exif);
+            enc.write_image(img.as_bytes(), img.width(), img.height(), img.color().into()).map_err(|e| bad(&e))?;
         }
         "bmp" => {
             let img = eight(img);
@@ -809,8 +979,9 @@ mod tests {
         assert_eq!(exts("doc"), ["docx", "odt", "rtf", "md", "html"]);
         assert_eq!(exts("xlsx"), ["ods", "csv"]);
         assert_eq!(exts("csv"), ["xlsx", "ods"]);
-        assert_eq!(exts("jpeg"), ["png", "webp", "bmp", "tiff", "ico"]);
-        assert_eq!(exts("tif"), ["png", "jpg", "webp", "bmp", "ico"]);
+        assert_eq!(exts("jpeg"), ["png", "webp", "avif", "jxl", "bmp", "tiff", "ico"]);
+        assert_eq!(exts("tif"), ["png", "jpg", "webp", "avif", "jxl", "bmp", "ico"]);
+        assert_eq!(exts("CR2").len(), 8);
         assert!(targets("exe").is_empty());
         assert!(targets("").is_empty());
         let md = targets("docx").into_iter().find(|t| t.ext == "md").unwrap();
@@ -927,6 +1098,192 @@ mod tests {
         assert!(run(&bad, &dir.join("bad.md")).is_err());
         assert!(run(&png, &dir.join("a.docx")).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A small EXIF block: turned by 90 degrees, made by "Cam".
+    fn exif_turned() -> Vec<u8> {
+        let mut e = b"II*\0\x08\0\0\0\x02\0".to_vec();
+        e.extend(b"\x0f\x01\x02\0\x04\0\0\0Cam\0");
+        e.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0");
+        e.extend([0; 4]);
+        e
+    }
+
+    #[test]
+    fn photo_choices_are_applied() {
+        use image::{ImageDecoder as _, ImageEncoder as _};
+        let dir = std::env::temp_dir().join(format!("folderfox-photo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.jpg");
+        // Not a real one: only its place in the file matters here.
+        let profile = b"0123456789abcdefRGB profile".to_vec();
+        let img = image::RgbImage::from_fn(400, 200, |x, y| image::Rgb([(x / 2) as u8, y as u8, (x * y) as u8]));
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(File::create(&src).unwrap(), 95);
+        enc.set_exif_metadata(exif_turned()).unwrap();
+        enc.set_icc_profile(profile.clone()).unwrap();
+        enc.write_image(img.as_raw(), 400, 200, image::ExtendedColorType::Rgb8).unwrap();
+        let no = AtomicBool::new(false);
+        let go = |name: &str, o: Photo| {
+            let dst = dir.join(name);
+            convert_photo(&src, &dst, &o, None, &no).unwrap();
+            let mut d = image::ImageReader::open(&dst).unwrap().into_decoder().unwrap();
+            let (size, exif, icc) = (d.dimensions(), d.exif_metadata().unwrap(), d.icc_profile().unwrap());
+            (size, exif, icc, std::fs::metadata(&dst).unwrap().len())
+        };
+        // Its own format, with the turn of the camera applied once.
+        let plain = go("b.jpg", Photo { quality: 90, ..Default::default() });
+        assert_eq!((plain.0, &plain.1), ((200, 400), &None));
+        assert_eq!(plain.2.as_deref(), Some(&profile[..]), "the colours keep their meaning");
+        let small = go("c.jpg", Photo { quality: 40, ..Default::default() });
+        assert!(small.3 < plain.3);
+        // Size, a turn by hand, EXIF kept but not its orientation.
+        for ext in ["jpg", "png", "webp", "avif", "jxl"] {
+            let o = Photo { format: ext.into(), side: 100, turn: 90, exif: true, ..Default::default() };
+            let got = go(&format!("d.{ext}"), o);
+            assert_eq!(got.0, (100, 50), "{ext}");
+            let exif = got.1.expect(ext);
+            // The photo stream learns the shape from the first bytes.
+            assert_eq!(crate::viewers::raw::photo_facts(&dir.join(format!("d.{ext}"))).0, Some(2.), "{ext}");
+            assert!(exif.windows(3).any(|w| w == b"Cam"), "{ext}");
+            assert!(!matches!(image::metadata::Orientation::from_exif_chunk(&exif), Some(o) if o != image::metadata::Orientation::NoTransforms), "{ext}");
+            if ext == "webp" {
+                assert_eq!(got.2.as_deref(), Some(&profile[..]), "{ext}");
+            }
+        }
+        // Never larger than it was; gray goes into every format.
+        for ext in crate::convert::PHOTO_FORMATS {
+            let o = Photo { format: ext.to_string(), side: 4000, gray: true, exif: true, ..Default::default() };
+            let got = go(&format!("e.{ext}"), o);
+            assert_eq!(got.0, if *ext == "ico" { (128, 256) } else { (200, 400) }, "{ext}");
+            let px = decode_image(&dir.join(format!("e.{ext}")), ext, 0).unwrap().img.to_rgb8();
+            assert!(px.pixels().all(|p| p[0].abs_diff(p[1]) < 6 && p[1].abs_diff(p[2]) < 6), "{ext}");
+        }
+        // Without the dialog the menu keeps to itself.
+        assert!(convert(&src, &dir.join("f.jpg"), &no).is_err());
+        assert!(is_photo("HEIC") && !is_photo("mp4") && !is_photo("docx"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_parts_take_the_chosen_colour() {
+        let clear = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 9, 9, 0])));
+        assert_eq!(flatten_on(&clear, 255).get_pixel(0, 0).0, [255; 3]);
+        assert_eq!(flatten_on(&clear, 0).get_pixel(0, 0).0, [0; 3]);
+    }
+
+    /// How far two pictures are apart on average, in steps of 255.
+    fn apart(a: &image::RgbaImage, b: &image::RgbaImage) -> f64 {
+        assert_eq!(a.dimensions(), b.dimensions());
+        a.as_raw().iter().zip(b.as_raw()).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.as_raw().len() as f64
+    }
+
+    #[test]
+    fn new_formats_keep_the_picture() {
+        let dir = scratch("codecs");
+        let no = AtomicBool::new(false);
+        let img = image::RgbaImage::from_fn(161, 97, |x, y| {
+            image::Rgba([(x + 40) as u8, (y * 2) as u8, 200 - x as u8, if x < 80 { 255 } else { (y * 2 + 60) as u8 }])
+        });
+        let src = dir.join("a.png");
+        img.save(&src).unwrap();
+        for (ext, lossless, most) in [("jxl", true, 0.), ("webp", true, 0.), ("webp", false, 4.), ("avif", false, 3.)] {
+            let dst = dir.join(format!("b{lossless}.{ext}"));
+            let o = Photo { format: ext.into(), quality: 95, lossless, ..Default::default() };
+            convert_photo(&src, &dst, &o, None, &no).unwrap();
+            let back = decode_image(&dst, ext, 0).unwrap().img.to_rgba8();
+            // The viewer reads them too, whatever the name says.
+            let named = dir.join(format!("c{lossless}{ext}.jpg"));
+            std::fs::copy(&dst, &named).unwrap();
+            assert_eq!(crate::viewers::util::decode_image_path(&named).unwrap().0.to_rgba8(), back, "{ext}");
+            assert!(apart(&img, &back) <= most, "{ext} {lossless}: {}", apart(&img, &back));
+        }
+        let svg = dir.join("d.svg");
+        std::fs::write(&svg, r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="10" height="10" fill="#f00"/></svg>"##).unwrap();
+        for (side, size) in [(0, (20, 10)), (200, (200, 100))] {
+            let got = decode_image(&svg, "svg", side).unwrap().img.to_rgba8();
+            assert_eq!((got.dimensions(), got.get_pixel(1, 1).0), (size, [255, 0, 0, 255]));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Damaged files end as an error: nothing hangs, nothing gets out.
+    #[test]
+    fn damaged_photos_are_errors() {
+        let dir = scratch("damaged");
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8 * 3, y as u8 * 5, 90])));
+        let avif = crate::photo_codecs::write_avif(&img, 85, None).unwrap();
+        let jxl = crate::photo_codecs::write_jxl(&img, None).unwrap();
+        // Another brand in front, as some programs write it.
+        let mut mif1 = avif.clone();
+        mif1[8..12].copy_from_slice(b"mif1");
+        mif1[16..20].copy_from_slice(b"avif");
+        let path = dir.join("m.avif");
+        std::fs::write(&path, &mif1).unwrap();
+        assert_eq!(crate::viewers::util::decode_image_path(&path).unwrap().0.width(), 64);
+        for (ext, good) in [("avif", &avif), ("jxl", &jxl)] {
+            let path = dir.join(format!("d.{ext}"));
+            for i in 0..good.len().min(600) {
+                let mut bad = good.clone();
+                let at = good.len() - 1 - i * good.len() / good.len().min(600);
+                bad[at] ^= 0x5A;
+                if i % 7 == 0 {
+                    bad.truncate(at);
+                }
+                std::fs::write(&path, &bad).unwrap();
+                let _ = crate::viewers::util::decode_image_path(&path);
+                let _ = crate::viewers::raw::photo_facts(&path);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_colours_become_srgb() {
+        let p3 = moxcms::ColorProfile::new_display_p3().encode().unwrap();
+        let green = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([100, 200, 100])));
+        let got = crate::photo_codecs::to_srgb(green, &p3).to_rgb8().get_pixel(0, 0).0;
+        assert!(got[0] < 80 && got[1] >= 200, "{got:?}");
+    }
+
+    /// Files written by another program: `cargo test -- --ignored ffmpeg`.
+    #[test]
+    #[ignore = "needs ffmpeg with libaom and libjxl"]
+    fn reads_what_ffmpeg_writes() {
+        let dir = scratch("ffmpeg");
+        let no = AtomicBool::new(false);
+        let src = dir.join("a.png");
+        // Smooth, or the halved colour planes count as a difference.
+        let img = image::RgbaImage::from_fn(4000, 3000, |x, y| image::Rgba([(x / 16) as u8, (y / 12) as u8, ((x + y) / 28) as u8, 255]));
+        img.save(&src).unwrap();
+        for (name, args) in [
+            ("420.avif", "-c:v libaom-av1 -still-picture 1 -cpu-used 8 -crf 10 -pix_fmt yuv420p"),
+            ("444.avif", "-c:v libaom-av1 -still-picture 1 -cpu-used 8 -crf 10 -pix_fmt yuv444p"),
+            ("10bit.avif", "-c:v libaom-av1 -still-picture 1 -cpu-used 8 -crf 10 -pix_fmt yuv420p10le"),
+            ("709.avif", "-vf scale=out_color_matrix=bt709 -colorspace bt709 -c:v libaom-av1 -still-picture 1 -cpu-used 8 -crf 10 -pix_fmt yuv420p"),
+            ("a.jxl", "-c:v libjxl -distance 1"),
+            ("a.jp2", "-c:v jpeg2000 -pix_fmt rgb24"),
+        ] {
+            let dst = dir.join(name);
+            let out = std::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(&src).args(args.split(' ')).arg(&dst).output().unwrap();
+            assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+            let start = std::time::Instant::now();
+            let back = decode_image(&dst, &canon(name.rsplit('.').next().unwrap()), 0).unwrap().img.to_rgba8();
+            println!("{name}: off by {:.2}, {:?}", apart(&img, &back), start.elapsed());
+            assert!(apart(&img, &back) < 2.5, "{name}");
+            // Within the limits of the viewer too.
+            assert_eq!(crate::viewers::util::decode_image_path(&dst).unwrap().0.width(), 4000, "{name}");
+        }
+        for (ext, lossless) in [("jpg", false), ("webp", false), ("avif", false), ("jxl", false), ("jxl", true), ("webp", true), ("png", true)] {
+            let dst = dir.join(format!("w{lossless}.{ext}"));
+            let o = Photo { format: ext.into(), lossless, ..Default::default() };
+            let start = std::time::Instant::now();
+            convert_photo(&src, &dst, &o, Some(Path::new("ffmpeg")), &no).unwrap();
+            let took = start.elapsed();
+            let back = decode_image(&dst, ext, 0).unwrap().img.to_rgba8();
+            println!("write {ext} {lossless}: {} KB, off by {:.2}, {took:?}", std::fs::metadata(&dst).unwrap().len() / 1024, apart(&img, &back));
+            assert!(apart(&img, &back) < 2.5, "{ext}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -220,7 +220,7 @@ pub fn set_language(code: &str) {
     folderfox_win::tray::set_labels(tr("Открыть FolderFox"), tr("Выход"));
 }
 
-#[allow(dead_code)]
+/// 0 Russian, 1 English, 2 a language of the user.
 pub fn language() -> u8 {
     MODE.load(Ordering::Relaxed)
 }

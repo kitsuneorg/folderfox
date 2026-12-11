@@ -30,8 +30,11 @@
 //!   version.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gpui_kit::{App, AppContext as _};
 
 use crate::i18n::{tr, trf};
 
@@ -71,6 +74,9 @@ struct UpdateState {
     last_check_unix: u64,
     #[serde(default)]
     rollback_reason: Option<String>,
+    /// A newer release this install cannot put in place by itself.
+    #[serde(default)]
+    seen_version: String,
 }
 
 fn state_file() -> Option<PathBuf> {
@@ -567,34 +573,158 @@ fn probe_binary(exe: &Path, timeout: Duration) -> bool {
     }
 }
 
-/// Starts the silent periodic background update checker (30s startup delay,
-/// max once every 24h, skips active copies & metered connections).
-pub fn start_background(auto_update: bool, mirror: String) {
-    if !auto_update {
-        return;
+/// What the window offers: an update ready to start, or a release page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Offer {
+    Ready(String),
+    Page(String),
+}
+
+static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
+static BUSY: AtomicBool = AtomicBool::new(false);
+static DONE: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub fn offer() -> Option<Offer> {
+    OFFER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn set_offer(offer: Option<Offer>) {
+    *OFFER.lock().unwrap_or_else(|e| e.into_inner()) = offer;
+}
+
+/// Bytes loaded and the whole size (0 while the server is still being asked);
+/// `None` when no check runs.
+pub fn progress() -> Option<(u64, u64)> {
+    BUSY.load(Ordering::Relaxed).then(|| (DONE.load(Ordering::Relaxed), TOTAL.load(Ordering::Relaxed)))
+}
+
+/// Only one check at a time: both would write to the same folder.
+struct Turn;
+
+impl Turn {
+    fn take() -> Option<Turn> {
+        (!BUSY.swap(true, Ordering::AcqRel)).then(|| {
+            DONE.store(0, Ordering::Relaxed);
+            TOTAL.store(0, Ordering::Relaxed);
+            Turn
+        })
     }
-    let _ = std::thread::Builder::new().name("folderfox-updater".into()).spawn(move || {
-        std::thread::sleep(Duration::from_secs(30));
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let st = load_state();
-        if now.saturating_sub(st.last_check_unix) < 24 * 3600 {
-            return;
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Looks for an update once a day, 30 s after the start at the earliest.
+pub fn start_background(cx: &mut App) {
+    let seen = load_state().seen_version;
+    if !seen.is_empty() && is_newer_version(CURRENT_VERSION, &seen) {
+        set_offer(Some(Offer::Page(seen)));
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_secs(30)).await;
+        loop {
+            let wanted = cx.update(|cx| crate::settings::General::get(cx).auto_update);
+            if wanted && unix_now().saturating_sub(load_state().last_check_unix) >= 24 * 3600 {
+                cx.update(|cx| check(false, cx));
+            }
+            // The program can stay in the tray for weeks.
+            cx.background_executor().timer(Duration::from_secs(3600)).await;
         }
-        let outcome = check_and_stage(&mirror, false);
-        if let CheckOutcome::Staged { version } = outcome {
-            set_status_banner(Some(trf(
-                "Обновление v{} загружено и проверено — применится при следующем запуске",
-                &[&version],
-            )));
-        }
+    })
+    .detach();
+}
+
+/// Checks in the background; the windows are redrawn as it goes on.
+pub fn check(force: bool, cx: &mut App) {
+    let Some(turn) = Turn::take() else { return };
+    let mirror = crate::settings::General::get(cx).update_mirror;
+    let work = cx.background_spawn(async move {
+        let _turn = turn;
+        check_and_stage(&mirror, force)
     });
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        while progress().is_some() {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            cx.update(|cx| cx.refresh_windows());
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        let outcome = work.await;
+        match &outcome {
+            CheckOutcome::Staged { version } => set_offer(Some(Offer::Ready(version.clone()))),
+            CheckOutcome::AvailableUnsigned { version, .. } | CheckOutcome::Manual { version, .. } => {
+                set_offer(Some(Offer::Page(version.clone())));
+            }
+            CheckOutcome::UpToDate => set_offer(None),
+            _ => {}
+        }
+        // A failed check nobody asked for is not worth a message.
+        if force || !matches!(outcome, CheckOutcome::Error(_) | CheckOutcome::SkippedBusy | CheckOutcome::SkippedMetered) {
+            set_status_banner(Some(outcome.text()));
+        }
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+/// Ends the program and starts the new version.
+pub fn restart(cx: &mut App) -> Result<(), String> {
+    if crate::ops::has_active_jobs() {
+        return Err(tr("Сначала дождитесь конца файловых операций").into());
+    }
+    crate::settings_file::restart(cx)
+}
+
+impl CheckOutcome {
+    fn text(&self) -> String {
+        match self {
+            CheckOutcome::UpToDate => trf("Установлена актуальная версия (v{}).", &[&CURRENT_VERSION]),
+            CheckOutcome::Staged { version } => {
+                trf("Обновление v{} загружено и проверено — применится при следующем запуске", &[version])
+            }
+            CheckOutcome::AvailableUnsigned { version, .. } => {
+                trf("Доступна v{}, но без подписи minisign (автоустановка пропущена).", &[version])
+            }
+            CheckOutcome::Manual { version, url } => trf(
+                "Доступна v{}. Эта установка не может обновиться сама (папка только для чтения или установка из пакета) — скачайте: {}",
+                &[version, url],
+            ),
+            CheckOutcome::SkippedBusy => tr("Отложено: выполняется копирование файлов.").into(),
+            CheckOutcome::SkippedMetered => tr("Отложено: лимитное подключение к интернету.").into(),
+            CheckOutcome::Error(e) => trf("Ошибка проверки обновлений: {}", &[&crate::i18n::say(e)]),
+        }
+    }
 }
 
 /// Checks for an update now and downloads/verifies/stages it if signed.
 /// When `force` is `false` (background check), skips if copying or on metered internet.
-pub fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
+fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
+    let outcome = look_and_stage(mirror, force);
+    // Put off, not done: asked again within the hour.
+    if !matches!(outcome, CheckOutcome::SkippedBusy | CheckOutcome::SkippedMetered) {
+        let mut state = load_state();
+        state.last_check_unix = unix_now();
+        state.seen_version = match &outcome {
+            CheckOutcome::AvailableUnsigned { version, .. } | CheckOutcome::Manual { version, .. } => version.clone(),
+            CheckOutcome::Error(_) => state.seen_version,
+            _ => String::new(),
+        };
+        save_state(&state);
+    }
+    outcome
+}
+
+fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     if !force && crate::ops::has_active_jobs() {
         return CheckOutcome::SkippedBusy;
     }
@@ -622,13 +752,6 @@ pub fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
         Err(e) => return CheckOutcome::Error(e.to_string()),
     };
 
-    // Update last-check timestamp regardless of result.
-    let mut state = load_state();
-    state.last_check_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    save_state(&state);
-
     let tag = body["tag_name"].as_str().unwrap_or("");
     let remote_ver = tag.trim_start_matches('v');
     if remote_ver.is_empty() || !is_newer_version(CURRENT_VERSION, remote_ver) {
@@ -646,19 +769,21 @@ pub fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
         return CheckOutcome::Manual { version: remote_ver.to_string(), url: html_url };
     };
 
-    let assets = body["assets"].as_array();
-    let asset_url = |wanted: &str| {
-        assets.and_then(|list| {
-            list.iter().find_map(|a| {
-                let name = a["name"].as_str()?;
-                (name == wanted).then(|| a["browser_download_url"].as_str().map(str::to_string)).flatten()
-            })
-        })
-    };
     let package = package_asset(kind, remote_ver);
-    let (Some(zip_url), Some(sig_url)) = (asset_url(&package), asset_url(&format!("{package}.minisig"))) else {
+    let (Some((zip_url, size)), Some((sig_url, _))) =
+        (find_asset(&body, &package), find_asset(&body, &format!("{package}.minisig")))
+    else {
         return CheckOutcome::AvailableUnsigned { version: remote_ver.to_string(), url: html_url };
     };
+    let Some(dir) = target.parent() else {
+        return CheckOutcome::Error("cannot locate install folder".into());
+    };
+    let stage = dir.join(STAGE_DIR);
+    let mut state = load_state();
+    // Loaded before and waiting for the restart (checked again then).
+    if state.stage == "staged" && state.to_version == remote_ver && stage.join(&package).is_file() {
+        return CheckOutcome::Staged { version: remote_ver.to_string() };
+    }
 
     // Re-check busy/metered right before downloading the package.
     if !force && crate::ops::has_active_jobs() {
@@ -672,28 +797,25 @@ pub fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
         Ok(s) => s,
         Err(e) => return CheckOutcome::Error(format!("sig download: {e}")),
     };
-    let zip_bytes = match download_bytes(&agent, &apply_mirror(mirror, &zip_url), MAX_PACKAGE) {
-        Ok(b) => b,
-        Err(e) => return CheckOutcome::Error(format!("package download: {e}")),
-    };
-    if let Err(e) = verify_package(kind, &zip_bytes, &sig_text, remote_ver, &release_key()) {
-        return CheckOutcome::Error(format!("verification failed: {e}"));
+    // An older package still waiting there goes away: forget it first, or the
+    // next start would miss its files.
+    if state.stage == "staged" {
+        state.stage = "idle".into();
+        save_state(&state);
+        set_offer(None);
     }
-    if let Err(e) = package_entries(kind, &zip_bytes) {
-        return CheckOutcome::Error(format!("bad package: {e}"));
-    }
-
-    let Some(dir) = target.parent() else {
-        return CheckOutcome::Error("cannot locate install folder".into());
-    };
-    let stage = dir.join(STAGE_DIR);
     let _ = std::fs::remove_dir_all(&stage);
     let staged = std::fs::create_dir_all(&stage)
-        .and_then(|_| std::fs::write(stage.join(&package), &zip_bytes))
-        .and_then(|_| std::fs::write(stage.join(format!("{package}.minisig")), &sig_text));
+        .map_err(|e| format!("cannot stage update beside the install: {e}"))
+        .and_then(|_| fetch_package(&apply_mirror(mirror, &zip_url), size, &stage.join(&package)))
+        .and_then(|data| {
+            verify_package(kind, &data, &sig_text, remote_ver, &release_key()).map_err(|e| format!("verification failed: {e}"))?;
+            package_entries(kind, &data).map_err(|e| format!("bad package: {e}"))?;
+            std::fs::write(stage.join(format!("{package}.minisig")), &sig_text).map_err(|e| e.to_string())
+        });
     if let Err(e) = staged {
         let _ = std::fs::remove_dir_all(&stage);
-        return CheckOutcome::Error(format!("cannot stage update beside the install: {e}"));
+        return CheckOutcome::Error(e);
     }
 
     state.stage = "staged".into();
@@ -703,6 +825,24 @@ pub fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     save_state(&state);
 
     CheckOutcome::Staged { version: remote_ver.to_string() }
+}
+
+/// Address and size of a release file.
+fn find_asset(release: &serde_json::Value, name: &str) -> Option<(String, u64)> {
+    let asset = release["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(name))?;
+    Some((asset["browser_download_url"].as_str()?.to_string(), asset["size"].as_u64().unwrap_or(0)))
+}
+
+/// Loads the package into `to` and returns its bytes. There is no limit on
+/// the whole time, only on silence: a slow line takes as long as it takes.
+fn fetch_package(url: &str, size: u64, to: &Path) -> Result<Vec<u8>, String> {
+    if size == 0 || size > MAX_PACKAGE {
+        return Err(format!("wrong package size in the release: {size}"));
+    }
+    let never = AtomicBool::new(false);
+    TOTAL.store(size, Ordering::Relaxed);
+    crate::deps::download(url, to, size, &crate::deps::Watch { cancel: &never, paused: &never, done: &DONE })?;
+    std::fs::read(to).map_err(|e| e.to_string())
 }
 
 fn download_text(agent: &ureq::Agent, url: &str, max_bytes: u64) -> Result<String, String> {
@@ -866,6 +1006,32 @@ mod tests {
         assert!(older.unwrap_err().contains("not newer"));
         let unsigned = verify_package(k, b"zip", "not a signature", "999.0.0", MINISIGN_PUBLIC_KEY);
         assert!(unsigned.is_err());
+    }
+
+    #[test]
+    fn release_files_are_found_with_their_size() {
+        let release = serde_json::json!({ "assets": [
+            { "name": "a.zip.minisig", "browser_download_url": "https://x/s", "size": 310 },
+            { "name": "a.zip", "browser_download_url": "https://x/a", "size": 58_000_000u64 },
+            { "name": "b.zip", "browser_download_url": "https://x/b" },
+        ] });
+        assert_eq!(find_asset(&release, "a.zip"), Some(("https://x/a".into(), 58_000_000)));
+        assert_eq!(find_asset(&release, "b.zip"), Some(("https://x/b".into(), 0)));
+        assert_eq!(find_asset(&release, "c.zip"), None);
+        assert_eq!(find_asset(&serde_json::json!({}), "a.zip"), None);
+        // No size, or far too much: not even asked for.
+        for size in [0, MAX_PACKAGE + 1] {
+            assert!(fetch_package("https://x/b", size, Path::new("/nowhere/x")).is_err());
+        }
+    }
+
+    #[test]
+    fn one_check_at_a_time() {
+        let turn = Turn::take().unwrap();
+        assert_eq!(progress(), Some((0, 0)));
+        assert!(Turn::take().is_none());
+        drop(turn);
+        assert_eq!(progress(), None);
     }
 
     #[test]

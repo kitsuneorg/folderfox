@@ -26,6 +26,7 @@ mod askpass;
 mod columns;
 mod folder_sizes;
 mod convert_craft;
+mod convert_photo_ui;
 mod convert_ui;
 mod compare_ui;
 mod custom_actions_ui;
@@ -73,6 +74,7 @@ mod netcache;
 mod ops;
 mod organizer;
 mod pane;
+mod photo_codecs;
 mod picker;
 mod place_names;
 #[cfg(target_os = "linux")]
@@ -107,6 +109,7 @@ mod tree;
 mod ui;
 mod ui_stall;
 mod updater;
+mod updater_ui;
 mod util;
 #[cfg(windows)]
 mod winutil;
@@ -138,6 +141,7 @@ fn main() {
     if let Some(question) = askpass::question() {
         std::process::exit(askpass::run(question));
     }
+    photo_codecs::register();
     settings_file::wait_for_old();
     report::install_hook();
     updater::startup_guard();
@@ -360,10 +364,7 @@ fn main() {
         if let Some(rx) = api_rx {
             workspace::serve_api(rx, cx);
         }
-        {
-            let g = settings::General::get(cx);
-            updater::start_background(g.auto_update, g.update_mirror);
-        }
+        updater::start_background(cx);
         if !start_hidden {
             cx.activate(true);
         }

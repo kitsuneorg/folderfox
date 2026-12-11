@@ -1147,8 +1147,8 @@ impl Preview {
                 self.load_picture(move || viewers::font::load(&path, color), None, cx)
             }
             Kind::Image => {
-                // Decoded here at full size for the loupe; formats the
-                // decoder lacks (HEIC, AVIF, JXL) through system thumbnails.
+                // Decoded here at full size for the loupe; files it
+                // cannot read through system thumbnails.
                 let thumb = path.clone();
                 self.load(
                     true,
@@ -1960,7 +1960,11 @@ async fn thumbnail_any(path: PathBuf) -> Option<Arc<RenderImage>> {
         return cloud_thumbnail(path, THUMB_SIZE as u32).await;
     }
     if cfg!(windows) {
-        return thumbnail(path, THUMB_SIZE as u32).await;
+        // Formats a plain Windows shows as an icon.
+        let own = path.extension().is_some_and(|e| crate::photo_codecs::OWN_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()));
+        if !own {
+            return thumbnail(path, THUMB_SIZE as u32).await;
+        }
     }
     let (tx, rx) = futures::channel::oneshot::channel();
     let p = path.clone();

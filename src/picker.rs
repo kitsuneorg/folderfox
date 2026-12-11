@@ -118,7 +118,7 @@ pub fn filter_globs(f: &Filter) -> Option<Vec<String>> {
 
 fn mime_globs(mime: &str) -> Option<&'static [&'static str]> {
     Some(match mime.to_lowercase().as_str() {
-        "image/*" => &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "tif", "tiff", "avif", "heic", "ico"],
+        "image/*" => &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "tif", "tiff", "avif", "heic", "jxl", "jp2", "ico"],
         "image/png" => &["png"],
         "image/jpeg" => &["jpg", "jpeg", "jpe"],
         "image/gif" => &["gif"],

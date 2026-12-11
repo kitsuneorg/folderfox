@@ -424,7 +424,14 @@ mod tests {
         assert!(found(&outer) && !found(&inner));
         // A folder that is a git directory itself.
         let clean = d.repo("clean", "");
-        std::fs::rename(outer.join(".git"), clean.join("bare")).unwrap();
+        // A busy Windows holds new files for a moment (virus scanner).
+        let moved = (0..50).any(|_| {
+            std::fs::rename(outer.join(".git"), clean.join("bare")).is_ok() || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                false
+            }
+        });
+        assert!(moved);
         assert!(auto_query_allowed(&clean) && !auto_query_allowed(&clean.join("bare")));
     }
 

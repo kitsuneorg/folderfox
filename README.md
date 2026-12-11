@@ -100,7 +100,7 @@ the fly; more languages can be added as JSON files.
 - Themes: system, light, dark, an accent color, or your own JSON themes.
 
 ### Preview (Alt+P)
-- Images (also EXR, HDR, DDS, TGA), **SVG**, **PSD/PSB**, camera **RAW**,
+- Images (also JPEG XL, AVIF, HEIC, JPEG 2000, EXR, HDR, DDS, TGA), **SVG**, **PSD/PSB**, camera **RAW**,
   **Figma / FigCraft** files, with a **magnifier** (wheel, drag, 1:1).
 - **PDF** with page flipping, also `.ai`.
 - **Documents**: Word and PowerPoint as real pages (storytold libraries);
@@ -194,7 +194,8 @@ From the [releases](https://github.com/kitsuneorg/folderfox/releases):
   "Open in FolderFox" in the Explorer menu of folders and drives, FolderFox as
   the default file manager (the uninstaller puts the previous one back),
   and libmpv for the video and music player.
-- `folderfox-vX.Y.Z-windows-x64.exe`: the portable program, just run it.
+- `folderfox-vX.Y.Z-windows-x64.zip`: portable. Unpack the whole folder and
+  run `folderfox.exe`.
 
 For disk search run [Everything](https://www.voidtools.com/).
 
@@ -422,7 +423,8 @@ FolderFox has no telemetry and sends nothing about you or your files anywhere.
 It connects to the network only for:
 
 - update checks: the GitHub releases of this repository (or a mirror you
-  set), turned off in Settings → Updates;
+  set), turned off in Settings → System and
+  integration;
 - servers you add yourself: cloud accounts, SFTP/FTP/WebDAV, network
   folders, LocalSend (off by default);
 - programs you download in Settings → Programs: libmpv, ffmpeg and fzf from

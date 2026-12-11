@@ -6,6 +6,7 @@
 //! (`figcraft-*`), PSD/PSB (`craft-psd`), STEP CAD (`truck-*`), syntax
 //! highlighting (`syntect` + `two-face`), raster images, and 3D models.
 
+mod av1;
 mod code;
 mod docrender;
 mod figma;
@@ -335,6 +336,9 @@ fn main() {
     let hooks = TestHooks::from_env();
     #[cfg(unix)]
     apply_unix_isolation();
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--av1") {
+        std::process::exit(av1::run());
+    }
 
     let stdin = io::stdin();
     let stdout = io::stdout();

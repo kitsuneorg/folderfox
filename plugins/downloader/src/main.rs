@@ -42,17 +42,21 @@ fn main() {
         return;
     }
     let mut plugin: Option<Plugin> = None;
+    // Why there is none.
+    let mut trouble = String::new();
     let mut seen = 0;
     receive(|msg| {
         match (&mut plugin, msg) {
             (None, ToPlugin::Hello { lang, data, host, downloads, settings, ffmpeg }) => {
                 set_language(&lang);
-                plugin = Plugin::start(data, host, downloads, &settings, ffmpeg);
+                match Plugin::start(data, host, downloads, &settings, ffmpeg) {
+                    Ok(p) => plugin = Some(p),
+                    Err(e) => trouble = e,
+                }
             }
             (Some(p), msg) => p.take(msg),
             (None, ToPlugin::Run { .. }) => {
-                let text = t("the list is in use by another FolderFox", "список занят другим запущенным FolderFox");
-                send(&FromPlugin::Say { text: text.into() });
+                send(&FromPlugin::Say { text: trouble.clone() });
             }
             (None, _) => {}
         }
@@ -81,17 +85,31 @@ struct Plugin {
     _lock: std::fs::File,
 }
 
+/// Takes the list for this copy; held as long as the file is open. The file
+/// is opened for reading too: Windows locks nothing that is append-only.
+fn own_list(data: &Path) -> Result<std::fs::File, String> {
+    let file = data.join("lock");
+    let fail = |e: std::io::Error| format!("{}: {e}", file.display());
+    let lock = std::fs::File::options().create(true).read(true).append(true).open(&file).map_err(fail)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(t("the list is in use by another FolderFox", "список занят другим запущенным FolderFox").into())
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(fail(e)),
+    }
+}
+
 impl Plugin {
-    /// None when another copy has the list.
+    /// An error when another copy has the list.
     fn start(
         data: PathBuf,
         host: PathBuf,
         downloads: PathBuf,
         settings: &Values,
         ffmpeg: Option<PathBuf>,
-    ) -> Option<Plugin> {
-        let lock = std::fs::File::options().create(true).append(true).open(data.join("lock")).ok()?;
-        lock.try_lock().ok()?;
+    ) -> Result<Plugin, String> {
+        let lock = own_list(&data)?;
         // Cookie files of a copy that was killed.
         for f in std::fs::read_dir(&data).into_iter().flatten().flatten() {
             if f.file_name().to_string_lossy().starts_with("cookies-") {
@@ -119,7 +137,7 @@ impl Plugin {
                 take_inbox(&queue, &data);
             }
         });
-        Some(plugin)
+        Ok(plugin)
     }
 
     fn remember(&self) {
@@ -232,6 +250,17 @@ mod tests {
             }
         }
         check(&json);
+    }
+
+    #[test]
+    fn one_copy_has_the_list() {
+        let dir = std::env::temp_dir().join(format!("folderfox-dl-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = own_list(&dir).unwrap();
+        assert!(own_list(&dir).is_err());
+        drop(first);
+        drop(own_list(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

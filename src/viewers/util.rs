@@ -18,6 +18,17 @@ fn image_limits() -> image::Limits {
 /// Decodes an image file with size/memory limits and applies EXIF orientation.
 /// Returns `(image, optional_orientation_note)`.
 pub fn decode_image_path(path: &Path) -> Result<(image::DynamicImage, Option<String>), String> {
+    calm(|| decode_path(path))
+}
+
+/// Runs a decoder; its panic over a damaged file is an error like others.
+pub fn calm<T>(decode: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode))
+        .unwrap_or_else(|_| Err(crate::i18n::tr("файл повреждён или не поддерживается").into()))
+}
+
+fn decode_path(path: &Path) -> Result<(image::DynamicImage, Option<String>), String> {
+    crate::photo_codecs::register();
     let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
     reader.limits(image_limits());
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
@@ -35,6 +46,10 @@ pub fn decode_image_path(path: &Path) -> Result<(image::DynamicImage, Option<Str
 
 /// Decodes in-memory image bytes with explicit allocation limits and EXIF orientation.
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    calm(|| decode_bytes(bytes))
+}
+
+fn decode_bytes(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     reader.limits(image_limits());
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;

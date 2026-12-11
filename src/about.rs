@@ -88,7 +88,8 @@ pub fn header(cx: &App) -> impl IntoElement + use<> {
                     let _ = crate::ops::open(std::path::Path::new(REPO));
                 }))
                 .child(Button::new("about-changes").small().label(tr("Что нового")).on_click(|_, _, _| {
-                    let _ = crate::ops::open(std::path::Path::new(&format!("{REPO}/blob/main/CHANGELOG.md")));
+                    let file = if crate::i18n::language() == 0 { "CHANGELOG.ru.md" } else { "CHANGELOG.md" };
+                    let _ = crate::ops::open(std::path::Path::new(&format!("{REPO}/blob/main/{file}")));
                 })),
         )
         .child(div().text_sm().text_color(muted).child(tr("Файловый менеджер на Rust и GPUI. Лицензия MIT.")))

@@ -720,7 +720,8 @@ fn convert_row(rows: &mut Rows, g: &General, files: &[PathBuf], any_dir: bool, p
     // PATH lookup only when some file is audio/video.
     let needs_ffmpeg = files.iter().any(|p| crate::convert::wants_ffmpeg(&crate::convert::ext_of(p)));
     let offers = crate::convert::offers(files, needs_ffmpeg && crate::convert::ffmpeg_path(&g.convert).is_some());
-    if offers.is_empty() {
+    let photos = files.iter().all(|p| crate::convert_craft::is_photo(&crate::convert::ext_of(p)));
+    if offers.is_empty() && !photos {
         return;
     }
     let (offers, files, pane) = (Rc::new(offers), files.to_vec(), pane.clone());
@@ -744,6 +745,14 @@ fn convert_row(rows: &mut Rows, g: &General, files: &[PathBuf], any_dir: bool, p
                 sub = sub.separator().item(pane_item(tr("Расширенные…").to_string(), Lucide::Settings2, &pane, move |_, w, cx| {
                     let (files, pane) = (files.clone(), cx.entity().downgrade());
                     w.defer(cx, move |w, cx| crate::convert_ui::open(files, pane, w, cx));
+                }));
+            }
+            // The same for pictures; their own format too, for smaller copies.
+            if photos {
+                let files = files.clone();
+                sub = sub.separator().item(pane_item(tr("Расширенные…").to_string(), Lucide::Settings2, &pane, move |_, w, cx| {
+                    let (files, pane) = (files.clone(), cx.entity().downgrade());
+                    w.defer(cx, move |w, cx| crate::convert_photo_ui::open(files, pane, w, cx));
                 }));
             }
             sub

@@ -122,8 +122,6 @@ pub struct SettingsView {
     /// Path to ffmpeg for conversions (empty = from PATH).
     ffmpeg_input: Entity<InputState>,
     /// Status text of the manual update check button.
-    update_note: Option<SharedString>,
-    update_checking: bool,
     capture: Option<Capture>,
     message: Option<SharedString>,
     /// Colour pickers of the appearance tab by role ("accent", "bg"...),
@@ -306,8 +304,6 @@ impl SettingsView {
             terminal_input,
             mirror_input,
             ffmpeg_input,
-            update_note: crate::updater::status_notice().map(SharedString::from),
-            update_checking: false,
             capture: None,
             message: None,
             pickers: Default::default(),
@@ -553,6 +549,7 @@ impl SettingsView {
             Page::About => v_flex()
                 .gap_4()
                 .child(crate::about::header(cx))
+                .child(self.settings_card("Обновления", crate::updater_ui::controls(cx), cx))
                 .child(self.settings_card("Сообщить о проблеме", self.render_report(cx), cx))
                 .child(crate::about::render(cx))
                 .into_any_element(),
@@ -1906,9 +1903,6 @@ impl SettingsView {
             ops_body = ops_body.child(slots);
         }
 
-        let mirror_for_check = general.update_mirror.clone();
-        let checking = self.update_checking;
-        let update_note = self.update_note.clone().or_else(|| crate::updater::status_notice().map(SharedString::from));
         let updates_body = v_flex()
             .gap_2()
             .child(self.toggle_row(
@@ -1924,61 +1918,9 @@ impl SettingsView {
                 cx,
             ))
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().w(crate::ui::s(340.)).child(Input::new(&self.mirror_input).small()))
-                    .child(
-                        Button::new("check-updates-now")
-                            .small()
-                            .disabled(checking)
-                            .label(if checking { tr("Проверка…") } else { tr("Проверить обновления") })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_checking = true;
-                                this.update_note = Some(tr("Проверка обновлений…").into());
-                                cx.notify();
-                                let mirror = mirror_for_check.clone();
-                                cx.spawn(async move |this, cx| {
-                                    let outcome = cx
-                                        .background_spawn(async move {
-                                            crate::updater::check_and_stage(&mirror, true)
-                                        })
-                                        .await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.update_checking = false;
-                                        this.update_note = Some(match outcome {
-                                            crate::updater::CheckOutcome::UpToDate => {
-                                                trf("Установлена актуальная версия (v{}).", &[&crate::updater::CURRENT_VERSION]).into()
-                                            }
-                                            crate::updater::CheckOutcome::Staged { version } => {
-                                                trf("Обновление v{} загружено и проверено — применится при следующем запуске", &[&version]).into()
-                                            }
-                                            crate::updater::CheckOutcome::AvailableUnsigned { version, .. } => {
-                                                trf("Доступна v{}, но без подписи minisign (автоустановка пропущена).", &[&version]).into()
-                                            }
-                                            crate::updater::CheckOutcome::Manual { version, url } => {
-                                                trf("Доступна v{}. Эта установка не может обновиться сама (папка только для чтения или установка из пакета) — скачайте: {}", &[&version, &url]).into()
-                                            }
-                                            crate::updater::CheckOutcome::SkippedBusy => {
-                                                tr("Отложено: выполняется копирование файлов.").into()
-                                            }
-                                            crate::updater::CheckOutcome::SkippedMetered => {
-                                                tr("Отложено: лимитное подключение к интернету.").into()
-                                            }
-                                            crate::updater::CheckOutcome::Error(e) => {
-                                                trf("Ошибка проверки обновлений: {}", &[&crate::i18n::say(&e)]).into()
-                                            }
-                                        });
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            })),
-                    ),
+                div().w(crate::ui::s(340.)).child(Input::new(&self.mirror_input).small()),
             )
-            .when_some(update_note, |d, note| {
-                d.child(div().text_xs().text_color(muted).child(note))
-            });
+            .child(crate::updater_ui::controls(cx));
 
         let tools_body = h_flex()
             .gap_2()

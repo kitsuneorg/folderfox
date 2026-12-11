@@ -3,6 +3,20 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.3.1] - 2026-12-11
+
+- **The Downloader plugin works on Windows**: every command ended with "the list is in use by another FolderFox". After the update, press "Update" for the plugin in Settings → Plugins.
+- **Updates on slow connections**: the package was given 15 seconds to load and failed on anything slower than about 30 Mbit/s. It now takes as long as it needs, goes on after a break and shows how much is loaded. From 0.1.1 or 0.3.0 on a slow line, install this version by hand once.
+- **You see that an update is there**: a button in the status bar restarts FolderFox into the new version. Where it cannot update itself (Program Files, system packages), the button opens the download page.
+- **Check for updates** is also in Settings → About.
+- A program that stays in the tray looks for updates every day, not only after a start.
+- "What's new" opens the list of changes in the language of the program.
+- The release no longer has the single `.exe`: without the files next to it documents had no preview. The portable version is the `.zip`.
+- **JPEG XL, AVIF and JPEG 2000**: shown in the preview and as thumbnails without extra codecs. Pictures can be saved as AVIF, JPEG XL (lossless; lossy when ffmpeg is there) and lossy WebP. Camera RAW (the picture the camera embedded), SVG, EXR, HDR, DDS and PNM can be converted too.
+- **More options for converting pictures**: "Convert to → Advanced…" has format, quality, size, rotation, black and white, the color behind transparent parts, EXIF and the folder for the results. A picture can be saved in its own format, for a smaller copy. Converted photos keep their colors, wide-gamut ones too.
+- The outline of the search and filter fields in the title bar is no longer cut off at the corners.
+- "Terminal here" and commands in the address bar now work from disk usage, the start page, the trash and inside archives. Before, the terminal did not start there.
+
 ## [0.3.0] - 2026-12-11
 
 - **Context menu icons work again**: the cut, copy, paste, rename and delete icons at the top of the menu did nothing when clicked.

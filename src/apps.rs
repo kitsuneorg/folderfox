@@ -290,6 +290,8 @@ pub(crate) fn ext_mime(ext: &str) -> Option<&'static str> {
         "svg" => "image/svg+xml",
         "tif" | "tiff" => "image/tiff",
         "avif" => "image/avif",
+        "jxl" => "image/jxl",
+        "jp2" => "image/jp2",
         "mp3" => "audio/mpeg",
         "flac" => "audio/flac",
         "ogg" | "oga" | "opus" => "audio/ogg",

@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -201,7 +201,7 @@ fn install_into(root: &Path, dep: &Dep, url: &str, job: &Arc<Job>) -> Result<(),
     std::fs::create_dir_all(&fresh).map_err(io)?;
     let made = (|| {
         let archive = fresh.join("archive");
-        let sum = download(url, &archive, dep.size, job)?;
+        let sum = download(url, &archive, dep.size, &Watch { cancel: &job.cancel, paused: &job.paused, done: &job.done_bytes })?;
         if sum != dep.sha256 {
             return Err(tr("Контрольная сумма не совпала, файл удалён").to_string());
         }
@@ -248,9 +248,16 @@ fn agent() -> ureq::Agent {
         .new_agent()
 }
 
+/// The switches of a download and how far it got.
+pub struct Watch<'a> {
+    pub cancel: &'a AtomicBool,
+    pub paused: &'a AtomicBool,
+    pub done: &'a AtomicU64,
+}
+
 /// Downloads to `to`, going on where a broken connection stopped, and
 /// returns the SHA-256.
-fn download(url: &str, to: &Path, size: u64, job: &Job) -> Result<String, String> {
+pub fn download(url: &str, to: &Path, size: u64, job: &Watch) -> Result<String, String> {
     let mut file =
         std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(to).map_err(|e| e.to_string())?;
     let (agent, mut done, mut failed) = (agent(), 0, 0);
@@ -280,7 +287,7 @@ fn part(
     file: &mut std::fs::File,
     done: &mut u64,
     size: u64,
-    job: &Job,
+    job: &Watch,
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::sync_channel::<Result<(bool, Vec<u8>), String>>(8);
     let (agent, url, from) = (agent.clone(), url.to_string(), *done);
@@ -332,7 +339,7 @@ fn part(
                 }
                 file.write_all(&piece).map_err(|e| e.to_string())?;
                 *done += piece.len() as u64;
-                job.done_bytes.store(*done, Ordering::Relaxed);
+                job.done.store(*done, Ordering::Relaxed);
             }
             Ok(Err(e)) => return Err(e),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),

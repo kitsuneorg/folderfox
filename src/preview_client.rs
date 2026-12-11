@@ -41,6 +41,8 @@ pub type BgraWithInfo = ((u32, u32, Vec<u8>), Vec<(String, String)>);
 const LIGHT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Deadline for render / tessellate / open calls.
 const HEAVY_TIMEOUT: Duration = Duration::from_secs(20);
+/// 100 megapixels of 16-bit samples in three planes.
+const MAX_AV1_BYTES: u64 = 600_000_020;
 /// Deadline for spawn + `Hello`/`HelloAck`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
@@ -853,6 +855,43 @@ pub fn psd_load(path: &Path) -> Result<BgraWithInfo, String> {
     })
 }
 
+/// The AV1 picture in `obu`, as `av1.rs` of the worker describes it. A
+/// process of its own for each: thumbnails do not wait for the preview pane.
+pub fn decode_av1(obu: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Write as _};
+    #[cfg(not(test))]
+    let exe = trusted_worker_path().ok_or_else(|| "folderfox-preview-worker binary not found alongside folderfox".to_string())?;
+    #[cfg(test)]
+    let exe = tests::worker_path();
+    let mut cmd = Command::new(exe);
+    cmd.arg("--av1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn preview worker: {e}"))?;
+    #[cfg(windows)]
+    let _job = WinJob::attach(&child);
+    let pipes = (child.stdin.take(), child.stdout.take());
+    let child = Arc::new(Mutex::new(child));
+    let dog = Watchdog::arm(child.clone(), HEAVY_TIMEOUT);
+    let mut out = Vec::new();
+    if let (Some(mut stdin), Some(stdout)) = pipes {
+        // It reads everything before it writes; closing the pipe is the end.
+        if stdin.write_all(obu).is_ok() {
+            drop(stdin);
+            let _ = stdout.take(MAX_AV1_BYTES).read_to_end(&mut out);
+        }
+    }
+    dog.disarm();
+    let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(out)
+}
+
 pub fn step_tessellate(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
     run(&RENDER, Some(path), HEAVY_TIMEOUT, |c| c.step_tessellate_inner(1, path))
 }
@@ -867,7 +906,7 @@ pub fn code_highlight(text: &str, name: &str, ext: &str, dark: bool) -> Option<V
 mod tests {
     use super::*;
 
-    fn worker_path() -> PathBuf {
+    pub(super) fn worker_path() -> PathBuf {
         static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         PATH.get_or_init(|| {
             // Always build: the binary next to the test exe may predate the test hooks,

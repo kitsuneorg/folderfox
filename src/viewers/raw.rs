@@ -257,20 +257,28 @@ pub fn photo_facts(path: &Path) -> (Option<f32>, Option<chrono::NaiveDateTime>) 
     if let Ok(f) = std::fs::File::open(path) {
         let _ = f.take(HEAD_READ).read_to_end(&mut head);
     }
-    let meta = jpeg_exif(&head).map(tiff_meta).unwrap_or_else(|| tiff_meta(&head));
+    let modern = crate::photo_codecs::facts(&head);
+    let mut meta = match &modern {
+        Some((_, exif)) => exif.as_deref().map(tiff_meta).unwrap_or_default(),
+        None => jpeg_exif(&head).map(tiff_meta).unwrap_or_else(|| tiff_meta(&head)),
+    };
+    if modern.is_some() {
+        // The size told is the one after the turn.
+        meta.orientation = None;
+    }
     let taken = [meta.taken, meta.written].into_iter().flatten().find_map(|t| {
         let t = chrono::NaiveDateTime::parse_from_str(t.trim(), "%Y:%m:%d %H:%M:%S").ok()?;
         // A camera whose clock was never set.
         (chrono::Datelike::year(&t) > 1980).then_some(t)
     });
     let raw = path.extension().is_some_and(|e| EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()));
-    let size = image::ImageReader::open(path)
-        .and_then(|r| r.with_guessed_format())
-        .ok()
-        // The first picture in a RAW file is often a small preview of another shape.
-        .filter(|_| !raw)
-        .and_then(|r| r.into_dimensions().ok())
-        .filter(|(w, h)| *w > 0 && *h > 0);
+    let size = modern.and_then(|(size, _)| size);
+    let read = || {
+        let reader = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())?;
+        reader.into_dimensions().map_err(|e| e.to_string())
+    };
+    // The first picture in a RAW file is often a small preview of another shape.
+    let size = size.or_else(|| if raw { None } else { super::util::calm(read).ok() }).filter(|(w, h)| *w > 0 && *h > 0);
     let aspect = size.map(|(w, h)| {
         let a = w as f32 / h as f32;
         if matches!(meta.orientation, Some(5..=8)) { 1. / a } else { a }
@@ -304,6 +312,11 @@ fn scan_jpegs(d: &[u8]) -> Vec<(usize, usize)> {
 }
 
 pub fn load(path: &Path) -> Result<(Bgra, Info), String> {
+    picture(path).map(|(img, info)| (rgba_to_bgra(img.to_rgba8()), info))
+}
+
+/// The largest picture the camera put into the file, upright.
+pub fn picture(path: &Path) -> Result<(image::DynamicImage, Info), String> {
     let data = read_capped(path)?;
     let mut meta = tiff_meta(&data);
 
@@ -352,7 +365,7 @@ pub fn load(path: &Path) -> Result<(Bgra, Info), String> {
             info.push((tr("Камера").into(), cam.trim().to_string()));
         }
         info.push((tr("Размер превью").into(), format!("{} × {}", img.width(), img.height())));
-        return Ok((rgba_to_bgra(img.to_rgba8()), info));
+        return Ok((img, info));
     }
     Err(tr("Встроенное превью не удалось декодировать").into())
 }

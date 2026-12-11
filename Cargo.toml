@@ -17,7 +17,7 @@ members = [
 
 [package]
 name = "folderfox"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"
@@ -48,7 +48,7 @@ craft-epub = { git = "https://github.com/storytold/craft-libs", package = "craft
 craft-ods = { git = "https://github.com/storytold/craft-libs", package = "craft-ods", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
 craft-xls = { git = "https://github.com/storytold/craft-libs", package = "craft-xls", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
 craft-csv = { git = "https://github.com/storytold/craft-libs", package = "craft-csv", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft-heif", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft-heif", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9", features = ["metadata"] }
 craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
 folderfox-localsend = { path = "crates/folderfox-localsend" }
 folderfox-preview-protocol = { path = "crates/folderfox-preview-protocol" }
@@ -67,6 +67,16 @@ gltf = { version = "1", default-features = false, features = ["import", "utils"]
 quick-xml = "0.42"
 # Same major as GPUI's, for RenderImage frames.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "exr", "hdr", "dds", "tga", "qoi", "pnm"] }
+# More picture formats (src/photo_codecs.rs). No assembler code anywhere: it
+# would need NASM on every build machine.
+jxl-oxide = { version = "0.12", features = ["image"] }
+zune-jpegxl = "0.5"
+zune-core = "0.5"
+hayro-jpeg2000 = "0.6"
+avif-parse = "2.1"
+ravif = { version = "0.13", default-features = false, features = ["threading"] }
+libwebp-sys = "0.14"
+moxcms = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }

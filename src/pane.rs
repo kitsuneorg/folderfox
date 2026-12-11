@@ -3310,6 +3310,7 @@ impl FilePane {
                     }
                     (crate::convert::Plan::Ffmpeg(_), None) => Err(tr("ffmpeg не найден").to_string()),
                     (crate::convert::Plan::Craft { .. }, _) => crate::convert_craft::convert(&src, &dst, &job.cancel),
+                    (crate::convert::Plan::Photo(o), _) => crate::convert_craft::convert_photo(&src, &dst, o, ffmpeg.as_deref(), &job.cancel),
                 };
                 let mut t = tally_job.lock().unwrap_or_else(|e| e.into_inner());
                 match res {
