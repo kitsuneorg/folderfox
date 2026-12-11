@@ -1,7 +1,7 @@
 {
   "api": 1,
   "id": "downloader",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "name": { "en": "Downloader", "ru": "Загрузчик" },
   "about": {
     "en": "Downloads files in several connections with resume, torrents, videos and galleries from sites. Takes links from a browser.",
@@ -31,6 +31,8 @@
             { "id": "video", "title": { "en": "Video", "ru": "Видео" } },
             { "id": "audio", "title": { "en": "Only the sound", "ru": "Только звук" } },
             { "id": "pictures", "title": { "en": "Pictures", "ru": "Картинки" } },
+            { "id": "account", "title": { "en": "All pictures of the account", "ru": "Все фото аккаунта" } },
+            { "id": "everything", "title": { "en": "All pictures and videos of the account", "ru": "Все фото и видео аккаунта" } },
             { "id": "file", "title": { "en": "The file itself", "ru": "Сам файл" } }
           ]
         },
@@ -42,6 +44,14 @@
         {
           "id": "dir", "type": "folder",
           "title": { "en": "Folder", "ru": "Папка" }
+        },
+        {
+          "id": "sum", "type": "text",
+          "title": { "en": "SHA-256", "ru": "SHA-256" },
+          "hint": {
+            "en": "Optional, for a file. The site shows it next to the link; the file is compared with it after the download.",
+            "ru": "Необязательно, для одного файла. Сайт показывает её рядом со ссылкой; после загрузки файл с ней сверяется."
+          }
         }
       ]
     },

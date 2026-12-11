@@ -1,0 +1,607 @@
+//! The "Загрузки" tab: every download of the plugins with its progress, speed
+//! and buttons. A page like the disk analyzer: a path with a scheme of its own.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, UNIX_EPOCH};
+
+use folderfox_plugin::Phase;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::download_list::{self as list, Key, Row};
+use crate::fs::format_size;
+use crate::i18n::{tr, trf};
+use crate::pane::{self, FilePane};
+use crate::settings::General;
+
+pub const URI: &str = "downloads:///";
+/// Rows drawn at first and added by "Показать ещё".
+const PAGE: usize = 60;
+
+pub fn is_page(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| s.trim_end_matches('/') == "downloads:")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Filter {
+    All,
+    Running,
+    Done,
+    Failed,
+}
+
+impl Filter {
+    fn takes(self, phase: Phase) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Running => !phase.is_over(),
+            Filter::Done => phase == Phase::Done,
+            Filter::Failed => matches!(phase, Phase::Failed | Phase::Cancelled),
+        }
+    }
+}
+
+/// The SHA-256 of a finished file.
+enum Sum {
+    Counting,
+    Known(String),
+    Failed(String),
+}
+
+pub struct DownloadsView {
+    pane: WeakEntity<FilePane>,
+    focus: FocusHandle,
+    filter: Filter,
+    most: usize,
+    sums: HashMap<Key, Sum>,
+    /// Finished files that are no longer there.
+    missing: HashSet<Key>,
+    /// The download that gets a new link, and the field for it.
+    relink: Option<(Key, Entity<InputState>)>,
+    _watch: Task<()>,
+}
+
+impl DownloadsView {
+    pub fn new(pane: WeakEntity<FilePane>, focus: FocusHandle, cx: &mut Context<Self>) -> Self {
+        let watch = cx.spawn(async move |this, cx| {
+            let mut seen = list::revision();
+            for turn in 0u64.. {
+                // Off the UI thread: a file may be on a drive that does not answer.
+                if turn % 8 == 0 {
+                    let missing = cx.background_spawn(async { missing_files() }).await;
+                    let set = this.update(cx, |this, cx| {
+                        if this.missing != missing {
+                            this.missing = missing;
+                            cx.notify();
+                        }
+                    });
+                    if set.is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let now = list::revision();
+                if std::mem::replace(&mut seen, now) != now && this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+                // Closed while nothing changes.
+                if this.upgrade().is_none() {
+                    break;
+                }
+            }
+        });
+        Self { pane, focus, filter: Filter::All, most: PAGE, sums: HashMap::new(), missing: HashSet::new(), relink: None, _watch: watch }
+    }
+
+    fn with_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut FilePane, &mut Window, &mut Context<FilePane>) + 'static,
+    ) {
+        // The pane calls this view back: after the current update.
+        let pane = self.pane.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = pane.update(cx, |p, cx| f(p, window, cx));
+        });
+    }
+
+    fn open_file(&self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !file.exists() {
+            window.push_notification(tr("Файла там больше нет"), cx);
+        } else if file.is_dir() {
+            self.with_pane(window, cx, move |p, window, cx| p.navigate(file, window, cx));
+        } else {
+            self.with_pane(window, cx, move |p, window, cx| p.open_with_system(file, window, cx));
+        }
+    }
+
+    fn show(&self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        let dest = row.dest.clone();
+        match row.file.as_ref().and_then(|f| Some((f.parent()?.to_path_buf(), f.file_name()?.to_string_lossy().into_owned()))) {
+            Some((dir, name)) if dir.is_dir() => {
+                self.with_pane(window, cx, move |p, window, cx| p.navigate_to_item(dir, name, window, cx))
+            }
+            _ if dest.is_dir() => self.with_pane(window, cx, move |p, window, cx| p.navigate(dest, window, cx)),
+            _ => window.push_notification(tr("Папки больше нет"), cx),
+        }
+    }
+
+    fn again(&mut self, key: Key, link: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.sums.remove(&key);
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx.background_spawn(async move { list::again(&key, &link) }).await;
+            if let Err(e) = result {
+                let _ = cx.update(|window, cx| window.push_notification(e, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn ask_link(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        let copied = if is_web(copied.trim()) { copied.trim().to_string() } else { String::new() };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("Новая ссылка на тот же файл")).default_value(copied)
+        });
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        self.relink = Some((key, input));
+        cx.notify();
+    }
+
+    fn take_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, input)) = &self.relink else { return };
+        let link = input.read(cx).value().trim().to_string();
+        if !is_web(&link) {
+            window.push_notification(tr("Это не ссылка"), cx);
+            return;
+        }
+        let key = key.clone();
+        self.relink = None;
+        self.again(key, link, window, cx);
+        cx.notify();
+    }
+
+    fn count_sum(&mut self, key: Key, file: PathBuf, cx: &mut Context<Self>) {
+        if matches!(self.sums.get(&key), Some(Sum::Counting)) {
+            return;
+        }
+        self.sums.insert(key.clone(), Sum::Counting);
+        cx.spawn(async move |this, cx| {
+            let sum = cx.background_spawn(async move { crate::hash::sha256_file(&file, &AtomicBool::new(false)) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let sum = match sum {
+                    Ok(s) => Sum::Known(s.iter().map(|b| format!("{b:02x}")).collect()),
+                    Err(e) => Sum::Failed(e),
+                };
+                this.sums.insert(key, sum);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_bar(&self, rows: &[Arc<Row>], cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let count = |f: Filter| rows.iter().filter(|r| f.takes(r.phase)).count();
+        let chip = |id: &'static str, label: &'static str, f: Filter, cx: &mut Context<Self>| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .selected(self.filter == f)
+                .label(format!("{}  {}", tr(label), count(f)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    (this.filter, this.most) = (f, PAGE);
+                    cx.notify();
+                }))
+        };
+        let chips = [
+            chip("dl-all", "Все загрузки", Filter::All, cx),
+            chip("dl-running", "Идут", Filter::Running, cx),
+            chip("dl-done", "Готовые", Filter::Done, cx),
+            chip("dl-failed", "Неудачные", Filter::Failed, cx),
+        ];
+        let rate: u64 = rows.iter().map(|r| r.rate).sum();
+        let jobs: Vec<_> = rows.iter().filter_map(|r| Some((r.phase, r.job.clone()?))).collect();
+        // Those still going decide what the button does.
+        let going = jobs.iter().any(|(p, _)| *p != Phase::Paused);
+        let any = !jobs.is_empty();
+        let add = link_action(cx);
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .children(chips)
+            .child(div().flex_1())
+            .when(rate > 0, |d| {
+                let muted = cx.theme().muted_foreground;
+                d.child(div().px_2().text_sm().text_color(muted).child(trf("{}/с", &[&format_size(rate)])))
+            })
+            .when(any, |d| {
+                let (icon, label) =
+                    if going { (IconName::Pause, tr("Приостановить все")) } else { (IconName::Play, tr("Продолжить все")) };
+                d.child(Button::new("dl-hold").ghost().small().icon(icon).tooltip(label).on_click(move |_, _, _| {
+                    jobs.iter().for_each(|(_, j)| j.set_paused(going));
+                }))
+            })
+            .when(count(Filter::All) > count(Filter::Running), |d| {
+                d.child(
+                    Button::new("dl-clear")
+                        .ghost()
+                        .small()
+                        .label(tr("Убрать завершённые"))
+                        .tooltip(tr("Файлы останутся на месте"))
+                        .on_click(|_, _, _| list::clear()),
+                )
+            })
+            .when_some(add, |d, offered| {
+                d.child(
+                    Button::new("dl-add")
+                        .primary()
+                        .small()
+                        .icon(Lucide::Link)
+                        .label(tr("Скачать по ссылке"))
+                        .on_click(move |_, window, cx| {
+                            crate::plugins_ui::run(offered.clone(), dirs::download_dir(), Vec::new(), window, cx)
+                        }),
+                )
+            })
+    }
+
+    fn render_row(&self, row: &Arc<Row>, copied: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, danger, primary, success, border) =
+            (theme.muted_foreground, theme.danger, theme.primary, theme.success, theme.border);
+        let key = row.key();
+        let eid = |what: &str| ElementId::Name(format!("dl-{what}-{}-{}", key.0, key.1).into());
+        let (icon, color) = match row.phase {
+            Phase::Done => (Icon::new(Lucide::CircleCheck), success),
+            Phase::Failed => (Icon::new(Lucide::CircleAlert), danger),
+            Phase::Cancelled => (Icon::new(IconName::Close), muted),
+            Phase::Paused => (Icon::new(IconName::Pause), muted),
+            Phase::Queued => (Icon::new(Lucide::Clock), muted),
+            Phase::Running => (Icon::new(Lucide::Download), primary),
+        };
+        let live = !row.phase.is_over();
+        let gone = row.phase == Phase::Done && self.missing.contains(&key);
+        let text = if row.phase == Phase::Failed { row.error.clone() } else { status(row, gone) };
+        let relink = self.relink.as_ref().filter(|(k, _)| *k == key).map(|(_, i)| i.clone());
+        let sum = self.sums.get(&key).map(|s| match s {
+            Sum::Counting => (tr("Считаю SHA-256…").to_string(), muted),
+            Sum::Failed(e) => (e.clone(), danger),
+            Sum::Known(s) => {
+                // Copied from the site: the answer the user wants.
+                if copied == s {
+                    (trf("SHA-256 совпадает с буфером обмена: {}", &[s]), success)
+                } else if copied.len() == 64 && copied.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    (trf("SHA-256 НЕ совпадает с буфером обмена: {}", &[s]), danger)
+                } else {
+                    (format!("SHA-256: {s}"), muted)
+                }
+            }
+        });
+        v_flex()
+            .id(eid("row"))
+            .w_full()
+            .gap_1()
+            .px_4()
+            .py_2p5()
+            .border_b_1()
+            .border_color(border.opacity(0.6))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(icon.size_5().flex_shrink_0().text_color(color))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(row.title.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if row.phase == Phase::Failed { danger } else { muted })
+                                    .child(text),
+                            ),
+                    )
+                    .when(row.phase == Phase::Running && row.speeds.iter().any(|s| *s > 0), |d| {
+                        d.child(graph(&row.speeds, primary))
+                    })
+                    .child(self.render_buttons(row, gone, cx)),
+            )
+            .when(live, |d| d.child(progress(row, primary, border)))
+            .when_some(sum, |d, (text, color)| d.child(div().text_xs().text_color(color).child(text)))
+            .when_some(relink, |d, input| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&input).small()))
+                        .child(Button::new(eid("link-ok")).primary().small().label(tr("Продолжить")).on_click(
+                            cx.listener(|this, _, window, cx| this.take_link(window, cx)),
+                        ))
+                        .child(Button::new(eid("link-no")).ghost().small().label(tr("Отмена")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.relink = None;
+                                cx.notify();
+                            },
+                        ))),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_buttons(&self, row: &Arc<Row>, gone: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let key = row.key();
+        let button = |what: &str, icon: Icon, hint: &'static str| {
+            Button::new(ElementId::Name(format!("dl-{what}-{}-{}", key.0, key.1).into()))
+                .ghost()
+                .small()
+                .icon(icon)
+                .tooltip(tr(hint))
+        };
+        let mut out = h_flex().gap_0p5().flex_shrink_0();
+        if let Some(job) = row.job.clone() {
+            let paused = row.phase == Phase::Paused;
+            let (hold, stop) = (job.clone(), job);
+            let (icon, hint) = if paused { (IconName::Play, "Продолжить") } else { (IconName::Pause, "Приостановить") };
+            out = out
+                .child(button("hold", Icon::new(icon), hint).on_click(move |_, _, _| hold.set_paused(!paused)))
+                .child(
+                    button("stop", Icon::new(IconName::Close), "Отменить загрузку")
+                        .on_click(move |_, _, _| stop.request_cancel()),
+                );
+        }
+        let can = !row.again.is_empty();
+        if row.phase.is_over() && row.phase != Phase::Done && can {
+            let (k1, k2) = (key.clone(), key.clone());
+            out = out
+                .child(
+                    button("again", Icon::new(Lucide::RefreshCw), "Попробовать ещё раз")
+                        .on_click(cx.listener(move |this, _, window, cx| this.again(k1.clone(), String::new(), window, cx))),
+                )
+                .when(is_web(&row.link), |d| {
+                    d.child(
+                        button("relink", Icon::new(Lucide::Link), "Вставить новую ссылку и продолжить с того же места")
+                            .on_click(cx.listener(move |this, _, window, cx| this.ask_link(k2.clone(), window, cx))),
+                    )
+                });
+        }
+        if let Some(file) = row.file.clone().filter(|_| row.phase == Phase::Done) {
+            out = out.child(
+                button("open", Icon::new(Lucide::ExternalLink), "Открыть")
+                    .disabled(gone)
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_file(file.clone(), window, cx))),
+            );
+        }
+        let shown = row.clone();
+        out = out.child(
+            button("folder", Icon::new(Lucide::Folder), "Показать в папке")
+                .on_click(cx.listener(move |this, _, window, cx| this.show(&shown, window, cx))),
+        );
+        let (view, row) = (cx.entity().downgrade(), row.clone());
+        out.child(button("more", Icon::new(Lucide::Ellipsis), "Ещё").dropdown_menu_with_anchor(
+            Anchor::TopRight,
+            move |mut menu, _, _| {
+                if !row.link.is_empty() {
+                    let link = row.link.clone();
+                    menu = menu.item(PopupMenuItem::new(tr("Скопировать ссылку")).icon(Lucide::Copy).on_click(
+                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link.clone())),
+                    ));
+                }
+                if let Some(file) = row.file.clone().filter(|f| row.phase == Phase::Done && f.is_file()) {
+                    let (view, key) = (view.clone(), row.key());
+                    menu = menu.item(PopupMenuItem::new(tr("Посчитать SHA-256")).icon(Lucide::ShieldCheck).on_click(
+                        move |_, _, cx| {
+                            let _ = view.update(cx, |v, cx| v.count_sum(key.clone(), file.clone(), cx));
+                        },
+                    ));
+                }
+                if row.phase == Phase::Done && !row.again.is_empty() {
+                    let (view, key) = (view.clone(), row.key());
+                    menu = menu.item(PopupMenuItem::new(tr("Скачать ещё раз")).icon(Lucide::RefreshCw).on_click(
+                        move |_, window, cx| {
+                            let _ = view.update(cx, |v, cx| v.again(key.clone(), String::new(), window, cx));
+                        },
+                    ));
+                }
+                if row.phase.is_over() {
+                    let key = row.key();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr("Убрать из списка"))
+                            .icon(IconName::Close)
+                            .on_click(move |_, _, _| list::remove(&key)),
+                    );
+                }
+                menu
+            },
+        ))
+    }
+}
+
+fn is_web(text: &str) -> bool {
+    let has = |p: &str| text.get(..p.len()).is_some_and(|t| t.eq_ignore_ascii_case(p));
+    (has("http://") || has("https://")) && !text.contains(char::is_whitespace)
+}
+
+/// The action of a plugin that asks for links, when there is one.
+fn link_action(cx: &App) -> Option<crate::plugins_ui::Offered> {
+    let offered = crate::plugins_ui::actions(&General::get(cx), folderfox_plugin::Place::Background, &[]);
+    offered.into_iter().find(|o| o.action.form.iter().any(|f| f.links))
+}
+
+/// Whether the tab has a button of its own: something downloads or has.
+pub fn offered(cx: &App) -> bool {
+    General::get(cx).ui.downloads_tab && (link_action(cx).is_some() || !list::is_empty())
+}
+
+fn missing_files() -> HashSet<Key> {
+    let gone = |r: &Arc<Row>| r.phase == Phase::Done && r.file.as_ref().is_some_and(|f| !f.exists());
+    list::all().iter().filter(|r| gone(r)).map(|r| r.key()).collect()
+}
+
+/// The line under the name.
+fn status(row: &Row, gone: bool) -> String {
+    let size = match (row.done, row.total) {
+        (0, 0) => String::new(),
+        (done, 0) => format_size(done),
+        (_, total) if row.phase == Phase::Done => format_size(total),
+        (done, total) => trf("{} из {}", &[&format_size(done), &format_size(total)]),
+    };
+    let percent = row.share().filter(|_| !row.phase.is_over()).map(|s| format!("{}%", (s * 100.) as u32));
+    let links = if row.links > 1 { trf("соединений: {}", &[&row.links]) } else { String::new() };
+    let state = match row.phase {
+        Phase::Queued => tr("в очереди загрузок"),
+        Phase::Paused => tr("пауза"),
+        Phase::Cancelled => tr("отменено"),
+        Phase::Done if gone => tr("файл удалён или перемещён"),
+        _ => "",
+    };
+    let when = if row.phase.is_over() && row.ended > 0 {
+        crate::fs::format_time(Some(UNIX_EPOCH + Duration::from_secs(row.ended)))
+    } else {
+        String::new()
+    };
+    let parts = [percent.unwrap_or_default(), size, row.note.clone(), links, state.to_string(), when];
+    parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// The bar; with the parts of the file when they are known.
+fn progress(row: &Row, color: Hsla, track: Hsla) -> impl IntoElement {
+    let bar = h_flex().w_full().h(crate::ui::s(5.)).gap_px().rounded_full().overflow_hidden();
+    if row.map.len() > 1 {
+        bar.children(row.map.iter().map(|p| {
+            div().flex_1().h_full().bg(track).child(div().h_full().bg(color).w(relative(f32::from(*p) / 100.)))
+        }))
+    } else {
+        bar.bg(track).child(div().h_full().rounded_full().bg(color).w(relative(row.share().unwrap_or(0.))))
+    }
+}
+
+/// Speed of the last minute.
+fn graph(speeds: &[u64], color: Hsla) -> impl IntoElement + use<> {
+    let top = speeds.iter().copied().max().unwrap_or(0).max(1) as f32;
+    h_flex()
+        .flex_shrink_0()
+        .w(crate::ui::s(120.))
+        .h(crate::ui::s(26.))
+        .items_end()
+        .justify_end()
+        .children(
+            speeds
+                .iter()
+                .map(|s| div().w(crate::ui::s(2.)).h(relative((*s as f32 / top).max(0.04))).bg(color.opacity(0.55)))
+                .collect::<Vec<_>>(),
+        )
+}
+
+impl Render for DownloadsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = list::all();
+        let muted = cx.theme().muted_foreground;
+        // For the sums only: what the site shows is usually copied.
+        let copied = if self.sums.values().any(|s| matches!(s, Sum::Known(_))) {
+            cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default().trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let fitting: Vec<&Arc<Row>> = rows.iter().filter(|r| self.filter.takes(r.phase)).collect();
+        let more = fitting.len().saturating_sub(self.most);
+        let drawn: Vec<AnyElement> = fitting.iter().take(self.most).map(|r| self.render_row(r, &copied, cx)).collect();
+        let body = if drawn.is_empty() {
+            let text = if !rows.is_empty() {
+                tr("Здесь пусто")
+            } else if link_action(cx).is_some() {
+                tr("Загрузок пока нет. Скачайте что-нибудь по ссылке или из браузера.")
+            } else {
+                tr("Загрузок пока нет. Установите загрузчик: Настройки → Плагины.")
+            };
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .text_color(muted)
+                .child(Icon::new(Lucide::Download).size_8())
+                .child(div().text_sm().child(text))
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("dl-rows")
+                .size_full()
+                .overflow_y_scroll()
+                .children(drawn)
+                .when(more > 0, |d| {
+                    d.child(
+                        h_flex().justify_center().py_2().child(
+                            Button::new("dl-more")
+                                .ghost()
+                                .small()
+                                .label(trf("Показать ещё: {}", &[&more.min(PAGE)]))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.most += PAGE;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                })
+                .into_any_element()
+        };
+        v_flex()
+            .id("downloads-view")
+            .size_full()
+            .overflow_hidden()
+            .bg(crate::glass::canvas(cx))
+            .track_focus(&self.focus)
+            .key_context(pane::CONTEXT)
+            .on_action(cx.listener(|this, _: &pane::GoBack, window, cx| {
+                this.with_pane(window, cx, |p, window, cx| p.go_back(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &pane::GoForward, window, cx| {
+                this.with_pane(window, cx, |p, window, cx| p.go_forward(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &pane::ClearSelection, _, cx| {
+                this.relink = None;
+                cx.notify();
+            }))
+            .child(self.render_bar(&rows, cx))
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn the_page_and_its_links() {
+        assert!(is_page(Path::new(URI)) && is_page(Path::new("downloads:")) && !is_page(Path::new("/downloads")));
+        assert!(is_web("https://a/b") && is_web("HTTP://a") && !is_web("magnet:?xt=1") && !is_web("https://a b"));
+    }
+
+    #[test]
+    fn the_line_says_what_matters() {
+        let mut row = Row { done: 50, total: 200, links: 4, note: "5 MB/s".into(), phase: Phase::Running, ..Row::default() };
+        let line = status(&row, false);
+        assert!(line.starts_with("25% · ") && line.contains("5 MB/s") && line.contains('4'), "{line}");
+        (row.phase, row.links, row.note) = (Phase::Done, 0, String::new());
+        assert_eq!(status(&row, false), format_size(200));
+    }
+}

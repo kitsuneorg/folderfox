@@ -83,6 +83,12 @@ pub struct Progress {
     /// All is here, only others still take from it: does not hold up the
     /// next download.
     pub sharing: bool,
+    /// Bytes per second.
+    pub rate: u64,
+    /// Connections that work.
+    pub links: u32,
+    /// Percent got of each part of the file.
+    pub map: Vec<u8>,
 }
 
 pub type Report<'a> = &'a (dyn Fn(Progress) + Sync);

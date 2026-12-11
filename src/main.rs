@@ -39,6 +39,9 @@ mod devdata;
 mod devtools;
 mod disk_tree;
 mod disk_usage;
+mod download_list;
+mod downloads;
+mod downloads_ui;
 mod dragout;
 mod dupes;
 mod everything;
@@ -355,6 +358,7 @@ fn main() {
             workspace::serve_requests(rx, cx);
         }
         workspace::serve_plugins(cx);
+        downloads::serve(cx, workspace::show_folder);
         let general = settings::General::get(cx);
         plugins::apply(&general);
         // Started by a plugin's helper with nothing else to show.

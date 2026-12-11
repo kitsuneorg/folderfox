@@ -284,6 +284,12 @@ pub struct UiConfig {
     pub show_status_bar: bool,
     /// Show the clickable Git branch pill in the Status Bar.
     pub show_status_git: bool,
+    /// Downloads of the plugins in the status bar and on the taskbar button.
+    pub show_downloads: bool,
+    /// The "Загрузки" tab and its history.
+    pub downloads_tab: bool,
+    /// Messages when a download starts, ends or fails.
+    pub download_notes: bool,
     /// Show file metadata hover card near the cursor.
     pub hover_cards: bool,
     /// Feature toggles (hide unwanted buttons across toolbar, sidebar, and RMB):
@@ -346,6 +352,9 @@ impl UiConfig {
             ops_button: true,
             show_status_bar: true,
             show_status_git: true,
+            show_downloads: true,
+            downloads_tab: true,
+            download_notes: true,
             hover_cards: true,
             feat_git: true,
             feat_git_ask: true,
@@ -386,6 +395,9 @@ impl UiConfig {
             ops_button: true,
             show_status_bar: true,
             show_status_git: true,
+            show_downloads: true,
+            downloads_tab: true,
+            download_notes: true,
             hover_cards: true,
             feat_git: true,
             feat_git_ask: true,
@@ -426,6 +438,9 @@ impl UiConfig {
             ops_button: true,
             show_status_bar: true,
             show_status_git: false,
+            show_downloads: true,
+            downloads_tab: true,
+            download_notes: true,
             hover_cards: true,
             feat_git: false,
             feat_git_ask: true,

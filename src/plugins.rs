@@ -411,6 +411,8 @@ struct Track {
     paused: bool,
     cancelled: bool,
     phase: Phase,
+    /// Its start has been told.
+    told: bool,
 }
 
 type Jobs = Arc<Mutex<HashMap<String, Track>>>;
@@ -500,6 +502,11 @@ fn tell(id: &str, msg: ToPlugin) -> bool {
 }
 
 /// Sends to a plugin, starting it when needed. Not for the UI thread.
+/// Gives `msg` to a plugin, starting it when needed. Not for the UI thread.
+pub fn send(id: &str, msg: ToPlugin) -> Result<(), String> {
+    deliver(id, msg)
+}
+
 fn deliver(id: &str, msg: ToPlugin) -> Result<(), String> {
     if tell(id, msg.clone()) {
         return Ok(());
@@ -606,6 +613,7 @@ fn start(plugin: &Installed) -> Result<(), String> {
             for (_, t) in lock(&jobs).drain() {
                 let why = was_running.then(|| tr("плагин неожиданно завершился").to_string());
                 crate::ops::finish_plugin_job(&t.job, why);
+                crate::download_list::lost(&t.job);
             }
         }
     });
@@ -657,7 +665,7 @@ fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, 
             _ => return,
         }
         match serde_json::from_slice(&line) {
-            Ok(FromPlugin::Job { job }) => show_job(jobs, job),
+            Ok(FromPlugin::Job { job }) => show_job(id, jobs, job),
             Ok(FromPlugin::Say { text }) => say(id, text.chars().take(500).collect()),
             Ok(FromPlugin::Open { path }) => {
                 if let Some(tx) = EVENTS.get().filter(|_| path.is_absolute() && path.is_dir()) {
@@ -681,7 +689,7 @@ fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, 
 }
 
 /// Puts the state a plugin reports on the job of the operations list.
-fn show_job(jobs: &Jobs, state: folderfox_plugin::Job) {
+fn show_job(plugin: &str, jobs: &Jobs, state: folderfox_plugin::Job) {
     let mut jobs = lock(jobs);
     if !jobs.contains_key(&state.id) {
         // A plugin has no say over how much the list can take.
@@ -689,7 +697,7 @@ fn show_job(jobs: &Jobs, state: folderfox_plugin::Job) {
             return;
         }
         let job = crate::ops::plugin_job(state.dest.clone());
-        let t = Track { job, paused: false, cancelled: false, phase: Phase::Running };
+        let t = Track { job, paused: false, cancelled: false, phase: Phase::Running, told: false };
         jobs.insert(state.id.clone(), t);
     }
     let Some(t) = jobs.get_mut(&state.id) else { return };
@@ -705,6 +713,14 @@ fn show_job(jobs: &Jobs, state: folderfox_plugin::Job) {
         t.job.paused.store(now, Ordering::Relaxed);
     }
     t.phase = state.phase;
+    crate::download_list::update(plugin, &state, &t.job);
+    let tell = |what| {
+        use crate::downloads::{Note, tell};
+        tell(Note { id: state.id.clone(), title: short(&state.title), dest: state.dest.clone(), what });
+    };
+    if state.phase == Phase::Running && !std::mem::replace(&mut t.told, true) && state.done == 0 {
+        tell(crate::downloads::What::Started);
+    }
     if state.phase.is_over() {
         if state.phase == Phase::Cancelled {
             t.job.cancel.store(true, Ordering::Relaxed);
@@ -713,6 +729,11 @@ fn show_job(jobs: &Jobs, state: folderfox_plugin::Job) {
         *lock(&t.job.current) = crate::fs::display_name(&state.dest);
         let error = (state.phase == Phase::Failed)
             .then(|| if state.error.is_empty() { tr("ошибка").to_string() } else { short(&state.error) });
+        match (&error, state.phase) {
+            (Some(e), _) => tell(crate::downloads::What::Failed(e.clone())),
+            (None, Phase::Done) => tell(crate::downloads::What::Done),
+            _ => {}
+        }
         crate::ops::finish_plugin_job(&t.job, error);
         jobs.remove(&state.id);
     }
@@ -872,16 +893,16 @@ mod tests {
             total: 10,
             ..Default::default()
         };
-        show_job(&jobs, state(Phase::Running));
+        show_job("p", &jobs, state(Phase::Running));
         let job = lock(&jobs)["1"].job.clone();
         assert_eq!((job.done_bytes.load(Ordering::Relaxed), lock(&job.title).as_str()), (5, "file.zip"));
-        show_job(&jobs, state(Phase::Paused));
+        show_job("p", &jobs, state(Phase::Paused));
         assert!(job.paused.load(Ordering::Relaxed) && lock(&jobs)["1"].paused);
-        show_job(&jobs, state(Phase::Failed));
+        show_job("p", &jobs, state(Phase::Failed));
         assert!(job.finished.load(Ordering::Relaxed) && lock(&job.error).is_some());
         assert!(lock(&jobs).is_empty());
         // A late repeat of the end makes no new job.
-        show_job(&jobs, state(Phase::Done));
+        show_job("p", &jobs, state(Phase::Done));
         assert!(lock(&jobs).is_empty());
         lock(&crate::ops::JOBS).retain(|j| j.id != job.id);
     }
@@ -889,7 +910,7 @@ mod tests {
     #[test]
     fn pauses_and_cancels_reach_the_plugin() {
         let jobs: Jobs = Arc::default();
-        show_job(&jobs, folderfox_plugin::Job { id: "1".into(), ..Default::default() });
+        show_job("p", &jobs, folderfox_plugin::Job { id: "1".into(), ..Default::default() });
         let job = lock(&jobs)["1"].job.clone();
         job.set_paused(true);
         job.request_cancel();

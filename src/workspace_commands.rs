@@ -494,6 +494,43 @@ impl Workspace {
             .content(|_, _, cx| ops_center(cx))
     }
 
+    /// The downloads of the plugins in the status bar; a click lists them.
+    pub(super) fn render_downloads(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !General::get(cx).ui.show_downloads {
+            return None;
+        }
+        let now = crate::downloads::running()?;
+        let (primary, track) = (cx.theme().primary, cx.theme().border);
+        let share = now.share;
+        let tab = General::get(cx).ui.downloads_tab;
+        let chip = Button::new("status-downloads")
+            .outline()
+            .xsmall()
+            .icon(Icon::new(Lucide::Download).text_color(primary))
+            .tooltip(if tab { tr("Открыть вкладку «Загрузки»") } else { tr("Загрузки") })
+            .child(now.label())
+            .when_some(share, |b, share| {
+                b.child(
+                    div()
+                        .w(crate::ui::s(60.))
+                        .h(crate::ui::s(4.))
+                        .rounded_full()
+                        .bg(track)
+                        .child(div().h_full().rounded_full().bg(primary).w(relative(share))),
+                )
+            });
+        Some(if tab {
+            chip.on_click(cx.listener(|this, _, window, cx| this.on_open_downloads(&OpenDownloads, window, cx)))
+                .into_any_element()
+        } else {
+            Popover::new("downloads-popover")
+                .anchor(Anchor::BottomRight)
+                .trigger(chip)
+                .content(|_, _, cx| ops_center(cx))
+                .into_any_element()
+        })
+    }
+
     // ---- ultrawide windows --------------------------------------------------
 
     /// Opens the preview (and a second pane, when asked for) once the window
@@ -548,6 +585,26 @@ fn view_icon(mode: ViewMode) -> Lucide {
         ViewMode::Grid => Lucide::LayoutGrid,
         ViewMode::Columns => Lucide::Columns3,
         ViewMode::Timeline => Lucide::Images,
+    }
+}
+
+/// Draws the downloads on the taskbar button of `window` when `shown`, the
+/// percent there now, is no longer right. 255: how much is not known.
+#[cfg(windows)]
+pub(super) fn downloads_on_taskbar(shown: &mut Option<u8>, window: &Window, cx: &App) {
+    use folderfox_win::taskbar_progress::{ProgressState, set_progress};
+    let on = General::get(cx).ui.show_downloads;
+    let now = crate::downloads::running().filter(|_| on).map(|r| r.share.map_or(255, |s| (s * 100.) as u8));
+    if std::mem::replace(shown, now) == now {
+        return;
+    }
+    let state = match now {
+        None => ProgressState::None,
+        Some(255) => ProgressState::Indeterminate,
+        Some(p) => ProgressState::Normal { done: p.max(1).into(), total: 100 },
+    };
+    if let Some(hwnd) = crate::look::hwnd(window) {
+        set_progress(hwnd.0 as isize, state);
     }
 }
 

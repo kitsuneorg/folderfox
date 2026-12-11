@@ -43,6 +43,38 @@ pub fn site_of(url: &str) -> Option<Site> {
     }
 }
 
+/// The list of the pieces of a video (HLS or DASH), not a file.
+pub fn is_stream(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_lowercase();
+    path.starts_with("http") && [".m3u8", ".mpd"].iter().any(|e| path.ends_with(e))
+}
+
+/// The page with everything an account has posted, out of a link to the
+/// account or to one of its posts. `None` where only gallery-dl may know.
+pub fn account_of(url: &str) -> Option<String> {
+    let host = host(url);
+    let path = url.split_once("://")?.1.split(['?', '#']).next()?;
+    let mut parts = path.split('/').skip(1).filter(|p| !p.is_empty());
+    let (first, second) = (parts.next()?, parts.next());
+    let on = |sites: &[&str]| sites.iter().any(|s| on_site(&host, s));
+    let not = |words: &[&str]| !words.contains(&first);
+    if on(&["twitter.com", "x.com"]) && not(&["i", "home", "explore", "search", "settings", "notifications", "messages", "hashtag", "intent"]) {
+        Some(format!("https://x.com/{first}/media"))
+    } else if on(&["bsky.app"]) && first == "profile" {
+        Some(format!("https://bsky.app/profile/{}/media", second?))
+    } else if on(&["instagram.com"]) && not(&["p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct"]) {
+        Some(format!("https://www.instagram.com/{first}/posts/"))
+    } else if on(&["deviantart.com"]) && not(&["tag", "search", "settings", "watch", "popular"]) {
+        Some(format!("https://www.deviantart.com/{first}/gallery/all"))
+    } else if on(&["reddit.com"]) && matches!(first, "user" | "u") {
+        Some(format!("https://www.reddit.com/user/{}/submitted/", second?))
+    } else if on(&["flickr.com"]) && first == "photos" {
+        Some(format!("https://www.flickr.com/photos/{}/", second?))
+    } else {
+        None
+    }
+}
+
 /// yt-dlp needs a JavaScript engine there.
 pub fn needs_scripts(url: &str) -> bool {
     let host = host(url);
@@ -86,6 +118,10 @@ fn cookie_file(cookies: &[Cookie]) -> String {
 /// What to get from a site and how.
 pub struct Task<'a> {
     pub url: &'a str,
+    /// The link is the list of a video's pieces.
+    pub stream: bool,
+    /// Name for the file; empty = the title on the page.
+    pub name: &'a str,
     pub dir: &'a Path,
     /// "best", "1080", "720" or "audio".
     pub quality: &'a str,
@@ -193,6 +229,11 @@ fn error_of(line: &str) -> Option<String> {
     Some(text.chars().take(250).collect())
 }
 
+fn wants_login(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["login", "log in", "auth", "cookies", "401", "403", "logged"].iter().any(|w| e.contains(w))
+}
+
 /// Arguments of yt-dlp.
 fn video_args(task: &Task, cookies: Option<&Path>) -> Vec<String> {
     let mut a: Vec<String> = ["--ignore-config", "--no-update", "--newline", "--progress", "--no-simulate", "--no-colors"]
@@ -202,8 +243,10 @@ fn video_args(task: &Task, cookies: Option<&Path>) -> Vec<String> {
     let dir = task.dir.to_string_lossy();
     add(&["--progress-template", &format!("download:{MARK}p %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s")]);
     add(&["--progress-template", &format!("postprocess:{MARK}w")]);
-    add(&["--print", &format!("before_dl:{MARK}t %(title)s")]);
-    add(&["--paths", &dir, "--output", "%(title).150B [%(id)s].%(ext)s", "--no-mtime"]);
+    add(&["--print", &format!("before_dl:{MARK}t %(title)j")]);
+    add(&["--print", &format!("after_move:{MARK}f %(filepath)j")]);
+    let output = if task.name.is_empty() { "%(title).150B [%(id)s].%(ext)s".into() } else { own_name(task) };
+    add(&["--paths", &dir, "--output", &output, "--no-mtime"]);
     add(&["--retries", "10", "--fragment-retries", "10", "--concurrent-fragments", "4"]);
     if cfg!(windows) {
         add(&["--windows-filenames"]);
@@ -236,11 +279,14 @@ fn video_args(task: &Task, cookies: Option<&Path>) -> Vec<String> {
     if let Some(c) = cookies {
         add(&["--cookies", &c.to_string_lossy()]);
     }
-    if !task.agent.is_empty() && cookies.is_some() {
+    if !task.agent.is_empty() && (cookies.is_some() || task.stream) {
         add(&["--user-agent", task.agent]);
     }
-    if !task.referer.is_empty() {
-        add(&["--referer", task.referer]);
+    match origin(task.referer).filter(|_| task.stream) {
+        // What a browser tells the server of a player.
+        Some(site) => add(&["--referer", &format!("{site}/"), "--add-headers", &format!("Origin:{site}")]),
+        None if !task.referer.is_empty() => add(&["--referer", task.referer]),
+        None => {}
     }
     if task.rate > 0 {
         add(&["--limit-rate", &task.rate.to_string()]);
@@ -248,6 +294,26 @@ fn video_args(task: &Task, cookies: Option<&Path>) -> Vec<String> {
     // Whatever the link is, it is not an option.
     add(&["--", task.url]);
     a
+}
+
+/// "https://a.example/x" → "https://a.example".
+fn origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let site = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    (matches!(scheme, "http" | "https") && !site.is_empty()).then(|| format!("{scheme}://{site}"))
+}
+
+/// The template for a file of this very name, or "name (1)" when one is there.
+fn own_name(task: &Task) -> String {
+    let mut name = safe_name(task.name);
+    while name.len() > 150 {
+        name.pop();
+    }
+    let there: Vec<PathBuf> =
+        std::fs::read_dir(task.dir).into_iter().flatten().flatten().map(|e| e.file_name().into()).collect();
+    let taken = |n: &str| there.iter().any(|f| f.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(n)));
+    let free = std::iter::once(name.clone()).chain((1..).map(|i| format!("{name} ({i})"))).find(|n| !taken(n));
+    format!("{}.%(ext)s", free.unwrap_or(name).replace('%', "%%"))
 }
 
 /// Both tools read these. A proxy may hold a password, and a command line can
@@ -266,7 +332,8 @@ fn number(text: Option<&str>) -> f64 {
     text.and_then(|t| t.parse().ok()).unwrap_or(0.)
 }
 
-pub fn video(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Result<(), Stop> {
+/// Returns the file, or the last one of a playlist.
+pub fn video(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Result<Option<PathBuf>, Stop> {
     std::fs::create_dir_all(task.dir)?;
     let cookies = CookieFile::new(task)?;
     let mut cmd = tools::command(program);
@@ -274,19 +341,25 @@ pub fn video(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Result<(
     proxy(&mut cmd, task.proxy);
     cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     report(Progress { note: t("looking at the page", "смотрю страницу").into(), ..Default::default() });
-    let mut seen = 0;
+    let (mut seen, mut file) = (0, None);
     run(cmd, ctl, |line| {
         let Some(line) = line.strip_prefix(MARK) else { return };
+        // As JSON: a title with a line break must not pass for another line.
+        let text = |json: &str| serde_json::from_str::<String>(json).unwrap_or_default();
         if let Some(title) = line.strip_prefix("t ") {
             seen += 1;
-            report(Progress { title: title.into(), ..Default::default() });
+            let title = if task.name.is_empty() { text(title) } else { task.name.into() };
+            report(Progress { title, ..Default::default() });
+        } else if let Some(path) = line.strip_prefix("f ") {
+            file = Some(PathBuf::from(text(path))).filter(|p| p.is_absolute() && p.is_file());
         } else if let Some(p) = line.strip_prefix("p ") {
             let mut parts = p.split(' ');
             let done = number(parts.next());
             let (exact, guess) = (number(parts.next()), number(parts.next()));
             let total = if exact > 0. { exact } else { guess.max(done) };
-            let note = speed_note(number(parts.next()), (total - done) as u64);
-            report(Progress { done: done as u64, total: total as u64, note, ..Default::default() });
+            let rate = number(parts.next());
+            let note = speed_note(rate, (total - done) as u64);
+            report(Progress { done: done as u64, total: total as u64, note, rate: rate as u64, ..Default::default() });
         } else if line == "w" {
             report(Progress { note: t("putting together", "собираю файл").into(), ..Default::default() });
         }
@@ -294,10 +367,15 @@ pub fn video(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Result<(
     if seen == 0 && task.playlist {
         return failed(t("nothing to download there", "там нечего скачивать"));
     }
-    Ok(())
+    Ok(file)
 }
 
-pub fn pictures(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Result<(), Stop> {
+/// Only pictures, for `--filter`. The type of some files is known late.
+const ONLY_PICTURES: &str =
+    "(extension or '').lower() in ('', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'heic', 'bmp', 'tif', 'tiff', 'jxl')";
+
+/// Returns the last file.
+pub fn pictures(program: &Path, task: &Task, only: bool, ctl: &Ctl, report: Report) -> Result<Option<PathBuf>, Stop> {
     std::fs::create_dir_all(task.dir)?;
     let cookies = CookieFile::new(task)?;
     let mut cmd = tools::command(program);
@@ -313,22 +391,41 @@ pub fn pictures(program: &Path, task: &Task, ctl: &Ctl, report: Report) -> Resul
     if task.rate > 0 {
         cmd.args(["--limit-rate", &task.rate.to_string()]);
     }
+    if only {
+        cmd.args(["--filter", ONLY_PICTURES]);
+    }
     cmd.args(["--", task.url]);
     let title = task.url.split_once("://").map_or(task.url, |(_, r)| r).to_string();
     let note = t("looking at the page", "смотрю страницу").to_string();
     report(Progress { title, note, ..Default::default() });
-    let mut count = 0u32;
-    run(cmd, ctl, |line| {
+    let (mut fresh, mut old, mut last) = (0u32, 0u32, None);
+    let end = run(cmd, ctl, |line| {
         // One line per file; "# " marks those that were there already.
-        if !line.trim().is_empty() {
-            count += 1;
-            report(Progress { note: format!("{}: {count}", t("files", "файлов")), ..Default::default() });
+        let path = line.strip_prefix("# ").unwrap_or(line).trim();
+        if path.is_empty() {
+            return;
         }
-    })?;
-    if count == 0 {
+        *(if line.starts_with("# ") { &mut old } else { &mut fresh }) += 1;
+        last = Some(PathBuf::from(path)).filter(|p| p.is_absolute()).or(last.take());
+        let mut note = format!("{}: {fresh}", t("files", "файлов"));
+        if old > 0 {
+            note += &format!(" · {}: {old}", t("there already", "уже были"));
+        }
+        report(Progress { note, ..Default::default() });
+    });
+    match end {
+        Err(Stop::Failed(e)) if task.cookies.is_empty() && wants_login(&e) => {
+            return failed(format!("{e}. {}", t(
+                "Sign in to the site in the browser and send the page from the extension with “Send the cookies of the site too” on",
+                "Войдите на сайт в браузере и отправьте страницу из расширения, включив «Передавать и cookies сайта»",
+            )));
+        }
+        end => end?,
+    }
+    if fresh + old == 0 {
         return failed(t("no pictures found there", "картинок там не нашлось"));
     }
-    Ok(())
+    Ok(last)
 }
 
 #[cfg(test)]
@@ -338,6 +435,8 @@ mod tests {
     fn task<'a>(dir: &'a Path, quality: &'a str) -> Task<'a> {
         Task {
             url: "--exec=calc",
+            stream: false,
+            name: "",
             dir,
             quality,
             playlist: false,
@@ -361,11 +460,55 @@ mod tests {
     }
 
     #[test]
+    fn accounts_are_found_from_their_posts() {
+        for (from, to) in [
+            ("https://x.com/someone", Some("https://x.com/someone/media")),
+            ("https://twitter.com/someone/status/12/photo/1?s=20", Some("https://x.com/someone/media")),
+            ("https://x.com/i/bookmarks", None),
+            ("https://bsky.app/profile/a.example/post/3k", Some("https://bsky.app/profile/a.example/media")),
+            ("https://www.instagram.com/someone/?hl=en", Some("https://www.instagram.com/someone/posts/")),
+            ("https://www.instagram.com/p/AbC/", None),
+            ("https://old.reddit.com/u/someone", Some("https://www.reddit.com/user/someone/submitted/")),
+            ("https://www.pixiv.net/users/1", None),
+            ("https://x.com/", None),
+        ] {
+            assert_eq!(account_of(from).as_deref(), to, "{from}");
+        }
+        assert!(wants_login("AuthRequired: authenticated cookies needed") && !wants_login("not found"));
+    }
+
+    #[test]
     fn a_link_is_never_an_option() {
         let args = video_args(&task(Path::new("/d"), "720"), None);
         assert_eq!(args[args.len() - 2..], ["--", "--exec=calc"]);
         assert!(args.windows(2).any(|w| w == ["--format-sort", "res:720"]));
         assert!(args.iter().any(|a| a == "--no-playlist"));
+    }
+
+    #[test]
+    fn a_stream_gets_the_name_of_its_page() {
+        let dir = std::env::temp_dir().join(format!("folderfox-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stream = Task {
+            url: "https://cdn.example/a/master.M3U8?t=1",
+            stream: true,
+            name: "100% real: part 1",
+            referer: "https://site.example/watch?v=1",
+            agent: "Browser",
+            ..task(&dir, "best")
+        };
+        let has = |args: &[String], a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
+        let args = video_args(&stream, None);
+        assert!(has(&args, "--output", "100%% real_ part 1.%(ext)s"), "{args:?}");
+        assert!(has(&args, "--referer", "https://site.example/") && has(&args, "--user-agent", "Browser"));
+        assert!(has(&args, "--add-headers", "Origin:https://site.example"));
+        // Another video of this name is not taken for the same; a part of this one is.
+        std::fs::write(dir.join("100% real_ part 1.mp4.part"), b"").unwrap();
+        assert!(has(&video_args(&stream, None), "--output", "100%% real_ part 1.%(ext)s"));
+        std::fs::write(dir.join("100% real_ part 1.mp4"), b"").unwrap();
+        assert!(has(&video_args(&stream, None), "--output", "100%% real_ part 1 (1).%(ext)s"));
+        assert!(!is_stream("https://a.example/x.mp4?y=.m3u8") && !is_stream("/d/x.m3u8"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

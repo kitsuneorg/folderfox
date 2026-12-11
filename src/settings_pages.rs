@@ -471,6 +471,27 @@ impl SettingsView {
                 "Число объектов, выделение и масштаб файлов.",
                 |g| &mut g.ui.show_status_bar,
                 cx,
+            ))
+            .child(self.switch(
+                "ui-downloads",
+                "Ход загрузок в строке состояния",
+                "Имя, процент и скорость загрузок плагинов; в Windows ещё и полоса на кнопке панели задач. Нажатие открывает список.",
+                |g| &mut g.ui.show_downloads,
+                cx,
+            ))
+            .child(self.switch(
+                "ui-downloads-tab",
+                "Вкладка «Загрузки»",
+                "Все загрузки плагинов с ходом, скоростью и историей. Выключена: история не пополняется.",
+                |g| &mut g.ui.downloads_tab,
+                cx,
+            ))
+            .child(self.switch(
+                "ui-download-notes",
+                "Уведомления о загрузках",
+                "Когда загрузка началась, завершилась или не удалась. Если окно FolderFox не активно, уведомление покажет система.",
+                |g| &mut g.ui.download_notes,
+                cx,
             ));
 
         let wide_body = v_flex()

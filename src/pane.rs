@@ -1068,6 +1068,7 @@ pub struct FilePane {
     timeline: timeline::Timeline,
     /// The disk analyzer, while the pane shows its page.
     disk_view: Option<Entity<crate::disk_usage::DiskView>>,
+    downloads_view: Option<Entity<crate::downloads_ui::DownloadsView>>,
     _rebuild_task: Option<Task<()>>,
     /// Lazily loaded Windows Property System column values keyed by full path.
     prop_cache: HashMap<PathBuf, Vec<folderfox_core::propcols::PropValue>>,
@@ -1204,6 +1205,7 @@ impl FilePane {
             rows_rev: 0,
             timeline: Default::default(),
             disk_view: None,
+            downloads_view: None,
             _rebuild_task: None,
             _name_sub: None,
             _subs: subs,
@@ -1556,7 +1558,7 @@ impl FilePane {
     }
 
     pub fn summary(&self) -> String {
-        if self.disk_view.is_some() {
+        if self.disk_view.is_some() || self.downloads_view.is_some() {
             return String::new();
         }
         if let Some(err) = &self.error {
@@ -1760,6 +1762,10 @@ impl FilePane {
         }
     }
 
+    pub fn downloads_view(&self) -> Option<&Entity<crate::downloads_ui::DownloadsView>> {
+        self.downloads_view.as_ref()
+    }
+
     pub fn disk_view(&self) -> Option<&Entity<crate::disk_usage::DiskView>> {
         self.disk_view.as_ref()
     }
@@ -1820,6 +1826,12 @@ impl FilePane {
         // Opening a folder ends a search.
         self.search = None;
         self.path = path.clone();
+        if !crate::downloads_ui::is_page(&path) {
+            self.downloads_view = None;
+        } else if self.downloads_view.is_none() {
+            let (pane, focus) = (cx.entity().downgrade(), self.focus_handle.clone());
+            self.downloads_view = Some(cx.new(|cx| crate::downloads_ui::DownloadsView::new(pane, focus, cx)));
+        }
         if !crate::disk_usage::is_page(&path) {
             self.disk_view = None;
         } else if let Some(view) = self.disk_view.clone().filter(|_| fresh) {

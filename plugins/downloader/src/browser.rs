@@ -23,7 +23,7 @@ const FIREFOX_ID: &str = "folderfox@kitsuneorg.github.io";
 const MAX_MESSAGE: u32 = 4 << 20;
 const MAX_LINKS: usize = 500;
 
-const FILES: [(&str, &[u8]); 11] = [
+const FILES: [(&str, &[u8]); 13] = [
     ("manifest.json", include_bytes!("../extension/manifest.json")),
     ("background.js", include_bytes!("../extension/background.js")),
     ("popup.html", include_bytes!("../extension/popup.html")),
@@ -35,6 +35,8 @@ const FILES: [(&str, &[u8]); 11] = [
     ("_locales/en/messages.json", include_bytes!("../extension/_locales/en/messages.json")),
     ("_locales/ru/messages.json", include_bytes!("../extension/_locales/ru/messages.json")),
     ("LICENSE", include_bytes!("../../../LICENSE")),
+    ("media.js", include_bytes!("../extension/media.js")),
+    ("button.js", include_bytes!("../extension/button.js")),
 ];
 
 /// What the program needs to know when a browser starts it.
@@ -225,6 +227,9 @@ struct Sent {
     referer: String,
     agent: String,
     name: String,
+    /// The list of the pieces of the video on that page.
+    stream: String,
+    quality: String,
     cookies: Vec<Cookie>,
 }
 
@@ -294,6 +299,11 @@ fn wake(host: &Path) -> Result<(), String> {
     start(CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(0)).map(|_| ()).map_err(|e| e.to_string())
 }
 
+fn is_stream_link(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    is_link(url) && (lower.starts_with("http://") || lower.starts_with("https://"))
+}
+
 /// Takes the links left in the inbox.
 pub fn inbox(data: &Path, cookies: bool) -> Vec<Item> {
     let mut out = Vec::new();
@@ -311,6 +321,8 @@ pub fn inbox(data: &Path, cookies: bool) -> Vec<Item> {
             referer: clean(l.referer),
             agent: clean(l.agent),
             name: clean(l.name),
+            stream: clean(l.stream).split_whitespace().next().filter(|s| is_stream_link(s)).unwrap_or("").into(),
+            quality: Some(l.quality).filter(|q| q == "audio" || q.parse::<u16>().is_ok()).unwrap_or_default(),
             cookies: if cookies { l.cookies } else { Vec::new() },
             what: l.url,
             ..Default::default()
@@ -358,12 +370,14 @@ mod tests {
         let text = br#"{"type":"add","links":[
             {"url":"https://a.example/x.zip","kind":"file","name":"x.zip","referer":"https://a.example/",
              "cookies":[{"domain":"a.example","hostOnly":true,"path":"/","name":"n","value":"v"}]},
-            {"url":"file:///etc/passwd"}]}"#;
+            {"url":"file:///etc/passwd"},
+            {"url":"https://a.example/watch","kind":"video","stream":"file:///x.m3u8","quality":"--exec"}]}"#;
         // FolderFox is not there, but the link is kept for its next start.
         assert!(take(&dir, text).is_err());
         assert!(std::fs::read_dir(dir.join("inbox")).unwrap().count() == 1);
         let items = inbox(&dir, true);
-        assert_eq!((items.len(), items[0].kind, items[0].name.as_str()), (1, Kind::File, "x.zip"));
+        assert_eq!((items.len(), items[0].kind, items[0].name.as_str()), (2, Kind::File, "x.zip"));
+        assert!(items[1].stream.is_empty() && items[1].quality.is_empty());
         // Cookies were not allowed when the link came.
         assert!(items[0].cookies.is_empty());
         assert!(inbox(&dir, true).is_empty());

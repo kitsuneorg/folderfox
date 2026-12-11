@@ -1,6 +1,6 @@
 [package]
 name = "folderfox-win"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -12,12 +12,14 @@ folderfox-core = { path = "../folderfox-core" }
 windows-core = "0.101"
 windows-collections = "0.101"
 windows = { version = "0.101", features = [
+    "Data_Xml_Dom",
     "Foundation",
     "Foundation_Collections",
     "Storage",
     "Storage_Search",
     "Storage_Streams",
     "System",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

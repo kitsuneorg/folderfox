@@ -160,6 +160,8 @@ impl Plugin {
             ToPlugin::Run { action, dir, paths, values } => self.run(&action, dir, paths, &values),
             ToPlugin::Pause { job, on } => self.queue.pause(&job, on),
             ToPlugin::Cancel { job } => self.queue.cancel(&job),
+            ToPlugin::Again { item, link } => self.queue.again(&item, &link),
+            ToPlugin::Forget { item } => self.queue.forget(&item),
             ToPlugin::Wake => self.inbox(),
         }
     }
@@ -167,7 +169,21 @@ impl Plugin {
     fn run(&self, action: &str, dir: Option<PathBuf>, paths: Vec<PathBuf>, values: &Values) {
         match action {
             "links" => {
-                let items = items_of(values);
+                let mut items = items_of(values);
+                let sum = values.get("sum").map_or("", |s| s.trim()).to_lowercase();
+                if !sum.is_empty() {
+                    let right = sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit());
+                    match items.as_mut_slice() {
+                        [one] if right => one.sum = sum,
+                        _ => {
+                            self.queue.say(t(
+                                "SHA-256 has 64 digits and belongs to one link; nothing was started",
+                                "SHA-256 состоит из 64 знаков и относится к одной ссылке; ничего не запущено",
+                            ));
+                            return;
+                        }
+                    }
+                }
                 if items.is_empty() {
                     self.queue.say(t("there are no links in the text", "в тексте нет ссылок"));
                 }

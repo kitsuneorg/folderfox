@@ -151,9 +151,12 @@ the fly; more languages can be added as JSON files.
 - Only packages signed with the release key are installed. Before every start
   the files are compared with the signed package.
 - **Downloader**: files, videos, sound, pictures and torrents by link, with
-  pause and resume. Uses yt-dlp, gallery-dl and aria2 and fetches them when
-  needed (on Linux, install `aria2` for torrents). A browser extension for
-  Chrome, Edge and Firefox comes with it.
+  pause and resume; m3u8 videos and all photos of an account too. Uses yt-dlp,
+  gallery-dl and aria2 and fetches them when needed (on Linux, install `aria2`
+  for torrents). A browser extension for Chrome, Edge and Firefox comes with
+  it.
+- **Downloads tab** (Ctrl+J): progress, speed and history of all downloads, a
+  new link for one that has expired, SHA-256 of a file.
 
 ### Settings
 - **Every key can be rebound** (Ctrl+,): click a key, press the new
@@ -307,6 +310,7 @@ Every combination can be changed in the settings (Ctrl+,). The main ones:
 | Ctrl+D | Pin folder |
 | Ctrl+F | Filter |
 | Ctrl+Shift+F | Filters and grouping |
+| Ctrl+J | Downloads tab |
 | Ctrl+E | Disk search |
 | Letters | Jump to a name |
 | Alt+P | Preview |
@@ -327,6 +331,7 @@ Every combination can be changed in the settings (Ctrl+,). The main ones:
 | `%APPDATA%\FolderFox\keymap.json` | Rebound keys (only the differences from the defaults) |
 | `%APPDATA%\FolderFox\appearance.json` | Theme and accent color |
 | `%APPDATA%\FolderFox\preview.json` | What the preview shows |
+| `%APPDATA%\FolderFox\downloads.json` | History of the Downloads tab |
 | `%APPDATA%\FolderFox\general.json` | Language, search engine, terminal and other general settings |
 | `%APPDATA%\FolderFox\themes\*.json` | Your own themes |
 | `%APPDATA%\FolderFox\i18n\<code>.json` | Your own translations |
@@ -432,6 +437,11 @@ It connects to the network only for:
 - plugins you install: the package comes from the GitHub releases of this
   repository. The downloader connects to the links you give it and fetches
   yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg.
+
+The browser extension sends links only to FolderFox on this computer. The list
+of files and the button over videos need access to the sites you open; they are
+off until you switch them on. The list is kept in the memory of the browser and
+is gone with the tab.
 
 ## License
 

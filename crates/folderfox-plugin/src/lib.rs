@@ -192,6 +192,15 @@ pub enum ToPlugin {
     },
     Pause { job: String, on: bool },
     Cancel { job: String },
+    /// Do a job that is over once more; `item` is its [`Job::again`].
+    Again {
+        item: String,
+        /// Replaces the link when the old one no longer works.
+        #[serde(default)]
+        link: String,
+    },
+    /// The user removed a failed job: what was kept to go on with can go.
+    Forget { item: String },
     /// Something was left for the plugin in its data folder.
     Wake,
 }
@@ -229,6 +238,19 @@ pub struct Job {
     /// What it does right now.
     pub note: String,
     pub error: String,
+    /// Where it comes from.
+    pub link: String,
+    /// The finished file.
+    pub file: Option<PathBuf>,
+    /// Bytes per second.
+    pub rate: u64,
+    /// Connections that work.
+    pub links: u32,
+    /// Percent got of each part of the file, from its start.
+    pub map: Vec<u8>,
+    /// For the plugin itself: what it needs to do this job again. Sent when
+    /// the job is over.
+    pub again: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -55,5 +55,50 @@
   },
   "cookiesHint": {
     "message": "Needed for files behind a sign-in. Also has to be allowed in the options of the plugin."
+  },
+  "media": {
+    "message": "List the files of the page"
+  },
+  "mediaHint": {
+    "message": "In this window: video and sound the page plays (m3u8 too) and links to files. Reload the page after switching it on."
+  },
+  "button": {
+    "message": "“Download” button over videos"
+  },
+  "buttonHint": {
+    "message": "Shows while the mouse is over a video. Both options need access to the sites; nothing leaves this computer."
+  },
+  "buttonGrab": {
+    "message": "Download"
+  },
+  "buttonSent": {
+    "message": "Sent"
+  },
+  "buttonFailed": {
+    "message": "Failed"
+  },
+  "nothing": {
+    "message": "Nothing found on the page yet. Start the video or reload the page."
+  },
+  "take": {
+    "message": "Download the chosen"
+  },
+  "live": {
+    "message": "live"
+  },
+  "best": {
+    "message": "Best"
+  },
+  "units": {
+    "message": "B KB MB GB"
+  },
+  "account": {
+    "message": "All photos of the account"
+  },
+  "everything": {
+    "message": "Photos and videos of the account"
+  },
+  "menuAccount": {
+    "message": "Download all photos of this account"
   }
 }

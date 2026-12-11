@@ -820,6 +820,18 @@ impl Workspace {
                             })),
                     )
                 })
+                .when(crate::downloads_ui::offered(cx), |d| {
+                    d.child(
+                        Button::new("sb-dock-downloads")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Download)
+                            .tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_open_downloads(&OpenDownloads, window, cx);
+                            })),
+                    )
+                })
                 .when(ui_dock.feat_disk_usage, |d| {
                     d.child(
                         Button::new("sb-dock-disk")

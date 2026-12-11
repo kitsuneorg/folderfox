@@ -3,6 +3,18 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.3.2] - 2026-12-11
+
+- **Downloads are easy to see**: the status bar shows the name, percent and speed of what the Downloader plugin loads, a click opens the list. On Windows the taskbar button shows the progress too.
+- **Messages about downloads**: when one starts, ends or fails. While you are in the browser, the system shows the message; a click on it opens the folder. Both can be turned off in Settings.
+- **Downloads tab** (Ctrl+J): every download with its progress, parts, speed graph and history. From there: pause, resume, try again, open, show in the folder, download again, count the SHA-256 and compare it with the clipboard. Can be turned off in Settings.
+- **Whole accounts**: all photos, or photos and videos, of an account on X (Twitter), Instagram, Bluesky, Reddit, DeviantArt, Flickr and other sites gallery-dl knows. A link to one post is enough. Files that are there already are skipped. X and Instagram need a sign-in: send the page from the browser extension with "Send the cookies of the site too" on.
+- **The downloader adapts to the site**: when a site refuses more connections, the download goes on with fewer and the limit is remembered for a day. Near the end, a free connection takes half of the largest rest, so the last part no longer crawls.
+- **New link for an old download**: when a link has expired, insert a fresh one and the download goes on from the same place.
+- **SHA-256 check**: give the sum together with the link, and the file is compared with it after the download.
+- **Videos from m3u8 and mpd playlists** are saved as one video, with a choice of quality.
+- **Browser extension**: a list of the videos, sound and files of the page, and a small "Download" button over videos. Both are off until you switch them on in the window of the extension, and ask for access to the sites only then.
+
 ## [0.3.1] - 2026-12-11
 
 - **The Downloader plugin works on Windows**: every command ended with "the list is in use by another FolderFox". After the update, press "Update" for the plugin in Settings → Plugins.

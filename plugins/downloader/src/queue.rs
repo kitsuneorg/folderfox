@@ -23,6 +23,10 @@ pub enum Kind {
     Video,
     Audio,
     Pictures,
+    /// All pictures of the account a link belongs to.
+    Account,
+    /// Its videos too.
+    Everything,
     /// Refreshes the programs; not a download.
     Tools,
     /// Decided by the link.
@@ -38,6 +42,8 @@ impl Kind {
             "video" => Kind::Video,
             "audio" => Kind::Audio,
             "pictures" => Kind::Pictures,
+            "account" => Kind::Account,
+            "everything" => Kind::Everything,
             _ => Kind::Auto,
         }
     }
@@ -57,6 +63,14 @@ pub struct Item {
     pub agent: String,
     pub name: String,
     pub title: String,
+    /// The list of a video's pieces (m3u8, mpd) the browser saw on the page.
+    pub stream: String,
+    /// Height or "audio", instead of the option.
+    pub quality: String,
+    /// SHA-256 the file must have.
+    pub sum: String,
+    /// The file is here, only its sum is not checked yet.
+    pub have: Option<PathBuf>,
     pub paused: bool,
     pub done: u64,
     pub total: u64,
@@ -72,6 +86,17 @@ struct Entry {
     sharing: bool,
     /// Where it is saved, once that is known.
     dest: Option<PathBuf>,
+    file: Option<PathBuf>,
+    /// Its sum was the right one.
+    checked: bool,
+    /// The last progress.
+    last: Progress,
+}
+
+impl Entry {
+    fn new(item: Item) -> Self {
+        Self { item, ctl: None, sharing: false, dest: None, file: None, checked: false, last: Progress::default() }
+    }
 }
 
 #[derive(Default)]
@@ -85,6 +110,7 @@ pub struct Queue {
     ffmpeg: Option<PathBuf>,
     pub config: Mutex<Config>,
     limit: Arc<Limit>,
+    hosts: http::Hosts,
     state: Mutex<State>,
     /// Messages of FolderFox taken so far.
     pub seen: AtomicU64,
@@ -101,7 +127,8 @@ impl Queue {
         let limit = Arc::new(Limit::default());
         limit.rate.store(config.rate, Ordering::Relaxed);
         let (config, state, seen) = (Mutex::new(config), Mutex::default(), AtomicU64::new(0));
-        Arc::new(Self { data, ffmpeg, config, limit, state, seen, out: Box::new(out) })
+        let hosts = http::Hosts::load(data.join("hosts.json"));
+        Arc::new(Self { data, ffmpeg, config, limit, hosts, state, seen, out: Box::new(out) })
     }
 
     pub fn say(&self, text: impl Into<String>) {
@@ -130,8 +157,10 @@ impl Queue {
     pub fn add(self: &Arc<Self>, items: Vec<Item>) {
         {
             let mut state = lock(&self.state);
-            let mut known: HashSet<(String, Option<PathBuf>, bool)> = HashSet::new();
-            let key = |i: &Item| (i.what.clone(), i.dir.clone(), i.kind == Kind::Audio);
+            let mut known: HashSet<(String, Option<PathBuf>, u8)> = HashSet::new();
+            // A file is a file, asked for or found out.
+            let kind = |k: Kind| if k == Kind::File { Kind::Auto } else { k } as u8;
+            let key = |i: &Item| (i.what.clone(), i.dir.clone(), kind(i.kind));
             known.extend(state.entries.iter().map(|e| key(&e.item)));
             for mut item in items {
                 if !known.insert(key(&item)) {
@@ -143,8 +172,10 @@ impl Queue {
                 if item.title.is_empty() {
                     item.title = first_title(&item);
                 }
-                self.tell(&item, None, if item.paused { Phase::Paused } else { Phase::Queued }, "", "");
-                state.entries.push(Entry { item, ctl: None, sharing: false, dest: None });
+                let phase = if item.paused { Phase::Paused } else { Phase::Queued };
+                let entry = Entry::new(item);
+                self.tell(&entry, phase, "", "");
+                state.entries.push(entry);
             }
             self.save(&state);
         }
@@ -165,8 +196,16 @@ impl Queue {
         }
     }
 
-    fn tell(&self, item: &Item, dest: Option<&Path>, phase: Phase, note: &str, error: &str) {
-        let dest = dest.map(Path::to_path_buf).or(item.dir.clone()).unwrap_or_else(|| lock(&self.config).base.clone());
+    fn tell(&self, entry: &Entry, phase: Phase, note: &str, error: &str) {
+        let item = &entry.item;
+        let dest = entry.dest.clone().or(item.dir.clone()).unwrap_or_else(|| lock(&self.config).base.clone());
+        let again = if phase.is_over() && item.kind != Kind::Tools {
+            // The same folder, so that what is there already is found.
+            let item = Item { dir: Some(dest.clone()), paused: false, ..item.clone() };
+            serde_json::to_string(&item).unwrap_or_default()
+        } else {
+            String::new()
+        };
         (self.out)(FromPlugin::Job {
             job: Job {
                 id: item.id.clone(),
@@ -177,8 +216,44 @@ impl Queue {
                 total: item.total,
                 note: note.into(),
                 error: error.into(),
+                link: item.what.clone(),
+                file: entry.file.clone(),
+                rate: entry.last.rate,
+                links: entry.last.links,
+                map: entry.last.map.clone(),
+                again,
             },
         });
+    }
+
+    /// Does a job that is over once more, with another link when there is one.
+    pub fn again(self: &Arc<Self>, item: &str, link: &str) {
+        let Ok(mut item) = serde_json::from_str::<Item>(item) else { return };
+        let link = link.trim();
+        if !link.is_empty() {
+            if !is_link(link) {
+                self.say(t("this is not a link", "это не ссылка"));
+                return;
+            }
+            if let Some(dir) = &item.dir {
+                http::move_state(&self.states(), &item.what, link, dir);
+            }
+            item.what = link.into();
+        }
+        (item.done, item.total, item.have) = (0, 0, None);
+        if takes(&item.what) {
+            self.add(vec![item]);
+        }
+    }
+
+    /// Removes the unfinished files of a failed job.
+    pub fn forget(&self, item: &str) {
+        let Ok(item) = serde_json::from_str::<Item>(item) else { return };
+        // It may be in the list again.
+        if !lock(&self.state).entries.iter().any(|e| e.item.what == item.what) {
+            http::forget(&self.states(), &item.what);
+            torrent::forget(&item.what);
+        }
     }
 
     fn schedule(self: &Arc<Self>) {
@@ -195,7 +270,7 @@ impl Queue {
             free -= 1;
             let ctl = Arc::new(Ctl::default());
             e.ctl = Some(ctl.clone());
-            self.tell(&e.item, None, Phase::Running, "", "");
+            self.tell(e, Phase::Running, "", "");
             let (queue, item) = (self.clone(), e.item.clone());
             std::thread::spawn(move || {
                 let work = std::panic::AssertUnwindSafe(|| queue.work(&item, &ctl));
@@ -212,27 +287,34 @@ impl Queue {
             let Some(ix) = state.entries.iter().position(|e| e.item.id == id) else { return };
             let entry = &mut state.entries[ix];
             (entry.ctl, entry.sharing) = (None, false);
+            (entry.last.rate, entry.last.links) = (0, 0);
             if result.is_ok() {
                 entry.item.done = entry.item.total;
             }
-            let (item, dest) = (&state.entries[ix].item, state.entries[ix].dest.as_deref());
+            let entry = &state.entries[ix];
             let over = match &result {
                 Ok(()) => {
-                    self.tell(item, dest, Phase::Done, "", "");
+                    let note = match (entry.item.sum.is_empty(), entry.checked) {
+                        (true, _) => "",
+                        (_, true) => t("SHA-256 matches", "SHA-256 совпадает"),
+                        // A video or a gallery is put together here.
+                        _ => t("SHA-256 not checked: this is not one file from the site", "SHA-256 не проверена: это не один файл с сайта"),
+                    };
+                    self.tell(entry, Phase::Done, note, "");
                     true
                 }
                 Err(Stop::Cancelled) => {
-                    self.tell(item, dest, Phase::Cancelled, "", "");
+                    self.tell(entry, Phase::Cancelled, "", "");
                     true
                 }
                 Err(Stop::Failed(e)) => {
-                    self.tell(item, dest, Phase::Failed, "", e);
+                    self.tell(entry, Phase::Failed, "", e);
                     true
                 }
                 // Leaving, or already told to go on.
                 Err(Stop::Paused) if leaving => false,
                 Err(Stop::Paused) => {
-                    self.tell(item, dest, if item.paused { Phase::Paused } else { Phase::Queued }, "", "");
+                    self.tell(entry, if entry.item.paused { Phase::Paused } else { Phase::Queued }, "", "");
                     false
                 }
             };
@@ -260,7 +342,7 @@ impl Queue {
             e.item.paused = on;
             match &e.ctl {
                 Some(ctl) => ctl.pause.store(on, Ordering::Relaxed),
-                None => self.tell(&e.item, None, if on { Phase::Paused } else { Phase::Queued }, "", ""),
+                None => self.tell(e, if on { Phase::Paused } else { Phase::Queued }, "", ""),
             }
             self.save(&state);
         }
@@ -279,14 +361,17 @@ impl Queue {
                 None => {
                     let e = state.entries.remove(ix);
                     self.save(&state);
-                    Some(e.item)
+                    Some(e)
                 }
             }
         };
-        if let Some(item) = waiting {
-            http::forget(&self.states(), &item.what);
-            torrent::forget(&item.what);
-            self.tell(&item, None, Phase::Cancelled, "", "");
+        if let Some(entry) = waiting {
+            // The same link may be loading as something else.
+            if !lock(&self.state).entries.iter().any(|e| e.item.what == entry.item.what) {
+                http::forget(&self.states(), &entry.item.what);
+                torrent::forget(&entry.item.what);
+            }
+            self.tell(&entry, Phase::Cancelled, "", "");
             self.idle();
         }
     }
@@ -324,10 +409,12 @@ impl Queue {
         let Some(e) = state.entries.iter_mut().find(|e| e.item.id == id) else { return };
         let room = p.sharing && !std::mem::replace(&mut e.sharing, p.sharing);
         if !p.title.is_empty() {
-            e.item.title = p.title;
+            e.item.title = p.title.clone();
         }
         (e.item.done, e.item.total) = (p.done, p.total);
-        self.tell(&e.item, e.dest.as_deref(), Phase::Running, &p.note, "");
+        let note = p.note.clone();
+        e.last = p;
+        self.tell(e, Phase::Running, &note, "");
         drop(state);
         if room {
             self.schedule();
@@ -406,10 +493,11 @@ impl Run<'_> {
         match self.item.kind {
             Kind::File => self.file(true).map(|_| ()),
             Kind::Video | Kind::Audio => self.video(),
-            Kind::Pictures => self.pictures(),
+            Kind::Pictures | Kind::Account | Kind::Everything => self.pictures(),
             _ => match sites::site_of(what) {
                 Some(Site::Video) => self.video(),
                 Some(Site::Pictures) => self.either(Self::pictures, Self::video),
+                None if sites::is_stream(what) => self.video(),
                 None => match self.file(false)? {
                     http::Outcome::Saved(_) => Ok(()),
                     http::Outcome::Page => self.either(Self::video, Self::pictures),
@@ -432,6 +520,13 @@ impl Run<'_> {
 
     fn file(&self, pages: bool) -> Result<http::Outcome, Stop> {
         let item = self.item;
+        // Stopped while the sum was counted.
+        if let Some(path) = item.have.clone().filter(|p| p.is_file()) {
+            self.entry(|e| e.dest = path.parent().map(PathBuf::from));
+            self.saved(&path);
+            self.check(&path)?;
+            return Ok(http::Outcome::Saved(path));
+        }
         let from = host(&item.what);
         let secure = item.what.to_lowercase().starts_with("https://");
         let cookies = item.cookies.iter().filter(|c| {
@@ -458,16 +553,63 @@ impl Run<'_> {
             states: &states,
             folder: &folder,
             pages,
+            hosts: &self.queue.hosts,
         };
-        http::download(&request, &options, self.ctl, self.report)
+        let outcome = http::download(&request, &options, self.ctl, self.report)?;
+        if let http::Outcome::Saved(path) = &outcome {
+            self.saved(path);
+            self.check(path)?;
+        }
+        Ok(outcome)
     }
 
-    fn site_task<'b>(&'b self, dir: &'b Path, scripts: Option<(&'b str, PathBuf)>) -> sites::Task<'b> {
-        let audio = self.item.kind == Kind::Audio;
+    /// Compares the file with the sum given, if any.
+    fn check(&self, path: &Path) -> Result<(), Stop> {
+        if self.item.sum.is_empty() {
+            return Ok(());
+        }
+        self.entry(|e| e.item.have = Some(path.to_path_buf()));
+        let found = http::sha256(path, self.ctl, self.report)?;
+        if found != self.item.sum {
+            return failed(format!(
+                "{} {found}",
+                t(
+                    "the file is saved, but it is not the expected one. Its SHA-256:",
+                    "файл сохранён, но это не тот, что ожидался. Его SHA-256:",
+                )
+            ));
+        }
+        self.entry(|e| e.checked = true);
+        Ok(())
+    }
+
+    fn entry(&self, change: impl FnOnce(&mut Entry)) {
+        if let Some(e) = lock(&self.queue.state).entries.iter_mut().find(|e| e.item.id == self.item.id) {
+            change(e);
+        }
+    }
+
+    fn saved(&self, path: &Path) {
+        if let Some(e) = lock(&self.queue.state).entries.iter_mut().find(|e| e.item.id == self.item.id) {
+            e.file = Some(path.to_path_buf());
+        }
+    }
+
+    fn quality(&self) -> &str {
+        match self.item.quality.as_str() {
+            _ if self.item.kind == Kind::Audio => "audio",
+            "" => &self.config.quality,
+            own => own,
+        }
+    }
+
+    fn site_task<'b>(&'b self, (url, stream): (&'b str, bool), dir: &'b Path, scripts: Option<(&'b str, PathBuf)>) -> sites::Task<'b> {
         sites::Task {
-            url: &self.item.what,
+            url,
+            stream,
+            name: if stream { &self.item.name } else { "" },
             dir,
-            quality: if audio { "audio" } else { &self.config.quality },
+            quality: self.quality(),
             playlist: self.item.playlist,
             cookies: &self.item.cookies,
             agent: &self.item.agent,
@@ -480,9 +622,25 @@ impl Run<'_> {
         }
     }
 
+    /// The page through yt-dlp, or the stream the browser saw there: first
+    /// the page where yt-dlp knows the site.
     fn video(&self) -> Result<(), Stop> {
+        let page: fn(&Self) -> Result<(), Stop> = |run| run.video_at(&run.item.what, sites::is_stream(&run.item.what));
+        let stream: fn(&Self) -> Result<(), Stop> = |run| run.video_at(&run.item.stream, true);
+        if self.item.stream.is_empty() {
+            page(self)
+        } else if self.item.stream == self.item.what {
+            stream(self)
+        } else if sites::site_of(&self.item.what).is_some() {
+            self.either(page, stream)
+        } else {
+            self.either(stream, page)
+        }
+    }
+
+    fn video_at(&self, url: &str, stream: bool) -> Result<(), Stop> {
         let program = self.tool(Tool::YtDlp, false)?;
-        let scripts = if sites::needs_scripts(&self.item.what) {
+        let scripts = if sites::needs_scripts(url) {
             let deno = match tools::in_path("deno") {
                 Some(p) => p,
                 None => self.tool(Tool::Deno, false)?,
@@ -491,15 +649,25 @@ impl Run<'_> {
         } else {
             None
         };
-        let audio = self.item.kind == Kind::Audio || self.config.quality == "audio";
+        let audio = self.quality() == "audio";
         let dir = self.folder(Some(if audio { t("Music", "Музыка") } else { t("Video", "Видео") }));
-        sites::video(&program, &self.site_task(&dir, scripts), self.ctl, self.report)
+        if let Some(path) = sites::video(&program, &self.site_task((url, stream), &dir, scripts), self.ctl, self.report)? {
+            self.saved(&path);
+        }
+        Ok(())
     }
 
     fn pictures(&self) -> Result<(), Stop> {
         let program = self.tool(Tool::GalleryDl, false)?;
         let dir = self.folder(Some(t("Pictures", "Картинки")));
-        sites::pictures(&program, &self.site_task(&dir, None), self.ctl, self.report)
+        let whole = matches!(self.item.kind, Kind::Account | Kind::Everything);
+        let account = sites::account_of(&self.item.what).filter(|_| whole);
+        let url = account.as_deref().unwrap_or(&self.item.what);
+        let only = self.item.kind == Kind::Account;
+        if let Some(last) = sites::pictures(&program, &self.site_task((url, false), &dir, None), only, self.ctl, self.report)? {
+            self.saved(&last);
+        }
+        Ok(())
     }
 
     fn torrent(&self) -> Result<(), Stop> {
@@ -620,6 +788,38 @@ mod tests {
         b.queue.pause("2", false);
         phases(&b.rx);
         assert!(b.dir.join("out/2.zip").exists() && !b.dir.join("out/3.zip").exists());
+        std::fs::remove_dir_all(b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_sum_is_told_and_can_be_tried_again() {
+        let b = bench("sum", 1);
+        let url = serve(Duration::ZERO);
+        b.queue.add(vec![Item { sum: "0".repeat(64), ..link(format!("{url}/a.zip")) }]);
+        let mut last = None;
+        while let Ok(FromPlugin::Job { job }) = b.rx.recv_timeout(Duration::from_secs(10)) {
+            last = Some(job);
+        }
+        let job = last.unwrap();
+        let sum = "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df"; // "ok"
+        assert!(job.phase == Phase::Failed && job.error.ends_with(sum), "{job:?}");
+        // Nothing is lost, and with the right sum all is well.
+        assert!(b.dir.join("out/a.zip").exists());
+        b.queue.again(&job.again.replace(&"0".repeat(64), sum), &format!("{url}/b.zip"));
+        assert_eq!(phases(&b.rx).last(), Some(&Phase::Done));
+        assert!(b.dir.join("out/b.zip").exists());
+        // Stopped while the sum was counted: the file is not loaded once more.
+        let have = Some(b.dir.join("out/b.zip"));
+        b.queue.add(vec![Item { sum: sum.into(), have, ..link(format!("{url}/c.zip")) }]);
+        let mut last = None;
+        while let Ok(m) = b.rx.recv_timeout(Duration::from_secs(5)) {
+            if let FromPlugin::Job { job } = m {
+                last = Some(job);
+            }
+        }
+        let job = last.unwrap();
+        assert!(job.phase == Phase::Done && job.note.contains("SHA-256") && job.dest.ends_with("out"), "{job:?}");
+        assert!(!b.dir.join("out/c.zip").exists());
         std::fs::remove_dir_all(b.dir).unwrap();
     }
 

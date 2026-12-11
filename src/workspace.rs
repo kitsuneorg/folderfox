@@ -76,6 +76,7 @@ gpui_kit::actions!(
         MoveTabToNewWindow,
         NewWindow,
         OpenDiskUsage,
+        OpenDownloads,
         OpenShelf,
         OpenOrganizer,
         OpenPropChooser,
@@ -759,7 +760,7 @@ impl Workspace {
     fn restore_saved(&mut self, saved: Session, window: &mut Window, cx: &mut Context<Self>) {
         // Folders that are gone (unplugged drive, deleted) fall back to home.
         let existing = |p: PathBuf| {
-            if p.is_dir() || fs::is_home(&p) || crate::trash::is_trash(&p) || crate::disk_usage::is_page(&p) { p } else { start_path() }
+            if p.is_dir() || fs::is_home(&p) || crate::trash::is_trash(&p) || crate::disk_usage::is_page(&p) || crate::downloads_ui::is_page(&p) { p } else { start_path() }
         };
         self.preview_bottom = saved.preview_bottom;
         self.wide_preview_off = saved.wide_preview_off;
@@ -1317,6 +1318,27 @@ impl Workspace {
             "photo" => {
                 let files = std::fs::read_dir(&pane.read(cx).path).into_iter().flatten().flatten().map(|e| e.path()).collect();
                 crate::convert_photo_ui::open(files, pane.downgrade(), window, cx);
+            }
+            "downloads" => {
+                crate::download_list::show_samples(&pane.read(cx).path);
+                window.dispatch_action(Box::new(OpenDownloads), cx);
+            }
+            "download" => {
+                use crate::downloads::{Note, What};
+                let dest = pane.read(cx).path.clone();
+                let job = crate::ops::plugin_job(dest.clone());
+                *job.title.lock().unwrap_or_else(|e| e.into_inner()) = "debian-13.2.0-amd64-netinst.iso".into();
+                *job.current.lock().unwrap_or_else(|e| e.into_inner()) = "12.4 MB/s".into();
+                job.done_bytes.store(292 << 20, std::sync::atomic::Ordering::Relaxed);
+                job.total_bytes.store(680 << 20, std::sync::atomic::Ordering::Relaxed);
+                cx.spawn(async move |cx| {
+                    // The messages are served once the start is over.
+                    cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                    for (id, what) in [("photos.zip", What::Done), ("video.mp4", What::Failed("404".into()))] {
+                        crate::downloads::tell(Note { id: id.into(), title: id.into(), dest: dest.clone(), what });
+                    }
+                })
+                .detach();
             }
             // Restarts as soon as a real update has been loaded.
             "update-go" => cx
@@ -1887,6 +1909,8 @@ impl Workspace {
 
     fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.pane().read(cx).path.clone();
+        // One list of the downloads is enough.
+        let path = if crate::downloads_ui::is_page(&path) { start_path() } else { path };
         self.add_tab(path, window, cx);
         self.open_wide_dual(window, cx);
     }
@@ -1895,6 +1919,18 @@ impl Workspace {
         let dir = self.pane().read(cx).path.clone();
         let page = if dir.is_dir() { crate::disk_usage::page_of_root(&dir) } else { PathBuf::from(crate::disk_usage::URI) };
         self.add_tab(page, window, cx);
+    }
+
+    /// The tab with the downloads; the one that is open already, if any.
+    pub(crate) fn on_open_downloads(&mut self, _: &OpenDownloads, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::settings::General::get(cx).ui.downloads_tab {
+            return;
+        }
+        let open = |t: &TabPanes| crate::downloads_ui::is_page(&t.active().read(cx).path);
+        match self.tabs.iter().position(open) {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.add_tab(PathBuf::from(crate::downloads_ui::URI), window, cx),
+        }
     }
 
     fn on_open_shelf(&mut self, _: &OpenShelf, window: &mut Window, cx: &mut Context<Self>) {
@@ -2290,6 +2326,7 @@ impl Workspace {
             let tab_path = tab.active().read(cx).path.clone();
             let is_home = fs::is_home(&tab_path);
             let is_analysis = crate::disk_usage::is_page(&tab_path);
+            let is_downloads = crate::downloads_ui::is_page(&tab_path);
             let dragged = DraggedTab { ix, title: title.clone().into() };
             let (drop_p1, drop_p2) = (tab_path.clone(), tab_path);
             let drop_bg = primary.opacity(0.22);
@@ -2402,6 +2439,8 @@ impl Workspace {
                     .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| this.reorder_tab(d.ix, ix, cx)))
                     .child(if is_search_tab {
                         Icon::new(Lucide::Search).size_3p5().text_color(if active { primary } else { muted })
+                    } else if is_downloads {
+                        Icon::new(Lucide::Download).size_3p5().text_color(if active { primary } else { muted })
                     } else if is_analysis {
                         Icon::new(Lucide::ChartPie).size_3p5().text_color(if active { primary } else { muted })
                     } else if is_home {
@@ -2979,8 +3018,14 @@ impl Workspace {
             ops::touched_since(&mut seen);
             let mut jobs_before = (false, 0);
             let mut sizes = (crate::folder_sizes::revision(), std::time::Instant::now());
+            #[cfg(windows)]
+            let mut on_taskbar = None;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                #[cfg(windows)]
+                if this.update_in(cx, |_, window, cx| commands::downloads_on_taskbar(&mut on_taskbar, window, cx)).is_err() {
+                    break;
+                }
                 let Ok(center) = this.read_with(cx, |_, cx| crate::settings::General::get(cx).ui.ops_button) else { break };
                 let jobs = commands::tidy_jobs(center);
                 // A last redraw when the last operation ends or is forgotten.
@@ -3026,6 +3071,9 @@ impl Workspace {
             return self.render_home(pane, cx).into_any_element();
         }
         if let Some(view) = p.disk_view() {
+            return cached_view(view.clone());
+        }
+        if let Some(view) = p.downloads_view() {
             return cached_view(view.clone());
         }
         // Cached: a frame caused by another view (hovering rows of the other
@@ -3504,6 +3552,7 @@ impl Render for Workspace {
                 let _ = (window, cx);
             }))
             .on_action(cx.listener(Self::on_open_disk_usage))
+            .on_action(cx.listener(Self::on_open_downloads))
             .on_action(cx.listener(Self::on_open_shelf))
             .on_action(cx.listener(Self::on_open_organizer))
             .on_action(cx.listener(|_, _: &OpenPropChooser, window, cx| {
@@ -3597,7 +3646,7 @@ impl Render for Workspace {
                     self._peek_task = None;
                 }
                 root.child(self.render_toolbar(cx))
-                    .when(ui.command_bar && !focus && !crate::disk_usage::is_page(&self.pane().read(cx).path), |d| d.child(self.render_command_bar(window, cx)))
+                    .when(ui.command_bar && !focus && !crate::disk_usage::is_page(&self.pane().read(cx).path) && !crate::downloads_ui::is_page(&self.pane().read(cx).path), |d| d.child(self.render_command_bar(window, cx)))
                     .when(self.show_filters && !focus, |d| d.child(self.render_filter_bar(cx)))
                     .child(
                         h_flex()
@@ -3686,6 +3735,18 @@ impl Render for Workspace {
                                                         .tooltip(tr("Git-репозиторий (Ctrl+Shift+G)"))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_git(&OpenGitPanel, window, cx);
+                                                        })),
+                                                )
+                                            })
+                                            .when(crate::downloads_ui::offered(cx), |d| {
+                                                d.child(
+                                                    Button::new("rail-downloads")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(Lucide::Download)
+                                                        .tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.on_open_downloads(&OpenDownloads, window, cx);
                                                         })),
                                                 )
                                             })
@@ -3836,6 +3897,7 @@ impl Render for Workspace {
                                         })),
                                 )
                                 .child(div().flex_1().min_w_0().truncate().child(summary))
+                                .children(self.render_downloads(cx))
                                 .children(crate::updater_ui::badge())
                                 .when_some(
                                     (ui.show_status_git && ui.feat_git)
@@ -4256,6 +4318,16 @@ pub fn serve_requests(mut rx: futures::channel::mpsc::UnboundedReceiver<crate::i
         }
     })
     .detach();
+}
+
+/// The window used last.
+pub fn latest_window(cx: &mut App) -> Option<AnyWindowHandle> {
+    Mains::latest(cx).map(|(handle, _)| handle)
+}
+
+/// Shows a folder as another program would ask for it.
+pub fn show_folder(dir: &Path, cx: &mut App) {
+    handle_request(crate::instance::Request { paths: vec![dir.to_path_buf()], ..Default::default() }, cx);
 }
 
 /// Shows the messages of the plugins in the window used last.

@@ -2108,3 +2108,50 @@ Git спрашивает	Git is asking
 WebP не бывает больше 16383 точек по стороне	WebP cannot be larger than 16383 pixels per side
 файл повреждён или не поддерживается	the file is damaged or not supported
 libwebp не записал файл	libwebp did not write the file
+пауза	paused
+Загрузок: {}	Downloads: {}
+Загрузка началась	Download started
+Начато загрузок: {}	Downloads started: {}
+Загрузка завершена	Download complete
+Завершено загрузок: {}	Downloads complete: {}
+Загрузка не удалась	Download failed
+Не удалось загрузок: {}	Downloads failed: {}
+Ход загрузок в строке состояния	Downloads in the status bar
+Имя, процент и скорость загрузок плагинов; в Windows ещё и полоса на кнопке панели задач. Нажатие открывает список.	Name, percent and speed of the downloads of plugins; on Windows also a bar on the taskbar button. A click opens the list.
+Уведомления о загрузках	Messages about downloads
+Когда загрузка началась, завершилась или не удалась. Если окно FolderFox не активно, уведомление покажет система.	When a download starts, ends or fails. While the FolderFox window is not active, the system shows the message.
+Вкладка «Загрузки»	Downloads tab
+Все загрузки плагинов с ходом, скоростью и историей. Выключена: история не пополняется.	All downloads of the plugins with progress, speed and history. When off, the history does not grow.
+Файла там больше нет	The file is no longer there
+Папки больше нет	The folder is gone
+Новая ссылка на тот же файл	New link to the same file
+Это не ссылка	This is not a link
+Все загрузки	All
+Идут	Running
+Готовые	Finished
+Неудачные	Failed
+Приостановить все	Pause all
+Продолжить все	Resume all
+Файлы останутся на месте	The files stay where they are
+Скачать по ссылке	Download by link
+Считаю SHA-256…	Counting SHA-256…
+SHA-256 совпадает с буфером обмена: {}	SHA-256 matches the clipboard: {}
+SHA-256 НЕ совпадает с буфером обмена: {}	SHA-256 does NOT match the clipboard: {}
+Приостановить	Pause
+Отменить загрузку	Cancel the download
+Попробовать ещё раз	Try again
+Вставить новую ссылку и продолжить с того же места	Insert a new link and go on from the same place
+Скопировать ссылку	Copy the link
+Посчитать SHA-256	Count SHA-256
+Скачать ещё раз	Download again
+Убрать из списка	Remove from the list
+соединений: {}	connections: {}
+в очереди загрузок	in the queue
+файл удалён или перемещён	the file was deleted or moved
+Здесь пусто	Nothing here
+Загрузок пока нет. Скачайте что-нибудь по ссылке или из браузера.	No downloads yet. Download something by a link or from the browser.
+Загрузок пока нет. Установите загрузчик: Настройки → Плагины.	No downloads yet. Install the downloader: Settings → Plugins.
+Показать ещё: {}	Show more: {}
+Открыть вкладку «Загрузки»	Open the Downloads tab
+Загрузки  {}	Downloads  {}
+{}/с	{}/s

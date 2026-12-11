@@ -131,6 +131,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("ModeGallery", "Режим: Spatial Gallery", "Вид и поиск", WS, [], ModeGallery),
         def!("QuickLook", "Быстрый просмотр (DirectLook)", "Вид и поиск", PANE, ["space"], QuickLook),
         def!("OpenDiskUsage", "Анализ диска", "Вид и поиск", WS, ["ctrl-alt-u"], OpenDiskUsage),
+        def!("OpenDownloads", "Вкладка «Загрузки»", "Вид и поиск", WS, ["ctrl-j"], OpenDownloads),
         def!("OpenShelf", "Полка (накопитель файлов)", "Файлы", WS, ["ctrl-alt-s"], OpenShelf),
         def!("AddToShelf", "Добавить на Полку", "Файлы", PANE, ["ctrl-shift-a"], AddToShelf),
         def!("OpenTagPicker", "Цветные теги", "Файлы", PANE, ["ctrl-alt-t"], OpenTagPicker),

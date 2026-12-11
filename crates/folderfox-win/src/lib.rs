@@ -50,6 +50,8 @@ pub mod syncroots;
 #[cfg(windows)]
 pub mod taskbar_progress;
 #[cfg(windows)]
+pub mod toast;
+#[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
 pub mod usn;

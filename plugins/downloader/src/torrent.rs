@@ -254,7 +254,8 @@ pub fn run(program: &Path, data: &Path, task: &Task, ctl: &Ctl, report: Report) 
             [speed, format!("{}: {peers}", t("peers", "пиров"))].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ")
         };
         let (done, total) = if meta { (0, 0) } else { (done, total) };
-        report(Progress { title, done, total, note, sharing });
+        let rate = num(&s, "downloadSpeed");
+        report(Progress { title, done, total, note, sharing, rate, ..Default::default() });
     }
 }
 

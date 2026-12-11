@@ -65,6 +65,7 @@ pub fn is_uri(path: &Path) -> bool {
     // The Recycle Bin is a virtual folder on every system.
     crate::trash::is_trash(path)
         || crate::disk_usage::is_page(path)
+        || crate::downloads_ui::is_page(path)
         || !cfg!(windows)
         && split(path).is_some_and(|(s, _)| MOUNTED.contains(&s.as_str()) || BROWSED.contains(&s.as_str()))
 }
@@ -72,7 +73,7 @@ pub fn is_uri(path: &Path) -> bool {
 /// Listed with `gio list` rather than mounted: browse-only schemes and an
 /// SMB server without a share (its list of shares).
 pub fn is_browsed(path: &Path) -> bool {
-    if crate::disk_usage::is_page(path) {
+    if crate::disk_usage::is_page(path) || crate::downloads_ui::is_page(path) {
         return true;
     }
     match split(path) {

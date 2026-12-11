@@ -96,6 +96,9 @@ pub fn local_folder(path: &Path) -> Option<PathBuf> {
     if crate::disk_usage::is_page(path) {
         return crate::disk_usage::target(path).filter(|d| d.is_dir()).or_else(dirs::home_dir);
     }
+    if crate::downloads_ui::is_page(path) {
+        return dirs::download_dir().or_else(dirs::home_dir);
+    }
     if is_home(path) || crate::trash::is_trash(path) || crate::recent_files::is_recent(path) {
         return dirs::home_dir();
     }
@@ -122,7 +125,7 @@ pub fn parent_of(path: &Path) -> Option<PathBuf> {
     if crate::cloud_vfs::is_cloud(path) {
         return crate::cloud_vfs::parent(path);
     }
-    if crate::trash::is_trash(path) {
+    if crate::trash::is_trash(path) || crate::downloads_ui::is_page(path) {
         return None;
     }
     if crate::disk_usage::is_page(path) {
@@ -388,7 +391,7 @@ impl Entry {
 pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
     prof_scope!("fs::list_dir");
     crate::perf::count_list_dir();
-    if is_home(path) || crate::disk_usage::is_page(path) {
+    if is_home(path) || crate::disk_usage::is_page(path) || crate::downloads_ui::is_page(path) {
         return Ok(Vec::new());
     }
     if crate::trash::is_trash(path) {
@@ -1580,6 +1583,9 @@ pub fn display_name(path: &Path) -> String {
     }
     if crate::disk_usage::is_page(path) {
         return crate::disk_usage::title(path);
+    }
+    if crate::downloads_ui::is_page(path) {
+        return tr("Загрузки").into();
     }
     if crate::gvfs::is_uri(path) {
         let text = path.to_string_lossy();

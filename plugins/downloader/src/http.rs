@@ -1,16 +1,20 @@
 //! Files over HTTP in several connections, with resume.
 //!
-//! A file is cut into chunks; every connection takes the next one, so the
+//! A file is cut into pieces; every connection takes the next one, so the
 //! file grows from the front and nothing has to be zero-filled far ahead.
-//! How far each chunk has come is saved in the plugin's data folder, the
-//! unfinished file lies in the target folder as "name.ffdown".
+//! When none is left, a free connection takes half of what another still has
+//! to do. How far each piece has come is saved in the plugin's data folder,
+//! the unfinished file lies in the target folder as "name.ffdown".
+//!
+//! A server that refuses some of the connections gets fewer of them, see
+//! [`Hosts`]; the download goes on as long as one of them works.
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -25,6 +29,15 @@ const SPLIT_FROM: u64 = 4 << 20;
 /// More would make the list of chunks too long.
 const MAX_SIZE: u64 = 1 << 40;
 const TRIES: u32 = 6;
+/// Refusals in a row after which a connection is one too many.
+const REFUSALS: u32 = 2;
+/// A piece with less than this left is not shared any more. Its halves are
+/// longer than what a connection writes at once.
+const SHARE_FROM: u64 = 512 << 10;
+/// How long a server's limit is remembered.
+const REMEMBER: Duration = Duration::from_secs(24 * 3600);
+/// Parts in the picture of a file.
+const MAP: usize = 64;
 const REDIRECTS: usize = 10;
 /// A connection silent for so long is dropped.
 const STALL: Duration = Duration::from_secs(45);
@@ -54,13 +67,83 @@ pub struct Options<'a> {
     pub folder: &'a (dyn Fn(&str) -> PathBuf + Sync),
     /// Save web pages too instead of returning `Outcome::Page`.
     pub pages: bool,
+    pub hosts: &'a Hosts,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Saved(PathBuf),
-    /// The link leads to a web page, not to a file.
+    /// The link leads to a web page or the list of a video's pieces.
     Page,
+}
+
+#[derive(Default)]
+struct Server {
+    /// Connections it allows, and until when that is believed (Unix time).
+    limit: Option<(usize, u64)>,
+    active: usize,
+}
+
+/// The servers: how many connections each has now and how many it allows.
+#[derive(Default)]
+pub struct Hosts {
+    /// Keeps the limits for the next time.
+    file: Option<PathBuf>,
+    list: Mutex<BTreeMap<String, Server>>,
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Hosts {
+    pub fn load(file: PathBuf) -> Self {
+        let saved: BTreeMap<String, (usize, u64)> =
+            std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let list = saved.into_iter().map(|(host, (n, until))| (host, Server { limit: Some((n.max(1), until)), active: 0 }));
+        Self { file: Some(file), list: Mutex::new(list.collect()) }
+    }
+
+    /// Connections `host` still takes.
+    fn room(&self, host: &str) -> usize {
+        let list = lock(&self.list);
+        let Some(s) = list.get(host) else { return usize::MAX };
+        s.limit.filter(|(_, until)| *until > now()).map_or(usize::MAX, |(n, _)| n.saturating_sub(s.active))
+    }
+
+    fn active(&self, host: &str) -> usize {
+        lock(&self.list).get(host).map_or(0, |s| s.active)
+    }
+
+    /// Counts a connection for as long as the result lives.
+    fn enter(&self, host: &str) -> Seat<'_> {
+        lock(&self.list).entry(host.into()).or_default().active += 1;
+        Seat { hosts: self, host: host.into() }
+    }
+
+    /// `host` refused more than `n` connections.
+    fn learn(&self, host: &str, n: usize) {
+        let mut list = lock(&self.list);
+        list.entry(host.into()).or_default().limit = Some((n.max(1), now() + REMEMBER.as_secs()));
+        let known: BTreeMap<&String, (usize, u64)> =
+            list.iter().filter_map(|(h, s)| Some((h, s.limit.filter(|(_, until)| *until > now())?))).collect();
+        if let (Some(file), Ok(json)) = (&self.file, serde_json::to_vec(&known)) {
+            let _ = write_private(file, &json);
+        }
+    }
+}
+
+struct Seat<'a> {
+    hosts: &'a Hosts,
+    host: String,
+}
+
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = lock(&self.hosts.list).get_mut(&self.host) {
+            s.active = s.active.saturating_sub(1);
+        }
+    }
 }
 
 pub fn client(proxy: &str) -> Result<ureq::Agent, String> {
@@ -124,7 +207,8 @@ fn open(
         if !req.referer.is_empty() {
             call = call.header("Referer", &req.referer);
         }
-        let secure = !req.url.starts_with("https://") || url.starts_with("https://");
+        let https = |url: &str| url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+        let secure = !https(&req.url) || https(&url);
         if !req.cookies.is_empty() && secure && host(&url) == host(&req.url) {
             call = call.header("Cookie", &req.cookies);
         }
@@ -217,22 +301,130 @@ fn name_of(resp: &Response, url: &str, given: &str) -> String {
     name
 }
 
+/// A piece of the file: the first `got` bytes of `start..end` are there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Piece {
+    start: u64,
+    end: u64,
+    got: u64,
+}
+
+impl Piece {
+    fn left(&self) -> u64 {
+        (self.end - self.start).saturating_sub(self.got)
+    }
+}
+
 /// State of an unfinished file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 struct State {
     url: String,
     part: PathBuf,
     total: u64,
     /// `ETag` or `Last-Modified`: the file on the server is still the same.
     mark: String,
+    pieces: Vec<Piece>,
+    /// The link was replaced: the bytes are compared before going on.
+    moved: bool,
+    /// Pieces as 0.3.1 wrote them: their common length, the bytes got of each.
+    #[serde(skip_serializing)]
     chunk: u64,
-    /// Bytes got of each chunk, from its start.
+    #[serde(skip_serializing)]
     got: Vec<u64>,
 }
 
 impl State {
-    fn len_of(&self, i: usize) -> u64 {
-        self.chunk.min(self.total - i as u64 * self.chunk)
+    fn read(file: &Path) -> Option<State> {
+        let mut s: State = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        if s.pieces.is_empty() && CHUNK.contains(&s.chunk) && s.got.len() as u64 == s.total.div_ceil(s.chunk) {
+            s.pieces = cut(s.total, s.chunk);
+            s.pieces.iter_mut().zip(&s.got).for_each(|(p, got)| p.got = *got);
+        }
+        (s.chunk, s.got) = (0, Vec::new());
+        Some(s)
+    }
+
+    /// The pieces cover the file once, without a gap.
+    fn is_whole(&self) -> bool {
+        let mut at = 0;
+        let fits = self.pieces.iter().all(|p| {
+            let good = p.start == at && p.end > p.start && p.got <= p.end - p.start;
+            at = p.end;
+            good
+        });
+        fits && at == self.total
+    }
+}
+
+fn cut(total: u64, chunk: u64) -> Vec<Piece> {
+    (0..total.div_ceil(chunk)).map(|i| Piece { start: i * chunk, end: ((i + 1) * chunk).min(total), got: 0 }).collect()
+}
+
+/// The pieces while several connections work on them.
+struct Table(Mutex<Vec<(Piece, bool)>>);
+
+impl Table {
+    fn new(pieces: &[Piece]) -> Self {
+        Self(Mutex::new(pieces.iter().map(|p| (*p, false)).collect()))
+    }
+
+    /// Work for a free connection: a piece nobody has, else half of the
+    /// longest rest.
+    fn take(&self) -> Option<usize> {
+        let mut list = lock(&self.0);
+        if let Some(i) = list.iter().position(|(p, busy)| !busy && p.left() > 0) {
+            list[i].1 = true;
+            return Some(i);
+        }
+        let i = (0..list.len()).max_by_key(|i| list[*i].0.left())?;
+        let p = list[i].0;
+        if p.left() < SHARE_FROM {
+            return None;
+        }
+        let middle = p.start + p.got + p.left() / 2;
+        list[i].0.end = middle;
+        list.push((Piece { start: middle, end: p.end, got: 0 }, true));
+        Some(list.len() - 1)
+    }
+
+    fn has_work(&self) -> bool {
+        lock(&self.0).iter().any(|(p, busy)| if *busy { p.left() >= SHARE_FROM } else { p.left() > 0 })
+    }
+
+    fn release(&self, i: usize) {
+        lock(&self.0)[i].1 = false;
+    }
+
+    fn get(&self, i: usize) -> Piece {
+        lock(&self.0)[i].0
+    }
+
+    fn add(&self, i: usize, n: u64) {
+        lock(&self.0)[i].0.got += n;
+    }
+
+    fn done(&self) -> u64 {
+        lock(&self.0).iter().map(|(p, _)| p.got).sum()
+    }
+
+    fn pieces(&self) -> Vec<Piece> {
+        let mut out: Vec<Piece> = lock(&self.0).iter().map(|(p, _)| *p).collect();
+        out.sort_by_key(|p| p.start);
+        out
+    }
+
+    /// Percent got of each part of the file.
+    fn map(&self, total: u64) -> Vec<u8> {
+        let step = total as f64 / MAP as f64;
+        let mut sums = [0f64; MAP];
+        for (p, _) in lock(&self.0).iter().filter(|(p, _)| p.got > 0) {
+            let (from, to) = (p.start as f64 / step, (p.start + p.got) as f64 / step);
+            for (i, sum) in sums.iter_mut().enumerate().take(to.ceil() as usize).skip(from as usize) {
+                *sum += (to.min(i as f64 + 1.) - from.max(i as f64)).max(0.);
+            }
+        }
+        sums.iter().map(|s| (s * 100.).round().min(100.) as u8).collect()
     }
 }
 
@@ -345,8 +537,21 @@ impl Speed {
 /// Downloads one file.
 pub fn download(req: &Request, opts: &Options, ctl: &Ctl, report: Report) -> Result<Outcome, Stop> {
     let mut wait = 1;
+    let asked = host(&req.url);
+    let full = || Progress { note: t("waiting for a free connection", "жду свободного соединения").into(), ..Default::default() };
     let (resp, url) = loop {
+        while opts.hosts.room(&asked) == 0 {
+            report(full());
+            ctl.sleep(Duration::from_millis(500))?;
+        }
         let last = match open(opts.client, req, Some((0, None)), "") {
+            // Other downloads have all the connections the server gives.
+            Ok((r, _)) if matches!(r.status().as_u16(), 429 | 503) && opts.hosts.active(&asked) > 0 => {
+                drop(r);
+                report(full());
+                ctl.sleep(Duration::from_secs(3))?;
+                continue;
+            }
             Ok((r, url)) => match r.status().as_u16() {
                 200 | 206 => break (r, url),
                 // An empty file has no byte 0.
@@ -368,7 +573,8 @@ pub fn download(req: &Request, opts: &Options, ctl: &Ctl, report: Report) -> Res
     };
     let kind = header(&resp, "content-type").to_lowercase();
     let attached = header(&resp, "content-disposition").to_lowercase().starts_with("attachment");
-    if !opts.pages && !attached && (kind.starts_with("text/html") || kind.starts_with("application/xhtml")) {
+    let page = ["text/html", "application/xhtml", "application/dash+xml"].iter().any(|k| kind.starts_with(k));
+    if !opts.pages && !attached && (page || kind.contains("mpegurl")) {
         return Ok(Outcome::Page);
     }
     let ranges = resp.status().as_u16() == 206;
@@ -391,9 +597,12 @@ pub fn download(req: &Request, opts: &Options, ctl: &Ctl, report: Report) -> Res
             let mark = if etag.is_empty() || etag.starts_with("W/") { header(&resp, "last-modified") } else { etag };
             let mark = mark.to_string();
             drop(resp);
-            in_chunks(req, opts, ctl, report, &dir, &name, (total, mark))?
+            in_pieces(req, opts, ctl, report, (&dir, &name), &host(&url), (total, mark))?
         }
-        None => in_one(resp, total, opts, ctl, report, &dir, &name)?,
+        None => {
+            let _seat = opts.hosts.enter(&host(&url));
+            in_one(resp, total, opts, ctl, report, &dir, &name)?
+        }
     };
     let path = put(&part, &dir, &name)?;
     mark_as_downloaded(&path);
@@ -456,7 +665,7 @@ fn in_one(
             told = Instant::now();
             let (rate, left) = (speed.update(done), total.unwrap_or(0).saturating_sub(done));
             let note = note(rate, left);
-            report(Progress { done, total: total.unwrap_or(0), note, ..Default::default() });
+            report(Progress { done, total: total.unwrap_or(0), note, rate: rate as u64, links: 1, ..Default::default() });
         }
         Ok(true)
     });
@@ -478,30 +687,62 @@ fn in_one(
     }
 }
 
-fn in_chunks(
+/// What the connections of one file share.
+struct Work<'a> {
+    req: &'a Request,
+    opts: &'a Options<'a>,
+    host: &'a str,
+    state: &'a State,
+    table: Table,
+    /// Stops the connections.
+    ctl: Ctl,
+    problem: Mutex<Option<Stop>>,
+    /// Connections worth having.
+    want: AtomicUsize,
+    running: AtomicUsize,
+    /// The server refused some.
+    strict: AtomicBool,
+    /// When each running connection got something last.
+    heard: Mutex<BTreeMap<usize, Instant>>,
+}
+
+impl Work<'_> {
+    fn stop(&self, why: Stop) {
+        lock(&self.problem).get_or_insert(why);
+        self.ctl.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Connections that get something right now.
+    fn alive(&self) -> usize {
+        lock(&self.heard).values().filter(|t| t.elapsed() < Duration::from_secs(5)).count()
+    }
+}
+
+fn in_pieces(
     req: &Request,
     opts: &Options,
     ctl: &Ctl,
     report: Report,
-    dir: &Path,
-    name: &str,
+    (dir, name): (&Path, &str),
+    host: &str,
     (total, mark): (u64, String),
 ) -> Result<PathBuf, Stop> {
     let file = state_file(opts.states, &req.url, dir);
-    let saved: Option<State> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let ours = |s: &State| s.part.parent() == Some(dir) && s.part.to_string_lossy().contains(PART);
     let usable = |s: &State| {
         s.total == total
-            && s.mark == mark
-            && !mark.is_empty()
-            && CHUNK.contains(&s.chunk)
-            && s.got.len() as u64 == total.div_ceil(s.chunk)
-            && s.got.iter().enumerate().all(|(i, g)| *g <= s.len_of(i))
+            && s.is_whole()
             && ours(s)
             && std::fs::symlink_metadata(&s.part).is_ok_and(|m| m.is_file() && m.len() == total)
     };
-    let state = match saved {
-        Some(s) if usable(&s) => s,
+    let saved = State::read(&file);
+    let same = match saved.as_ref().filter(|s| usable(s)) {
+        Some(s) if s.mark == mark && !mark.is_empty() => true,
+        Some(s) if s.moved => same_bytes(req, opts, s, ctl)?,
+        _ => false,
+    };
+    let mut state = match saved {
+        Some(s) if same => s,
         old => {
             if let Some(old) = old.filter(ours) {
                 let _ = std::fs::remove_file(old.part);
@@ -511,55 +752,70 @@ fn in_chunks(
                 let _ = std::fs::remove_file(&part);
             })?;
             let chunk = (total / (opts.connections.max(1) as u64 * 8)).clamp(*CHUNK.start(), *CHUNK.end());
-            let got = vec![0; total.div_ceil(chunk) as usize];
-            State { url: req.url.clone(), part, total, mark, chunk, got }
+            State { url: req.url.clone(), part, total, pieces: cut(total, chunk), ..Default::default() }
         }
     };
-    let got: Vec<AtomicU64> = state.got.iter().map(|g| AtomicU64::new(*g)).collect();
-    let todo: VecDeque<usize> = (0..got.len()).filter(|i| state.got[*i] < state.len_of(*i)).collect();
-    let workers = opts.connections.clamp(1, 16).min(todo.len());
-    let todo = Mutex::new(todo);
-    let (active, problem) = (AtomicUsize::new(workers), Mutex::new(None::<Stop>));
-    // Ends the other connections once one has failed for good.
-    let own = Ctl::default();
+    (state.mark, state.moved) = (mark, false);
+    let connections = opts.connections.clamp(1, 16);
+    let work = Work {
+        req,
+        opts,
+        host,
+        state: &state,
+        table: Table::new(&state.pieces),
+        ctl: Ctl::default(),
+        problem: Mutex::new(None),
+        want: AtomicUsize::new(connections),
+        running: AtomicUsize::new(0),
+        strict: AtomicBool::new(false),
+        heard: Mutex::default(),
+    };
     let save = || {
         let Ok(f) = std::fs::File::options().write(true).open(&state.part) else { return };
         // The state must not be ahead of what is on the disk.
-        let seen: Vec<u64> = got.iter().map(|g| g.load(Ordering::Acquire)).collect();
+        let pieces = work.table.pieces();
         if f.sync_data().is_ok()
-            && let Ok(json) = serde_json::to_vec(&State { got: seen, ..state.clone() })
+            && let Ok(json) = serde_json::to_vec(&State { pieces, ..state.clone() })
         {
             let _ = write_private(&file, &json);
         }
     };
     save();
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let Some(i) = lock(&todo).pop_front() else { break };
-                    if let Err(stop) = one_chunk(req, opts, &own, &state, i, &got[i]) {
-                        lock(&problem).get_or_insert(stop);
-                        own.cancel.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
-                active.fetch_sub(1, Ordering::Relaxed);
-            });
-        }
-        let sum = || got.iter().map(|g| g.load(Ordering::Relaxed)).sum::<u64>();
-        let (mut speed, mut saved, mut told) = (Speed::new(sum()), Instant::now(), Instant::now());
-        while active.load(Ordering::Relaxed) > 0 {
-            std::thread::sleep(Duration::from_millis(50));
+        let (work, mut next) = (&work, 0);
+        let (mut speed, mut saved, mut told) = (Speed::new(work.table.done()), Instant::now(), Instant::now());
+        loop {
+            let running = work.running.load(Ordering::Acquire);
+            let stopped = work.ctl.stop().is_some();
+            if running == 0 && (stopped || !work.table.has_work()) {
+                break;
+            }
+            let wanted = running < work.want.load(Ordering::Relaxed) && work.table.has_work();
+            // One connection there must be, whatever was learned.
+            if !stopped && wanted && (running == 0 || opts.hosts.room(host) > 0) {
+                let seat = opts.hosts.enter(host);
+                work.running.fetch_add(1, Ordering::AcqRel);
+                let me = next;
+                next += 1;
+                scope.spawn(move || {
+                    // Also when it panics: the loop waits for the last one.
+                    let _over = Over(&work.running);
+                    let _seat = seat;
+                    connection(work, me);
+                });
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(30));
             if let Some(stop) = ctl.stop() {
-                lock(&problem).get_or_insert(stop);
-                own.cancel.store(true, Ordering::Relaxed);
+                work.stop(stop);
             }
             if told.elapsed() > Duration::from_millis(500) {
                 told = Instant::now();
-                let done = sum();
-                let note = note(speed.update(done), total.saturating_sub(done));
-                report(Progress { done, total, note, ..Default::default() });
+                let done = work.table.done();
+                let rate = speed.update(done);
+                let note = note(rate, total.saturating_sub(done));
+                let (links, map) = (work.alive() as u32, work.table.map(total));
+                report(Progress { done, total, note, rate: rate as u64, links, map, ..Default::default() });
             }
             if saved.elapsed() > SAVE_EVERY {
                 saved = Instant::now();
@@ -567,7 +823,8 @@ fn in_chunks(
             }
         }
     });
-    match problem.into_inner().unwrap_or_else(|e| e.into_inner()) {
+    let problem = lock(&work.problem).take();
+    match problem {
         Some(Stop::Cancelled) => {
             let _ = std::fs::remove_file(&state.part);
             let _ = std::fs::remove_file(&file);
@@ -578,6 +835,10 @@ fn in_chunks(
             Err(stop)
         }
         None => {
+            // It worked with fewer: the refusals were about their number.
+            if work.strict.load(Ordering::Relaxed) {
+                opts.hosts.learn(host, work.want.load(Ordering::Relaxed));
+            }
             std::fs::File::options().write(true).open(&state.part)?.sync_data()?;
             let _ = std::fs::remove_file(&file);
             Ok(state.part)
@@ -585,24 +846,78 @@ fn in_chunks(
     }
 }
 
-fn one_chunk(
-    req: &Request,
-    opts: &Options,
-    ctl: &Ctl,
-    state: &State,
-    i: usize,
-    got: &AtomicU64,
-) -> Result<(), Stop> {
-    let (start, len) = (i as u64 * state.chunk, state.len_of(i));
-    let mut file = std::fs::File::options().write(true).open(&state.part)?;
-    let mut tries = 0;
-    loop {
-        let have = got.load(Ordering::Relaxed);
-        if have >= len {
-            return Ok(());
+/// Counts a connection off when it ends.
+struct Over<'a>(&'a AtomicUsize);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Is what the new link leads to the file begun? Compares a few places.
+fn same_bytes(req: &Request, opts: &Options, state: &State, ctl: &Ctl) -> Result<bool, Stop> {
+    let begun: Vec<&Piece> = state.pieces.iter().filter(|p| p.got > 0).collect();
+    let mut part = std::fs::File::open(&state.part)?;
+    // Start, middle and end of what three of the pieces have.
+    let mut places = std::collections::BTreeMap::new();
+    for i in [0, begun.len() / 2, begun.len().saturating_sub(1)] {
+        let Some(p) = begun.get(i) else { return Ok(true) };
+        let len = p.got.min(64 << 10);
+        for at in [0, (p.got - len) / 2, p.got - len] {
+            places.insert(p.start + at, len);
         }
-        let (from, to) = (start + have, start + len - 1);
-        let error = match open(opts.client, req, Some((from, Some(to))), &state.mark) {
+    }
+    for (from, len) in places {
+        let (r, _) = open(opts.client, req, Some((from, Some(from + len - 1))), "").map_err(Stop::Failed)?;
+        if r.status().as_u16() != 206 || range_total(header(&r, "content-range")) != Some(state.total) {
+            return Ok(false);
+        }
+        let mut theirs = Vec::new();
+        match pump(r, &Limit::default(), ctl, |data| {
+            theirs.extend_from_slice(data);
+            Ok((theirs.len() as u64) < len)
+        }) {
+            Cut::Stop(stop) => return Err(stop),
+            Cut::End(Some(e)) => return failed(e),
+            Cut::End(None) => {}
+        }
+        let mut mine = vec![0; len as usize];
+        part.seek(SeekFrom::Start(from))?;
+        part.read_exact(&mut mine)?;
+        if theirs != mine {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// One connection: works on pieces until none is left or it is not wanted.
+fn connection(work: &Work, me: usize) {
+    while let Some(i) = work.table.take() {
+        let result = one_piece(work, i, me);
+        work.table.release(i);
+        lock(&work.heard).remove(&me);
+        match result {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(stop) => return work.stop(stop),
+        }
+    }
+}
+
+/// Gets one piece; false when this connection is one too many.
+fn one_piece(work: &Work, i: usize, me: usize) -> Result<bool, Stop> {
+    let (table, state, ctl) = (&work.table, work.state, &work.ctl);
+    let mut file = std::fs::File::options().write(true).open(&state.part)?;
+    let (mut tries, mut refused) = (0, 0);
+    loop {
+        let piece = table.get(i);
+        if piece.left() == 0 {
+            return Ok(true);
+        }
+        let (from, to) = (piece.start + piece.got, piece.end - 1);
+        let error = match open(work.opts.client, work.req, Some((from, Some(to))), &state.mark) {
             Ok((r, _)) if r.status().as_u16() == 206 => {
                 let range = header(&r, "content-range").to_string();
                 let right = range.trim_start_matches("bytes").trim().starts_with(&format!("{from}-"));
@@ -610,19 +925,21 @@ fn one_chunk(
                     return failed(t("the server sends the wrong part of the file", "сервер отдаёт не ту часть файла"));
                 }
                 file.seek(SeekFrom::Start(from))?;
-                let cut = pump(r, opts.limit, ctl, |data| {
-                    let have = got.load(Ordering::Relaxed);
-                    let data = &data[..data.len().min((len - have) as usize)];
+                let end = pump(r, work.opts.limit, ctl, |data| {
+                    // Its end may have come closer: another connection took the rest.
+                    let left = table.get(i).left();
+                    let data = &data[..data.len().min(left as usize)];
                     file.write_all(data)?;
-                    got.store(have + data.len() as u64, Ordering::Release);
-                    Ok(have + (data.len() as u64) < len)
+                    table.add(i, data.len() as u64);
+                    lock(&work.heard).insert(me, Instant::now());
+                    Ok((data.len() as u64) < left)
                 });
-                if got.load(Ordering::Relaxed) > have {
-                    tries = 0;
+                if table.get(i).got > piece.got {
+                    (tries, refused) = (0, 0);
                 }
-                match cut {
+                match end {
                     Cut::Stop(stop) => return Err(stop),
-                    Cut::End(None) if got.load(Ordering::Relaxed) >= len => return Ok(()),
+                    Cut::End(None) if table.get(i).left() == 0 => return Ok(true),
                     Cut::End(e) => e.unwrap_or_else(|| t("the connection broke off", "соединение оборвалось").into()),
                 }
             }
@@ -638,23 +955,73 @@ fn one_chunk(
                 if code < 500 && !matches!(code, 403 | 408 | 429) {
                     return failed(status_text(code));
                 }
+                refused += matches!(code, 403 | 429 | 503) as u32;
+                let others = work.alive();
+                if refused >= REFUSALS && others > 0 {
+                    work.want.fetch_min(others, Ordering::Relaxed);
+                    work.strict.store(true, Ordering::Relaxed);
+                    if matches!(code, 429 | 503) {
+                        work.opts.hosts.learn(work.host, others);
+                    }
+                    return Ok(false);
+                }
                 status_text(code)
             }
             Err(e) => e,
         };
         tries += 1;
         if tries >= TRIES {
-            return failed(error);
+            let others = work.alive();
+            if others == 0 {
+                return failed(error);
+            }
+            work.want.fetch_min(others, Ordering::Relaxed);
+            return Ok(false);
         }
         ctl.sleep(Duration::from_secs(1 << (tries - 1)))?;
+    }
+}
+
+/// Lets a new link go on with the unfinished file of the old one.
+pub fn move_state(states: &Path, old: &str, new: &str, dir: &Path) {
+    let file = state_file(states, old, dir);
+    if let Some(state) = State::read(&file).filter(|s| s.url == old) {
+        let state = State { url: new.into(), moved: true, ..state };
+        if let Ok(json) = serde_json::to_vec(&state)
+            && write_private(&state_file(states, new, dir), &json).is_ok()
+            && old != new
+        {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// SHA-256 of a file in lowercase hex.
+pub fn sha256(path: &Path, ctl: &Ctl, report: Report) -> Result<String, Stop> {
+    let mut file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len();
+    let (mut h, mut buf, mut done, mut told) = (sha2::Sha256::new(), vec![0; 1 << 20], 0u64, Instant::now());
+    loop {
+        if let Some(stop) = ctl.stop() {
+            return Err(stop);
+        }
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect());
+        }
+        h.update(&buf[..n]);
+        done += n as u64;
+        if told.elapsed() > Duration::from_millis(500) {
+            told = Instant::now();
+            report(Progress { done, total, note: t("checking SHA-256", "проверяю SHA-256").into(), ..Default::default() });
+        }
     }
 }
 
 /// Removes what is left of the unfinished files of a link.
 pub fn forget(states: &Path, url: &str) {
     for file in std::fs::read_dir(states).into_iter().flatten().flatten().map(|e| e.path()) {
-        let state: Option<State> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        if let Some(s) = state.filter(|s| s.url == url) {
+        if let Some(s) = State::read(&file).filter(|s| s.url == url) {
             if s.part.file_name().is_some_and(|n| n.to_string_lossy().contains(PART)) {
                 let _ = std::fs::remove_file(&s.part);
             }
@@ -693,17 +1060,23 @@ pub fn fetch(client: &ureq::Agent, url: &str, max: u64, ctl: &Ctl, report: Repor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
     use std::io::{BufRead as _, BufReader};
     use std::net::TcpListener;
 
     /// A server with the file `body`. `flaky`: breaks off every other answer.
     fn serve(body: Vec<u8>, ranges: bool, flaky: bool) -> String {
+        serve_with(body, ranges, flaky, usize::MAX, "v1")
+    }
+
+    /// `most`: answers 503 to connections above this number and is slow.
+    fn serve_with(body: Vec<u8>, ranges: bool, flaky: bool, most: usize, tag: &'static str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/dir/%D1%84.bin?x=1", listener.local_addr().unwrap());
-        let (body, count) = (Arc::new(body), Arc::new(AtomicUsize::new(0)));
+        let (body, count, open) = (Arc::new(body), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let (mut stream, body, count) = (stream.unwrap(), body.clone(), count.clone());
+                let (mut stream, body, count, open) = (stream.unwrap(), body.clone(), count.clone(), open.clone());
                 std::thread::spawn(move || {
                     let mut range = None;
                     for line in BufReader::new(stream.try_clone().unwrap()).lines() {
@@ -718,7 +1091,12 @@ mod tests {
                         }
                     }
                     let n = count.fetch_add(1, Ordering::SeqCst);
-                    let head = "ETag: \"v1\"\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n";
+                    if open.fetch_add(1, Ordering::SeqCst) >= most {
+                        let _ = stream.write_all(b"HTTP/1.1 503 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        open.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                    let head = format!("ETag: \"{tag}\"\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n");
                     let (head, data) = match range.filter(|_| ranges) {
                         Some((a, b)) => (
                             format!(
@@ -731,7 +1109,16 @@ mod tests {
                         None => (format!("HTTP/1.1 200 OK\r\n{head}Content-Length: {}\r\n\r\n", body.len()), &body[..]),
                     };
                     let data = if flaky && n % 2 == 1 { &data[..data.len() / 2] } else { data };
-                    let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(data));
+                    let _ = stream.write_all(head.as_bytes());
+                    for part in data.chunks(64 << 10) {
+                        if stream.write_all(part).is_err() {
+                            break;
+                        }
+                        if most != usize::MAX {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -746,6 +1133,10 @@ mod tests {
     }
 
     fn get(url: &str, dir: &Path, limit: u64, ctl: &Ctl, report: Report) -> Result<Outcome, Stop> {
+        get_with(url, dir, limit, ctl, report, &Hosts::default())
+    }
+
+    fn get_with(url: &str, dir: &Path, limit: u64, ctl: &Ctl, report: Report, hosts: &Hosts) -> Result<Outcome, Stop> {
         let (client, limiter) = (client("").unwrap(), Arc::new(Limit::default()));
         limiter.rate.store(limit, Ordering::Relaxed);
         let folder = |_: &str| dir.to_path_buf();
@@ -756,6 +1147,7 @@ mod tests {
             states: &dir.join("states"),
             folder: &folder,
             pages: false,
+            hosts,
         };
         download(&Request { url: url.into(), ..Default::default() }, &opts, ctl, report)
     }
@@ -810,6 +1202,90 @@ mod tests {
         assert!(matches!(get(&url, &dir, 4 << 20, &Ctl::default(), &note), Ok(Outcome::Saved(_))));
         assert!(first.load(Ordering::Relaxed) > 2 << 20);
         assert!(std::fs::read(dir.join("ф.bin")).unwrap() == body);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_strict_server_gets_fewer_connections() {
+        let dir = scratch("strict");
+        let body = sample(24 << 20);
+        let url = serve_with(body.clone(), true, false, 2, "v1");
+        let file = dir.join("hosts.json");
+        let hosts = Hosts::load(file.clone());
+        let path = dir.join("ф.bin");
+        assert_eq!(get_with(&url, &dir, 0, &Ctl::default(), &|_| {}, &hosts), Ok(Outcome::Saved(path.clone())));
+        assert!(std::fs::read(&path).unwrap() == body);
+        // Remembered, also for the next start; nothing counts as open any more.
+        let again = Hosts::load(file);
+        let room = again.room(&host(&url));
+        assert!((1..=2).contains(&room), "{room}");
+        assert_eq!(hosts.active(&host(&url)), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_free_connection_takes_half_of_the_rest() {
+        let table = Table::new(&cut(10 << 20, 8 << 20));
+        assert_eq!((table.take(), table.take()), (Some(0), Some(1)));
+        table.add(0, 2 << 20);
+        assert_eq!(table.take(), Some(2));
+        assert_eq!((table.get(0).end, table.get(2)), (5 << 20, Piece { start: 5 << 20, end: 8 << 20, got: 0 }));
+        let whole = State { total: 10 << 20, pieces: table.pieces(), ..Default::default() };
+        assert!(whole.is_whole());
+        assert_eq!(table.map(10 << 20)[0], 100);
+        assert_eq!(table.map(10 << 20)[MAP - 1], 0);
+        // What is nearly done is left alone.
+        let small = Table::new(&cut(300 << 10, 1 << 20));
+        assert!(small.take().is_some() && small.take().is_none());
+        small.release(0);
+        assert_eq!(small.take(), Some(0));
+    }
+
+    #[test]
+    fn a_new_link_goes_on_with_the_old_file() {
+        let dir = scratch("moved");
+        let body = sample(8 << 20);
+        let old = serve(body.clone(), true, false);
+        let pause = |ctl: &Ctl, p: Progress| {
+            if p.done > 2 << 20 {
+                ctl.pause.store(true, Ordering::Relaxed);
+            }
+        };
+        let begin = || {
+            let ctl = Ctl::default();
+            assert_eq!(get(&old, &dir, 4 << 20, &ctl, &|p| pause(&ctl, p)), Err(Stop::Paused));
+        };
+        let go_on = |new: &str| {
+            move_state(&dir.join("states"), &old, new, &dir);
+            let first = AtomicU64::new(0);
+            let note = |p: Progress| {
+                let _ = first.compare_exchange(0, p.done, Ordering::Relaxed, Ordering::Relaxed);
+            };
+            let Ok(Outcome::Saved(path)) = get(new, &dir, 4 << 20, &Ctl::default(), &note) else { panic!() };
+            let data = std::fs::read(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            (first.into_inner(), data)
+        };
+        // The same file with another tag.
+        begin();
+        let (first, data) = go_on(&serve_with(body.clone(), true, false, usize::MAX, "v2"));
+        assert!(first > 2 << 20 && data == body);
+        // Another file of the same length starts over.
+        begin();
+        let other: Vec<u8> = body.iter().map(|b| b ^ 1).collect();
+        let (_, data) = go_on(&serve_with(other.clone(), true, false, usize::MAX, "v3"));
+        assert!(data == other);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn states_of_the_last_version_are_read() {
+        let dir = scratch("old");
+        let file = dir.join("s.json");
+        let text = format!(r#"{{"url":"u","part":"/d/a.ffdown","total":{},"mark":"m","chunk":{},"got":[5,0,7]}}"#, 5 << 20, 2 << 20);
+        std::fs::write(&file, text).unwrap();
+        let s = State::read(&file).unwrap();
+        assert!(s.is_whole() && s.pieces.len() == 3 && s.pieces[2] == Piece { start: 4 << 20, end: 5 << 20, got: 7 });
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

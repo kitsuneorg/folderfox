@@ -1,15 +1,19 @@
 // Hands links over to FolderFox through native messaging.
 
+// Firefox loads media.js before this file, see the manifest.
+if (typeof importScripts === "function") importScripts("media.js");
+
 const api = globalThis.browser ?? chrome;
 const HOST = "io.github.kitsuneorg.folderfox";
 const text = (id) => api.i18n.getMessage(id);
 const isLink = (url) => /^(https?|ftp):\/\//i.test(url ?? "") || /^magnet:\?/i.test(url ?? "");
 
-async function cookiesFor(url) {
+async function cookiesFor(...urls) {
   const { cookies } = await api.storage.local.get({ cookies: false });
-  if (!cookies || !/^https?:/i.test(url) || !api.cookies) return [];
+  if (!cookies || !api.cookies) return [];
   try {
-    const all = await api.cookies.getAll({ url });
+    const web = [...new Set(urls)].filter((url) => /^https?:/i.test(url ?? ""));
+    const all = (await Promise.all(web.map((url) => api.cookies.getAll({ url })))).flat();
     return all.map(({ domain, hostOnly, path, secure, expirationDate, name, value }) =>
       ({ domain, hostOnly, path, secure, expirationDate: expirationDate ?? 0, name, value }));
   } catch {
@@ -18,12 +22,18 @@ async function cookiesFor(url) {
 }
 
 /** Throws when FolderFox cannot be reached. */
-async function send(url, kind, extra = {}) {
-  if (!isLink(url)) throw new Error("not a link");
-  const link = { url, kind, agent: navigator.userAgent, ...extra, cookies: await cookiesFor(url) };
-  const reply = await api.runtime.sendNativeMessage(HOST, { type: "add", links: [link] });
+async function sendAll(wanted) {
+  const links = [];
+  for (const { url, kind, referer, name, stream, quality } of wanted) {
+    if (!isLink(url)) throw new Error("not a link");
+    const cookies = await cookiesFor(url, stream);
+    links.push({ url, kind, agent: navigator.userAgent, referer, name, stream, quality, cookies });
+  }
+  const reply = await api.runtime.sendNativeMessage(HOST, { type: "add", links });
   if (!reply?.ok) throw new Error(reply?.error ?? "no answer");
 }
+
+const send = (url, kind, extra = {}) => sendAll([{ url, kind, ...extra }]);
 
 async function badge(good) {
   await api.action.setBadgeBackgroundColor({ color: good ? "#2e7d32" : "#b3261e" });
@@ -41,6 +51,7 @@ api.runtime.onInstalled.addListener(async () => {
   add("video", "menuVideo", ["page"]);
   add("audio", "menuAudio", ["page"]);
   add("pictures", "menuPictures", ["page"]);
+  add("account", "menuAccount", ["page"]);
 });
 
 api.contextMenus.onClicked.addListener((info, tab) => {
@@ -87,8 +98,126 @@ function listen() {
 listen();
 api.permissions.onAdded.addListener(listen);
 
+// ---- What the pages play, when one of the two options is on ----
+
+const memory = new Map();
+const key = (tab) => `media:${tab}`;
+
+async function mediaOf(tab) {
+  if (!api.storage.session) return memory.get(tab) ?? [];
+  return (await api.storage.session.get({ [key(tab)]: [] }))[key(tab)];
+}
+
+async function keepMedia(tab, list) {
+  if (!api.storage.session) memory.set(tab, list);
+  else if (list.length) await api.storage.session.set({ [key(tab)]: list });
+  else await api.storage.session.remove(key(tab));
+}
+
+// One change after the other, else two answers at once lose one.
+let turn = Promise.resolve();
+const inTurn = (work) => (turn = turn.then(work).catch(() => {}));
+
+function onAnswer(details) {
+  if (details.tabId < 0 || details.statusCode >= 400) return;
+  const type = details.responseHeaders?.find((h) => h.name.toLowerCase() === "content-type")?.value;
+  const kind = classify(details.url, details.type, type);
+  const size = kind === "stream" ? 0 : sizeOf(details.responseHeaders);
+  if (!kind || (size > 0 && size < SMALLEST)) return;
+  const item = { url: details.url, kind, size, frame: details.frameId };
+  inTurn(async () => keepMedia(details.tabId, addMedia(await mediaOf(details.tabId), item)));
+}
+
+function onNewPage(details) {
+  inTurn(() => keepMedia(details.tabId, []));
+}
+
+let watching = false;
+async function watch() {
+  const { media, button } = await api.storage.local.get({ media: false, button: false });
+  const allowed = await api.permissions.contains({ origins: ["<all_urls>"] });
+  const on = (media || button) && allowed && !!api.webRequest;
+  if (on && !watching) {
+    const all = { urls: ["<all_urls>"] };
+    api.webRequest.onBeforeRequest.addListener(onNewPage, { ...all, types: ["main_frame"] });
+    api.webRequest.onResponseStarted.addListener(onAnswer, { ...all, types: ["media", "xmlhttprequest", "other"] }, ["responseHeaders"]);
+  } else if (!on && watching) {
+    api.webRequest?.onBeforeRequest.removeListener(onNewPage);
+    api.webRequest?.onResponseStarted.removeListener(onAnswer);
+  }
+  watching = on;
+  const there = (await api.scripting.getRegisteredContentScripts({ ids: ["button"] })).length > 0;
+  const wanted = button && allowed;
+  if (wanted && !there) {
+    await api.scripting.registerContentScripts([
+      { id: "button", js: ["button.js"], matches: ["<all_urls>"], allFrames: true, runAt: "document_idle" },
+    ]);
+  } else if (!wanted && there) {
+    await api.scripting.unregisterContentScripts({ ids: ["button"] });
+  }
+}
+
+const rewatch = () => inTurn(watch);
+// A worker is woken by an event only when it listens right from its start.
+if (api.webRequest) {
+  const all = { urls: ["<all_urls>"] };
+  api.webRequest.onBeforeRequest.addListener(onNewPage, { ...all, types: ["main_frame"] });
+  api.webRequest.onResponseStarted.addListener(onAnswer, { ...all, types: ["media", "xmlhttprequest", "other"] }, ["responseHeaders"]);
+  watching = true;
+}
+rewatch();
+api.permissions.onAdded.addListener(rewatch);
+api.permissions.onRemoved.addListener(rewatch);
+api.storage.local.onChanged.addListener(rewatch);
+api.tabs.onRemoved.addListener((tab) => inTurn(() => keepMedia(tab, [])));
+
+/** Adds what a playlist says about itself. */
+async function describe(item) {
+  if (item.kind !== "stream") return item;
+  try {
+    const resp = await fetch(item.url, { credentials: "include", signal: AbortSignal.timeout(4000) });
+    const body = await resp.text();
+    return body.length > 2_000_000 ? item : { ...item, ...readPlaylist(body, item.url) };
+  } catch {
+    return item;
+  }
+}
+
+async function listMedia(tab) {
+  return withoutParts(await Promise.all((await mediaOf(tab)).map(describe)));
+}
+
+const plain = (title) => (title ?? "").replace(/\s+/g, " ").trim().slice(0, 150);
+
+/** The button over a video was pressed. */
+async function grab({ src }, sender) {
+  const page = sender.url;
+  if (!/^https?:/i.test(page ?? "")) throw new Error("no page");
+  const name = plain(sender.tab.title);
+  if (/^https?:/i.test(src) && classify(src, "media", "video/mp4") === "video") {
+    // The page must not choose another kind of file.
+    const ext = VIDEO_EXT.exec(pathOf(src))?.[1] ?? "mp4";
+    return send(src, "file", { referer: page, name: name ? `${name}.${ext}` : "" });
+  }
+  // Players feed a video in pieces: their list is what to load.
+  const streams = (await listMedia(sender.tab.id)).filter((m) => m.kind === "stream");
+  const own = streams.filter((m) => m.frame === sender.frameId);
+  const best = (list) => list.find((m) => m.heights?.length) ?? list[0];
+  const stream = best(own.length ? own : streams)?.url ?? "";
+  return send(page, "video", { referer: page, name, stream });
+}
+
 api.runtime.onMessage.addListener((msg, sender, reply) => {
-  if (sender.id !== api.runtime.id || msg?.type !== "page") return false;
-  send(msg.url, msg.kind).then(() => reply({ ok: true }), (e) => reply({ ok: false, error: String(e) }));
-  return true;
+  if (sender.id !== api.runtime.id) return false;
+  const answer = (work) => {
+    work.then((more) => reply({ ok: true, ...more }), (e) => reply({ ok: false, error: String(e) }));
+    return true;
+  };
+  // Scripts in pages may only do this one thing.
+  if (msg?.type === "grab" && sender.tab) return answer(grab(msg, sender));
+  if (!sender.url?.startsWith(api.runtime.getURL(""))) return false;
+  if (msg?.type === "page") return answer(send(msg.url, msg.kind));
+  if (msg?.type === "links") return answer(sendAll(msg.links));
+  if (msg?.type === "media") return answer(listMedia(msg.tab).then((list) => ({ list })));
+  return false;
 });
