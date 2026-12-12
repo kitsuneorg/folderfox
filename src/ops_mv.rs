@@ -13,7 +13,9 @@
 //!    if it is unchanged since before the copy began (device, inode, ctime,
 //!    size, time and mode recorded first; for hard links the change our own
 //!    deleting makes is followed) AND its contents equal the copy's at that
-//!    moment, read again from both. A file another program made, replaced or
+//!    moment, read again from both; after the comparison (and any pause in
+//!    it) both names are stamped again and must be as before. Folders go only
+//!    while their copy is still a folder. A file another program made, replaced or
 //!    changed meanwhile, on either side, stays, and the job reports it; the
 //!    history then holds only what really moved. A cancel or pause stops
 //!    this at once; a copy that goes away midway stops it too. Checking and
@@ -221,9 +223,8 @@ enum Step {
 /// Whether the rest of `a` (an open file) holds exactly what `b` holds;
 /// None once `stop` says so.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn same_contents(a: &mut std::fs::File, b: &Path, stop: &dyn Fn() -> bool) -> Option<bool> {
+fn same_contents(a: &mut std::fs::File, b: &mut std::fs::File, stop: &dyn Fn() -> bool) -> Option<bool> {
     use std::io::Read as _;
-    let Ok(mut b) = std::fs::File::open(b) else { return Some(false) };
     let (mut x, mut y) = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
     loop {
         if stop() {
@@ -280,10 +281,27 @@ fn remove_if_same(
     if f.metadata().map(|m| stamp_of(&m)).ok() != Some(expected) {
         return Step::Kept;
     }
-    match same_contents(&mut f, c, stop) {
+    let copy_stamp = stamp_of(&cm);
+    let Ok(mut other) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(c) else {
+        return Step::CopyGone;
+    };
+    if other.metadata().map(|m| stamp_of(&m)).ok() != Some(copy_stamp) {
+        return Step::Kept;
+    }
+    match same_contents(&mut f, &mut other, stop) {
         None => return Step::Stopped,
         Some(false) => return Step::Kept,
         Some(true) => {}
+    }
+    // A save during a long read or pause can change an already compared
+    // block or replace either path. Recheck both names after the last wait.
+    // These checks and the unlink are still separate operations.
+    if stop() {
+        return Step::Stopped;
+    }
+    let Some(now) = stamp(c) else { return Step::CopyGone };
+    if now != copy_stamp || stamp(s) != Some(expected) {
+        return Step::Kept;
     }
     if std::fs::remove_file(s).is_err() {
         return Step::Kept;
@@ -387,6 +405,11 @@ fn remove_copied(
         for rel in dirs {
             if stop() {
                 out.stopped = true;
+                break;
+            }
+            // A directory may disappear after the initial walk.
+            if !std::fs::symlink_metadata(at(copy, &rel)).is_ok_and(|m| m.is_dir()) {
+                out.target_unreadable = true;
                 break;
             }
             let s = at(src, &rel);
@@ -966,6 +989,81 @@ mod tests {
             assert!(intact, "source deletion started before preflight completed: {result:?}");
             assert!(result.unwrap_err().target_unreadable);
         }
+    }
+
+    fn save_during_comparison(tag: &str, save_source: bool, replace: bool) {
+        use std::cell::Cell;
+        use std::io::Write as _;
+        let d = tmp(tag);
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        let data = vec![b'A'; 512 * 1024];
+        put(&src, &data, 1_000);
+        put(&dst, &data, 1_000);
+        let before = stamp(&src).unwrap();
+        let calls = Cell::new(0);
+        let step = remove_if_same(&src, &dst, Some(&before), &mut Default::default(), &|| {
+            calls.set(calls.get() + 1);
+            // The first 256 KiB have been compared. Model a save during a pause.
+            if calls.get() == 2 {
+                let edited = if save_source { &src } else { &dst };
+                if replace {
+                    put(&d.join("save"), b"new document", 2_000);
+                    std::fs::rename(d.join("save"), edited).unwrap();
+                } else {
+                    let mut file = std::fs::OpenOptions::new().write(true).open(edited).unwrap();
+                    file.write_all(b"B").unwrap();
+                }
+            }
+            false
+        });
+        let original = std::fs::read(&src).ok();
+        let destination = std::fs::read(&dst).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(calls.get() >= 2, "save did not run");
+        assert!(original.is_some(), "source removed despite a save during comparison");
+        assert!(matches!(step, Step::Kept));
+        if replace {
+            assert_eq!(original.unwrap(), b"new document");
+        } else {
+            assert_eq!(original.unwrap()[0], if save_source { b'B' } else { b'A' });
+            assert_eq!(destination[0], if save_source { b'A' } else { b'B' });
+        }
+    }
+
+    #[test]
+    fn in_place_save_to_compared_source_block_keeps_the_edit() {
+        save_during_comparison("source-edit", true, false);
+    }
+
+    #[test]
+    fn in_place_save_to_compared_destination_block_keeps_the_original() {
+        save_during_comparison("destination-edit", false, false);
+    }
+
+    #[test]
+    fn editor_save_during_comparison_keeps_the_new_document() {
+        save_during_comparison("editor-save", true, true);
+    }
+
+    #[test]
+    fn empty_directory_stays_if_destination_disappears_after_walk() {
+        let d = tmp("empty-after-walk");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let result = remove_copied(&src, &dst, &stamps(&src), &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                std::fs::remove_dir(&dst).unwrap();
+            }
+            false
+        });
+        let kept = src.is_dir();
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(calls.get() >= 2);
+        assert!(kept, "removed the last directory after destination went away: {result:?}");
+        assert!(result.unwrap_err().target_unreadable);
     }
 
     #[test]
