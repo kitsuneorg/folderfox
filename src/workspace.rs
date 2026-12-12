@@ -12,6 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use std::rc::Rc;
+use std::cell::Cell;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
@@ -107,6 +108,8 @@ const SIDEBAR_W: f32 = 210.;
 const SIDEBAR_MIN_W: f32 = 170.;
 const PREVIEW_W: f32 = 320.;
 const PREVIEW_H: f32 = 280.;
+/// Width a file list wants before the sidebar folds and the preview moves.
+const PANE_MIN_W: f32 = 240.;
 /// Path completions shown under the address bar at most.
 const SUGGEST_MAX: usize = 12;
 
@@ -260,6 +263,11 @@ pub struct Workspace {
     split: f32,
     /// Divider being dragged: which, mouse position at start, value at start.
     dragging: Option<(Splitter, f32, f32)>,
+    /// The folder the search field's hint names ("Search in …").
+    search_scope: PathBuf,
+    /// Where the two panes (with their splitter) were last painted: the dual
+    /// splitter follows the pointer within it, whatever sits left or right.
+    center_box: Rc<Cell<Bounds<Pixels>>>,
     /// The preview sits under the panes instead of on the right.
     preview_bottom: bool,
     preview_h: f32,
@@ -416,7 +424,7 @@ impl Workspace {
             // Input hints and sidebar places follow the interface language & engine.
             cx.observe_global_in::<crate::settings::General>(window, |this, window, cx| {
                 this.address.update(cx, |a, cx| a.set_placeholder(tr("Путь"), window, cx));
-                this.search.update(cx, |s, cx| s.set_placeholder(tr("Поиск"), window, cx));
+                this.search_scope = PathBuf::new();
                 this.places = places();
                 this.sync_wide(window, cx);
                 cx.notify();
@@ -513,6 +521,8 @@ impl Workspace {
             preview_w: PREVIEW_W,
             split: 0.5,
             dragging: None,
+            search_scope: PathBuf::new(),
+            center_box: Rc::default(),
             preview_bottom: false,
             wide: (false, false, false),
             wide_preview_open: false,
@@ -2321,7 +2331,12 @@ impl Workspace {
             } else if !pills && ix > 0 {
                 row = row.child(div().w(px(1.)).flex_shrink_0());
             }
-            let title = tab.active().read(cx).title();
+            // Two panes: both names, left first, whichever side is active,
+            // so the tab keeps its name while Tab moves between them.
+            let title = match &tab.right {
+                Some(right) => format!("{} | {}", tab.left.read(cx).title(), right.read(cx).title()),
+                None => tab.left.read(cx).title(),
+            };
             let is_search_tab = tab.active().read(cx).is_search();
             let tab_path = tab.active().read(cx).path.clone();
             let is_home = fs::is_home(&tab_path);
@@ -2994,28 +3009,51 @@ impl Workspace {
                         window.close_dialog(cx);
                     })
                 };
+                let warn = cx.theme().warning;
+                // Two rows, "from" and "into" a folder, to the second; the
+                // newer one is marked only when it is newer by a second or more.
                 let version = |label: String, info: Option<(u64, Option<std::time::SystemTime>)>, newer: bool| {
-                    let (size, when) = info.map_or((String::new(), String::new()), |(s, t)| (fs::format_size(s), fs::format_time(t)));
+                    let (size, when) = info.map_or((String::new(), tr("нет сведений").to_string()), |(s, t)| {
+                        (fs::format_size(s), fs::format_time_secs(t))
+                    });
                     h_flex()
                         .gap_3()
                         .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child(div().w(crate::ui::s(90.)).text_right().child(size))
+                        .child(div().w(crate::ui::s(80.)).flex_shrink_0().text_right().child(size))
                         .child(
                             div()
-                                .w(crate::ui::s(150.))
+                                .w(crate::ui::s(210.))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .child(if newer { trf("{} · новее", &[&when]) } else { when }),
                         )
                 };
                 let table = rows.clone().map(|v| {
                     let (ta, tb) = (v.new.and_then(|x| x.1), v.old.and_then(|x| x.1));
-                    let a_newer = matches!((ta, tb), (Some(x), Some(y)) if x > y);
-                    let b_newer = matches!((ta, tb), (Some(x), Some(y)) if y > x);
+                    let order = fs::newer_of(ta, tb);
+                    let a_newer = order == Some(Some(std::cmp::Ordering::Greater));
+                    let b_newer = order == Some(Some(std::cmp::Ordering::Less));
                     let place = |p: &std::path::Path| p.parent().map(fs::display_name).unwrap_or_default();
                     v_flex()
                         .gap_1()
                         .text_sm()
-                        .child(version(trf("Новый, из «{}»", &[&place(&v.from)]), v.new, a_newer))
-                        .child(version(trf("Уже есть, в «{}»", &[&place(&v.to)]), v.old, b_newer))
+                        .child(version(trf("Из папки «{}»", &[&place(&v.from)]), v.new, a_newer))
+                        .child(version(trf("В папке «{}»", &[&place(&v.to)]), v.old, b_newer))
+                        .when(order == Some(None), |d| {
+                            d.child(div().text_xs().text_color(muted).child(tr("Время изменения отличается меньше чем на секунду")))
+                        })
+                        .when(b_newer, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(warn)
+                                    .child(tr("Файл в папке назначения новее: «Заменить» удалит более свежую версию")),
+                            )
+                        })
+                        .child(div().text_xs().text_color(muted).child(trf(
+                            "«Оставить оба» назовёт копию «{}»",
+                            &[&fs::display_name(&v.both)],
+                        )))
                 });
                 let cancel = {
                     let settle = settle.clone();
@@ -3031,7 +3069,12 @@ impl Workspace {
                         .gap_2()
                         .items_center()
                         .cursor_pointer()
-                        .child(gpui_kit::component::checkbox::Checkbox::new("c-all-box").checked(all_on))
+                        .child(
+                            gpui_kit::component::checkbox::Checkbox::new("c-all-box")
+                                .checked(all_on)
+                                // The caption beside it is drawn apart: name it.
+                                .accessibility_label(tr("Применить к остальным конфликтам")),
+                        )
                         .child(div().text_sm().child(tr("Применить к остальным конфликтам")))
                         .on_click(move |_, window, _| {
                             for_all.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
@@ -3171,13 +3214,18 @@ impl Workspace {
         let _part = crate::perf::part("ws:center");
         let tab = &self.tabs[self.active];
         let Some(right) = &tab.right else {
+            // One pane is always the side copied from.
+            tab.left.update(cx, |pane, cx| pane.set_side_active(true, cx));
             let view = self.pane_view(&tab.left, cx);
             return div().flex_1().min_w_0().h_full().overflow_hidden().bg(crate::glass::files(cx)).child(view).into_any_element();
         };
+        let center_box = self.center_box.clone();
         h_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
+            .child(canvas(move |b, _, _| center_box.set(b), |_, _, _, _| {}).absolute().size_full())
             .child(
                 div()
                     .h_full()
@@ -3385,11 +3433,10 @@ impl Workspace {
             Splitter::Sidebar => self.sidebar_w = (start + (x - start_x) / sc).clamp(SIDEBAR_MIN_W, (width * 0.5 / sc).max(SIDEBAR_MIN_W)),
             Splitter::Preview => self.preview_w = (start - (x - start_x) / sc).clamp(180., (width * 0.7 / sc).max(180.)),
             Splitter::Dual => {
-                let left = crate::ui::sf(self.sidebar_w + SPLITTER_W);
-                let right =
-                    if self.preview.is_some() && !self.preview_bottom { crate::ui::sf(self.preview_w + SPLITTER_W) } else { 0. };
-                let center = (width - left - right).max(1.);
-                self.split = ((x - left) / center).clamp(0.15, 0.85);
+                // The share at the grab plus the pointer's way over the
+                // measured width of the two panes; limits after that.
+                let center = f32::from(self.center_box.get().size.width).max(1.);
+                self.split = (start + (x - start_x) / center).clamp(0.15, 0.85);
             }
         }
         cx.notify()
@@ -3406,13 +3453,30 @@ impl Workspace {
             crate::glass::panel(cx),
         );
         let pane_ref = pane.read(cx);
-        let path = if pane_ref.is_search() {
-            pane_ref.title()
+        // A real folder: its parent may be cut, its own name always shows.
+        // Pages of the app (home, disk usage, downloads, network) by name.
+        let p = &pane_ref.path;
+        let page = pane_ref.is_search()
+            || fs::is_home(p)
+            || crate::disk_usage::is_page(p)
+            || crate::downloads_ui::is_page(p)
+            || crate::gvfs::is_uri(p)
+            || crate::cloud_vfs::is_cloud(p);
+        let (parent, last) = if page {
+            (String::new(), pane_ref.title())
         } else {
-            pane_ref.path.to_string_lossy().into_owned()
+            match (p.parent(), p.file_name()) {
+                (Some(dir), Some(name)) => {
+                    let dir = dir.to_string_lossy();
+                    let sep = if dir.ends_with(std::path::MAIN_SEPARATOR) { "" } else { std::path::MAIN_SEPARATOR_STR };
+                    (format!("{dir}{sep}"), name.to_string_lossy().into_owned())
+                }
+                _ => (String::new(), p.to_string_lossy().into_owned()),
+            }
         };
         let target = pane.clone();
         let side = usize::from(self.tabs[self.active].right.as_ref() == Some(pane));
+        pane.update(cx, |pane, cx| pane.set_side_active(active, cx));
         let view = self.pane_view(pane, cx);
         v_flex()
             .size_full()
@@ -3431,11 +3495,20 @@ impl Workspace {
                     .border_b_1()
                     .border_color(border)
                     .bg(bg)
+                    .gap_2()
                     .text_xs()
                     .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                    .truncate()
                     .text_color(if active { fg } else { muted })
-                    .child(path)
+                    .child(div().min_w_0().truncate().child(parent))
+                    .child(div().flex_shrink_0().max_w(relative(0.7)).truncate().child(last))
+                    .child(div().flex_1())
+                    // In words too: which side is copied from, which to.
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(if active { primary } else { muted })
+                            .child(if active { tr("● источник") } else { tr("цель F5/F6") }),
+                    )
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         target.update(cx, |pane, cx| pane.focus(window, cx));
                     }),
@@ -3466,6 +3539,13 @@ impl Render for Workspace {
             window.request_animation_frame();
         }
         crate::glass::sync(&mut self.glass_seen, window, cx);
+        // The search field says where it looks: the active folder and below.
+        let here = self.pane().read(cx).path.clone();
+        if here != self.search_scope {
+            let hint = if fs::is_home(&here) { tr("Поиск").to_string() } else { trf("Поиск в «{}»", &[&fs::display_name(&here)]) };
+            self.search.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+            self.search_scope = here;
+        }
         #[cfg(debug_assertions)]
         self.debug_open(window, cx);
         let show_perf = crate::settings::General::get(cx).show_perf;
@@ -3580,7 +3660,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.set_ui_scale(Some(this.ui_scale + 0.1), cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.set_ui_scale(Some(this.ui_scale - 0.1), cx)))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_ui_scale(None, cx)))
+            .on_action(cx.listener(|this, _: &ZoomReset, window, cx| {
+                this.set_ui_scale(None, cx);
+                // Auto is a different size on every display: say which.
+                let pct = (this.ui_scale * 100.).round() as u32;
+                window.push_notification(trf("Автомасштаб интерфейса: {}%", &[&pct]), cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleFilters, _, cx| {
                 this.show_filters = !this.show_filters;
                 cx.notify();
@@ -3723,10 +3808,21 @@ impl Render for Workspace {
                 }
                 let ui = crate::settings::General::get(cx).ui;
                 let focus = self.focus_mode;
-                // Adaptive narrow-window threshold (`FEN-021.1` / DESIGN_SPEC §6.9):
-                // below 720 logical px, automatically collapse sidebar into the 46px Rail.
-                let narrow = f32::from(window.viewport_size().width) < 720.0;
+                // Room for the lists first (`FEN-021.1` / DESIGN_SPEC §6.9), in
+                // design px after the UI scale: each list wants PANE_MIN_W.
+                // Short of it the sidebar folds into the 48px rail, then the
+                // preview moves under the lists; both only for as long as the
+                // window is that narrow, the saved choices stay.
+                let width = f32::from(window.viewport_size().width) / crate::ui::scale();
+                let lists = if self.tabs[self.active].right.is_some() { 2. } else { 1. };
+                let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
+                let sidebar = ui.show_sidebar && !focus;
+                let preview_right = self.preview.is_some() && !self.preview_bottom;
+                let preview_w = if preview_right { self.preview_w + SPLITTER_W } else { 0. };
+                let narrow = width < 720. || (sidebar && width - (self.sidebar_w + SPLITTER_W) - preview_w < need);
                 let effective_rail = self.rail_collapsed || narrow;
+                let left_w = if !sidebar { 0. } else if effective_rail { 48. } else { self.sidebar_w + SPLITTER_W };
+                let preview_down = self.preview_bottom || (preview_right && width - left_w - preview_w < need);
                 // The strip/peek can vanish under the pointer (Alt+Shift+R, focus
                 // mode, window width) without a hover-out event; forget the hover
                 // state then, or the peek reopens stuck the next time.
@@ -3896,7 +3992,7 @@ impl Render for Workspace {
                                 }
                             })
                             .map(|row| match self.preview.clone().filter(|_| !focus) {
-                                Some(preview) if self.preview_bottom => row.child(
+                                Some(preview) if preview_down => row.child(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
@@ -4077,8 +4173,8 @@ impl Render for Workspace {
                                     Button::new("files-zoom")
                                         .ghost()
                                         .xsmall()
-                                        .label(format!("{}%", crate::pane::zoom_percent(self.pane().read(cx).zoom())))
-                                        .tooltip(tr("Размер файлов: Ctrl+колесо мыши, клик — обычный"))
+                                        .label(trf("{} пикс.", &[&crate::pane::zoom_px(self.pane().read(cx).zoom())]))
+                                        .tooltip(tr("Размер значков: Ctrl+колесо мыши, клик — обычный. Масштаб интерфейса — Ctrl+= / Ctrl+-"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pane().clone().update(cx, |p, cx| p.set_zoom(crate::pane::DEFAULT_ZOOM, cx));
                                             cx.notify();

@@ -117,7 +117,7 @@ fn survey(src: &Path, stop: &dyn Fn() -> bool) -> Option<Survey> {
 }
 
 /// Bytes, files and folders under `path` (not following links).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(all(test, target_os = "linux"))]
 fn size(path: &Path) -> (u64, u64, u64) {
     walk(path, &|| false).0
 }
@@ -220,6 +220,12 @@ enum Step {
     Stopped,
 }
 
+thread_local! {
+    /// Bytes compared by [`same_contents`] on this thread (shown as the
+    /// "checking the copy" progress of a move).
+    static COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether the rest of `a` (an open file) holds exactly what `b` holds;
 /// None once `stop` says so.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -234,6 +240,7 @@ fn same_contents(a: &mut std::fs::File, b: &mut std::fs::File, stop: &dyn Fn() -
             Ok(n) => n,
             Err(_) => return Some(false),
         };
+        COMPARED.with(|c| c.set(c.get() + n as u64));
         // Fill the same length from b (short reads are allowed).
         let mut got = 0;
         while got < n {
@@ -554,9 +561,19 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
     }
     job.done_bytes.store(base + bytes, Ordering::Relaxed);
     job.done_files.fetch_add(files, Ordering::Relaxed);
-    // Stage 3: a cancel now only stops the deleting; pause waits.
-    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("удаление источника…").to_string();
-    match remove_copied(src, target, &stamps, &|| !job.proceed()) {
+    // Stage 3: a cancel now only stops the deleting; pause waits. Shown as
+    // its own stage, "checking the copy", with the bytes compared.
+    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("проверка копии и удаление источника…").to_string();
+    COMPARED.with(|c| c.set(0));
+    job.verified.store(0, Ordering::Relaxed);
+    job.verify_total.store(bytes, Ordering::Relaxed);
+    job.verifying.store(true, Ordering::Relaxed);
+    let result = remove_copied(src, target, &stamps, &|| {
+        job.verified.store(COMPARED.with(|c| c.get()), Ordering::Relaxed);
+        !job.proceed()
+    });
+    job.verifying.store(false, Ordering::Relaxed);
+    match result {
         Ok(()) => Ok(Moved::Moved),
         Err(c) => {
             let name = crate::fs::display_name(target);
@@ -1064,6 +1081,107 @@ mod tests {
         assert!(calls.get() >= 2);
         assert!(kept, "removed the last directory after destination went away: {result:?}");
         assert!(result.unwrap_err().target_unreadable);
+    }
+
+    #[test]
+    fn paused_comparison_allows_an_editor_to_save_from_another_thread() {
+        let d = tmp("paused-editor");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        let data = vec![b'A'; 512 * 1024];
+        put(&src, &data, 1_000);
+        put(&dst, &data, 1_000);
+        put(&d.join("save"), b"new document", 2_000);
+        let before = stamp(&src).unwrap();
+        let job = super::super::queue::new_job(FileOp::Move, &[], d.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let checks = std::cell::Cell::new(0);
+                remove_if_same(&src, &dst, Some(&before), &mut Default::default(), &|| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 2 {
+                        job.set_paused(true);
+                        tx.send(()).unwrap();
+                    }
+                    !job.proceed()
+                })
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let paused = !worker.is_finished();
+            let saved = std::fs::rename(d.join("save"), &src);
+            job.set_paused(false);
+            saved.unwrap();
+            assert!(paused);
+            assert!(matches!(worker.join().unwrap(), Step::Kept));
+        });
+        assert_eq!(std::fs::read(&src).unwrap(), b"new document");
+        assert_eq!(std::fs::read(&dst).unwrap(), data);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cancellation_after_eof_preserves_both_files() {
+        let d = tmp("after-eof");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        put(&src, b"", 1_000);
+        put(&dst, b"", 1_000);
+        let before = stamp(&src).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let step = remove_if_same(&src, &dst, Some(&before), &mut Default::default(), &|| {
+            calls.set(calls.get() + 1);
+            // Empty files: the first check precedes EOF, the second is after it.
+            calls.get() == 2
+        });
+        assert!(matches!(step, Step::Stopped));
+        assert!(src.is_file() && dst.is_file());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn destination_disappearing_during_comparison_stops_cleanup() {
+        let d = tmp("copy-gone-during-read");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        let data = vec![b'A'; 512 * 1024];
+        put(&src, &data, 1_000);
+        put(&dst, &data, 1_000);
+        let before = stamp(&src).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let step = remove_if_same(&src, &dst, Some(&before), &mut Default::default(), &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                std::fs::remove_file(&dst).unwrap();
+            }
+            false
+        });
+        assert!(matches!(step, Step::CopyGone));
+        assert_eq!(std::fs::read(src).unwrap(), data);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn comparison_covers_eof_and_block_boundaries() {
+        use std::fs::File;
+        let d = tmp("compare-edges");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        let compare = || same_contents(&mut File::open(&src).unwrap(), &mut File::open(&dst).unwrap(), &|| false);
+        for n in [0, 1, 262143, 262144, 262145, 524288, 524289] {
+            let mut data = vec![b'x'; n];
+            put(&src, &data, 1_000);
+            put(&dst, &data, 1_000);
+            assert_eq!(compare(), Some(true));
+            data.push(b'y');
+            put(&dst, &data, 1_000);
+            assert_eq!(compare(), Some(false));
+            put(&src, &data, 1_000);
+            data[n] = b'z';
+            put(&dst, &data, 1_000);
+            assert_eq!(compare(), Some(false));
+            data.pop();
+            put(&dst, &data, 1_000);
+            assert_eq!(compare(), Some(false));
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

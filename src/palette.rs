@@ -192,9 +192,13 @@ impl Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let raw_query = self.input.read(cx).value().trim().to_string();
         let path_jump = Self::looks_like_path(&raw_query).then_some(raw_query);
+        // Only the list scrolls: it gets what the window has left after the
+        // dialog's margins, title, field, path row and hints (design px).
+        let chrome = 270. + if path_jump.is_some() { 36. } else { 0. };
+        let list_h = (f32::from(window.viewport_size().height) / crate::ui::scale() - chrome).clamp(96., 380.);
         let matches = self.matches(cx);
         self.selected = self.selected.min(matches.len().saturating_sub(1));
         let theme = cx.theme();
@@ -236,7 +240,7 @@ impl Render for Palette {
             .child(
                 v_flex()
                     .id("palette-list")
-                    .max_h(crate::ui::s(380.))
+                    .max_h(crate::ui::s(list_h))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(matches.into_iter().enumerate().map(|(row, ix)| {

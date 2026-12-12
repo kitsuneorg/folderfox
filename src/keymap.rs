@@ -97,7 +97,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("ExtendRight", "Расширить вправо (значки)", "Выделение", PANE, ["shift-right"], ExtendRight),
         def!("ZoomIn", "Крупнее интерфейс", "Вид и поиск", WS, ["ctrl-=", "ctrl-+"], ZoomIn),
         def!("ZoomOut", "Мельче интерфейс", "Вид и поиск", WS, ["ctrl--"], ZoomOut),
-        def!("ZoomReset", "Масштаб 100%", "Вид и поиск", WS, ["ctrl-0"], ZoomReset),
+        def!("ZoomReset", "Автомасштаб интерфейса", "Вид и поиск", WS, ["ctrl-0"], ZoomReset),
         def!("OpenPalette", "Палитра команд", "Вид и поиск", WS, ["ctrl-shift-p", "ctrl-k"], OpenPalette),
         def!("QuickJumpOpen", "Перейти к папке", "Навигация", WS, ["ctrl-p"], QuickJumpOpen),
         def!("OpenTerminal", "Терминал здесь", "Файлы", WS, ["ctrl-`", "f4"], OpenTerminal),

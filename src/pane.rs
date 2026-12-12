@@ -243,9 +243,12 @@ fn level_at(z: f32) -> Level {
 }
 
 /// Size of the file icons at zoom position `z` in percent of the default view.
-pub fn zoom_percent(z: f32) -> u32 {
-    (level_at(z).visual / LEVELS[DEFAULT_ZOOM as usize].visual * 100.).round() as u32
+/// Icon size at zoom `z`, in design px: what the view size is shown as, so
+/// that it does not read like the interface scale (a percentage).
+pub fn zoom_px(z: f32) -> u32 {
+    level_at(z).visual.round() as u32
 }
+
 
 /// The zoom position after `notches` wheel notches (positive = bigger).
 pub fn zoom_after_wheel(z: f32, notches: f32) -> f32 {
@@ -995,6 +998,9 @@ pub struct FilePane {
     selected: HashSet<String>,
     /// Cached selection summary: (count, total_file_bytes, single_entry_details).
     sel_stats: (usize, u64, Option<(String, bool, u64)>),
+    /// The side F5/F6 copy from (set by the workspace; always on with one
+    /// pane). Apart from keyboard focus: the address bar may hold that.
+    side_active: bool,
     /// Keyboard focus row and the anchor of Shift ranges.
     cursor: Option<usize>,
     /// The cursor row is drawn: false right after a folder opens (no file
@@ -1137,7 +1143,7 @@ impl EventEmitter<PaneEvent> for FilePane {}
 
 impl FilePane {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Фильтр  Ctrl+F")));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Фильтр этой папки  Ctrl+F")));
         let subs = vec![
             cx.subscribe_in(&filter, window, |this, input, ev: &InputEvent, window, cx| {
                 match ev {
@@ -1156,7 +1162,7 @@ impl FilePane {
             }),
             // The filter hint follows the interface language.
             cx.observe_global_in::<crate::settings::General>(window, |this, window, cx| {
-                this.filter.update(cx, |f, cx| f.set_placeholder(tr("Фильтр  Ctrl+F"), window, cx));
+                this.filter.update(cx, |f, cx| f.set_placeholder(tr("Фильтр этой папки  Ctrl+F"), window, cx));
                 this.sync_hidden(cx);
                 this.sync_sizes(cx);
             }),
@@ -1190,6 +1196,7 @@ impl FilePane {
             },
             selected: HashSet::new(),
             sel_stats: (0, 0, None),
+            side_active: true,
             cursor: None,
             cursor_shown: false,
             band: None,
@@ -1619,7 +1626,9 @@ impl FilePane {
     }
 
     pub fn summary(&self) -> String {
-        if self.disk_view.is_some() || self.downloads_view.is_some() {
+        // Pages of their own (home, disk usage, downloads): the file count
+        // of the pane says nothing about what they show.
+        if self.disk_view.is_some() || self.downloads_view.is_some() || (fs::is_home(&self.path) && self.search.is_none()) {
             return String::new();
         }
         if let Some(err) = &self.error {
@@ -1630,6 +1639,10 @@ impl FilePane {
         let mut s = format!("{label}: {}", l.rows.len());
         if l.rows.len() != l.entries.len() {
             s.push_str(&trf(" из {}", &[&l.entries.len()]));
+        }
+        // A filter on: what it is and how to drop it, next to the numbers.
+        if !l.filter.is_empty() && self.search.is_none() {
+            s.push_str(&trf("  ·  фильтр «{}», Esc — сбросить", &[&l.filter]));
         }
         match &self.sel_stats {
             (0, _, _) => {}
@@ -1710,6 +1723,14 @@ impl FilePane {
     }
 
     /// Tab and pane title: the folder name, or the search query.
+    /// Marks this pane as the side F5/F6 copy from (see `side_active`).
+    pub fn set_side_active(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.side_active != on {
+            self.side_active = on;
+            cx.notify();
+        }
+    }
+
     pub fn title(&self) -> String {
         match &self.search {
             Some(q) => trf("Поиск: {}", &[&q]),
@@ -3167,10 +3188,18 @@ impl FilePane {
         cx.notify();
     }
 
-    fn on_clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_clear_selection(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
         // Escape first ends middle-button autoscroll.
         if self.autoscroll.is_some() {
             self.stop_autoscroll(cx);
+            return;
+        }
+        // Nothing selected: Escape drops the folder's filter, so it can be
+        // reset without the mouse (the status bar says so).
+        if self.selected.is_empty() && !self.listing.filter.is_empty() {
+            self.clear_filter(window, cx);
+            self.set_filter(String::new(), cx);
+            cx.emit(PaneEvent::Changed);
             return;
         }
         self.selected.clear();
@@ -4052,6 +4081,7 @@ impl FilePane {
             NameMode::NewFolder => (tr("Новая папка"), tr("Новая папка").to_string()),
             NameMode::NewFile(kind) => (tr("Новый файл"), crate::new_file::default_name(kind)),
         };
+        let whole = matches!(mode, NameMode::Rename(_)).then(|| initial.clone());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
         self._name_sub = Some(cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
@@ -4089,6 +4119,11 @@ impl FilePane {
                     true
                 })
                 .on_close(move |_, _, cx| on_closed(cx))
+                // The whole old name, wrapped: the field may not show the part
+                // that tells two long names apart.
+                .when_some(whole.clone(), |d, name| {
+                    d.child(div().text_xs().text_color(cx.theme().muted_foreground).mb_1().child(trf("Сейчас: {}", &[&name])))
+                })
                 .child(Input::new(&input))
                 .footer(
                     h_flex()
@@ -4776,15 +4811,23 @@ impl FilePane {
             )
     }
 
-    /// Whether the Type column fits next to the others; in a narrow pane it
-    /// is dropped first so that Size is never clipped.
-    fn show_type_col(&self, cx: &App) -> bool {
+    /// Which columns stand next to the name (by column index). In a narrow
+    /// pane whole columns go, Type first, then the date, then the size, so
+    /// the name keeps its least width and is never cut to a few letters.
+    fn shown_cols(&self, cx: &App) -> [bool; 4] {
+        let mut shown = [true; 4];
         let avail = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width);
         if avail <= 0. {
-            return true;
+            return shown;
         }
         let cols = self.columns(cx);
-        avail >= crate::ui::sf(cols.width(COL_NAME) + self.other_columns_w(&cols, true, cx))
+        for drop in [COL_TYPE, COL_MODIFIED, COL_SIZE] {
+            if avail >= crate::ui::sf(cols.width(COL_NAME) + self.other_columns_w(&cols, shown, cx)) {
+                break;
+            }
+            shown[drop] = false;
+        }
+        shown
     }
 
     fn columns(&self, cx: &App) -> crate::columns::Columns {
@@ -4796,16 +4839,16 @@ impl FilePane {
     }
 
     /// Everything in a row but the name column, in design px.
-    fn other_columns_w(&self, cols: &crate::columns::Columns, show_type: bool, cx: &App) -> f32 {
+    fn other_columns_w(&self, cols: &crate::columns::Columns, shown: [bool; 4], cx: &App) -> f32 {
         let props: f32 = crate::prop_chooser::active_columns(cx).iter().map(|c| c.width).sum();
-        let own: f32 = cols.order().iter().filter(|c| show_type || **c != COL_TYPE).map(|c| cols.width(*c)).sum();
+        let own: f32 = cols.order().iter().filter(|c| shown[**c]).map(|c| cols.width(*c)).sum();
         own + props + 14. + LIST_SCROLL_W
     }
 
     /// Fixed width of the name column in design px; None = it fills the row.
-    fn name_col_w(&self, cols: &crate::columns::Columns, show_type: bool, cx: &App) -> Option<f32> {
+    fn name_col_w(&self, cols: &crate::columns::Columns, shown: [bool; 4], cx: &App) -> Option<f32> {
         let avail = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width) / crate::ui::scale();
-        cols.name_width(avail, self.other_columns_w(cols, show_type, cx), self.listing.longest)
+        cols.name_width(avail, self.other_columns_w(cols, shown, cx), self.listing.longest)
     }
 
     /// Keeps the columns as dragged, for every pane and the next start.
@@ -4822,14 +4865,14 @@ impl FilePane {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let (sort_col, desc) = (self.listing.sort_col, self.listing.sort_desc);
-        let show_type = self.show_type_col(cx);
+        let shown = self.shown_cols(cx);
         let cols = self.columns(cx);
-        let name_w = self.name_col_w(&cols, show_type, cx);
+        let name_w = self.name_col_w(&cols, shown, cx);
         let list_w = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width) / crate::ui::scale();
         // Where a drag of the name's edge starts from.
-        let name_now = name_w.unwrap_or((list_w - self.other_columns_w(&cols, show_type, cx)).max(cols.width(COL_NAME)));
+        let name_now = name_w.unwrap_or((list_w - self.other_columns_w(&cols, shown, cx)).max(cols.width(COL_NAME)));
         let drop_bg = theme.drag_border;
-        let order = std::iter::once(COL_NAME).chain(cols.order()).filter(move |c| show_type || *c != COL_TYPE);
+        let order = std::iter::once(COL_NAME).chain(cols.order()).filter(move |c| shown[*c]);
         h_flex()
             .h(crate::ui::s(28.))
             .flex_shrink_0()
@@ -5311,14 +5354,19 @@ impl FilePane {
         let (muted, primary) = (theme.muted_foreground, theme.primary);
         let (active, active_border, hover) =
             (theme.list_active, theme.list_active_border, theme.list_hover);
+        // The other side of two panes keeps its selection, dimmed and without
+        // the accent edge: only one side reads as the one F5/F6 copy from.
+        let side_active = self.side_active;
+        let (active, active_border) =
+            if side_active { (active, active_border) } else { (active.opacity(0.45), theme.border) };
         let drop_bg = theme.drag_border;
         let k = crate::ui::scale();
         let level = self.level();
         let cols = self.columns(cx);
-        let show_type = self.show_type_col(cx);
+        let shown = self.shown_cols(cx);
         // Next to the columns of the parent folders only the names fit.
         let only_names = self.special == Some(ViewMode::Columns);
-        let name_w = if only_names { None } else { self.name_col_w(&cols, show_type, cx) };
+        let name_w = if only_names { None } else { self.name_col_w(&cols, shown, cx) };
         let order = if only_names { Vec::new() } else { cols.order().to_vec() };
         let selection: Arc<[PathBuf]> = Arc::from(self.selected_paths());
         let show_targets = crate::settings::General::get(cx).show_link_targets;
@@ -5345,6 +5393,10 @@ impl FilePane {
                             let pic = self.big_visual(&e, visual, cx);
                             let base = div()
                                 .id(("cell", row))
+                                .role(Role::ListItem)
+                                .aria_label(e.name.clone())
+                                .aria_selected(selected)
+                                .when(is_cursor, |d| d.aria_active_descendant())
                                 .w(cell_w)
                                 .h(cell_h)
                                 .flex_shrink_0()
@@ -5465,14 +5517,25 @@ impl FilePane {
                     )
                 };
                 let cell = |c: usize| div().w(px(cols.width(c) * k)).flex_shrink_0().px_2().truncate();
+                // A long name may be cut in the middle: the whole of it on hover.
+                let long_name = (e.name.chars().count() > 32).then(|| SharedString::from(e.name.clone()));
                 let el = h_flex()
                     .id(("row", row))
+                    // For screen readers: an item named by the file, its
+                    // selection, and the cursor row as the focused one.
+                    .role(Role::ListItem)
+                    .aria_label(e.name.clone())
+                    .aria_selected(selected)
+                    .when(is_cursor, |d| d.aria_active_descendant())
+                    .when_some(long_name, |d, name| {
+                        d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx))
+                    })
                     .w_full()
                     .h(row_h)
                     .px_1()
                     .rounded_sm()
                     .border_l_2()
-                    .border_color(if selected || is_cursor { active_border } else { transparent_black() })
+                    .border_color(if (selected && side_active) || is_cursor { active_border } else { transparent_black() })
                     .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
                     .when(selected, |d| d.bg(active))
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
@@ -5510,7 +5573,7 @@ impl FilePane {
                             }))
                             .children(badge),
                     )
-                    .children(order.iter().copied().filter(|c| show_type || *c != COL_TYPE).map(|c| {
+                    .children(order.iter().copied().filter(|c| shown[*c]).map(|c| {
                         let text: SharedString = match c {
                             COL_MODIFIED => fs::format_time(e.modified).into(),
                             COL_TYPE => match e.dir() {

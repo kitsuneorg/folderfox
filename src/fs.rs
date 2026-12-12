@@ -1568,6 +1568,30 @@ pub fn decimal(value: f64, digits: usize) -> String {
     format!("{value:.digits$}").replace('.', tr(","))
 }
 
+/// [`format_time`] to the second; "time unknown" without one.
+pub fn format_time_secs(t: Option<SystemTime>) -> String {
+    let Some(t) = t else { return tr("время неизвестно").to_string() };
+    let dt: chrono::DateTime<chrono::Local> = t.into();
+    let mut out = String::new();
+    use std::fmt::Write as _;
+    if write!(out, "{}", dt.format(tr("%d.%m.%Y %H:%M:%S"))).is_err() {
+        out = dt.format("%Y-%m-%d %H:%M:%S").to_string();
+    }
+    out
+}
+
+/// Which of two modification times is newer, by whole seconds: None when
+/// they are equal or one is unknown; `Some(None)` when they differ by less
+/// than a second (neither is called newer then).
+pub fn newer_of(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<Option<std::cmp::Ordering>> {
+    let (a, b) = (a?, b?);
+    if a == b {
+        return None;
+    }
+    let diff = a.duration_since(b).or_else(|_| b.duration_since(a)).unwrap_or_default();
+    Some((diff.as_secs() >= 1).then(|| a.cmp(&b)))
+}
+
 pub fn format_time(t: Option<SystemTime>) -> String {
     match t {
         Some(t) => {
@@ -1655,6 +1679,22 @@ pub fn display_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newer_by_whole_seconds_only() {
+        use std::cmp::Ordering::*;
+        use std::time::Duration;
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let ms = |n| t + Duration::from_millis(n);
+        // Same time, or one unknown: neither is newer.
+        assert_eq!(newer_of(Some(t), Some(t)), None);
+        assert_eq!(newer_of(Some(t), None), None);
+        // 27 ms apart: different, but not by a second.
+        assert_eq!(newer_of(Some(t), Some(ms(27))), Some(None));
+        assert_eq!(newer_of(Some(ms(1500)), Some(t)), Some(Some(Greater)));
+        assert_eq!(newer_of(Some(t), Some(ms(60_000))), Some(Some(Less)));
+        assert_eq!(format_time_secs(None), tr("время неизвестно"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

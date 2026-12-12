@@ -907,8 +907,20 @@ mod tests {
     use super::*;
 
     pub(super) fn worker_path() -> PathBuf {
-        static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        PATH.get_or_init(|| {
+        // The outcome, failure too, is kept: a failed build is not run again
+        // by every following test (on a fresh CI machine that took hours).
+        static PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| std::panic::catch_unwind(build_worker).map_err(|e| {
+            e.downcast_ref::<&str>().map(|s| s.to_string())
+                .or_else(|| e.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "building folderfox-preview-worker failed".into())
+        }))
+        .clone()
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn build_worker() -> PathBuf {
+        {
             // Always build: the binary next to the test exe may predate the test hooks,
             // and with a separate cargo `build-dir` it may not be next to it at all.
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -928,8 +940,7 @@ mod tests {
                 .next_back()
                 .or_else(trusted_worker_path)
                 .expect("worker executable path")
-        })
-        .clone()
+        }
     }
 
     fn slot_with_env(envs: &'static [(&'static str, &'static str)]) -> Slot {

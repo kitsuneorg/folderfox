@@ -1231,7 +1231,11 @@ impl DiskView {
                 .then(|| fs::format_time(Some(std::time::UNIX_EPOCH + Duration::from_secs(n.newest as u64))));
             let files = (n.is_dir() || n.is_small()).then(|| trf("файлов: {}", &[&n.files]));
             let denied = (n.flags & disk_tree::DENIED != 0).then(|| tr("нет доступа").to_string());
-            let parts = [Some(tree.path(id).display().to_string()), Some(fs::format_size(n.size)), files, changed, denied];
+            // Its share of what the map shows, for a block too small to say.
+            let whole = tree.node(self.at).size;
+            let share = (id != self.at && whole > 0)
+                .then(|| trf("{}% от «{}»", &[&format!("{:.1}", n.size as f64 * 100. / whole as f64), &tree.name(self.at)]));
+            let parts = [Some(tree.path(id).display().to_string()), Some(fs::format_size(n.size)), share, files, changed, denied];
             Some(parts.into_iter().flatten().collect::<Vec<_>>().join("  ·  "))
         };
         let (paths, size) = self.chosen();

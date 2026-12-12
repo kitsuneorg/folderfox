@@ -5,6 +5,29 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-12
+
+### Interface
+
+- **The lists keep their room in a small window or at a large scale.** Each list wants 240 px (after the interface scale); short of it the sidebar folds into the icon strip, then the preview moves under the lists, only for as long as the window is that narrow. A narrow list drops whole columns, the type first, then the date, then the size, so the name is never cut to a few letters.
+- **The splitter between two panes follows the pointer** whatever sits left of it (sidebar, icon strip or nothing): it measures the panes instead of guessing.
+- **It is clear which side F5/F6 copy from.** The other pane keeps its selection, dimmed and without the accent edge; the side headers say "● source" and "F5/F6 target"; the folder's own name always shows in the header, and a two-pane tab is named after both folders, so it no longer changes on Tab.
+- **The "already exists" dialog** names its rows "From folder …" and "In folder …", shows times to the second, calls neither file newer when they differ by less than a second, warns when "Replace" would delete a newer file, and says what name "Keep both" gives.
+- **The command palette fits a small window**: only its list scrolls, the field and the hints stay.
+- **Dimmed text reads on every theme**: five palettes (Slate, Graphite, Paper, Frost, Mint) got a darker or lighter grey, and a test checks it on the background, the panel and the hover colour.
+- **Home and other pages of the app have names, not internal addresses**, in the header of a pane, and no "Items: 0" under them.
+- **The view size is shown as icon size in px**, apart from the interface scale; Ctrl+0 is "Automatic interface scale" and says the scale it chose.
+- **A cancelled operation is not shown as done or failed**: no full bar, "cancelled, nothing changed" or how much was done; errors carry a sign as well as the colour; waiting for a conflict decision and checking the copy of a move are stages of their own.
+- **Long names**: the whole name on hover, and the rename dialog shows the whole old name.
+- **Filter and search say where they work**: "Filter this folder", "Search in …"; the status bar shows an active filter, and Esc in the list (with nothing selected) clears it.
+- **Permanent delete stands apart** at the end of the context menu with a warning sign; the quick strip reads "Copy", "Rename", "To the bin", each with its full caption on hover. The Recycle Bin keeps its place at the end of the sidebar's tool row.
+- **Panel and module sets show what they turn on and hide** before "Apply", and the previous set can be brought back.
+- **Git** groups the repository's commands under their own caption; **the disk map** shows the share of the hovered or chosen block.
+- **Screen readers** get the file rows (name, selection, the cursor row), the conflict dialog's checkbox and the context menu's quick strip. Icon-only buttons stay unnamed for now: the UI kit does not take a name for them yet.
+
+### Fixes
+
+- **Opening a program (or another file) on Windows could crash FolderFox** (0.3.3, 0.3.4): when Windows showed SmartScreen, UAC or a compatibility prompt, its message loop ran on the window's thread while the app was busy. The launch now runs on a thread of its own.
 - **A move to another drive on Linux now goes in three stages**: `cp -a` copies to a hidden name (the source is not touched, so a cancel or an error only removes that copy), the whole copy is renamed to the target, and only then is the source deleted, and only files that have not changed since before the copy began (same device, inode, change time, size and time; hard links are followed) and whose contents still equal the copy's, read again from both sides and checked once more after the comparison, so a save during a long read or a pause is not lost. This makes a cross-drive move read the data once more, but a file another program wrote or replaced meanwhile, in the source or in the copy, stays, and the operation says how much of the source is left; undo then brings back only what really moved. The whole copy is read through before anything is deleted, so an unreadable folder in it stops the move with the source intact; a cancel or pause stops the deleting at once.
 - **A failed undo says where the item is now** and remembers it, so the next undo finds it; redo after that puts it where you had moved it, not in the hidden folder.
 - **The name dialog is closed by its own id**: a rename that finishes late no longer closes another dialog on top, such as a conflict question, nor takes its focus; Cancel and Esc forget it at once.

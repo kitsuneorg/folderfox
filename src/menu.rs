@@ -140,7 +140,14 @@ fn action_strip(buttons: Vec<StripButton>, focus: FocusHandle) -> PopupMenuItem 
             row = row.child(
                 v_flex()
                     .id(("menu-strip", i))
+                    .role(Role::Button)
+                    .aria_label(label.clone())
                     .debug_selector(move || format!("menu-strip-{i}"))
+                    // The caption may be cut in a narrow menu: whole on hover.
+                    .tooltip({
+                        let label = label.clone();
+                        move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    })
                     .flex_1()
                     .min_w_0()
                     .items_center()
@@ -515,10 +522,10 @@ fn selection_menu(
     let menu = menu.item(action_strip(
         vec![
             strip(Lucide::Scissors, "Вырезать", Box::new(CutFiles), true),
-            strip(Lucide::Copy, "Копир.", Box::new(CopyFiles), true),
+            strip(Lucide::Copy, "Копировать", Box::new(CopyFiles), true),
             strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
-            strip(Lucide::PencilLine, "Переим.", Box::new(Rename), single),
-            strip(Lucide::Trash, "Удалить", Box::new(DeleteToTrash), true),
+            strip(Lucide::PencilLine, "Переименовать", Box::new(Rename), single),
+            strip(Lucide::Trash, "В корзину", Box::new(DeleteToTrash), true),
         ],
         focus,
     ));
@@ -632,9 +639,12 @@ fn selection_menu(
     }
 
     rows.group();
-    rows.action("delete", "Удалить навсегда", Lucide::Trash, DeletePermanently);
     rows.action("properties", "Свойства", Lucide::Info, ShowProperties);
     system_row(&mut rows, pane, false);
+    // Last and on its own, with a warning sign: unlike "To the bin" above,
+    // this cannot be undone.
+    rows.group();
+    rows.action("delete", "Удалить навсегда…", Lucide::TriangleAlert, DeletePermanently);
     rows.show(menu, g, window, cx)
 }
 

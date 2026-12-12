@@ -942,9 +942,14 @@ impl Render for GitModal {
                         )
                     }),
             )
+            // The whole repository's commands, under their own caption: the
+            // commands for one file stay with its row in the list below.
             .child(
                 h_flex()
                     .gap_1()
+                    .flex_wrap()
+                    .items_center()
+                    .child(div().text_xs().text_color(muted).mr_1().child(tr("Репозиторий:")))
                     .child(
                         Button::new("git-fetch")
                             .xsmall()
@@ -1023,6 +1028,7 @@ impl Render for GitModal {
                             .xsmall()
                             .ghost()
                             .label("↻")
+                            .tooltip(tr("Обновить состояние"))
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     ),
             );

@@ -202,6 +202,8 @@ pub struct Versions {
     pub to: PathBuf,
     pub new: Option<(u64, Option<std::time::SystemTime>)>,
     pub old: Option<(u64, Option<std::time::SystemTime>)>,
+    /// The name "keep both" would give (at the time of asking).
+    pub both: PathBuf,
 }
 
 pub struct Job {
@@ -224,6 +226,11 @@ pub struct Job {
     pub finished_at: Mutex<Option<Instant>>,
     pub error: Mutex<Option<String>>,
     pub current: Mutex<String>,
+    /// A move to another drive checks its copy before deleting the source:
+    /// on while it does, with the bytes checked of `verify_total`.
+    pub verifying: AtomicBool,
+    pub verified: AtomicU64,
+    pub verify_total: AtomicU64,
     /// What a plugin works on.
     pub title: Mutex<String>,
     /// A file name waiting for a conflict decision, and the answer.
@@ -272,7 +279,13 @@ impl Job {
             return p;
         }
         let read = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
-        let versions = Versions { from: from.to_path_buf(), to: to.to_path_buf(), new: read(from), old: read(to) };
+        let versions = Versions {
+            from: from.to_path_buf(),
+            to: to.to_path_buf(),
+            new: read(from),
+            old: read(to),
+            both: super::imp::unique_name(to),
+        };
         *self.asking_versions.lock().unwrap_or_else(|e| e.into_inner()) = Some(versions);
         let choice = self.decide(&crate::fs::display_name(to));
         *self.asking_versions.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -350,6 +363,9 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         finished_at: Mutex::new(None),
         error: Mutex::new(None),
         current: Mutex::new(String::new()),
+        verifying: AtomicBool::new(false),
+        verified: AtomicU64::new(0),
+        verify_total: AtomicU64::new(0),
         title: Mutex::new(String::new()),
         asking: Mutex::new(None),
         asking_versions: Mutex::new(None),

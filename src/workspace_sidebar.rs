@@ -784,18 +784,15 @@ impl Workspace {
             || ui_dock.feat_terminal
             || ui_dock.feat_recycle;
         let tools_dock = (ui_dock.show_sidebar_tools && any_dock_tool && !compact).then(|| {
-            h_flex()
-                .id("sidebar-tools-dock")
-                .min_h(crate::ui::s(34.))
+            // The tools wrap; the Recycle Bin stays pinned at the right end of
+            // the first row, apart from them.
+            let tools = h_flex()
+                .flex_1()
+                .min_w_0()
                 // Tight spacing: nine icons fit one row at the default 210 px width.
-                .px_1()
-                .py_1()
                 .gap_0p5()
                 .flex_wrap()
-                .flex_shrink_0()
                 .items_center()
-                .border_t_1()
-                .border_color(border)
                 .when(ui_dock.feat_shelf, |d| {
                     d.child(
                         Button::new("sb-dock-shelf")
@@ -915,8 +912,18 @@ impl Workspace {
                                 this.on_open_terminal(&OpenTerminal, window, cx);
                             })),
                     )
-                })
-                .child(div().flex_1())
+                });
+            h_flex()
+                .id("sidebar-tools-dock")
+                .min_h(crate::ui::s(34.))
+                .px_1()
+                .py_1()
+                .gap_1()
+                .flex_shrink_0()
+                .items_start()
+                .border_t_1()
+                .border_color(border)
+                .child(tools)
                 .when(ui_dock.feat_recycle, |d| {
                     d.child(
                         Button::new("sb-dock-recycle")

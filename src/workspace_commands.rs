@@ -342,7 +342,7 @@ impl Workspace {
             .gap_2()
             .px_1()
             .items_center()
-            .child(div().flex_1().text_sm().child(tr("Размер")))
+            .child(div().flex_1().text_sm().child(tr("Размер значков")))
             .child(crate::ui::slider(
                 "view-size",
                 zoom / max,
@@ -359,11 +359,11 @@ impl Workspace {
             ))
             .child(
                 div()
-                    .w(crate::ui::s(40.))
+                    .w(crate::ui::s(44.))
                     .text_right()
                     .text_xs()
                     .text_color(muted)
-                    .child(format!("{}%", crate::pane::zoom_percent(zoom))),
+                    .child(trf("{} пикс.", &[&crate::pane::zoom_px(zoom)])),
             );
         let line = || div().h(px(1.)).w_full().bg(border);
         let row = |id: &'static str, label: &'static str, on: bool| {
@@ -747,14 +747,29 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
         _ => tr("Копирование"),
     };
     let cancelled = job.cancel.load(Relaxed);
+    // A cancel is not an error: the job's message for it is "cancelled".
+    let error = error.filter(|e| !(cancelled && e.trim() == tr("отменено")));
+    let verifying = job.verifying.load(Relaxed);
+    let (checked, to_check) = (job.verified.load(Relaxed), job.verify_total.load(Relaxed));
+    let asking = job.asking.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let current = job.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let place = match job.kind {
         ops::JobKind::Plugin if finished => current.clone(),
         _ => fs::display_name(&job.dest),
     };
     let text = match (&error, finished, queued) {
-        (Some(e), _, _) => format!("{verb} → {}: {e}", place),
-        (None, true, _) if cancelled => trf("{} → {}: отменено", &[&verb, &place]),
+        // A sign as well as the colour: readable without colours.
+        (Some(e), _, _) => format!("⚠ {verb} → {}: {e}", place),
+        (None, true, _) if cancelled && done > 0 => trf(
+            "{} → {}: отменено, сделано {} из {}",
+            &[&verb, &place, &fs::format_size(done), &fs::format_size(total)],
+        ),
+        (None, true, _) if cancelled => trf("{} → {}: отменено, ничего не изменено", &[&verb, &place]),
+        (None, false, _) if asking => trf("{} → {}: ждёт решения о конфликте", &[&verb, &place]),
+        (None, false, _) if verifying => trf(
+            "{} → {} · проверка копии · {} из {}{}",
+            &[&verb, &place, &fs::format_size(checked), &fs::format_size(to_check), &if paused { tr(" · пауза") } else { "" }],
+        ),
         (None, true, _) => trf("{} → {}: готово", &[&verb, &place]),
         (None, false, true) if job.kind == ops::JobKind::Plugin => trf("{}: в очереди", &[&verb]),
         (None, false, false) if job.kind == ops::JobKind::Plugin => {
@@ -786,7 +801,16 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
         ),
         (None, false, false) => trf("{} → {} · {}/{} · {} из {} · {}/с · ~{}:{}{}", &[&verb, &fs::display_name(&job.dest), &fd, &ft, &fs::format_size(done), &fs::format_size(total), &(fs::format_size(speed as u64)), &(eta / 60), &format!("{:02}", eta % 60), &if paused { tr(" · пауза") } else { "" }]),
     };
-    let frac = job_share(job);
+    // A cancelled job shows what it really did (no full bar); the copy
+    // check its own share.
+    let frac = if verifying && to_check > 0 {
+        (checked as f32 / to_check as f32).min(1.)
+    } else if finished && cancelled {
+        if total > 0 { (done as f32 / total as f32).min(1.) } else { 0. }
+    } else {
+        job_share(job)
+    };
+    let neutral = finished && cancelled && error.is_none();
     let (j1, j2, j3) = (job.clone(), job.clone(), job.clone());
     h_flex()
         .gap_2()
@@ -809,7 +833,11 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
                 })
                 .child(
                     div().h(crate::ui::s(3.)).w_full().rounded_full().bg(border).child(
-                        div().h_full().rounded_full().bg(if error.is_some() { danger } else { primary }).w(relative(frac)),
+                        div()
+                            .h_full()
+                            .rounded_full()
+                            .bg(if error.is_some() { danger } else if neutral || verifying { muted } else { primary })
+                            .w(relative(frac)),
                     ),
                 ),
         )

@@ -407,25 +407,99 @@ impl SettingsView {
             ))
     }
 
+    /// The sets of panels and modules: a click shows what the set turns on
+    /// and hides, applied only on "Apply"; the set before can be brought back.
+    fn render_presets(&mut self, general: &General, cx: &mut Context<Self>) -> AnyElement {
+        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
+        let ui = general.ui.clone();
+        let sets = [
+            ("Минимальный", UiConfig::minimal()),
+            ("Стандартный", UiConfig::standard()),
+            ("Всё включено", UiConfig::all()),
+        ];
+        let mut buttons = h_flex().gap_1().flex_wrap();
+        for (i, (label, set)) in sets.iter().enumerate() {
+            buttons = buttons.child(
+                Button::new(("ui-preset", i))
+                    .small()
+                    .label(tr(label))
+                    .selected(ui == *set || self.preset_pick == Some(i))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.preset_pick = Some(i);
+                        cx.notify();
+                    })),
+            );
+        }
+        let preview = self.preset_pick.and_then(|i| sets.get(i)).map(|(_, set)| {
+            let (on, off) = ui_changes(&ui, set);
+            let list = |names: &[&'static str]| names.iter().map(|n| tr(n)).collect::<Vec<_>>().join(", ");
+            let next = General { ui: set.clone(), ..general.clone() };
+            let before = ui.clone();
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .text_xs()
+                .when(on.is_empty() && off.is_empty(), |d| d.child(tr("Ничего не изменится.")))
+                .when(!on.is_empty(), |d| d.child(trf("Появится: {}", &[&list(&on)])))
+                .when(!off.is_empty(), |d| d.child(trf("Скроется: {}", &[&list(&off)])))
+                .child(div().text_color(muted).child(tr(
+                    "Скрытое остаётся доступным: горячие клавиши и Палитра команд (Ctrl+K) работают, каждый модуль можно вернуть переключателем ниже.",
+                )))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Button::new("ui-preset-apply").small().primary().label(tr("Применить")).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.preset_undo = Some((before.clone(), next.ui.clone()));
+                                this.preset_pick = None;
+                                set_general(next.clone(), cx);
+                                cx.notify();
+                            },
+                        )))
+                        .child(Button::new("ui-preset-cancel").small().ghost().label(tr("Отмена")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.preset_pick = None;
+                                cx.notify();
+                            },
+                        ))),
+                )
+        });
+        // Only while the applied set is still in force: after a switch by
+        // hand, bringing the old set back would drop that change.
+        let undo = self.preset_undo.clone().filter(|(_, applied)| *applied == ui && self.preset_pick.is_none()).map(|(old, _)| {
+            let next = General { ui: old, ..general.clone() };
+            Button::new("ui-preset-undo").small().ghost().label(tr("Вернуть прежний набор")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.preset_undo = None;
+                    set_general(next.clone(), cx);
+                    cx.notify();
+                },
+            ))
+        });
+        let label = "Набор панелей и модулей";
+        let hint = "Скрывайте любые панели, кнопки и модули — горячие клавиши и Палитра команд (Ctrl+K) продолжают работать.";
+        let row = v_flex()
+            .py_1p5()
+            .gap_1p5()
+            .child(
+                v_flex()
+                    .child(div().text_sm().child(tr(label)))
+                    .child(div().text_xs().text_color(muted).child(tr(hint))),
+            )
+            .child(buttons.children(undo))
+            .children(preview)
+            .into_any_element();
+        self.found_or_here(label, Some(hint), row)
+    }
+
     pub(super) fn render_interface_section(&mut self, cx: &mut Context<Self>) -> Div {
         let general = General::get(cx);
         let ui = general.ui.clone();
 
-        let presets = [
-            ("Минимальный", UiConfig::minimal()),
-            ("Стандартный", UiConfig::standard()),
-            ("Всё включено", UiConfig::all()),
-        ]
-        .into_iter()
-        .map(|(label, set)| (tr(label).into(), ui == set, General { ui: set, ..general.clone() }))
-        .collect();
-        let presets_body = v_flex().child(self.choice(
-            "ui-preset",
-            "Набор панелей и модулей",
-            "Скрывайте любые панели, кнопки и модули — горячие клавиши и Палитра команд (Ctrl+K) продолжают работать.",
-            presets,
-            cx,
-        ));
+        let presets_body = v_flex().child(self.render_presets(&general, cx));
 
         let styles = [("browser", "Как в браузере"), ("pills", "Капсулы")]
             .into_iter()
@@ -964,5 +1038,71 @@ impl SettingsView {
                 &[(Page::Menu, "место пунктов в меню"), (Page::About, "отчёт о проблеме"), (Page::Programs, "скачать ffmpeg, mpv и другие")],
                 cx,
             ))
+    }
+}
+
+/// What a set of panels and modules turns on and hides compared to `now`,
+/// as names a person knows.
+fn ui_changes(now: &UiConfig, next: &UiConfig) -> (Vec<&'static str>, Vec<&'static str>) {
+    const NAMES: &[(&str, &str)] = &[
+        ("show_sidebar", "боковая панель"),
+        ("show_sidebar_tools", "инструменты внизу боковой панели"),
+        ("command_bar", "панель команд"),
+        ("ops_button", "кнопка файловых операций"),
+        ("show_status_bar", "строка состояния"),
+        ("show_status_git", "Git в строке состояния"),
+        ("show_downloads", "загрузки"),
+        ("hover_cards", "карточки при наведении"),
+        ("feat_git", "Git"),
+        ("feat_disk_usage", "анализ диска"),
+        ("feat_shelf", "полка"),
+        ("feat_tags", "метки"),
+        ("feat_organizer", "сортировщик"),
+        ("feat_clouds", "облака"),
+        ("feat_localsend", "LocalSend"),
+        ("feat_ftp", "FTP"),
+        ("feat_dupes", "поиск дубликатов"),
+        ("feat_speedtest", "тест скорости"),
+        ("feat_terminal", "терминал"),
+        ("feat_propcols", "колонки свойств"),
+        ("feat_recycle", "корзина в боковой панели"),
+        ("feat_quicklook", "быстрый просмотр"),
+        ("feat_wsl", "WSL"),
+        ("feat_convert", "конвертация"),
+        ("feat_new_file", "новые файлы по шаблону"),
+        ("feat_open_location", "открыть расположение"),
+        ("feat_open_with", "открыть с помощью"),
+        ("feat_timeline", "лента по датам"),
+        ("feat_run_as_admin", "запуск от администратора"),
+        ("feat_pin_start", "закрепить в Пуске"),
+    ];
+    let (Ok(serde_json::Value::Object(a)), Ok(serde_json::Value::Object(b))) =
+        (serde_json::to_value(now), serde_json::to_value(next))
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let (mut on, mut off) = (Vec::new(), Vec::new());
+    for (key, name) in NAMES {
+        match (a.get(*key).and_then(|v| v.as_bool()), b.get(*key).and_then(|v| v.as_bool())) {
+            (Some(false), Some(true)) => on.push(*name),
+            (Some(true), Some(false)) => off.push(*name),
+            _ => {}
+        }
+    }
+    (on, off)
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn preset_changes_name_what_moves() {
+        let (on, off) = ui_changes(&UiConfig::minimal(), &UiConfig::all());
+        assert!(off.is_empty() && !on.is_empty());
+        let (on, off) = ui_changes(&UiConfig::all(), &UiConfig::minimal());
+        assert!(on.is_empty() && !off.is_empty());
+        assert_eq!(ui_changes(&UiConfig::standard(), &UiConfig::standard()), (Vec::new(), Vec::new()));
     }
 }

@@ -106,6 +106,11 @@ pub struct SettingsView {
     default_fm: Option<bool>,
     default_note: Option<SharedString>,
     filter: Entity<InputState>,
+    /// A set of panels and modules picked but not applied yet (its index).
+    preset_pick: Option<usize>,
+    /// The set before the last preset was applied: one click brings it back.
+    /// (the set before, the set applied); offered while the applied set holds.
+    preset_undo: Option<(UiConfig, UiConfig)>,
     /// Search over all settings (top of the side bar).
     query_input: Entity<InputState>,
     /// While a search runs, `toggle_row` and `settings_card` hand their
@@ -297,6 +302,8 @@ impl SettingsView {
             default_fm: None,
             default_note: None,
             filter,
+            preset_pick: None,
+            preset_undo: None,
             query_input,
             found: Default::default(),
             found_tab: std::cell::Cell::new(Page::General),

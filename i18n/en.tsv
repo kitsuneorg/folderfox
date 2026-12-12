@@ -232,7 +232,6 @@ SVGZ не распаковался: {}	Could not decompress the SVGZ: {}
 Вправо (значки)	Right (icons)
 Крупнее интерфейс	Larger interface
 Мельче интерфейс	Smaller interface
-Масштаб 100%	Zoom 100%
 Перейти к папке	Go to folder
 Терминал здесь	Terminal here
 Размеры папок	Folder sizes
@@ -366,7 +365,6 @@ Word, Excel, PowerPoint, письма и другие файлы показыв�
 Средние (< 128 МБ)	Medium (< 128 MB)
 Большие (< 1 ГБ)	Large (< 1 GB)
 Огромные (≥ 1 ГБ)	Huge (≥ 1 GB)
-Фильтр  Ctrl+F	Filter  Ctrl+F
 Найдено	Found
 Элементов	Items
  из {}	 of {}
@@ -511,7 +509,6 @@ STL, OBJ, PLY, 3MF, glTF — вращать мышью	STL, OBJ, PLY, 3MF, glTF:
 Масштаб меняет интерфейс: меню, панели, вкладки, предпросмотр. «Авто» подбирает его по размеру экрана. Также Ctrl+= / Ctrl+- / Ctrl+0 (авто). Размер файлов в списке — отдельно: Ctrl+колесо мыши или ползунок справа внизу.	The scale changes the interface: menus, panels, tabs, preview. "Auto" picks it from the screen size. Also Ctrl+= / Ctrl+- / Ctrl+0 (auto). The size of files in the list is separate: Ctrl+mouse wheel or the slider at the bottom right.
 Авто	Auto
 Клик по обложке — пауза · колесо над громкостью — громче/тише	Click the cover to pause · wheel over the volume to change it
-Размер файлов: Ctrl+колесо мыши, клик — обычный	File size: Ctrl+mouse wheel, click for the default
 Создать тестовые данные	Create test data
 Тестовые данные созданы	Test data created
 Тестовые данные: {}	Test data: {}
@@ -2187,15 +2184,71 @@ SHA-256 НЕ совпадает с буфером обмена: {}	SHA-256 does 
 Почему список пуст и что сделать: создать папку, сбросить фильтр, показать скрытые, повторить.	Why the list is empty and what to do: create a folder, reset the filter, show hidden files, retry.
 {} — копировать в «{}»	{} — copy to “{}”
 {} · новее	{} · newer
-Новый, из «{}»	New, from “{}”
-Уже есть, в «{}»	Already there, in “{}”
 Отменить операцию	Cancel the operation
 Применить к остальным конфликтам	Apply to the other conflicts
 «{}» уже есть	“{}” already exists
 Не удалось создать папку для {}	Could not create the folder for {}
 Не удалось вернуть {}: {}	Could not bring back {}: {}
 {}. Сейчас он в {}	{}. It is now in {}
-удаление источника…	deleting the source…
 «{}» не читается после копирования: источник удаляется не дальше этого места	“{}” cannot be read after the copy: the source is deleted no further
 отменено: «{}» скопировано полностью, из источника удалена часть	cancelled: “{}” is copied in full, part of the source is deleted
 Скопировано в «{}», но в источнике осталось объектов: {} (изменены, новые или не удаляются)	Copied to “{}”, but {} items of the source stayed (changed, new or not deletable)
+  ·  фильтр «{}», Esc — сбросить	  ·  filter “{}”, Esc to clear
+%d.%m.%Y %H:%M:%S	%Y-%m-%d %H:%M:%S
+Git в строке состояния	Git in the status bar
+{} пикс.	{} px
+{} → {} · проверка копии · {} из {}{}	{} → {} · checking the copy · {} of {}{}
+{} → {}: ждёт решения о конфликте	{} → {}: waiting for a conflict decision
+{} → {}: отменено, ничего не изменено	{} → {}: cancelled, nothing changed
+{} → {}: отменено, сделано {} из {}	{} → {}: cancelled, {} of {} done
+{}% от «{}»	{}% of “{}”
+«Оставить оба» назовёт копию «{}»	“Keep both” names the copy “{}”
+Автомасштаб интерфейса	Automatic interface scale
+Автомасштаб интерфейса: {}%	Automatic interface scale: {}%
+В папке «{}»	In folder “{}”
+Вернуть прежний набор	Bring back the previous set
+Время изменения отличается меньше чем на секунду	The modification times differ by less than a second
+Из папки «{}»	From folder “{}”
+Ничего не изменится.	Nothing changes.
+Обновить состояние	Refresh status
+Поиск в «{}»	Search in “{}”
+Появится: {}	Appears: {}
+Размер значков	Icon size
+Размер значков: Ctrl+колесо мыши, клик — обычный. Масштаб интерфейса — Ctrl+= / Ctrl+-	Icon size: Ctrl+mouse wheel, click for normal. Interface scale: Ctrl+= / Ctrl+-
+Репозиторий:	Repository:
+Сейчас: {}	Now: {}
+Скроется: {}	Hidden: {}
+Скрытое остаётся доступным: горячие клавиши и Палитра команд (Ctrl+K) работают, каждый модуль можно вернуть переключателем ниже.	Hidden things stay reachable: shortcuts and the Command palette (Ctrl+K) work, and every module can be turned back on below.
+Удалить навсегда…	Delete permanently…
+Файл в папке назначения новее: «Заменить» удалит более свежую версию	The file in the destination is newer: “Replace” deletes the more recent version
+Фильтр этой папки  Ctrl+F	Filter this folder  Ctrl+F
+анализ диска	disk usage
+боковая панель	sidebar
+быстрый просмотр	quick look
+время неизвестно	time unknown
+загрузки	downloads
+закрепить в Пуске	pin to Start
+запуск от администратора	run as administrator
+инструменты внизу боковой панели	tools at the bottom of the sidebar
+карточки при наведении	hover cards
+кнопка файловых операций	file operations button
+колонки свойств	property columns
+конвертация	conversion
+корзина в боковой панели	Recycle Bin in the sidebar
+лента по датам	timeline
+метки	tags
+нет сведений	no data
+новые файлы по шаблону	new files from templates
+облака	clouds
+открыть расположение	open file location
+открыть с помощью	open with
+панель команд	command bar
+поиск дубликатов	duplicate finder
+полка	shelf
+сортировщик	organizer
+строка состояния	status bar
+терминал	terminal
+тест скорости	speed test
+цель F5/F6	F5/F6 target
+● источник	● source
+проверка копии и удаление источника…	checking the copy and deleting the source…

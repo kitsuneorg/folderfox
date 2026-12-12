@@ -1000,7 +1000,34 @@ use std::path::{Path, PathBuf};
         Err(tr("файл не скопировался").to_string())
     }
 
+    /// Opens `path` with its program. The shell call runs on a thread of
+    /// its own: launching a program can show SmartScreen, UAC or a
+    /// compatibility prompt, whose modal message loop on the window's thread
+    /// ran the app's timers while it was busy and crashed it ("RefCell
+    /// already borrowed"). The window waits a moment for the answer, without
+    /// pumping messages; a later error only goes to the log.
     pub fn open(path: &Path) -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owned = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("folderfox-open".into())
+            .spawn(move || {
+                let _com = crate::winutil::ComGuard::sta();
+                let result = open_here(&owned);
+                if let Err(e) = &result {
+                    crate::report::note(format!("open failed: {e}"));
+                }
+                let _ = tx.send(result);
+            })
+            .map_err(|e| e.to_string())?;
+        match rx.recv_timeout(std::time::Duration::from_millis(1500)) {
+            Ok(result) => result,
+            // Still in a prompt: it goes on by itself.
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn open_here(path: &Path) -> Result<(), String> {
         // A file on a phone has no path to hand to its app: copy it out first.
         let copied;
         let path = if crate::fs::is_shell_path(path) {

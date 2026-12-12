@@ -26,16 +26,16 @@ pub struct Preset {
 
 pub const PRESETS: &[Preset] = &[
     Preset { key: "carbon", name: "Карбон", dark: true, colors: crate::design::tokens::DesignTokens::CARBON.legacy_six() },
-    Preset { key: "slate", name: "Сланцевая", dark: true, colors: [0x16181d, 0x1e2128, 0xe6e9ef, 0x8b92a2, 0x2c313c, 0x282d37] },
-    Preset { key: "graphite", name: "Графит", dark: true, colors: [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x8c8f94, 0x393b40, 0x35373b] },
+    Preset { key: "slate", name: "Сланцевая", dark: true, colors: [0x16181d, 0x1e2128, 0xe6e9ef, 0x8e95a5, 0x2c313c, 0x282d37] },
+    Preset { key: "graphite", name: "Графит", dark: true, colors: [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x9ea1a6, 0x393b40, 0x35373b] },
     Preset { key: "midnight", name: "Полночь", dark: true, colors: [0x0f172a, 0x162033, 0xe2e8f0, 0x94a3b8, 0x25324a, 0x1e2a44] },
     Preset { key: "oled", name: "Чёрная", dark: true, colors: [0x000000, 0x0a0a0a, 0xe5e5e5, 0x8a8a8a, 0x1f1f1f, 0x1a1a1a] },
     Preset { key: "forest", name: "Лес", dark: true, colors: [0x15201b, 0x1b2a23, 0xdce8e0, 0x8aa396, 0x2a3d33, 0x24362d] },
     Preset { key: "coffee", name: "Кофе", dark: true, colors: [0x211b17, 0x2b231e, 0xece3da, 0xa3958a, 0x3d322b, 0x372d26] },
     Preset { key: "plum", name: "Слива", dark: true, colors: [0x1d1724, 0x261e30, 0xe9e1f2, 0x9d90ad, 0x382c46, 0x31263e] },
-    Preset { key: "paper", name: "Бумага", dark: false, colors: [0xfbf7ef, 0xf2ecdf, 0x2b2620, 0x7a6f62, 0xe0d7c5, 0xe9e1d1] },
-    Preset { key: "frost", name: "Иней", dark: false, colors: [0xf7f9fc, 0xeef2f8, 0x1e2633, 0x667085, 0xd9e0ea, 0xe3e9f2] },
-    Preset { key: "mint", name: "Мята", dark: false, colors: [0xf5fbf8, 0xe9f5ef, 0x1d2a24, 0x5f7a6d, 0xd3e6dc, 0xdeefe6] },
+    Preset { key: "paper", name: "Бумага", dark: false, colors: [0xfbf7ef, 0xf2ecdf, 0x2b2620, 0x6d6255, 0xe0d7c5, 0xe9e1d1] },
+    Preset { key: "frost", name: "Иней", dark: false, colors: [0xf7f9fc, 0xeef2f8, 0x1e2633, 0x5e687d, 0xd9e0ea, 0xe3e9f2] },
+    Preset { key: "mint", name: "Мята", dark: false, colors: [0xf5fbf8, 0xe9f5ef, 0x1d2a24, 0x546f62, 0xd3e6dc, 0xdeefe6] },
     Preset { key: "contrast", name: "Контрастная", dark: false, colors: [0xffffff, 0xf0f0f0, 0x000000, 0x3a3a3a, 0x8a8a8a, 0xdcdcdc] },
 ];
 
@@ -326,6 +326,19 @@ mod tests {
         }
         assert_eq!(parse("#FF8000").map(hex).as_deref(), Some("ff8000"));
         assert!(parse("12345").is_none() && parse("zzzzzz").is_none());
+    }
+
+    #[test]
+    fn muted_text_reads_on_every_surface() {
+        // Dimmed text on the background, the panel and the hover colour of
+        // every preset: WCAG AA for normal text, no rounding.
+        for p in PRESETS {
+            let [bg, panel, _, muted, _, hover] = p.colors;
+            for (surface, what) in [(bg, "background"), (panel, "panel"), (hover, "hover")] {
+                let r = crate::design::tokens::contrast_ratio(muted, surface);
+                assert!(r >= 4.5, "{}: muted on {what} is {r:.2}", p.key);
+            }
+        }
     }
 
     #[test]
