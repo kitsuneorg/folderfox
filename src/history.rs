@@ -19,6 +19,10 @@ pub enum UndoEntry {
     /// A file created from the menu with these contents.
     NewFile { path: PathBuf, bytes: Vec<u8> },
     Move(Vec<(PathBuf, PathBuf)>),
+    /// A move whose undo failed halfway: (where it came from, where the
+    /// user put it, where it is now). Undo brings it from where it is now;
+    /// redo puts it where the user put it, never in the hidden folder.
+    MoveBack(Vec<(PathBuf, PathBuf, PathBuf)>),
     Copy(Vec<PathBuf>),
 }
 
@@ -209,58 +213,10 @@ fn apply_inverse_with(
             }
         }
         UndoEntry::Move(pairs) => {
-            // Check every pair first, so a doomed undo changes nothing.
-            for (orig, curr) in pairs {
-                if std::fs::symlink_metadata(curr).is_err() {
-                    return Err(trf("Не найден файл: {}", &[&crate::fs::display_name(curr)]));
-                }
-                if std::fs::symlink_metadata(orig).is_ok() && !crate::util::path_eq(curr, orig) {
-                    return Err(trf("Уже существует: {}", &[&crate::fs::display_name(orig)]));
-                }
-            }
-            let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
-            for (k, (orig, curr)) in pairs.iter().enumerate() {
-                let result = if orig.parent().is_some_and(|p| std::fs::create_dir_all(p).is_err()) {
-                    Err(crate::ops::Across { message: trf("Не удалось создать папку для {}", &[&crate::fs::display_name(orig)]), now_at: None })
-                } else if std::fs::symlink_metadata(orig).is_ok() && !crate::util::path_eq(curr, orig) {
-                    Err(crate::ops::Across { message: trf("Уже существует: {}", &[&crate::fs::display_name(orig)]), now_at: None })
-                } else {
-                    relocate(curr, orig)
-                };
-                let Err(failed) = result else {
-                    moved.push((curr.clone(), orig.clone()));
-                    continue;
-                };
-                // Where each item is now, for the entry kept on the stack.
-                let mut now: Vec<(PathBuf, PathBuf)> = pairs.clone();
-                if let Some(at) = &failed.now_at {
-                    now[k].1 = at.clone();
-                }
-                // Put back what was already moved: the entry stays whole.
-                for (i, (back_from, back_to)) in moved.iter().enumerate().rev() {
-                    match relocate(back_to, back_from) {
-                        Ok(()) => {}
-                        Err(e) => now[i].1 = e.now_at.unwrap_or_else(|| back_to.clone()),
-                    }
-                }
-                let mut message = trf("Не удалось вернуть {}: {}", &[&crate::fs::display_name(curr), &failed.message]);
-                if let Some(at) = &failed.now_at {
-                    message = trf("{}. Сейчас он в {}", &[&message, &at.display()]);
-                }
-                if now != *pairs {
-                    *fixed = Some(UndoEntry::Move(now));
-                }
-                return Err(message);
-            }
-            crate::tags::queue_moves(&moved);
-            let dirs = collect_dirs(moved.iter().flat_map(|(a, b)| [a.clone(), b.clone()]));
-            let msg = if is_redo {
-                trf("Повторено перемещение ({})", &[&moved.len()])
-            } else {
-                trf("Отменено перемещение ({})", &[&moved.len()])
-            };
-            Ok((Some(UndoEntry::Move(moved)), UndoResult { message: msg, affected_dirs: dirs }))
+            let triples = pairs.iter().map(|(orig, curr)| (orig.clone(), curr.clone(), curr.clone())).collect();
+            move_back(triples, is_redo, fixed, relocate)
         }
+        UndoEntry::MoveBack(triples) => move_back(triples.clone(), is_redo, fixed, relocate),
         UndoEntry::Copy(created) => {
             let existing: Vec<PathBuf> = created.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
             if existing.is_empty() {
@@ -271,6 +227,70 @@ fn apply_inverse_with(
             Ok((None, UndoResult { message: trf("Копии отправлены в корзину ({})", &[&existing.len()]), affected_dirs: dirs }))
         }
     }
+}
+
+/// Brings each item from where it is now back to where it came from
+/// (`(orig, dest, now)`); the inverse moves it to `dest` again. On an error
+/// what moved goes back, and `fixed` gets the entry with the real places.
+fn move_back(
+    triples: Vec<(PathBuf, PathBuf, PathBuf)>,
+    is_redo: bool,
+    fixed: &mut Option<UndoEntry>,
+    relocate: Relocate,
+) -> Result<(Option<UndoEntry>, UndoResult), String> {
+    // Check every item first, so a doomed undo changes nothing.
+    for (orig, _, now) in &triples {
+        if std::fs::symlink_metadata(now).is_err() {
+            return Err(trf("Не найден файл: {}", &[&crate::fs::display_name(now)]));
+        }
+        if std::fs::symlink_metadata(orig).is_ok() && !crate::util::path_eq(now, orig) {
+            return Err(trf("Уже существует: {}", &[&crate::fs::display_name(orig)]));
+        }
+    }
+    // (from, to) as moved now, and the inverse for redo.
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(triples.len());
+    let mut inverse: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(triples.len());
+    for (k, (orig, dest, now)) in triples.iter().enumerate() {
+        let result = if orig.parent().is_some_and(|p| std::fs::create_dir_all(p).is_err()) {
+            Err(crate::ops::Across { message: trf("Не удалось создать папку для {}", &[&crate::fs::display_name(orig)]), now_at: None })
+        } else if std::fs::symlink_metadata(orig).is_ok() && !crate::util::path_eq(now, orig) {
+            Err(crate::ops::Across { message: trf("Уже существует: {}", &[&crate::fs::display_name(orig)]), now_at: None })
+        } else {
+            relocate(now, orig)
+        };
+        let Err(failed) = result else {
+            moved.push((now.clone(), orig.clone()));
+            inverse.push((dest.clone(), orig.clone()));
+            continue;
+        };
+        // Where each item is now, for the entry kept on the stack.
+        let mut places = triples.clone();
+        if let Some(at) = &failed.now_at {
+            places[k].2 = at.clone();
+        }
+        // Put back what was already moved: the entry stays whole.
+        for (i, (back_to, back_from)) in moved.iter().enumerate().rev() {
+            if let Err(e) = relocate(back_from, back_to) {
+                places[i].2 = e.now_at.unwrap_or_else(|| back_from.clone());
+            }
+        }
+        let mut message = trf("Не удалось вернуть {}: {}", &[&crate::fs::display_name(now), &failed.message]);
+        if let Some(at) = &failed.now_at {
+            message = trf("{}. Сейчас он в {}", &[&message, &at.display()]);
+        }
+        if places != triples {
+            *fixed = Some(UndoEntry::MoveBack(places));
+        }
+        return Err(message);
+    }
+    crate::tags::queue_moves(&moved);
+    let dirs = collect_dirs(moved.iter().chain(&inverse).flat_map(|(a, b)| [a.clone(), b.clone()]));
+    let msg = if is_redo {
+        trf("Повторено перемещение ({})", &[&moved.len()])
+    } else {
+        trf("Отменено перемещение ({})", &[&moved.len()])
+    };
+    Ok((Some(UndoEntry::Move(inverse)), UndoResult { message: msg, affected_dirs: dirs }))
 }
 
 /// A rename, or across file systems (where a rename fails) a real move.
@@ -407,17 +427,22 @@ mod tests {
         let r = super::apply_inverse_with(&entry, false, &mut fixed, &|from, to| crate::ops::move_across(from, to));
         crate::ops::FAIL_FINAL_RENAME.with(|f| f.set(false));
         let err = r.unwrap_err();
-        let Some(UndoEntry::Move(now)) = fixed else { panic!("the entry is fixed: {err}") };
-        let at = &now[0].1;
+        let Some(UndoEntry::MoveBack(now)) = fixed else { panic!("the entry is fixed: {err}") };
+        let at = &now[0].2;
+        assert_eq!(now[0].1, d.join("b/x (2)"), "where the user put it is kept");
         assert!(at.to_string_lossy().contains(".folderfox-undo-"), "{at:?}");
         assert_eq!(std::fs::read_to_string(at).unwrap(), "2");
         assert!(err.contains(&at.display().to_string()), "{err}");
         // The next undo finds it there.
-        let (_, _) = super::apply_inverse(&UndoEntry::Move(now), false, &mut None).unwrap();
+        let (redo, _) = super::apply_inverse(&UndoEntry::MoveBack(now), false, &mut None).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("a/x")).unwrap(), "2");
         let mut left: Vec<_> = std::fs::read_dir(d.join("a")).unwrap().flatten().map(|e| e.file_name()).collect();
         left.sort();
         assert_eq!(left, vec![std::ffi::OsString::from("x")], "no hidden folder is left");
+        // Redo must use the user's original destination, never the temporary folder.
+        super::apply_inverse(&redo.unwrap(), true, &mut None).unwrap();
+        assert_eq!(std::fs::read(d.join("b/x (2)")).ok().as_deref(), Some(&b"2"[..]));
+        assert!(!d.join("a/x").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

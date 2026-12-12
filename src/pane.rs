@@ -4071,21 +4071,24 @@ impl FilePane {
             }
             let pane = pane.clone();
             // However it closes (Cancel, Esc, OK), this dialog's state goes:
-            // a late answer then finds nothing of it.
-            let (closing, mine) = (pane.clone(), input.entity_id());
+            // a late answer then finds nothing of it. Not every way of closing
+            // calls on_close, so Esc and Cancel clear it themselves.
+            let mine = input.entity_id();
+            let forget = {
+                let pane = pane.clone();
+                move |cx: &mut App| {
+                    let _ = pane.update(cx, |pane, _| pane.forget_name_dialog(mine));
+                }
+            };
+            let (on_esc, on_closed, on_cancel_btn) = (forget.clone(), forget.clone(), forget);
             dialog
                 .title(title)
                 .w(crate::ui::s(420.))
-                .on_close(move |_, _, cx| {
-                    let _ = closing.update(cx, |pane, _| {
-                        if pane.name_input.as_ref().is_some_and(|i| i.entity_id() == mine) {
-                            pane.name_input = None;
-                            pane._name_sub = None;
-                            pane.name_dialog = None;
-                            pane.name_busy = false;
-                        }
-                    });
+                .on_cancel(move |_, _, cx| {
+                    on_esc(cx);
+                    true
                 })
+                .on_close(move |_, _, cx| on_closed(cx))
                 .child(Input::new(&input))
                 .footer(
                     h_flex()
@@ -4093,9 +4096,10 @@ impl FilePane {
                         .justify_end()
                         .gap_2()
                         .child(
-                            Button::new("name-cancel")
-                                .label(tr("Отмена"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                            Button::new("name-cancel").label(tr("Отмена")).on_click(move |_, window, cx| {
+                                on_cancel_btn(cx);
+                                window.close_dialog(cx);
+                            }),
                         )
                         .child(Button::new("name-ok").primary().label("OK").on_click(
                             move |_, window, cx| {
@@ -4105,6 +4109,16 @@ impl FilePane {
                 )
         });
         self.name_dialog = Some(id);
+    }
+
+    /// Forgets the name dialog of `input` once it is closed (any way).
+    fn forget_name_dialog(&mut self, input: EntityId) {
+        if self.name_input.as_ref().is_some_and(|i| i.entity_id() == input) {
+            self.name_input = None;
+            self._name_sub = None;
+            self.name_dialog = None;
+            self.name_busy = false;
+        }
     }
 
     /// Closes the name dialog (by its id) and forgets it.
@@ -4153,7 +4167,10 @@ impl FilePane {
                         window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx);
                     }
                     this.reload(cx);
-                    this.focus(window, cx);
+                    // Not from a dialog opened meanwhile (a conflict question).
+                    if !window.has_active_dialog(cx) {
+                        this.focus(window, cx);
+                    }
                 });
             })
             .detach();
@@ -4181,7 +4198,10 @@ impl FilePane {
                         window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx);
                     }
                     this.reload(cx);
-                    this.focus(window, cx);
+                    // Not from a dialog opened meanwhile (a conflict question).
+                    if !window.has_active_dialog(cx) {
+                        this.focus(window, cx);
+                    }
                 });
             })
             .detach();
@@ -4230,7 +4250,10 @@ impl FilePane {
                         this.reload(cx);
                         this.reveal = true;
                         this.refresh_sel_stats();
-                        this.focus(window, cx);
+                        // Not from a dialog opened meanwhile (a conflict question).
+                        if !window.has_active_dialog(cx) {
+                            this.focus(window, cx);
+                        }
                     }
                     Err(e) => window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx),
                 }

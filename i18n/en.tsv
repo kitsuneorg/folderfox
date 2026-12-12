@@ -2192,8 +2192,8 @@ SHA-256 НЕ совпадает с буфером обмена: {}	SHA-256 does 
 Отменить операцию	Cancel the operation
 Применить к остальным конфликтам	Apply to the other conflicts
 «{}» уже есть	“{}” already exists
-Копия полная, часть источника осталась	The copy is whole; part of the source stayed
-Неясно, полная ли копия: части источника уже нет или она недоступна. Копия оставлена как	It is unclear whether the copy is whole: part of the source is gone or cannot be read. The copy is kept as
 Не удалось создать папку для {}	Could not create the folder for {}
 Не удалось вернуть {}: {}	Could not bring back {}: {}
 {}. Сейчас он в {}	{}. It is now in {}
+удаление источника…	deleting the source…
+Скопировано в «{}», но в источнике осталось объектов: {} (изменены или новые, не удалились или отменено)	Copied to “{}”, but {} items of the source stayed (changed or new, could not be deleted, or cancelled)

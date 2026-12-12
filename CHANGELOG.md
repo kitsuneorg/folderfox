@@ -5,10 +5,9 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ## [Unreleased]
 
-- **A cancelled or failed move of a folder to another drive on Linux removes its partial copy only when every file of it is still in the source**; otherwise the copy stays under its temporary name. Totals proved nothing: a file mv had already removed and another one added meanwhile could add up to the same.
-- **A failed undo says where the item is now** and remembers it, so the next undo finds it.
-- **The name dialog is closed by its own id**: a rename that finishes late no longer closes another dialog on top, such as a conflict question.
-- **A move to another drive on Linux names the copy only when `mv` says it is whole.** A source that grew meanwhile (a log) or a disk that went away (its empty mount point is still there) no longer passes for a finished move: the copy stays under its temporary name and the error says where. Only "cannot remove" errors mean the copy is whole and some of the source stayed.
+- **A move to another drive on Linux now goes in three stages**: `cp -a` copies to a hidden name (the source is not touched, so a cancel or an error only removes that copy), the whole copy is renamed to the target, and only then is the source deleted, and only what was copied and has not changed since. A file another program wrote meanwhile (a log made anew) stays, and the operation says how much of the source is left; undo then takes the copy away.
+- **A failed undo says where the item is now** and remembers it, so the next undo finds it; redo after that puts it where you had moved it, not in the hidden folder.
+- **The name dialog is closed by its own id**: a rename that finishes late no longer closes another dialog on top, such as a conflict question, nor takes its focus; Cancel and Esc forget it at once.
 - **Esc in the "file already exists" dialog cancels the operation**, and Enter decides nothing. Before, Esc closed the dialog without an answer: the operation waited forever and no window asked about conflicts any more.
 - **The conflict dialog opens at once on a slow share**: sizes and times of both files are read by the operation, not the window.
 - **The offline banner of a network folder shows the real number of items** ("20 000 of 50 000"); 0.3.4 showed 0.

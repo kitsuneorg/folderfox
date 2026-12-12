@@ -975,12 +975,24 @@ pub(super) fn run_job_undo_into(
             undo_moves.push((src.clone(), target));
             continue;
         }
-        // Another file system: the system `mv` keeps owners, xattrs and ACLs.
-        if job.op == FileOp::Move && super::mv::move_item(job, src, &target)? {
-            moved_roots.push(src.clone());
-            done.moves.push((src.clone(), target.clone()));
-            undo_moves.push((src.clone(), target));
-            continue;
+        // Another file system: the system `cp -a` keeps owners, xattrs and
+        // ACLs; the source goes only once the copy is whole.
+        if job.op == FileOp::Move {
+            match super::mv::move_item(job, src, &target)? {
+                super::mv::Moved::NotDone => {}
+                super::mv::Moved::Moved => {
+                    moved_roots.push(src.clone());
+                    done.moves.push((src.clone(), target.clone()));
+                    undo_moves.push((src.clone(), target));
+                    continue;
+                }
+                // The whole copy is there, some of the source stayed: undo
+                // takes the copy away, as for a copy.
+                super::mv::Moved::Copied(why) => {
+                    done.copies.push(target);
+                    return Err(why);
+                }
+            }
         }
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
         if meta.file_type().is_symlink() {
