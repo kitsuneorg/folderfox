@@ -435,7 +435,9 @@ impl Page {
         let (sound, usable) = (p.sound, p.usable());
         let busy = self.busy.is_some();
         let offer = CATALOG.iter().find(|o| o.id == id);
-        let outdated = offer.is_some() && (!sound || m.version != crate::updater::CURRENT_VERSION);
+        let newer = if sound { crate::plugin_updates::available(&id, &m.version) } else { None };
+        let revoked = sound && p.revoked();
+        let outdated = offer.is_some() && (!sound || newer.is_some() || revoked);
         let heading = match offer {
             // Files that are not ours do not describe themselves.
             Some(o) if !sound => Self::heading(tr(o.name).into(), None, tr(o.about).into(), o.permissions, cx),
@@ -454,7 +456,11 @@ impl Page {
                 Button::new(name("update"))
                     .small()
                     .primary()
-                    .label(if sound { tr("Обновить") } else { tr("Установить заново") })
+                    .label(match &newer {
+                        _ if !sound => tr("Установить заново").to_string(),
+                        Some(v) => trf("Обновить до {}", &[v]),
+                        None => tr("Обновить").to_string(),
+                    })
                     .disabled(busy)
                     .on_click(update),
             );
@@ -500,10 +506,14 @@ impl Page {
         self.card(cx)
             .child(h_flex().gap_3().items_start().child(heading).children(sound.then_some(switch)))
             .when(!usable, |d| {
-                let text = if sound {
-                    tr("Плагин сделан для другой версии FolderFox")
+                let text = if !sound {
+                    tr("Файлы плагина изменены или не подписаны, поэтому он не запускается.").to_string()
+                } else if revoked {
+                    tr("В этой версии плагина нашлась уязвимость, она не запускается. Обновите плагин.").to_string()
+                } else if m.api == folderfox_plugin::API {
+                    trf("Плагину нужна FolderFox {} или новее.", &[&m.min_app])
                 } else {
-                    tr("Файлы плагина изменены или не подписаны, поэтому он не запускается.")
+                    tr("Плагин сделан для другой версии FolderFox").to_string()
                 };
                 d.child(div().text_sm().text_color(cx.theme().danger).child(text))
             })
@@ -549,7 +559,18 @@ impl Render for Page {
                 .map(|(good, text)| div().px_1().text_sm().text_color(if good { muted } else { danger }).child(text)),
         )
         .child(
-            h_flex().child(
+            h_flex().gap_2().child(
+                Button::new("plugin-check")
+                    .small()
+                    .ghost()
+                    .label(tr("Проверить обновления"))
+                    .disabled(self.busy.is_some() || list.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mirror = General::get(cx).update_mirror;
+                        let check = move || crate::plugin_updates::fetch(&mirror).map(|_| ());
+                        this.work("check", tr("Список версий плагинов получен"), check, cx)
+                    })),
+            ).child(
                 Button::new("plugin-file")
                     .small()
                     .ghost()

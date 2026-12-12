@@ -117,6 +117,9 @@ pub struct Manifest {
     pub about: Text,
     /// File name of the program, without ".exe".
     pub program: String,
+    /// The oldest FolderFox it works with, empty for any of this API.
+    #[serde(default)]
+    pub min_app: String,
     #[serde(default)]
     pub permissions: Vec<Permission>,
     #[serde(default)]

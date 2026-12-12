@@ -1,0 +1,199 @@
+name: plugins
+
+# A plugin version is released apart from FolderFox: the tag
+# `plugin-<id>-v<version>` builds plugins/<id>, signs the packages, makes a
+# release of their own and adds the version to the signed list of plugins
+# (release `plugins`, file `plugins.json`) that FolderFox reads.
+# Started by hand it only builds, to try the build out.
+on:
+  push:
+    tags: ["plugin-*-v*"]
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: Plugin id (folder in plugins/)
+        default: downloader
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.m.outputs.id }}
+      version: ${{ steps.m.outputs.version }}
+      program: ${{ steps.m.outputs.program }}
+      api: ${{ steps.m.outputs.api }}
+      min_app: ${{ steps.m.outputs.min_app }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: m
+        env:
+          INPUT_PLUGIN: ${{ inputs.plugin }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^plugin-([a-z0-9-]+)-v([0-9][0-9A-Za-z.-]*)$ ]] || { echo "bad tag $GITHUB_REF_NAME" >&2; exit 1; }
+            id="${BASH_REMATCH[1]}"; tagged="${BASH_REMATCH[2]}"
+          else
+            id="$INPUT_PLUGIN"; tagged=""
+          fi
+          [[ "$id" =~ ^[a-z0-9-]+$ && -f "plugins/$id/plugin.json" ]] || { echo "no plugin $id" >&2; exit 1; }
+          m="plugins/$id/plugin.json"
+          version=$(jq -r .version "$m")
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' "plugins/$id/Cargo.toml" | head -1)
+          if [ "$version" != "$crate" ]; then echo "$m has $version, Cargo.toml $crate" >&2; exit 1; fi
+          if [ -n "$tagged" ] && [ "$tagged" != "$version" ]; then echo "tag says $tagged, $m says $version" >&2; exit 1; fi
+          if [ "$(jq -r .id "$m")" != "$id" ]; then echo "$m is not $id" >&2; exit 1; fi
+          {
+            echo "id=$id"
+            echo "version=$version"
+            echo "program=$(jq -r .program "$m")"
+            echo "api=$(jq -r .api "$m")"
+            echo "min_app=$(jq -r '.min_app // ""' "$m")"
+          } >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    env:
+      ID: ${{ needs.meta.outputs.id }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      PROGRAM: ${{ needs.meta.outputs.program }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p "$PROGRAM"
+      - name: Package
+        shell: bash
+        run: |
+          # FolderFox looks for this very name (`plugin_updates::asset`);
+          # the files lie at the top of the archive.
+          mkdir -p stage dist
+          cp "plugins/$ID/plugin.json" "target/release/$PROGRAM.exe" stage/
+          (cd stage && 7z a -tzip "../dist/folderfox-plugin-$ID-v$VERSION-windows-x64.zip" plugin.json "$PROGRAM.exe" > /dev/null)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugin-windows
+          path: dist/*.zip
+
+  linux:
+    needs: meta
+    # 22.04 for an older glibc, as FolderFox itself.
+    runs-on: ubuntu-22.04
+    env:
+      ID: ${{ needs.meta.outputs.id }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      PROGRAM: ${{ needs.meta.outputs.program }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: cargo build --release --locked -p "$PROGRAM"
+      - name: Package
+        run: |
+          mkdir -p dist
+          zip -j "dist/folderfox-plugin-$ID-v$VERSION-linux-x64.zip" "plugins/$ID/plugin.json" "target/release/$PROGRAM"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugin-linux
+          path: dist/*.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/plugin-')
+    needs: [meta, windows, linux]
+    runs-on: ubuntu-latest
+    # One list is changed at a time.
+    concurrency: plugin-list
+    permissions:
+      contents: write
+    env:
+      ID: ${{ needs.meta.outputs.id }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      API: ${{ needs.meta.outputs.api }}
+      MIN_APP: ${{ needs.meta.outputs.min_app }}
+      GH_TOKEN: ${{ github.token }}
+      MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Release notes from the plugin's CHANGELOG
+        run: |
+          section() {
+            awk -v v="$VERSION" '
+              /^## / { if (found) exit; if (index($0, "[" v "]")) { found = 1; next } }
+              found { print }
+            ' "$1"
+          }
+          dir="plugins/$ID"
+          touch notes.md
+          [ -f "$dir/CHANGELOG.md" ] && section "$dir/CHANGELOG.md" > notes.md
+          test -s notes.md || echo "Plugin $ID $VERSION" > notes.md
+          if [ -f "$dir/CHANGELOG.ru.md" ]; then
+            section "$dir/CHANGELOG.ru.md" > notes.ru.md
+            if [ -s notes.ru.md ]; then
+              { printf '\n<details>\n<summary><b>Что нового на русском</b></summary>\n\n'; cat notes.ru.md; printf '\n</details>\n'; } >> notes.md
+            fi
+          fi
+          printf '\nFolderFox installs and updates this plugin itself: Settings → Plugins.\n' >> notes.md
+      # Trusted comment `folderfox-plugin <id> <version> <file>`: such a
+      # signature fits no other plugin, version or file, and no release of
+      # FolderFox itself.
+      - name: Sign
+        run: |
+          # Unsigned plugins can never be installed: better no release.
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then echo "MINISIGN_SECRET_KEY is not set" >&2; exit 1; fi
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends minisign
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+          mkdir out
+          cp artifacts/plugin-windows/*.zip artifacts/plugin-linux/*.zip out/
+          for f in out/*.zip; do
+            minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f" -t "folderfox-plugin $ID $VERSION $(basename "$f")" < /dev/null
+          done
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        with:
+          name: Plugin ${{ needs.meta.outputs.id }} ${{ needs.meta.outputs.version }}
+          prerelease: ${{ contains(needs.meta.outputs.version, '-') }}
+          # The latest release stays the one of FolderFox: its updater reads it.
+          make_latest: false
+          body_path: notes.md
+          files: out/*
+          fail_on_unmatched_files: true
+      # The list: every version with its API and the lowest FolderFox it
+      # needs; `plugins/<id>/lowest.txt`, when there, names the lowest safe
+      # version. The serial grows with each change, so an old list is never
+      # taken again.
+      - name: Add the version to the list of plugins
+        if: ${{ !contains(needs.meta.outputs.version, '-') }}
+        run: |
+          if gh release view plugins > /dev/null 2>&1; then
+            gh release download plugins -p plugins.json -D old || true
+          else
+            gh release create plugins --title "Plugin list" --prerelease --latest=false \
+              --notes "The list of plugin versions FolderFox reads. Nothing here to download by hand."
+          fi
+          lowest=""
+          [ -f "plugins/$ID/lowest.txt" ] && lowest=$(tr -d ' \r\n' < "plugins/$ID/lowest.txt")
+          python3 - "$ID" "$VERSION" "$API" "$MIN_APP" "$lowest" <<'PY'
+          import json, os, sys
+          pid, version, api, min_app, lowest = sys.argv[1:]
+          path = "old/plugins.json"
+          index = json.load(open(path)) if os.path.exists(path) else {"serial": 0, "plugins": {}}
+          entry = index["plugins"].setdefault(pid, {"lowest": "", "versions": []})
+          entry["versions"] = [v for v in entry["versions"] if v["version"] != version]
+          entry["versions"].append({"version": version, "api": int(api), "min_app": min_app})
+          if lowest:
+              entry["lowest"] = lowest
+          index["serial"] += 1
+          json.dump(index, open("plugins.json", "w"), indent=1, sort_keys=True)
+          PY
+          serial=$(python3 -c 'import json; print(json.load(open("plugins.json"))["serial"])')
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m plugins.json -t "folderfox-plugins $serial" < /dev/null
+          gh release upload plugins plugins.json plugins.json.minisig --clobber
+      - name: Forget the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/minisign.key"

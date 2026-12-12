@@ -45,11 +45,13 @@ pub struct Prefs {
     pub off: BTreeSet<String>,
     /// Options by plugin.
     pub values: BTreeMap<String, Values>,
+    /// New versions are installed when the plugin has nothing to do.
+    pub auto_update: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { on: true, off: BTreeSet::new(), values: BTreeMap::new() }
+        Self { on: true, off: BTreeSet::new(), values: BTreeMap::new(), auto_update: true }
     }
 }
 
@@ -59,8 +61,8 @@ impl Prefs {
     }
 }
 
-/// A plugin FolderFox offers to install. The package is an asset of the
-/// release of this very version, signed like the program itself.
+/// A plugin FolderFox offers to install. Its versions are releases of their
+/// own (`plugin_updates`), signed like the program itself.
 pub struct Offer {
     pub id: &'static str,
     pub name: &'static str,
@@ -87,7 +89,12 @@ pub struct Installed {
 impl Installed {
     /// Can be run by this FolderFox.
     pub fn usable(&self) -> bool {
-        self.sound && fits(&self.manifest)
+        self.sound && fits(&self.manifest) && !self.revoked()
+    }
+
+    /// A version with a known hole: it waits for an update.
+    pub fn revoked(&self) -> bool {
+        crate::plugin_updates::cached().is_some_and(|i| i.revoked(&self.manifest.id, &self.manifest.version))
     }
 }
 
@@ -160,7 +167,7 @@ fn reload() {
 
 /// A plugin this FolderFox can talk to.
 pub fn fits(m: &Manifest) -> bool {
-    m.api == API
+    m.api == API && crate::plugin_updates::app_is(&m.min_app)
 }
 
 /// Values of `fields`: the saved ones, else the defaults.
@@ -173,23 +180,41 @@ pub fn filled(fields: &[Field], saved: Option<&Values>) -> Values {
 
 // ---- Packages ----
 
-/// `folderfox-v0.2.0-plugin-downloader-windows-x64.zip`, as CI names it.
-pub fn asset(id: &str, version: &str) -> String {
+/// How FolderFox 0.3.2 and older named the plugin in its own release:
+/// `folderfox-v0.2.0-plugin-downloader-windows-x64.zip`. Installed ones are
+/// still run.
+fn old_asset(id: &str, version: &str) -> String {
     let os = if cfg!(windows) { "windows" } else { "linux" };
     format!("folderfox-v{version}-plugin-{id}-{os}-x64.zip")
 }
 
-/// Installs a plugin of the catalogue: from the `plugins` folder next to the
-/// program when the package is there, else from the release.
+/// Installs the newest version of a plugin of the catalogue: from the
+/// `plugins` folder next to the program when a package is there (test
+/// builds), else the one the list of plugins names.
 pub fn install_offer(id: &str, mirror: &str) -> Result<(), String> {
-    let version = crate::updater::CURRENT_VERSION;
-    let name = asset(id, version);
-    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("plugins").join(&name)));
-    let (zip, sig) = match beside.filter(|p| p.is_file()) {
-        Some(p) => read_package(&p)?,
-        None => crate::updater::download_with_signature(mirror, version, &name, MAX_PACKAGE)?,
-    };
+    if let Some(p) = beside(id) {
+        let (zip, sig) = read_package(&p)?;
+        return install(&zip, &sig, Some(id));
+    }
+    let index = crate::plugin_updates::fetch(mirror)
+        .map_err(|e| trf("Не удалось получить список плагинов: {}", &[&e]))?;
+    let release = index.pick(id).ok_or_else(|| tr("Для этой версии FolderFox нет подходящей версии плагина. Обновите FolderFox.").to_string())?;
+    let url = crate::plugin_updates::package_url(id, &release.version);
+    let (zip, sig) = crate::updater::download_pair(mirror, &url, MAX_PACKAGE)?;
     install(&zip, &sig, Some(id))
+}
+
+/// A package of `id` in the `plugins` folder next to the program.
+fn beside(id: &str) -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("plugins");
+    let start = format!("folderfox-plugin-{id}-v");
+    let end = crate::plugin_updates::asset(id, "").split_off(start.len());
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&start) && n.ends_with(&end)))
+        .max()
 }
 
 /// Installs a package the user picked. It needs our signature like any other.
@@ -215,14 +240,21 @@ struct Package {
 /// Checks the signature and reads the package. Nothing of it is looked at
 /// before the signature is known to be ours.
 fn open_package(zip: &[u8], sig: &str, key: &str) -> Result<Package, String> {
-    let (version, name) = crate::updater::signed_for(zip, sig, key)
+    let comment = crate::updater::signed_text(zip, sig, key)
         .map_err(|e| trf("Подпись плагина не подходит, он не установлен: {}", &[&e]))?;
     let files = unpack(zip)?;
     let manifest = files.iter().find(|(n, _)| n == "plugin.json").ok_or("no plugin.json in the package")?;
     let manifest = Manifest::parse(std::str::from_utf8(&manifest.1).map_err(|e| e.to_string())?)?;
-    // Another file of a release, renamed, is not a plugin.
-    if version != manifest.version || name != asset(&manifest.id, &version) {
-        return Err(format!("signed as {name} {version}"));
+    // Another file of a release, renamed, is not a plugin; nor is another
+    // plugin or version under this name.
+    let (id, version) = (&manifest.id, &manifest.version);
+    let signed = match comment.split(' ').collect::<Vec<_>>()[..] {
+        ["folderfox-plugin", i, v, name] => i == id && v == version && name == crate::plugin_updates::asset(id, v),
+        ["folderfox", v, name] => v == version && name == old_asset(id, v),
+        _ => false,
+    };
+    if !signed {
+        return Err(trf("Подпись сделана для другого файла: {}", &[&comment]));
     }
     let program = manifest.program_file();
     if !files.iter().any(|(n, _)| *n == program) {
@@ -316,8 +348,9 @@ fn install(zip: &[u8], sig: &str, expected: Option<&str>) -> Result<(), String> 
     let root = root().ok_or("no folder for plugins")?;
     let package = open_package(zip, sig, &crate::updater::plugin_key())?;
     // An old package with a known hole has a good signature too.
-    if package.manifest.version != crate::updater::CURRENT_VERSION {
-        return Err(tr("Плагин сделан для другой версии FolderFox").into());
+    let index = crate::plugin_updates::cached();
+    if index.is_some_and(|i| i.revoked(&package.manifest.id, &package.manifest.version)) {
+        return Err(tr("Эта версия плагина небезопасна и отозвана. Установите новую.").into());
     }
     let id = install_into(&root, &package, zip, sig, expected)?;
     crate::report::note(format!("plugin {id} installed"));
@@ -461,6 +494,11 @@ fn leave(child: &mut Child) {
 }
 
 /// Closes the input of a running plugin and waits for it to leave.
+/// The plugin's program runs now: it has work.
+pub fn running(id: &str) -> bool {
+    lock(&SESSIONS).contains_key(id)
+}
+
 pub fn stop(id: &str) {
     let Some(session) = lock(&SESSIONS).remove(id) else { return };
     drop(session.tx);
@@ -740,7 +778,7 @@ fn show_job(plugin: &str, jobs: &Jobs, state: folderfox_plugin::Job) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write as _;
 
@@ -748,7 +786,7 @@ mod tests {
     fn the_catalogue_tells_what_the_plugin_says() {
         let m = Manifest::parse(include_str!("../plugins/downloader/plugin.json")).unwrap();
         let offer = CATALOG.iter().find(|o| o.id == m.id).unwrap();
-        assert_eq!(m.version, crate::updater::CURRENT_VERSION);
+        assert!(crate::plugin_updates::app_is(&m.min_app), "{}", m.min_app);
         assert_eq!(m.permissions, offer.permissions);
         assert_eq!((m.name.get("ru"), m.about.get("ru")), (offer.name, offer.about));
         let english = include_str!("../i18n/en.tsv");
@@ -771,7 +809,7 @@ mod tests {
     }
 
     /// A key made for the test, as minisign writes it.
-    fn key(seed: u8) -> (ed25519_dalek::SigningKey, String) {
+    pub(crate) fn key(seed: u8) -> (ed25519_dalek::SigningKey, String) {
         use base64::Engine as _;
         let secret = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let mut public = b"Ed\x01\x02\x03\x04\x05\x06\x07\x08".to_vec();
@@ -780,7 +818,7 @@ mod tests {
     }
 
     /// What `minisign -S -t <comment>` makes.
-    fn sign(secret: &ed25519_dalek::SigningKey, data: &[u8], comment: &str) -> String {
+    pub(crate) fn sign(secret: &ed25519_dalek::SigningKey, data: &[u8], comment: &str) -> String {
         use base64::Engine as _;
         use blake2::Digest as _;
         use ed25519_dalek::Signer as _;
@@ -799,7 +837,7 @@ mod tests {
     }
 
     fn comment(id: &str) -> String {
-        format!("folderfox 1 {}", asset(id, "1"))
+        format!("folderfox-plugin {id} 1 {}", crate::plugin_updates::asset(id, "1"))
     }
 
     #[test]
@@ -847,11 +885,14 @@ mod tests {
         assert!(open_package(&zip, &sign(&theirs, &zip, &comment("demo")), &public).is_err());
         // One more byte; signed as another plugin, version or file of the release.
         assert!(open_package(&[&zip[..], b"x"].concat(), &good, &public).is_err());
-        for name in [comment("other"), comment("demo").replace(" 1 ", " 2 "), "folderfox 1 folderfox-v1.zip".into()] {
+        let other = comment("demo").replacen("demo", "other", 1);
+        for name in [comment("other"), other, comment("demo").replace(" 1 ", " 2 "), "folderfox 1 folderfox-v1.zip".into()] {
             assert!(open_package(&zip, &sign(&ours, &zip, &name), &public).is_err(), "{name}");
         }
         // The comment cannot be changed under a good signature.
-        assert!(open_package(&zip, &good.replace("folderfox 1 ", "folderfox 2 "), &public).is_err());
+        assert!(open_package(&zip, &good.replace(" demo 1 ", " demo 2 "), &public).is_err());
+        // A plugin from the release of FolderFox 0.3.2 and older still opens.
+        assert!(open_package(&zip, &sign(&ours, &zip, &format!("folderfox 1 {}", old_asset("demo", "1"))), &public).is_ok());
     }
 
     #[test]

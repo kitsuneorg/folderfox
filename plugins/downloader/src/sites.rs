@@ -288,6 +288,12 @@ fn video_args(task: &Task, cookies: Option<&Path>) -> Vec<String> {
         None if !task.referer.is_empty() => add(&["--referer", task.referer]),
         None => {}
     }
+    // Signed playlists (Fansly, CloudFront and the like) list their parts
+    // without the signature; the site's player adds the playlist's query to
+    // every request, so yt-dlp must too, or each part answers 403.
+    if task.stream && task.url.split('#').next().is_some_and(|u| u.contains('?')) {
+        add(&["--extractor-args", "generic:fragment_query;variant_query"]);
+    }
     if task.rate > 0 {
         add(&["--limit-rate", &task.rate.to_string()]);
     }
@@ -502,6 +508,10 @@ mod tests {
         assert!(has(&args, "--output", "100%% real_ part 1.%(ext)s"), "{args:?}");
         assert!(has(&args, "--referer", "https://site.example/") && has(&args, "--user-agent", "Browser"));
         assert!(has(&args, "--add-headers", "Origin:https://site.example"));
+        assert!(has(&args, "--extractor-args", "generic:fragment_query;variant_query"));
+        let plain = Task { url: "https://cdn.example/a/master.m3u8", ..stream };
+        assert!(!video_args(&plain, None).iter().any(|a| a == "--extractor-args"));
+        let stream = Task { url: "https://cdn.example/a/master.M3U8?t=1", ..plain };
         // Another video of this name is not taken for the same; a part of this one is.
         std::fs::write(dir.join("100% real_ part 1.mp4.part"), b"").unwrap();
         assert!(has(&video_args(&stream, None), "--output", "100%% real_ part 1.%(ext)s"));

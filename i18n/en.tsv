@@ -2155,3 +2155,15 @@ SHA-256 НЕ совпадает с буфером обмена: {}	SHA-256 does 
 Открыть вкладку «Загрузки»	Open the Downloads tab
 Загрузки  {}	Downloads  {}
 {}/с	{}/s
+Плагин обновлён: {}	Plugin updated: {}
+Не удалось получить список плагинов: {}	Could not get the list of plugins: {}
+Для этой версии FolderFox нет подходящей версии плагина. Обновите FolderFox.	There is no version of the plugin for this version of FolderFox. Update FolderFox.
+Эта версия плагина небезопасна и отозвана. Установите новую.	This version of the plugin is unsafe and withdrawn. Install a new one.
+Обновить до {}	Update to {}
+В этой версии плагина нашлась уязвимость, она не запускается. Обновите плагин.	A vulnerability was found in this version of the plugin, so it does not start. Update the plugin.
+Плагину нужна FolderFox {} или новее.	The plugin needs FolderFox {} or newer.
+Список версий плагинов получен	The list of plugin versions is up to date
+Обновлять плагины сами	Update plugins by themselves
+Плагины выходят чаще, чем FolderFox. Раз в день FolderFox смотрит, есть ли их новые версии, и ставит, когда плагин ничем не занят. Подпись проверяется у каждой версии.	Plugins come out more often than FolderFox. Once a day FolderFox looks for their new versions and installs them when the plugin is idle. The signature of every version is checked.
+Список плагинов старее уже полученного ({} < {})	The list of plugins is older than the one already got ({} < {})
+Подпись сделана для другого файла: {}	The signature was made for another file: {}

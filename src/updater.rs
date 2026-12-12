@@ -251,13 +251,9 @@ pub fn plugin_key() -> String {
     }
 }
 
-/// The version and the file name `data` was signed for.
-pub fn signed_for(data: &[u8], sig_text: &str, pubkey: &str) -> Result<(String, String), String> {
-    let comment = signed_comment(data, sig_text, pubkey)?;
-    match comment.split(' ').collect::<Vec<_>>()[..] {
-        ["folderfox", version, name] => Ok((version.to_string(), name.to_string())),
-        _ => Err(format!("signed for '{comment}'")),
-    }
+/// The trusted comment of a good signature of `data`.
+pub fn signed_text(data: &[u8], sig_text: &str, pubkey: &str) -> Result<String, String> {
+    signed_comment(data, sig_text, pubkey)
 }
 
 /// The signature of `data` is ours and was made for `want` (its trusted comment).
@@ -277,23 +273,16 @@ fn signed_comment(data: &[u8], sig_text: &str, pubkey: &str) -> Result<String, S
     Ok(sig.trusted_comment().trim().to_string())
 }
 
-/// Downloads a file of the release `version` with its signature. The caller
-/// checks them.
-pub fn download_with_signature(
-    mirror: &str,
-    version: &str,
-    name: &str,
-    max_bytes: u64,
-) -> Result<(Vec<u8>, String), String> {
+/// Downloads `url` and `url.minisig`. The caller checks them.
+pub fn download_pair(mirror: &str, url: &str, max_bytes: u64) -> Result<(Vec<u8>, String), String> {
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(300)))
         .https_only(true)
         .build()
         .new_agent();
-    let url = format!("https://github.com/kitsuneorg/folderfox/releases/download/v{version}/{name}");
     let sig = download_text(&agent, &apply_mirror(mirror, &format!("{url}.minisig")), 16 * 1024)?;
-    let data = download_bytes(&agent, &apply_mirror(mirror, &url), max_bytes)?;
+    let data = download_bytes(&agent, &apply_mirror(mirror, url), max_bytes)?;
     Ok((data, sig))
 }
 

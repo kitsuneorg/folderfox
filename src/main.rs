@@ -84,6 +84,7 @@ mod place_names;
 mod portal;
 mod palette;
 mod perf;
+mod plugin_updates;
 mod plugins;
 mod plugins_ui;
 mod programs_ui;
@@ -369,6 +370,7 @@ fn main() {
             workspace::serve_api(rx, cx);
         }
         updater::start_background(cx);
+        plugin_updates::start_background(cx);
         if !start_hidden {
             cx.activate(true);
         }

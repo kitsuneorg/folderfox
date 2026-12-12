@@ -150,6 +150,10 @@ the fly; more languages can be added as JSON files.
   used. FolderFox works the same without them.
 - Only packages signed with the release key are installed. Before every start
   the files are compared with the signed package.
+- Plugins are released apart from FolderFox, as often as they need, and
+  update by themselves once a day when they have nothing to do (a switch in
+  Settings → Plugins). A version with a known hole is withdrawn and does not
+  start.
 - **Downloader**: files, videos, sound, pictures and torrents by link, with
   pause and resume; m3u8 videos and all photos of an account too. Uses yt-dlp,
   gallery-dl and aria2 and fetches them when needed (on Linux, install `aria2`
@@ -434,8 +438,9 @@ It connects to the network only for:
   folders, LocalSend (off by default);
 - programs you download in Settings → Programs: libmpv, ffmpeg and fzf from
   their releases on GitHub;
-- plugins you install: the package comes from the GitHub releases of this
-  repository. The downloader connects to the links you give it and fetches
+- plugins you install: the package and the signed list of plugin versions
+  come from the GitHub releases of this repository; with plugins installed
+  and their updates on, the list is fetched once a day. The downloader connects to the links you give it and fetches
   yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg.
 
 The browser extension sends links only to FolderFox on this computer. The list

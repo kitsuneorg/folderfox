@@ -3,6 +3,10 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.3.3] - 2026-12-12
+
+- **Plugins are updated on their own**: each plugin version is a release of its own, so a fix of the Downloader no longer waits for a release of FolderFox. Once a day FolderFox fetches the signed list of plugin versions and installs a new one when the plugin has nothing to do; "Update plugins by themselves" in Settings → Plugins turns it off, "Check for updates" there looks at once. A version with a known hole is withdrawn by the list and does not start. Plugins installed with FolderFox 0.3.2 keep working until they update.
+
 ## [0.3.2] - 2026-12-11
 
 - **Downloads are easy to see**: the status bar shows the name, percent and speed of what the Downloader plugin loads, a click opens the list. On Windows the taskbar button shows the progress too.
