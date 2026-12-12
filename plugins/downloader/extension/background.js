@@ -119,13 +119,18 @@ let turn = Promise.resolve();
 const inTurn = (work) => (turn = turn.then(work).catch(() => {}));
 
 function onAnswer(details) {
-  if (details.tabId < 0 || details.statusCode >= 400) return;
+  if (details.statusCode >= 400) return;
   const type = details.responseHeaders?.find((h) => h.name.toLowerCase() === "content-type")?.value;
   const kind = classify(details.url, details.type, type);
   const size = kind === "stream" ? 0 : sizeOf(details.responseHeaders);
   if (!kind || (size > 0 && size < SMALLEST)) return;
-  const item = { url: details.url, kind, size, frame: details.frameId };
-  inTurn(async () => keepMedia(details.tabId, addMedia(await mediaOf(details.tabId), item)));
+  const item = { url: details.url, kind, size, frame: details.tabId < 0 ? 0 : details.frameId };
+  const keep = (tab) => inTurn(async () => keepMedia(tab, addMedia(await mediaOf(tab), item)));
+  if (details.tabId >= 0) return keep(details.tabId);
+  // Asked by a service worker of the site (Fansly and other Angular sites
+  // send all their requests through one): it belongs to the tabs of the site.
+  const origin = originOf(details.initiator ?? details.documentUrl ?? details.originUrl);
+  if (origin) api.tabs.query({ url: `${origin}/*` }).then((tabs) => tabs.forEach((t) => keep(t.id)), () => {});
 }
 
 function onNewPage(details) {
@@ -202,7 +207,7 @@ async function grab({ src }, sender) {
   // Players feed a video in pieces: their list is what to load.
   const streams = (await listMedia(sender.tab.id)).filter((m) => m.kind === "stream");
   const own = streams.filter((m) => m.frame === sender.frameId);
-  const best = (list) => list.find((m) => m.heights?.length) ?? list[0];
+  const best = (list) => list.find((m) => m.heights?.length) ?? highest(list);
   const stream = best(own.length ? own : streams)?.url ?? "";
   return send(page, "video", { referer: page, name, stream });
 }

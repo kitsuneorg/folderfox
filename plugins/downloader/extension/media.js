@@ -8,6 +8,29 @@ const AUDIO_EXT = /\.(mp3|m4a|ogg|oga|opus|flac|wav|aac)$/i;
 const FILE_EXT = /\.(zip|7z|rar|tar|gz|tgz|xz|bz2|zst|iso|img|exe|msi|msix|apk|deb|rpm|appimage|dmg|jar|pdf|docx?|xlsx?|pptx?|odt|ods|epub|fb2|djvu|torrent|csv)$/i;
 const SMALLEST = 100 * 1024;
 
+/** `https://site.example` of a link, "" when it is none. */
+function originOf(url) {
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) ? u.origin : "";
+  } catch {
+    return "";
+  }
+}
+
+/** Height a playlist names, as `video_1080.m3u8` or `720p/index.m3u8`; 0 if none. */
+function heightOf(url) {
+  const path = pathOf(url);
+  const m = /(?:_(\d{3,4})p?|-(\d{3,4})p)\.(?:m3u8|mpd)$/i.exec(path) ?? /\/(\d{3,4})p\/[^/]+\.(?:m3u8|mpd)$/i.exec(path);
+  const h = Number(m?.[1] ?? m?.[2]);
+  return h >= 144 && h <= 4320 ? h : 0;
+}
+
+/** The playlist of the best quality: by the height its name tells, else the newest. */
+function highest(list) {
+  return list.reduce((best, m) => (best && heightOf(best.url) >= heightOf(m.url) ? best : m), undefined);
+}
+
 function pathOf(url) {
   try {
     return new URL(url).pathname;
@@ -83,4 +106,4 @@ function withoutParts(list) {
   return list.filter((m) => !parts.has(m.url));
 }
 
-if (typeof module !== "undefined") module.exports = { classify, sizeOf, addMedia, readPlaylist, withoutParts };
+if (typeof module !== "undefined") module.exports = { classify, sizeOf, addMedia, readPlaylist, withoutParts, originOf, heightOf, highest };
