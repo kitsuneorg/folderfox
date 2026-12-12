@@ -1,13 +1,14 @@
 {
   "api": 1,
   "id": "downloader",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "name": { "en": "Downloader", "ru": "Загрузчик" },
   "about": {
     "en": "Downloads files in several connections with resume, torrents, videos and galleries from sites. Takes links from a browser.",
     "ru": "Скачивает файлы в несколько потоков с докачкой, торренты, видео и галереи с сайтов. Принимает ссылки из браузера."
   },
   "program": "folderfox-plugin-downloader",
+  "min_app": "0.3.3",
   "permissions": ["network", "files", "programs", "browser"],
   "actions": [
     {
