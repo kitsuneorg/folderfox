@@ -32,7 +32,7 @@ pub fn open(path: &Path) -> Result<(), String> {
 
 /// Opens `path` off the window's thread and tells the user if it fails; the
 /// file joins the recent files only once its program has started.
-pub fn open_reporting(path: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+pub fn open_reporting(path: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     use gpui_kit::{AppContext as _, component::WindowExt as _};
     let task = cx.background_spawn(async move {
         let name = crate::fs::display_name(&path);
