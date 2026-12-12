@@ -17,7 +17,7 @@ members = [
 
 [package]
 name = "folderfox"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"

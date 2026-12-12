@@ -595,7 +595,8 @@ impl PickerRoot {
 }
 
 impl Render for PickerRoot {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::set_dpi(window.scale_factor());
         let border = cx.theme().border;
         let bg = cx.theme().background;
         let label = if !self.req.accept_label.is_empty() {

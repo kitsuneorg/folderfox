@@ -735,6 +735,27 @@ pub use queue::{Conflict, ExtractOutcome, JOBS, Job, JobKind, configure_queue, e
 pub(crate) use queue::bin_item_paths;
 use queue::{start_archive_job, start_fetch_job, start_job};
 
+/// Moves `from` to the free path `to` on another file system: copy, then
+/// delete, as a move job does, without a panel. For undo, where a rename
+/// cannot cross volumes. Names must match (the job keeps the name).
+pub fn move_across(from: &Path, to: &Path) -> Result<(), String> {
+    let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else {
+        return Err(tr("плохое имя").into());
+    };
+    if from.file_name() != Some(name) || std::fs::symlink_metadata(to).is_ok() {
+        return Err(crate::i18n::trf("Уже существует: {}", &[&crate::fs::display_name(to)]));
+    }
+    let sources = [from.to_path_buf()];
+    let job = queue::new_job(FileOp::Move, &sources, dir.to_path_buf());
+    // Nothing may ask: no one sees this job.
+    *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Skip);
+    queue::run_job_undo_into(&job, &sources, dir, &mut Default::default())?;
+    if std::fs::symlink_metadata(from).is_ok() {
+        return Err(crate::i18n::trf("Не удалось вернуть {}", &[&crate::fs::display_name(from)]));
+    }
+    Ok(())
+}
+
 /// Downloads a cloud file into the cache as a progress-panel job; the
 /// receiver yields the local copy.
 pub fn cloud_fetch_job(path: PathBuf) -> futures::channel::oneshot::Receiver<Result<PathBuf, String>> {
@@ -842,12 +863,16 @@ use std::path::{Path, PathBuf};
         unsafe {
             let _com = crate::winutil::ComGuard::sta();
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.message())?;
-            let _ = op.SetOperationFlags(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(flags));
+            // Without its flags (undo, recycle) the operation is another
+            // one: a delete instead of a move to the Recycle Bin.
+            op.SetOperationFlags(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(flags)).map_err(|e| e.message())?;
             f(&op).map_err(|e| e.message())?;
             match op.PerformOperations() {
+                // Success may still mean the user stopped some of it.
+                Ok(()) if op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) => Err(tr("отменено").into()),
                 Ok(()) => Ok(()),
                 // Cancelled in the shell's dialog.
-                Err(e) if e.code().0 as u32 == 0x8007_04C7 => Ok(()),
+                Err(e) if e.code().0 as u32 == 0x8007_04C7 => Err(tr("отменено").into()),
                 Err(e) => Err(e.message()),
             }
         }
@@ -2016,6 +2041,93 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("dst/src/x/y/f.txt")).unwrap(), "deep");
         assert!(!d.join("dst/src/x/y/f.txt.folderfox-part").exists());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_move_that_stops_halfway_keeps_what_it_did_undoable() {
+        use crate::history::UndoEntry;
+        let d = tmp("partial-move");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/a.txt"), "A").unwrap();
+        let sources = vec![d.join("src/a.txt"), d.join("src/gone.txt")];
+        let dst = d.join("dst");
+        let job = new_job(FileOp::Move, &sources, dst.clone());
+        let mut done = queue::Done::default();
+        assert!(queue::run_job_undo_into(&job, &sources, &dst, &mut done).is_err());
+        let entries = done.entries();
+        assert!(
+            matches!(entries.as_slice(), [UndoEntry::Move(m)] if m == &vec![(d.join("src/a.txt"), dst.join("a.txt"))]),
+            "{entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_stops_halfway_keeps_its_copies_undoable() {
+        use crate::history::UndoEntry;
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tmp("partial-copy");
+        std::fs::create_dir_all(d.join("src/box")).unwrap();
+        std::fs::write(d.join("src/box/a.txt"), "A").unwrap();
+        std::fs::write(d.join("src/b.txt"), "B").unwrap();
+        std::fs::set_permissions(d.join("src/b.txt"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(d.join("src/b.txt")).is_ok() {
+            return; // root reads everything
+        }
+        let sources = vec![d.join("src/box"), d.join("src/b.txt")];
+        let dst = d.join("dst");
+        let job = new_job(FileOp::Copy, &sources, dst.clone());
+        let mut done = queue::Done::default();
+        assert!(queue::run_job_undo_into(&job, &sources, &dst, &mut done).is_err());
+        let entries = done.entries();
+        assert!(
+            matches!(entries.as_slice(), [UndoEntry::Copy(c)] if c == &vec![dst.join("box/a.txt")]),
+            "{entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_cancel_at_the_last_conflict_is_no_success() {
+        let d = tmp("cancel-last-conflict");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        std::fs::write(d.join("src/a.txt"), "new").unwrap();
+        std::fs::write(d.join("dst/a.txt"), "old").unwrap();
+        let sources = vec![d.join("src/a.txt")];
+        let dst = d.join("dst");
+        let job = new_job(FileOp::Copy, &sources, dst.clone());
+        let result = std::thread::scope(|s| {
+            s.spawn(|| {
+                // Cancel while the job waits for the answer to its question.
+                while job.asking.lock().unwrap().is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                job.request_cancel();
+            });
+            run_job_undo(&job, &sources, &dst)
+        });
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn move_across_moves_a_folder_and_refuses_a_taken_name() {
+        let d = tmp("move-across");
+        std::fs::create_dir_all(d.join("a/box/sub")).unwrap();
+        std::fs::write(d.join("a/box/sub/f.txt"), "F").unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        assert_eq!(move_across(&d.join("a/box"), &d.join("b/box")), Ok(()));
+        assert_eq!(std::fs::read_to_string(d.join("b/box/sub/f.txt")).unwrap(), "F");
+        assert!(!d.join("a/box").exists());
+        std::fs::write(d.join("a/x"), "1").unwrap();
+        std::fs::write(d.join("b/x"), "2").unwrap();
+        assert!(move_across(&d.join("a/x"), &d.join("b/x")).is_err());
+        assert!(move_across(&d.join("a/x"), &d.join("b/y")).is_err(), "the name must stay");
+        assert_eq!(std::fs::read_to_string(d.join("b/x")).unwrap(), "2");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn job_with(op: FileOp, sources: &[PathBuf], dest: &Path, policy: Conflict) -> Job {

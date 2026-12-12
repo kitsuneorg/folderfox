@@ -890,11 +890,10 @@ impl Workspace {
 
     /// Recomputes the automatic scale for the display this window is on.
     fn sync_auto_scale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dpi = window.scale_factor();
-        if (dpi - crate::ui::dpi()).abs() > 0.001 {
-            crate::ui::set_dpi(dpi);
-            cx.refresh_windows();
-        }
+        // The scale factor is taken by each window when it draws; this one
+        // draws again on its new display.
+        crate::ui::set_dpi(window.scale_factor());
+        cx.notify();
         let mut mode = scale_mode(cx);
         let auto = crate::ui::auto_scale_of(window, cx);
         if (mode.auto - auto).abs() < 0.001 {
@@ -2960,42 +2959,93 @@ impl Workspace {
                 .is_ok()
         {
             let name = job.asking.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+            // Both versions side by side: size and time, the newer marked.
+            // Read once, when the question comes.
+            let rows = job.asking_paths.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(from, to)| {
+                let read = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+                (from.clone(), read(&from), to.clone(), read(&to))
+            });
             let job = job.clone();
-            window.open_centered(cx, move |dialog, _, _| {
-                let choice = |id: &'static str, label: &'static str, c: ops::Conflict, all: bool| {
-                    let job = job.clone();
+            let for_all = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            window.open_centered(cx, move |dialog, _, cx| {
+                let muted = cx.theme().muted_foreground;
+                let all_on = for_all.load(std::sync::atomic::Ordering::Relaxed);
+                let choice = |id: &'static str, label: &'static str, c: ops::Conflict| {
+                    let (job, for_all) = (job.clone(), for_all.clone());
                     Button::new(id).small().label(label).on_click(move |_, window, cx| {
-                        job.answer(c, all);
+                        job.answer(c, for_all.load(std::sync::atomic::Ordering::Relaxed));
                         ASKING_CONFLICT.store(false, std::sync::atomic::Ordering::SeqCst);
                         window.close_dialog(cx);
                     })
                 };
+                let version = |label: String, info: Option<(u64, Option<std::time::SystemTime>)>, newer: bool| {
+                    let (size, when) = info.map_or((String::new(), String::new()), |(s, t)| (fs::format_size(s), fs::format_time(t)));
+                    h_flex()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .child(div().w(crate::ui::s(90.)).text_right().child(size))
+                        .child(
+                            div()
+                                .w(crate::ui::s(150.))
+                                .child(if newer { trf("{} · новее", &[&when]) } else { when }),
+                        )
+                };
+                let table = rows.clone().map(|(from, a, to, b)| {
+                    let (ta, tb) = (a.and_then(|x| x.1), b.and_then(|x| x.1));
+                    let a_newer = matches!((ta, tb), (Some(x), Some(y)) if x > y);
+                    let b_newer = matches!((ta, tb), (Some(x), Some(y)) if y > x);
+                    let place = |p: &std::path::Path| p.parent().map(fs::display_name).unwrap_or_default();
+                    v_flex()
+                        .gap_1()
+                        .text_sm()
+                        .child(version(trf("Новый, из «{}»", &[&place(&from)]), a, a_newer))
+                        .child(version(trf("Уже есть, в «{}»", &[&place(&to)]), b, b_newer))
+                });
+                let cancel = {
+                    let job = job.clone();
+                    Button::new("c-cancel").small().ghost().label(tr("Отменить операцию")).on_click(move |_, window, cx| {
+                        job.request_cancel();
+                        ASKING_CONFLICT.store(false, std::sync::atomic::Ordering::SeqCst);
+                        window.close_dialog(cx);
+                    })
+                };
+                let toggle = {
+                    let for_all = for_all.clone();
+                    h_flex()
+                        .id("c-all")
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(gpui_kit::component::checkbox::Checkbox::new("c-all-box").checked(all_on))
+                        .child(div().text_sm().child(tr("Применить к остальным конфликтам")))
+                        .on_click(move |_, window, _| {
+                            for_all.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+                            window.refresh();
+                        })
+                };
                 dialog
-                    .title(tr("Файл уже существует"))
-                    .w(crate::ui::s(520.))
+                    .title(trf("«{}» уже есть", &[&name]))
+                    .w(crate::ui::s(560.))
                     .close_button(false)
                     .overlay_closable(false)
-                    .child(trf("«{}» уже есть в папке назначения.", &[&name]))
-                    .footer(
+                    .child(
                         v_flex()
-                            .gap_2()
+                            .gap_3()
+                            .children(table)
+                            .when(rows.is_none(), |d| {
+                                d.child(div().text_color(muted).child(trf("«{}» уже есть в папке назначения.", &[&name])))
+                            })
+                            .child(toggle),
+                    )
+                    .footer(
+                        h_flex()
                             .w_full()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .justify_end()
-                                    .child(choice("c-replace", tr("Заменить"), ops::Conflict::Replace, false))
-                                    .child(choice("c-skip", tr("Пропустить"), ops::Conflict::Skip, false))
-                                    .child(choice("c-rename", tr("Оставить оба"), ops::Conflict::Rename, false)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .justify_end()
-                                    .child(choice("c-replace-all", tr("Заменять все"), ops::Conflict::Replace, true))
-                                    .child(choice("c-skip-all", tr("Пропускать все"), ops::Conflict::Skip, true))
-                                    .child(choice("c-rename-all", tr("Оставлять оба для всех"), ops::Conflict::Rename, true)),
-                            ),
+                            .gap_2()
+                            .child(cancel)
+                            .child(div().flex_1())
+                            .child(choice("c-skip", tr("Пропустить"), ops::Conflict::Skip))
+                            .child(choice("c-rename", tr("Оставить оба"), ops::Conflict::Rename))
+                            .child(choice("c-replace", tr("Заменить"), ops::Conflict::Replace)),
                     )
             });
         }
@@ -3378,6 +3428,9 @@ mod sidebar;
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         prof_scope!("workspace render");
+        // Each window is drawn on its own: its panes and icons in this frame
+        // take its monitor's scale factor, not that of the last window.
+        crate::ui::set_dpi(window.scale_factor());
         let _part = crate::perf::part("workspace");
         let _frame = crate::perf::frame();
         // FOLDERFOX_PERF_SPIN=1: redraw every frame (measuring without input).
@@ -3407,7 +3460,19 @@ impl Render for Workspace {
         };
         let summary = {
             let _p = crate::perf::part("ws:summary");
-            self.pane().read(cx).summary()
+            let mut text = self.pane().read(cx).summary();
+            // With two panes F5 copies, not refreshes: say where to.
+            let tab = &self.tabs[self.active];
+            if let Some(other) = tab.inactive()
+                && tab.active().read(cx).selection_count() > 0
+            {
+                let key = keymap::shortcut("CopyOrRefresh", cx);
+                let dest = other.read(cx).path.clone();
+                if !key.is_empty() && !fs::is_home(&dest) && !crate::gvfs::is_uri(&dest) {
+                    text = format!("{text} · {}", trf("{} — копировать в «{}»", &[&key, &fs::display_name(&dest)]));
+                }
+            }
+            text
         };
         let theme = cx.theme();
         let (bg, fg, border, muted, hover) =

@@ -1,7 +1,7 @@
 name: build
 
-# Releases only: tests, clippy and smoke checks run locally (Linux) and on a
-# Windows machine before a tag is pushed, so CI minutes go to release builds.
+# Releases only. Tests of every change run in test.yml on both systems; a
+# tag should be pushed for a revision that passed there.
 on:
   push:
     tags: ["v*"]

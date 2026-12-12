@@ -3,6 +3,31 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [Unreleased]
+
+## [0.3.4] - 2026-12-12
+
+- **Permanent delete always asks first**, on Windows too: Shift+Delete there used to delete at once, counting on a question of Windows that never came. The question names the folder and the number of items.
+- **A move to another drive on Linux keeps a copy of unknown state under its temporary name** when the source stops answering (a disk pulled out): it used to be given its final name as if it were whole. The error tells where it is.
+- **What an operation did before an error can be undone**: a move of several items that fails on the second one keeps the first in the history. A move to another drive is undone by a real move, not by a rename that cannot cross drives.
+- **Cancel during the last "file already exists" question cancels**: the operation used to end as done, and so did one cancelled in a dialog of Windows.
+- **Errors of a copy say which file and which step**: reading the source, writing the copy, or replacing the target (with "the old file is kept" when that is so), and where a partial copy is left.
+- **The "file already exists" dialog compares the two files** (size, time, which is newer), has three actions, "Apply to the other conflicts" and "Cancel the operation".
+- **Speed and time left of an operation** count the last seconds of work, not the time in the queue or paused; a skipped file no longer stays in the total of the bar.
+- **Rename and new folder or file no longer stop the window** on a slow share or a phone: done in the background, Enter again waits. On Linux spaces at the ends of a name are kept as typed.
+- **A folder whose watching failed is watched again** (after a while, or on refresh); a burst of changes no longer piles up in memory; a network folder is also read again every 30 seconds, as shares may not tell of changes.
+- **Pause and cancel work while a big tree is counted** and while its folders are made.
+- **Two names that show the same** (old encodings on Linux) are separate rows that can be selected on their own.
+- **Long names are cut in the middle** ("Trip pl…an.md"), keeping the extension in sight (Settings > General > File list, can be turned off).
+- **An empty list says why** — an empty folder, a filter that hides all, only hidden files, no search results — with a button for what to do; an error to open a folder has Retry and Back (can be turned off).
+- **An offline snapshot of a big network folder says how much it shows** ("20 000 of 50 000 shown"), or that its completeness is unknown.
+- **With two panes the status bar says where F5 copies**; a third press of the same letter still goes through the names on that letter.
+- **Thumbnails of big photos no longer take gigabytes at once**: decodes share one memory budget.
+- **The taskbar progress on Windows** shows the window's own operations at most four times a second, also when another window is in front.
+- Names like "COM¹" and "LPT²", which Windows reserves, are refused.
+- Tests run on Linux and Windows for every change in CI.
+- **A running operation keeps its height** in the operations list: its name and its numbers are two lines of their own, so the row no longer jumps when the speed or the time left changes.
+
 ## [0.3.3] - 2026-12-12
 
 - **Plugins are updated on their own**: each plugin version is a release of its own, so a fix of the Downloader no longer waits for a release of FolderFox. Once a day FolderFox fetches the signed list of plugin versions and installs a new one when the plugin has nothing to do; "Update plugins by themselves" in Settings → Plugins turns it off, "Check for updates" there looks at once. A version with a known hole is withdrawn by the list and does not start. Plugins installed with FolderFox 0.3.2 keep working until they update.

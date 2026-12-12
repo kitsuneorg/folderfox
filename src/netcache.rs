@@ -18,6 +18,34 @@ struct Snapshot {
     path: String,
     saved_unix: u64,
     entries: Vec<CachedEntry>,
+    /// How many items the folder had; more than `entries` when cut. None in
+    /// snapshots from before it was kept.
+    #[serde(default)]
+    total: Option<usize>,
+}
+
+/// A snapshot as loaded: its items, when it was taken, and how many the
+/// folder had then (None: not known).
+pub struct Cached {
+    pub entries: Vec<Entry>,
+    pub saved_unix: u64,
+    pub total: Option<usize>,
+}
+
+impl Cached {
+    /// The banner over a folder shown from its snapshot.
+    pub fn banner(&self) -> String {
+        use crate::i18n::trf;
+        let when = format_cached_at(self.saved_unix);
+        match self.total {
+            Some(total) if total > self.entries.len() => trf(
+                "Оффлайн (кэш от {}): показано {} из {} — сетевая папка недоступна",
+                &[&when, &self.entries.len(), &total],
+            ),
+            Some(_) => trf("Оффлайн (кэш от {}) — сетевая папка недоступна", &[&when]),
+            None => trf("Оффлайн (кэш от {}, полнота неизвестна) — сетевая папка недоступна", &[&when]),
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -115,19 +143,20 @@ fn save_in(root: &Path, dir: &Path, entries: &[Entry]) {
             .take(MAX_ENTRIES_PER_FOLDER)
             .map(CachedEntry::from_entry)
             .collect(),
+        total: Some(entries.len()),
     };
     let file = root.join(path_key(dir));
     let _ = crate::util::write_json_atomic(&file, &snap, false);
     evict_old(root);
 }
 
-/// Loads the last known offline snapshot for `dir`, returning `(entries, saved_unix_secs)`.
-pub fn load(dir: &Path) -> Option<(Vec<Entry>, u64)> {
+/// Loads the last known offline snapshot for `dir`.
+pub fn load(dir: &Path) -> Option<Cached> {
     let root = cache_dir()?;
     load_from(&root, dir)
 }
 
-fn load_from(root: &Path, dir: &Path) -> Option<(Vec<Entry>, u64)> {
+fn load_from(root: &Path, dir: &Path) -> Option<Cached> {
     let file = root.join(path_key(dir));
     let text = std::fs::read_to_string(file).ok()?;
     let snap: Snapshot = serde_json::from_str(&text).ok()?;
@@ -135,7 +164,7 @@ fn load_from(root: &Path, dir: &Path) -> Option<(Vec<Entry>, u64)> {
         return None;
     }
     let entries = snap.entries.into_iter().map(CachedEntry::into_entry).collect();
-    Some((entries, snap.saved_unix))
+    Some(Cached { entries, saved_unix: snap.saved_unix, total: snap.total })
 }
 
 fn evict_old(root: &Path) {
@@ -197,13 +226,38 @@ mod tests {
             sample_entry("readme.txt", false, 1234),
         ];
         save_in(&tmp, share, &items);
-        let (loaded, saved_at) = load_from(&tmp, share).expect("snapshot should load");
+        let got = load_from(&tmp, share).expect("snapshot should load");
+        let (loaded, saved_at) = (&got.entries, got.saved_unix);
         assert!(saved_at > 0);
+        assert_eq!(got.total, Some(2));
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].name, "2026");
         assert!(loaded[0].is_dir);
         assert_eq!(loaded[1].name, "readme.txt");
         assert_eq!(loaded[1].size, 1234);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_cut_snapshot_says_how_much_it_shows() {
+        let tmp = std::env::temp_dir().join(format!("folderfox-netcache-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let share = Path::new(r"\\nas.local\big");
+        for (n, cut) in [(MAX_ENTRIES_PER_FOLDER - 1, false), (MAX_ENTRIES_PER_FOLDER, false), (MAX_ENTRIES_PER_FOLDER + 1, true)] {
+            let items: Vec<Entry> = (0..n).map(|i| sample_entry(&format!("f{i}"), false, 1)).collect();
+            save_in(&tmp, share, &items);
+            let got = load_from(&tmp, share).unwrap();
+            assert_eq!(got.entries.len(), n.min(MAX_ENTRIES_PER_FOLDER));
+            assert_eq!(got.total, Some(n));
+            let banner = got.banner();
+            assert_eq!(banner.contains(&n.to_string()), cut, "{banner}");
+        }
+        // A snapshot from before: completeness unknown.
+        let file = tmp.join(path_key(share));
+        let mut snap: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        snap.as_object_mut().unwrap().remove("total");
+        std::fs::write(&file, snap.to_string()).unwrap();
+        assert_eq!(load_from(&tmp, share).unwrap().total, None);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

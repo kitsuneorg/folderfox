@@ -376,7 +376,7 @@ Word, Excel, PowerPoint, письма и другие файлы показыв�
 Не удалось открыть {}: {}	Could not open {}: {}
 Буфер обмена: {}	Clipboard: {}
 Удалить навсегда?	Delete permanently?
-Объектов: {}. Корзина не используется, отменить нельзя.	Items: {}. The trash is not used; this cannot be undone.
+Объектов: {} в папке «{}». Корзина не используется, отменить нельзя.	Items: {} in the folder “{}”. The trash is not used; this cannot be undone.
 Удалить	Delete
 Недопустимое имя	Invalid name
 Ошибка: {}	Error: {}
@@ -2167,3 +2167,29 @@ SHA-256 НЕ совпадает с буфером обмена: {}	SHA-256 does 
 Плагины выходят чаще, чем FolderFox. Раз в день FolderFox смотрит, есть ли их новые версии, и ставит, когда плагин ничем не занят. Подпись проверяется у каждой версии.	Plugins come out more often than FolderFox. Once a day FolderFox looks for their new versions and installs them when the plugin is idle. The signature of every version is checked.
 Список плагинов старее уже полученного ({} < {})	The list of plugins is older than the one already got ({} < {})
 Подпись сделана для другого файла: {}	The signature was made for another file: {}
+Источник недоступен: неясно, полная ли копия. Она оставлена как	The source cannot be read: it is unclear whether the copy is whole. It was left as
+чтение	reading
+запись копии	writing the copy
+замена (прежний файл сохранён)	replacing (the old file is kept)
+сохранение под своим именем	saving under its name
+неполная копия осталась:	a partial copy is left:
+Оффлайн (кэш от {}): показано {} из {} — сетевая папка недоступна	Offline (cached {}): {} of {} shown — network share unavailable
+Оффлайн (кэш от {}, полнота неизвестна) — сетевая папка недоступна	Offline (cached {}, may be incomplete) — network share unavailable
+Сокращать длинные имена посередине	Shorten long names in the middle
+«План…ездки.md» вместо «План поездк…»: видны конец имени и расширение.	“Trip pl…an.md” instead of “Trip pla…”: the end of the name and the extension stay visible.
+Нет совпадений с фильтром	Nothing matches the filter
+Сбросить фильтр	Reset the filter
+Создать папку	Create a folder
+Корзина пуста	The Recycle Bin is empty
+Папка пуста	The folder is empty
+Здесь только скрытые файлы	Only hidden files are here
+Показать скрытые	Show hidden files
+Подсказки в пустом списке	Hints in an empty list
+Почему список пуст и что сделать: создать папку, сбросить фильтр, показать скрытые, повторить.	Why the list is empty and what to do: create a folder, reset the filter, show hidden files, retry.
+{} — копировать в «{}»	{} — copy to “{}”
+{} · новее	{} · newer
+Новый, из «{}»	New, from “{}”
+Уже есть, в «{}»	Already there, in “{}”
+Отменить операцию	Cancel the operation
+Применить к остальным конфликтам	Apply to the other conflicts
+«{}» уже есть	“{}” already exists

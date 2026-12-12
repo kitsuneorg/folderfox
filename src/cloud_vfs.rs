@@ -960,7 +960,9 @@ pub enum NameFix {
 fn windows_reserved(stem: &str) -> bool {
     let up = stem.to_ascii_uppercase();
     matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((up.starts_with("COM") || up.starts_with("LPT")) && up.len() == 4 && up.as_bytes()[3].is_ascii_digit() && up.as_bytes()[3] != b'0')
+        || ((up.starts_with("COM") || up.starts_with("LPT"))
+            && up.chars().count() == 4
+            && up[3..].chars().all(|c| matches!(c, '1'..='9' | '¹' | '²' | '³')))
 }
 
 /// Makes a name safe to use as one path segment. `local` names become files
@@ -1761,6 +1763,9 @@ mod tests {
         assert_eq!(fix("CON", true, true), NameFix::Changed("_CON".into()));
         assert_eq!(fix("com1.txt", true, true), NameFix::Changed("_com1.txt".into()));
         assert_eq!(fix("COM0", true, true), NameFix::Same);
+        assert_eq!(fix("COM¹.txt", true, true), NameFix::Changed("_COM¹.txt".into()));
+        assert_eq!(fix("lpt²", true, true), NameFix::Changed("_lpt²".into()));
+        assert_eq!(fix("COM¹x", true, true), NameFix::Same);
         assert_eq!(fix("name. ", true, true), NameFix::Changed("name".into()));
         assert_eq!(fix("tab\there", true, false), NameFix::Changed("tab_here".into()));
         // For a server: control characters (FTP command injection) and backslashes go.

@@ -625,7 +625,8 @@ pub(crate) fn valid_item_name(name: &str) -> bool {
         let stem = trimmed.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
         let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
             || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.len() == 4
+                // Characters, not bytes: a superscript takes two.
+                && stem.chars().count() == 4
                 && stem[3..].chars().all(|c| c.is_ascii_digit() || "¹²³".contains(c)));
         !device
             && !name.ends_with(['.', ' '])
@@ -820,6 +821,43 @@ enum Change {
     Rescan,
 }
 
+/// Changes of the watched folder not yet applied.
+#[derive(Default)]
+struct Pending {
+    names: HashSet<String>,
+    rescan: bool,
+}
+
+impl Pending {
+    fn add(&mut self, changes: impl IntoIterator<Item = Change>) {
+        for change in changes {
+            match change {
+                Change::Name(_) if self.rescan => {}
+                Change::Name(n) => {
+                    self.names.insert(n);
+                    if self.names.len() > WATCH_PATCH_MAX {
+                        self.rescan = true;
+                        self.names = HashSet::new();
+                    }
+                }
+                Change::Rescan => {
+                    self.rescan = true;
+                    self.names = HashSet::new();
+                }
+            }
+        }
+    }
+
+    fn take(&mut self) -> (HashSet<String>, bool) {
+        (std::mem::take(&mut self.names), std::mem::take(&mut self.rescan))
+    }
+}
+
+/// A folder that could not be watched is tried again after this.
+const WATCH_RETRY: Duration = Duration::from_secs(10);
+/// A network folder is read again this often: shares may not tell.
+const WATCH_POLL: Duration = Duration::from_secs(30);
+
 /// Turns a notify event on `dir` into listing changes. Access events (open,
 /// close without writing) change nothing and are dropped.
 fn classify(dir: &Path, res: notify::Result<notify::Event>) -> Vec<Change> {
@@ -842,7 +880,12 @@ fn classify(dir: &Path, res: notify::Result<notify::Event>) -> Vec<Change> {
         } else if p.parent() == Some(dir)
             && let Some(name) = p.file_name()
         {
-            out.push(Change::Name(name.to_string_lossy().into_owned()));
+            match name.to_str() {
+                Some(name) => out.push(Change::Name(name.to_string())),
+                // A name in an old encoding cannot be found again by its
+                // shown text (several may look the same): read it all.
+                None => out.push(Change::Rescan),
+            }
         } else {
             out.push(Change::Rescan);
         }
@@ -934,6 +977,7 @@ fn format_relative_time(t: std::time::SystemTime) -> String {
     fs::format_time(Some(t))
 }
 
+#[derive(Clone)]
 enum NameMode {
     /// Full path of the item being renamed.
     Rename(PathBuf),
@@ -1060,6 +1104,8 @@ pub struct FilePane {
     /// Hides the type-ahead badge once the prefix expires.
     _typeahead_task: Option<Task<()>>,
     name_input: Option<Entity<InputState>>,
+    /// A rename or a new item is being made off the window's thread.
+    name_busy: bool,
     name_mode: NameMode,
     /// Rebuild generation: a background rebuild applies only if still current.
     rebuild_rev: u64,
@@ -1198,6 +1244,7 @@ impl FilePane {
             typeahead_miss: false,
             _typeahead_task: None,
             name_input: None,
+            name_busy: false,
             name_mode: NameMode::NewFolder,
             prop_cache: HashMap::new(),
             prop_pending: HashSet::new(),
@@ -1895,8 +1942,10 @@ impl FilePane {
                     Ok((entries, None))
                 }
                 Err(err) => {
-                    if is_net && let Some((cached, saved_at)) = crate::netcache::load(&path) {
-                        Ok((cached, Some(saved_at)))
+                    if is_net && let Some(mut cached) = crate::netcache::load(&path) {
+                        let entries = std::mem::take(&mut cached.entries);
+                        let banner = cached.banner();
+                        Ok((entries, Some(banner)))
                     } else {
                         Err(err)
                     }
@@ -1914,7 +1963,7 @@ impl FilePane {
 
     fn apply_listing(
         &mut self,
-        result: std::io::Result<(Vec<Entry>, Option<u64>)>,
+        result: std::io::Result<(Vec<Entry>, Option<String>)>,
         cx: &mut Context<Self>,
     ) {
         self.loading = false;
@@ -1931,12 +1980,9 @@ impl FilePane {
                 self.offline_banner = None;
                 entries
             }
-            Ok((entries, Some(saved_at))) => {
+            Ok((entries, Some(banner))) => {
                 self.error = None;
-                self.offline_banner = Some(trf(
-                    "Оффлайн (кэш от {}) — сетевая папка недоступна",
-                    &[&crate::netcache::format_cached_at(saved_at)],
-                ));
+                self.offline_banner = Some(banner);
                 entries
             }
             Err(e) => {
@@ -2006,10 +2052,10 @@ impl FilePane {
         cx: &mut Context<Self>,
     ) {
         self.rows_rev = self.rows_rev.wrapping_add(1);
-        // Selection keys are names, or full paths for search results.
-        let visible: HashSet<String> =
-            self.listing.rows.iter().map(|&i| self.listing.view[i].key()).collect();
-        self.selected.retain(|key| visible.contains(key));
+        // Selection keys are names, or full paths for search results: the
+        // index of the rows has them all already.
+        let index = &self.listing.row_index;
+        self.selected.retain(|key| index.contains_key(key));
 
         let count = self.listing.rows.len();
         let found = cursor_name.and_then(|name| self.listing.row_of(&name));
@@ -2054,43 +2100,85 @@ impl FilePane {
         }
         self._watcher = None;
         self._watch_task = None;
+        // Taken while it is set up, given back when that fails: a reload or
+        // the timer below tries again.
         self.watched = Some(self.path.clone());
 
         let dir = self.path.clone();
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Change>();
-        let Ok(mut watcher) = notify::recommended_watcher({
-            let dir = dir.clone();
-            move |res: notify::Result<notify::Event>| {
-                for change in classify(&dir, res) {
-                    let _ = tx.unbounded_send(change);
-                }
+        // Changes are gathered here, not queued: a burst of them costs at
+        // most WATCH_PATCH_MAX names, then one "read it all again".
+        let pending: Arc<std::sync::Mutex<Pending>> = Arc::default();
+        let (wake_tx, mut wake_rx) = futures::channel::mpsc::channel::<()>(1);
+        // Off the window's thread: subscribing on a slow network share waits.
+        let setup = cx.background_spawn({
+            let (dir, pending) = (dir.clone(), pending.clone());
+            async move {
+                let mut wake = wake_tx;
+                let mut watcher = notify::recommended_watcher({
+                    let dir = dir.clone();
+                    move |res: notify::Result<notify::Event>| {
+                        pending.lock().unwrap_or_else(|e| e.into_inner()).add(classify(&dir, res));
+                        let _ = wake.try_send(());
+                    }
+                })
+                .ok()?;
+                use notify::Watcher as _;
+                watcher.watch(&dir, notify::RecursiveMode::NonRecursive).ok()?;
+                // A share may not tell of changes: it is also read now and then.
+                Some((watcher, fs::is_network(&dir)))
             }
-        }) else {
-            return;
-        };
-        use notify::Watcher as _;
-        if watcher.watch(&self.path, notify::RecursiveMode::NonRecursive).is_err() {
-            return;
-        }
-        self._watcher = Some(watcher);
+        });
         self._watch_task = Some(cx.spawn(async move |this, cx| {
-            while let Some(first) = rx.next().await {
+            let Some((watcher, poll)) = setup.await else {
+                let _ = this.update(cx, |this, cx| {
+                    if this.watched.as_ref() != Some(&dir) {
+                        return;
+                    }
+                    this.watched = None;
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(WATCH_RETRY).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.watched.is_none() && this.search.is_none() && crate::util::path_eq(&this.path, &dir) {
+                                this.watch(cx);
+                            }
+                        });
+                    })
+                    .detach();
+                });
+                return;
+            };
+            if this.update(cx, |this, _| this._watcher = Some(watcher)).is_err() {
+                return;
+            }
+            loop {
+                let next = wake_rx.next();
+                let woke = if poll {
+                    let timer = Box::pin(cx.background_executor().timer(WATCH_POLL));
+                    match futures::future::select(next, timer).await {
+                        futures::future::Either::Left((woke, _)) => woke.is_some(),
+                        futures::future::Either::Right(_) => {
+                            if this.update(cx, |this, cx| this.reload(cx)).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    next.await.is_some()
+                };
+                if !woke {
+                    break;
+                }
                 // Gather what comes within 150 ms into one update.
                 cx.background_executor().timer(Duration::from_millis(150)).await;
-                let mut names = HashSet::new();
-                let mut rescan = false;
-                for change in std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
-                    match change {
-                        Change::Name(n) => {
-                            names.insert(n);
-                        }
-                        Change::Rescan => rescan = true,
-                    }
-                }
-                if rescan || names.len() > WATCH_PATCH_MAX {
+                let (names, rescan) = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if rescan {
                     if this.update(cx, |this, cx| this.reload(cx)).is_err() {
                         break;
                     }
+                    continue;
+                }
+                if names.is_empty() {
                     continue;
                 }
                 let base = dir.clone();
@@ -2135,6 +2223,57 @@ impl FilePane {
         let keep = self.cursor_entry().map(|e| e.key());
         self.listing.filter = filter;
         self.after_rebuild(keep, None, true, true, false, cx);
+    }
+
+    /// Why the list is empty and what to do, over the empty list: a folder
+    /// with nothing, a filter that hides all, only hidden items, a search
+    /// with no results. None while loading, on an error (it has its own
+    /// line) or when the setting is off.
+    fn render_empty_hint(&self, empty: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let hints = cx.try_global::<crate::settings::General>().is_none_or(|g| g.empty_hints);
+        if !empty || !hints || self.loading || self.error.is_some() || self.in_timeline() {
+            return None;
+        }
+        let entries = &self.listing.entries;
+        let (text, button): (&str, Option<(&str, fn(&mut Self, &mut Window, &mut Context<Self>))>) = if !self.listing.filter.is_empty() {
+            (tr("Нет совпадений с фильтром"), Some((tr("Сбросить фильтр"), |this, window, cx| {
+                this.clear_filter(window, cx);
+                this.set_filter(String::new(), cx);
+            })))
+        } else if self.search.is_some() {
+            (tr("Ничего не найдено"), None)
+        } else if entries.is_empty() {
+            let button: Option<(&str, fn(&mut Self, &mut Window, &mut Context<Self>))> = if self.in_trash() {
+                None
+            } else {
+                Some((tr("Создать папку"), |this, window, cx| this.on_new_folder(&NewFolder, window, cx)))
+            };
+            (if self.in_trash() { tr("Корзина пуста") } else { tr("Папка пуста") }, button)
+        } else {
+            (tr("Здесь только скрытые файлы"), Some((tr("Показать скрытые"), |this, _, cx| this.toggle_hidden(cx))))
+        };
+        let muted = cx.theme().muted_foreground;
+        Some(
+            div()
+                .absolute()
+                .top(crate::ui::s(48.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_sm().text_color(muted).child(text))
+                        .when_some(button, |d, (label, act)| {
+                            d.child(Button::new("empty-hint").xsmall().outline().label(label).on_click(
+                                cx.listener(move |this, _, window, cx| act(this, window, cx)),
+                            ))
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3416,13 +3555,15 @@ impl FilePane {
             return;
         }
         let in_trash = self.in_trash();
-        if cfg!(windows) && !in_trash && !paths.iter().any(|p| crate::cloud_vfs::is_cloud(p) || fs::archive::is_inside(p)) {
-            // The shell asks for confirmation itself.
-            self.run_op(FileOp::DeletePermanently, paths, None, window, cx);
-            return;
-        }
+        // Always asked here: on Windows the fast path deletes before the
+        // shell could ask, and the shell is told not to.
         let pane = cx.entity().downgrade();
         let count = paths.len();
+        let place = paths
+            .first()
+            .and_then(|p| p.parent())
+            .map(fs::display_name)
+            .unwrap_or_default();
         // Enter confirms (the dialog's Confirm action), Esc cancels.
         window.open_centered(cx, move |dialog, _, _| {
             let (pane, paths) = (pane.clone(), paths.clone());
@@ -3446,7 +3587,7 @@ impl FilePane {
                 .child(if in_trash {
                     trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count])
                 } else {
-                    trf("Объектов: {}. Корзина не используется, отменить нельзя.", &[&count])
+                    trf("Объектов: {} в папке «{}». Корзина не используется, отменить нельзя.", &[&count, &place])
                 })
                 .on_ok(confirm)
                 .on_cancel(|_, _, _| true)
@@ -3460,7 +3601,7 @@ impl FilePane {
                                 .label(tr("Отмена"))
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
-                        .child(Button::new("delete-ok").danger().label(tr("Удалить")).on_click(
+                        .child(Button::new("delete-ok").danger().label(tr("Удалить навсегда")).on_click(
                             move |ev, window, cx| {
                                 window.close_dialog(cx);
                                 on_click(ev, window, cx);
@@ -3912,7 +4053,10 @@ impl FilePane {
 
     fn commit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.name_input.clone() else { return };
-        let name = input.read(cx).value().trim().to_string();
+        // Windows drops spaces at the ends of names; elsewhere they are part
+        // of the name as typed (only one of spaces alone is refused).
+        let typed = input.read(cx).value().to_string();
+        let name = if cfg!(windows) || typed.trim().is_empty() { typed.trim().to_string() } else { typed };
         if !valid_item_name(&name) {
             window.push_notification(tr("Недопустимое имя"), cx);
             return;
@@ -3981,69 +4125,46 @@ impl FilePane {
             .detach();
             return;
         }
-        let result = match &self.name_mode {
-            NameMode::Rename(old) if fs::display_name(old) == name => Ok(()),
-            // std::fs::rename replaces an existing target on Windows; refuse,
-            // except for a case-only change of the same file.
-            NameMode::Rename(old)
-                if crate::util::name_key(&fs::display_name(old)) != crate::util::name_key(&name)
-                    && std::fs::symlink_metadata(old.with_file_name(&name)).is_ok() =>
-            {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    trf("«{}» уже существует", &[&name]),
-                ))
-            }
-            // Phones (MTP) have no file system paths: the shell renames there.
-            NameMode::Rename(old) if fs::is_shell_path(old) => ops::shell_rename(old, &name),
-            NameMode::NewFolder if fs::is_shell_path(&self.path) => ops::shell_new_folder(&self.path, &name),
-            NameMode::Rename(old) => {
-                let to = old.with_file_name(&name);
-                let res = std::fs::rename(old, &to);
-                if res.is_ok() {
-                    crate::tags::queue_moves(&[(old.clone(), to.clone())]);
-                    crate::history::record(crate::history::UndoEntry::Rename {
-                        from: old.clone(),
-                        to,
-                    });
-                }
-                res
-            }
-            NameMode::NewFolder => {
-                let dir = self.path.join(&name);
-                let res = std::fs::create_dir(&dir);
-                if res.is_ok() {
-                    crate::history::record(crate::history::UndoEntry::NewFolder(dir));
-                }
-                res
-            }
-            NameMode::NewFile(kind) => {
-                let path = self.path.join(&name);
-                crate::new_file::create(&self.path, &name, kind).map(|bytes| {
-                    if let Some(bytes) = bytes {
-                        crate::history::record(crate::history::UndoEntry::NewFile { path, bytes });
-                    }
-                })
-            }
-        };
-        match result {
-            Ok(()) => {
-                window.close_dialog(cx);
-                self.name_input = None;
-                self._name_sub = None;
-                let key = match (&self.name_mode, self.search.is_some()) {
-                    (NameMode::Rename(old), true) => old.with_file_name(&name).to_string_lossy().into_owned(),
-                    _ => name,
-                };
-                self.selected = HashSet::from([key.clone()]);
-                self.pending_select = Some(key);
-                self.reload(cx);
-                self.reveal = true;
-                self.refresh_sel_stats();
-                self.focus(window, cx);
-            }
-            Err(e) => window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx),
+        // A slow share or a phone would stop the window: done in the
+        // background, and Enter again waits for it.
+        if self.name_busy {
+            return;
         }
+        self.name_busy = true;
+        let (mode, dir, wanted) = (self.name_mode.clone(), self.path.clone(), name.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn({
+                let (mode, dir) = (mode.clone(), dir.clone());
+                async move { make_name(&mode, &dir, &wanted) }
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.name_busy = false;
+                match result {
+                    Ok(()) => {
+                        window.close_dialog(cx);
+                        this.name_input = None;
+                        this._name_sub = None;
+                        // Gone to another folder meanwhile: nothing to select here.
+                        if !crate::util::path_eq(&this.path, &dir) {
+                            return;
+                        }
+                        let key = match (&mode, this.search.is_some()) {
+                            (NameMode::Rename(old), true) => old.with_file_name(&name).to_string_lossy().into_owned(),
+                            _ => name,
+                        };
+                        this.selected = HashSet::from([key.clone()]);
+                        this.pending_select = Some(key);
+                        this.reload(cx);
+                        this.reveal = true;
+                        this.refresh_sel_stats();
+                        this.focus(window, cx);
+                    }
+                    Err(e) => window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Shows the context menu for the selection, or for the folder background.
@@ -4354,7 +4475,8 @@ impl FilePane {
         }
         self.typeahead_at = now;
         let low = ch.to_lowercase();
-        let same_char_repeat = !self.typeahead.is_empty() && self.typeahead == low;
+        // "a", "a", "a": the third press still cycles through names on "a".
+        let same_char_repeat = !self.typeahead.is_empty() && low.chars().count() == 1 && self.typeahead.chars().all(|c| low.starts_with(c));
         self.typeahead.push_str(&low);
 
         let l = &self.listing;
@@ -5516,8 +5638,27 @@ impl Render for FilePane {
         // The list stays rendered on an error, so the pane keeps keyboard
         // focus and Backspace / Alt+Left still work.
         let error = self.error.clone().map(|err| {
-            div().px_4().py_2().text_sm().text_color(cx.theme().danger).child(err)
+            let hints = cx.try_global::<crate::settings::General>().is_none_or(|g| g.empty_hints);
+            v_flex()
+                .px_4()
+                .py_2()
+                .gap_2()
+                .child(div().text_sm().text_color(cx.theme().danger).child(err))
+                .when(hints, |d| {
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("error-retry").xsmall().outline().label(tr("Повторить")).on_click(
+                                cx.listener(|this, _, window, cx| this.on_refresh(&Refresh, window, cx)),
+                            ))
+                            .child(Button::new("error-back").xsmall().ghost().label(tr("Назад")).on_click(
+                                cx.listener(|this, _, window, cx| this.go_back(window, cx)),
+                            )),
+                    )
+                })
         });
+        // No row to show (the folder may still have items, filtered away).
+        let empty_hint = self.render_empty_hint(self.listing.rows.is_empty(), cx);
         let offline = self.offline_banner.clone().map(|msg| {
             let theme = cx.theme();
             h_flex()
@@ -5793,6 +5934,7 @@ impl Render for FilePane {
                         .min_h_0()
                         .child(self.smooth.layer(&self.scroll.0.borrow().base_handle))
                         .child(empty_area(list, cx))
+                        .children(empty_hint)
                         .child(self.render_list_scrollbar()),
                 },
             ))
@@ -5912,15 +6054,65 @@ struct Band {
     live: bool,
 }
 
+/// Renames or makes the item of a name dialog (any thread): the file
+/// system work of [`FilePane::commit_name`].
+fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
+    match mode {
+        NameMode::Rename(old) if fs::display_name(old) == name => Ok(()),
+        // std::fs::rename replaces an existing target on Windows; refuse,
+        // except for a case-only change of the same file.
+        NameMode::Rename(old)
+            if crate::util::name_key(&fs::display_name(old)) != crate::util::name_key(name)
+                && std::fs::symlink_metadata(old.with_file_name(name)).is_ok() =>
+        {
+            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, trf("«{}» уже существует", &[&name])))
+        }
+        // Phones (MTP) have no file system paths: the shell renames there.
+        NameMode::Rename(old) if fs::is_shell_path(old) => ops::shell_rename(old, name),
+        NameMode::NewFolder if fs::is_shell_path(dir) => ops::shell_new_folder(dir, name),
+        NameMode::Rename(old) => {
+            let to = old.with_file_name(name);
+            let res = std::fs::rename(old, &to);
+            if res.is_ok() {
+                crate::tags::queue_moves(&[(old.clone(), to.clone())]);
+                crate::history::record(crate::history::UndoEntry::Rename { from: old.clone(), to });
+            }
+            res
+        }
+        NameMode::NewFolder => {
+            let path = dir.join(name);
+            let res = std::fs::create_dir(&path);
+            if res.is_ok() {
+                crate::history::record(crate::history::UndoEntry::NewFolder(path));
+            }
+            res
+        }
+        NameMode::NewFile(kind) => {
+            let path = dir.join(name);
+            crate::new_file::create(dir, name, kind).map(|bytes| {
+                if let Some(bytes) = bytes {
+                    crate::history::record(crate::history::UndoEntry::NewFile { path, bytes });
+                }
+            })
+        }
+    }
+}
+
 /// The name of an entry; symlinks get an arrow, optionally " → target", and
 /// broken ones the error colour.
 fn name_el(e: &Entry, show_target: bool, truncate_name: bool, cx: &App) -> Div {
     let theme = cx.theme();
     let (muted, danger) = (theme.muted_foreground, theme.danger);
-    let shown = e.shown(cx.try_global::<crate::settings::General>().is_none_or(|g| g.show_extensions));
+    let general = cx.try_global::<crate::settings::General>();
+    let shown = e.shown(general.is_none_or(|g| g.show_extensions));
+    let middle = general.is_none_or(|g| g.cut_names_in_middle);
     // min_w_0 lets the name shrink inside the flex row, so it ends in an
-    // ellipsis instead of being clipped on both sides when centred.
-    let name = div().when(truncate_name, |d| d.min_w_0().truncate()).child(shown.to_string());
+    // ellipsis instead of being clipped on both sides when centred. In the
+    // middle, two files that differ at the end stay told apart.
+    let name = div()
+        .when(truncate_name && middle, |d| d.min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis_middle())
+        .when(truncate_name && !middle, |d| d.min_w_0().truncate())
+        .child(shown.to_string());
     if !e.link {
         return h_flex().min_w_0().overflow_hidden().child(name);
     }
@@ -5938,7 +6130,22 @@ fn name_el(e: &Entry, show_target: bool, truncate_name: bool, cx: &App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, classify, git_status, glob_match};
+    use super::{Change, Pending, WATCH_PATCH_MAX, classify, git_status, glob_match};
+    use std::collections::HashSet;
+
+    #[test]
+    fn pending_changes_stay_small_in_a_burst() {
+        let mut p = Pending::default();
+        p.add((0..10).map(|i| Change::Name(format!("f{i}"))));
+        assert_eq!(p.take(), ((0..10).map(|i| format!("f{i}")).collect(), false));
+        // More names than a patch takes: one rescan, no names kept.
+        p.add((0..WATCH_PATCH_MAX + 50).map(|i| Change::Name(format!("f{i}"))));
+        assert!(p.names.is_empty() && p.rescan);
+        p.add([Change::Name("late".into())]);
+        assert!(p.names.is_empty());
+        assert_eq!(p.take(), (HashSet::new(), true));
+        assert_eq!(p.take(), (HashSet::new(), false), "taken once");
+    }
 
     #[test]
     fn rows_are_indexed_by_key() {

@@ -8,7 +8,8 @@
 //! there meanwhile. `mv` copies everything before it deletes the source, so
 //! the state of the source tells what the part is: with the source intact it
 //! is a partial copy to drop; with the source partly gone it is the whole
-//! copy and is kept. The job's panel shows progress by the size written,
+//! copy and is kept; with the source unreadable (a device that went away)
+//! neither is touched and the part keeps its name. The job's panel shows progress by the size written,
 //! pause stops the process (SIGSTOP) and cancel kills it.
 
 use super::Job;
@@ -18,21 +19,74 @@ use std::path::Path;
 /// Bytes, files and folders under `path` (not following links).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn size(path: &Path) -> (u64, u64, u64) {
+    walk(path).0
+}
+
+/// [`size`], and whether every entry could be read: a device that went away
+/// reads as less, not as deleted.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn walk(path: &Path) -> ((u64, u64, u64), bool) {
     let mut stack = vec![path.to_path_buf()];
-    let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
+    let (mut bytes, mut files, mut dirs, mut all) = (0u64, 0u64, 0u64, true);
     while let Some(p) = stack.pop() {
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            // Deleted meanwhile: that is what mv does.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                all = false;
+                continue;
+            }
+        };
         if meta.is_dir() {
             dirs += 1;
-            if let Ok(rd) = std::fs::read_dir(&p) {
-                stack.extend(rd.flatten().map(|e| e.path()));
+            match std::fs::read_dir(&p) {
+                Ok(rd) => {
+                    for e in rd {
+                        match e {
+                            Ok(e) => stack.push(e.path()),
+                            Err(_) => all = false,
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => all = false,
             }
         } else {
             bytes += meta.len();
             files += 1;
         }
     }
-    (bytes, files, dirs)
+    ((bytes, files, dirs), all)
+}
+
+/// What is left of the source after `mv` ended.
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Left {
+    /// All of it: nothing was deleted, the part is at most a partial copy.
+    Whole,
+    /// Some or all of it was deleted, which mv does only after a whole copy.
+    Deleted,
+    /// It could not be read: the copy may be partial and the source intact.
+    Unknown,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn left_of(src: &Path, before: (u64, u64, u64)) -> Left {
+    match std::fs::symlink_metadata(src) {
+        Ok(_) => match walk(src) {
+            (now, true) if now == before => Left::Whole,
+            (_, true) => Left::Deleted,
+            (_, false) => Left::Unknown,
+        },
+        // Gone from a folder that can still be read: deleted.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = src.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            if std::fs::read_dir(parent).is_ok() { Left::Deleted } else { Left::Unknown }
+        }
+        Err(_) => Left::Unknown,
+    }
 }
 
 /// Moves `src` to the free `target` with `mv`. `Ok(true)`: moved;
@@ -157,8 +211,22 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<bool, String> {
 /// the part from what is left of `src` (`before`: its size at the start).
 #[cfg(target_os = "linux")]
 fn finish(src: &Path, part: &Path, target: &Path, before: (u64, u64, u64), problem: Option<String>) -> Result<bool, String> {
-    let src_whole = std::fs::symlink_metadata(src).is_ok() && size(src) == before;
-    if src_whole {
+    let left = left_of(src, before);
+    if left == Left::Unknown
+        && let Some(p) = &problem
+    {
+        // Neither side is touched: the part may be partial and the source
+        // whole. Both stay for the user to compare.
+        if std::fs::symlink_metadata(part).is_err() {
+            return Err(p.clone());
+        }
+        return Err(format!(
+            "{p}. {} {}",
+            tr("Источник недоступен: неясно, полная ли копия. Она оставлена как"),
+            part.display()
+        ));
+    }
+    if left == Left::Whole {
         if problem.is_none() {
             // mv did nothing (`-n` found the part taken): not ours to remove.
             return Ok(false);
@@ -175,7 +243,8 @@ fn finish(src: &Path, part: &Path, target: &Path, before: (u64, u64, u64), probl
         }
         return Err(problem.unwrap_or_default());
     }
-    // The source is (partly) deleted, so the copy at the part is whole.
+    // The source is (partly) deleted, so the copy at the part is whole (or
+    // mv said it is done).
     if let Err(e) = rename_noreplace(part, target) {
         return Err(format!("{}: {e}; {} {}", target.display(), tr("перемещено как"), part.display()));
     }
@@ -298,6 +367,50 @@ mod tests {
         assert_eq!(r, Err("x".into()));
         assert_eq!(names(&d.join("dst")), vec!["a", "b"]);
         assert!(!d.join(".part").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unreadable_source_keeps_the_part_under_its_own_name() {
+        let d = tmp("g");
+        std::fs::create_dir_all(d.join("dev/src")).unwrap();
+        std::fs::write(d.join("dev/src/a"), "AAAA").unwrap();
+        let before = size(&d.join("dev/src"));
+        std::fs::write(d.join(".part"), "AA").unwrap();
+        // The device went away: its folder can no longer be read.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(d.join("dev"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(d.join("dev")).is_ok();
+        let r = finish(&d.join("dev/src"), &d.join(".part"), &d.join("dst"), before, Some("mv: exit 1".into()));
+        std::fs::set_permissions(d.join("dev"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            assert!(r.as_ref().is_err_and(|e| e.contains(".part")), "{r:?}");
+            assert!(!d.join("dst").exists(), "a copy of unknown state is not given the name");
+            assert_eq!(std::fs::read_to_string(d.join(".part")).unwrap(), "AA");
+        }
+        assert_eq!(std::fs::read_to_string(d.join("dev/src/a")).unwrap(), "AAAA");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_source_folder_that_reads_partly_is_unknown() {
+        let d = tmp("h");
+        std::fs::create_dir_all(d.join("src/sub")).unwrap();
+        std::fs::write(d.join("src/sub/a"), "A").unwrap();
+        let before = size(&d.join("src"));
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(d.join("src/sub"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(d.join("src/sub")).is_ok();
+        let left = left_of(&d.join("src"), before);
+        std::fs::set_permissions(d.join("src/sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root reads everything: nothing to check then.
+        if !readable {
+            assert_eq!(left, Left::Unknown);
+        }
+        assert_eq!(left_of(&d.join("src"), before), Left::Whole);
+        std::fs::remove_file(d.join("src/sub/a")).unwrap();
+        assert_eq!(left_of(&d.join("src"), before), Left::Deleted);
+        assert_eq!(left_of(&d.join("nothing"), before), Left::Deleted);
         let _ = std::fs::remove_dir_all(&d);
     }
 

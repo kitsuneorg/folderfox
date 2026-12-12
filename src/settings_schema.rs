@@ -555,6 +555,12 @@ pub struct General {
     pub columns: crate::columns::Columns,
     /// File name extensions in the list.
     pub show_extensions: bool,
+    /// A long name is cut in the middle ("План…ездки.md"), keeping its end
+    /// and extension in sight; off: cut at the end.
+    pub cut_names_in_middle: bool,
+    /// Over an empty list, why it is empty and a button for what to do
+    /// (create a folder, reset the filter, show hidden files, retry).
+    pub empty_hints: bool,
     /// Protected system files (desktop.ini) together with the hidden ones (Windows).
     pub show_system: bool,
     /// Folder names as Windows shows them, from desktop.ini.
@@ -607,6 +613,8 @@ impl Default for General {
             folder_sizes: true,
             columns: Default::default(),
             show_extensions: true,
+            cut_names_in_middle: true,
+            empty_hints: true,
             show_system: false,
             localized_names: true,
             adaptive_view: false,

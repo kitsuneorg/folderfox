@@ -7,6 +7,32 @@ use image::ImageDecoder as _;
 
 use super::{Bgra, FULL_SIDE};
 
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_wait_for_room_in_the_budget() {
+        let big = reserve(DECODE_BUDGET - 10);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let _second = reserve(100);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!done.load(std::sync::atomic::Ordering::SeqCst), "waits while the budget is full");
+        drop(big);
+        waiter.join().unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+        // Alone, even more than the budget runs (other tests decode too:
+        // the total is not checked).
+        drop(reserve(DECODE_BUDGET * 2));
+    }
+}
+
 fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
@@ -27,11 +53,43 @@ pub fn calm<T>(decode: impl FnOnce() -> Result<T, String>) -> Result<T, String> 
         .unwrap_or_else(|_| Err(crate::i18n::tr("файл повреждён или не поддерживается").into()))
 }
 
+/// Memory of the images being decoded at once, by all threads together: a
+/// photo takes width × height × 4 bytes before it is made small, and eight
+/// thumbnails of big photos at a time would take gigabytes.
+const DECODE_BUDGET: u64 = 512 << 20;
+static DECODING: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+static DECODED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A share of [`DECODE_BUDGET`], given back when dropped.
+struct Reserved(u64);
+
+/// Waits until `bytes` fit in the budget; one decode alone always may run.
+fn reserve(bytes: u64) -> Reserved {
+    let mut used = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+    while *used > 0 && *used + bytes > DECODE_BUDGET {
+        used = DECODED.wait(used).unwrap_or_else(|e| e.into_inner());
+    }
+    *used += bytes;
+    Reserved(bytes)
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        let mut used = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.0);
+        DECODED.notify_all();
+    }
+}
+
 fn decode_path(path: &Path) -> Result<(image::DynamicImage, Option<String>), String> {
+    use image::ImageDecoder as _;
     crate::photo_codecs::register();
     let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
     reader.limits(image_limits());
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    // No more than one decoder may take (the limits above).
+    let _reserved = reserve((u64::from(w) * u64::from(h) * 4).min(256 << 20));
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     let note = match orientation {

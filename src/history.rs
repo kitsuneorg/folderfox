@@ -204,11 +204,11 @@ fn apply_inverse(entry: &UndoEntry, is_redo: bool) -> Result<(Option<UndoEntry>,
             for (orig, curr) in pairs {
                 let ok = orig.parent().is_none_or(|p| std::fs::create_dir_all(p).is_ok())
                     && std::fs::symlink_metadata(orig).is_err()
-                    && std::fs::rename(curr, orig).is_ok();
+                    && relocate(curr, orig);
                 if !ok {
                     // Put back what was already moved: the entry stays whole.
                     for (back_from, back_to) in moved.iter().rev() {
-                        let _ = std::fs::rename(back_to, back_from);
+                        let _ = relocate(back_to, back_from);
                     }
                     return Err(trf("Не удалось вернуть {}", &[&crate::fs::display_name(curr)]));
                 }
@@ -233,6 +233,11 @@ fn apply_inverse(entry: &UndoEntry, is_redo: bool) -> Result<(Option<UndoEntry>,
             Ok((None, UndoResult { message: trf("Копии отправлены в корзину ({})", &[&existing.len()]), affected_dirs: dirs }))
         }
     }
+}
+
+/// A rename, or across file systems (where a rename fails) a real move.
+fn relocate(from: &Path, to: &Path) -> bool {
+    std::fs::rename(from, to).is_ok() || crate::ops::move_across(from, to).is_ok()
 }
 
 fn safe_rename(from: &Path, to: &Path) -> Result<(), String> {

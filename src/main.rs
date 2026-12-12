@@ -108,7 +108,6 @@ mod speedtest;
 mod tags;
 mod theme_studio;
 mod themes;
-mod thumb_store;
 mod tree;
 mod ui;
 mod ui_stall;

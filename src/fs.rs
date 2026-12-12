@@ -244,6 +244,27 @@ pub fn filetime_to_system(ft: u64) -> Option<SystemTime> {
         .map(|t| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(t.saturating_mul(100)))
 }
 
+/// The bytes (Unix) or UTF-16 units (Windows) of a name, as hex.
+fn raw_hex(name: &std::ffi::OsStr) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        for b in name.as_bytes() {
+            let _ = write!(out, "{b:02x}");
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        for u in name.encode_wide() {
+            let _ = write!(out, "{u:04x}");
+        }
+    }
+    out
+}
+
 impl Entry {
     /// A search result at a full path. Splits on both separators, so it works
     /// for Windows paths on any host.
@@ -360,6 +381,12 @@ impl Entry {
                 std::borrow::Cow::Owned(self.full().unwrap().to_string_lossy().into_owned())
             }
             Some(dir) => std::borrow::Cow::Owned(dir.join(&self.name).to_string_lossy().into_owned()),
+            // A name in an old encoding shows with "�", and two such names
+            // may show the same: their bytes tell them apart.
+            None if self.name.contains('\u{FFFD}') && self.full().is_some() => {
+                let raw = self.full().and_then(|f| f.file_name()).map(raw_hex).unwrap_or_default();
+                std::borrow::Cow::Owned(format!("{}\u{0}{raw}", self.name))
+            }
             None => std::borrow::Cow::Borrowed(&self.name),
         }
     }
@@ -1628,6 +1655,25 @@ pub fn display_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_show_the_same_have_their_own_keys() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let d = std::env::temp_dir().join(format!("folderfox-oddnames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for raw in [&b"a\xff.txt"[..], &b"a\xfe.txt"[..], &b"plain.txt"[..]] {
+            std::fs::write(d.join(std::ffi::OsStr::from_bytes(raw)), "x").unwrap();
+        }
+        let entries = list_dir(&d).unwrap();
+        let mut keys: Vec<String> = entries.iter().map(Entry::key).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        assert!(keys.contains(&"plain.txt".to_string()), "plain names keep their name as key");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn natural_order() {

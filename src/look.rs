@@ -226,6 +226,7 @@ pub(crate) fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> 
 
 impl Render for LookWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::set_dpi(window.scale_factor());
         self.fit_window(window, cx);
         let theme = cx.theme();
         let (bg, fg, muted) = (theme.background, theme.foreground, theme.muted_foreground);

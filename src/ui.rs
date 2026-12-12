@@ -31,8 +31,9 @@ pub fn set_scale(v: f32) {
 
 static DPI_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
-/// The OS scale factor of the window (device px per logical px); icon and
-/// thumbnail requests multiply their logical size by it to stay crisp.
+/// The OS scale factor of the window being drawn (device px per logical
+/// px), set by each window when it draws; icon and thumbnail requests
+/// multiply their logical size by it to stay crisp.
 pub fn dpi() -> f32 {
     f32::from_bits(DPI_BITS.load(std::sync::atomic::Ordering::Relaxed)).max(1.)
 }

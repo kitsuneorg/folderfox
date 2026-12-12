@@ -588,24 +588,78 @@ fn view_icon(mode: ViewMode) -> Lucide {
     }
 }
 
-/// Draws the downloads on the taskbar button of `window` when `shown`, the
-/// percent there now, is no longer right. 255: how much is not known.
+/// The running file operations together: how much is done (0..=100), and
+/// whether all of them are paused. None: nothing runs.
 #[cfg(windows)]
-pub(super) fn downloads_on_taskbar(shown: &mut Option<u8>, window: &Window, cx: &App) {
-    use folderfox_win::taskbar_progress::{ProgressState, set_progress};
+fn jobs_progress() -> Option<(u8, bool)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let jobs = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    let running: Vec<_> = jobs.iter().filter(|j| !j.finished.load(Relaxed) && j.kind != ops::JobKind::Plugin).collect();
+    if running.is_empty() {
+        return None;
+    }
+    let (done, total) = running.iter().fold((0u64, 0u64), |(d, t), j| (d + j.done_bytes.load(Relaxed), t + j.total_bytes.load(Relaxed)));
+    let share = if total > 0 { (done.min(total) * 100 / total) as u8 } else { 0 };
+    Some((share, running.iter().all(|j| j.paused.load(Relaxed))))
+}
+
+/// What the taskbar button of a window shows: file operations first, then
+/// downloads. Pure, for the window's look four times a second.
+#[cfg(windows)]
+fn taskbar_state(jobs: Option<(u8, bool)>, downloads: Option<Option<f32>>) -> folderfox_win::taskbar_progress::ProgressState {
+    use folderfox_win::taskbar_progress::ProgressState;
+    match (jobs, downloads) {
+        (Some((p, true)), _) => ProgressState::Paused { done: u64::from(p.max(1)), total: 100 },
+        (Some((p, false)), _) => ProgressState::Normal { done: u64::from(p.max(1)), total: 100 },
+        (None, Some(Some(s))) => ProgressState::Normal { done: ((s * 100.) as u64).max(1), total: 100 },
+        (None, Some(None)) => ProgressState::Indeterminate,
+        (None, None) => ProgressState::None,
+    }
+}
+
+/// Draws the file operations and downloads on the taskbar button of
+/// `window` (its own, not whichever is in front) when `shown`, what is there
+/// now, is no longer right.
+#[cfg(windows)]
+pub(super) fn downloads_on_taskbar(
+    shown: &mut Option<folderfox_win::taskbar_progress::ProgressState>,
+    window: &Window,
+    cx: &App,
+) {
+    use folderfox_win::taskbar_progress::set_progress;
     let on = General::get(cx).ui.show_downloads;
-    let now = crate::downloads::running().filter(|_| on).map(|r| r.share.map_or(255, |s| (s * 100.) as u8));
-    if std::mem::replace(shown, now) == now {
+    let downloads = crate::downloads::running().filter(|_| on).map(|r| r.share);
+    let state = taskbar_state(jobs_progress(), downloads);
+    if std::mem::replace(shown, Some(state)) == Some(state) {
         return;
     }
-    let state = match now {
-        None => ProgressState::None,
-        Some(255) => ProgressState::Indeterminate,
-        Some(p) => ProgressState::Normal { done: p.max(1).into(), total: 100 },
-    };
     if let Some(hwnd) = crate::look::hwnd(window) {
         set_progress(hwnd.0 as isize, state);
     }
+}
+
+/// Bytes a second of a job, over the last seconds of its work: a look at
+/// most every half second, smoothed; `idle` (paused, queued, done) keeps
+/// the last speed and does not count the time.
+fn job_speed(job: &ops::Job, done: u64, idle: bool) -> f64 {
+    let now = std::time::Instant::now();
+    let mut rate = job.rate.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((at, bytes, speed)) = *rate else {
+        *rate = Some((now, done, 0.));
+        return 0.;
+    };
+    if idle {
+        *rate = Some((now, done, speed));
+        return speed;
+    }
+    let secs = now.duration_since(at).as_secs_f64();
+    if secs < 0.5 {
+        return speed;
+    }
+    let fresh = done.saturating_sub(bytes) as f64 / secs;
+    let speed = if speed == 0. { fresh } else { speed * 0.7 + fresh * 0.3 };
+    *rate = Some((now, done, speed));
+    speed
 }
 
 /// How much of a job is done, 0..1.
@@ -668,10 +722,9 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
     use std::sync::atomic::Ordering::Relaxed;
     let (done, total) = (job.done_bytes.load(Relaxed), job.total_bytes.load(Relaxed));
     let (fd, ft) = (job.done_files.load(Relaxed), job.total_files.load(Relaxed));
-    let secs = job.started.elapsed().as_secs_f64().max(0.001);
-    let speed = done as f64 / secs;
-    let eta = if speed > 0. && total > done { ((total - done) as f64 / speed) as u64 } else { 0 };
     let finished = job.finished.load(Relaxed);
+    let speed = job_speed(job, done, job.paused.load(Relaxed) || job.queued.load(Relaxed) || finished);
+    let eta = if speed > 0. && total > done { ((total - done) as f64 / speed) as u64 } else { 0 };
     let error = job.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let paused = job.paused.load(Relaxed);
     let queued = job.queued.load(Relaxed);
@@ -739,7 +792,17 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
                 .flex_1()
                 .min_w_0()
                 .gap_0p5()
-                .child(div().when(!wrap, |d| d.truncate()).text_color(if error.is_some() { danger } else { muted }).child(text))
+                .map(|d| {
+                    let color = if error.is_some() { danger } else { muted };
+                    // A running one keeps two lines, its name and its numbers:
+                    // wrapped, the row grew and shrank with the speed.
+                    match text.split_once(" · ").filter(|_| wrap && error.is_none() && !finished) {
+                        Some((head, tail)) => d
+                            .child(div().truncate().text_color(color).child(head.to_string()))
+                            .child(div().truncate().text_color(color).child(tail.to_string())),
+                        None => d.child(div().when(!wrap, |d| d.truncate()).text_color(color).child(text)),
+                    }
+                })
                 .child(
                     div().h(crate::ui::s(3.)).w_full().rounded_full().bg(border).child(
                         div().h_full().rounded_full().bg(if error.is_some() { danger } else { primary }).w(relative(frac)),

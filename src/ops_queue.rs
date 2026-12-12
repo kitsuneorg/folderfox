@@ -207,7 +207,6 @@ pub struct Job {
     pub paused: AtomicBool,
     pub cancel: AtomicBool,
     pub finished: AtomicBool,
-    pub started: Instant,
     pub finished_at: Mutex<Option<Instant>>,
     pub error: Mutex<Option<String>>,
     pub current: Mutex<String>,
@@ -215,6 +214,9 @@ pub struct Job {
     pub title: Mutex<String>,
     /// A file name waiting for a conflict decision, and the answer.
     pub asking: Mutex<Option<String>>,
+    /// The two files of the question, when both are on disk: the new one
+    /// and the one already there, for the dialog to compare.
+    pub asking_paths: Mutex<Option<(PathBuf, PathBuf)>>,
     answer: Mutex<Option<(Conflict, bool)>>,
     answered: Condvar,
     pause_lock: Mutex<()>,
@@ -223,6 +225,9 @@ pub struct Job {
     pub(super) policy: Mutex<Option<Conflict>>,
     /// What could not be copied or moved at all (links on Windows, pipes).
     pub(super) skipped: Mutex<Vec<PathBuf>>,
+    /// For the speed shown: the last look (when, bytes done) and the speed
+    /// then, so that waiting in the queue or a pause does not count.
+    pub rate: Mutex<Option<(Instant, u64, f64)>>,
 }
 
 impl Job {
@@ -245,6 +250,14 @@ impl Job {
         self.answered.notify_all();
         self.pause_cv.notify_all();
         disk_scheduler().notify_all();
+    }
+
+    /// [`Job::decide`] for `from` that would land on the existing `to`.
+    pub(crate) fn decide_between(&self, from: &Path, to: &Path) -> Conflict {
+        *self.asking_paths.lock().unwrap_or_else(|e| e.into_inner()) = Some((from.to_path_buf(), to.to_path_buf()));
+        let choice = self.decide(&crate::fs::display_name(to));
+        *self.asking_paths.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        choice
     }
 
     pub(crate) fn decide(&self, name: &str) -> Conflict {
@@ -314,15 +327,16 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         paused: AtomicBool::new(false),
         cancel: AtomicBool::new(false),
         finished: AtomicBool::new(false),
-        started: Instant::now(),
         finished_at: Mutex::new(None),
         error: Mutex::new(None),
         current: Mutex::new(String::new()),
         title: Mutex::new(String::new()),
         asking: Mutex::new(None),
+        asking_paths: Mutex::new(None),
         answer: Mutex::new(None),
         answered: Condvar::new(),
         skipped: Mutex::new(Vec::new()),
+        rate: Mutex::new(None),
         pause_lock: Mutex::new(()),
         pause_cv: Condvar::new(),
         // A copy into its own folder makes "name (копия)", as Explorer does.
@@ -341,16 +355,7 @@ impl Drop for FinishGuard {
     fn drop(&mut self) {
         *self.0.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         self.0.finished.store(true, Ordering::Relaxed);
-        #[cfg(windows)]
-        {
-            let hwnd = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
-            };
-            folderfox_win::taskbar_progress::set_progress(
-                hwnd,
-                folderfox_win::taskbar_progress::ProgressState::None,
-            );
-        }
+        // The taskbar button is cleared by the window's own look at the jobs.
     }
 }
 
@@ -837,7 +842,22 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
     if crate::cloud_vfs::involves_cloud(sources, dest) {
         return crate::cloud_vfs::run_transfer(job, sources, dest);
     }
-    if let Some(entry) = run_job_undo(job, sources, dest)? {
+    let mut done = Done::default();
+    let result = run_job_undo_into(job, sources, dest, &mut done);
+    // A job that stopped halfway still leaves what it did undoable.
+    let entry = match result {
+        Ok(entry) => entry,
+        Err(e) => {
+            for entry in done.entries() {
+                if let crate::history::UndoEntry::Move(pairs) = &entry {
+                    crate::tags::queue_moves(pairs);
+                }
+                crate::history::record(entry);
+            }
+            return Err(e);
+        }
+    };
+    if let Some(entry) = entry {
         if let crate::history::UndoEntry::Move(pairs) = &entry {
             crate::tags::queue_moves(pairs);
         }
@@ -865,8 +885,42 @@ fn is_special(kind: std::fs::FileType) -> bool {
     !kind.is_file() && !kind.is_dir() && !kind.is_symlink()
 }
 
+/// What a job has finished so far, for undo when it stops halfway: items
+/// moved whole or file by file, and files it wrote fresh (a copy, or a move
+/// whose source could not be removed).
+#[derive(Default, Debug)]
+pub(super) struct Done {
+    pub(super) moves: Vec<(PathBuf, PathBuf)>,
+    pub(super) copies: Vec<PathBuf>,
+}
+
+impl Done {
+    pub(super) fn entries(self) -> Vec<crate::history::UndoEntry> {
+        let mut out = Vec::new();
+        if !self.copies.is_empty() {
+            out.push(crate::history::UndoEntry::Copy(self.copies));
+        }
+        // Last on the stack: undone first.
+        if !self.moves.is_empty() {
+            out.push(crate::history::UndoEntry::Move(self.moves));
+        }
+        out
+    }
+}
+
 /// Runs the job; returns what undo should reverse.
+#[cfg(test)]
 pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<Option<crate::history::UndoEntry>, String> {
+    run_job_undo_into(job, sources, dest, &mut Done::default())
+}
+
+/// [`run_job_undo`], noting in `done` what is finished as it goes.
+pub(super) fn run_job_undo_into(
+    job: &Job,
+    sources: &[PathBuf],
+    dest: &Path,
+    done: &mut Done,
+) -> Result<Option<crate::history::UndoEntry>, String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     // Plan: every file with its target, and the folders to create.
     let mut files: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
@@ -897,12 +951,14 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
         if job.op == FileOp::Move && std::fs::symlink_metadata(&target).is_err() && std::fs::rename(src, &target).is_ok() {
             // Same volume: a rename is the whole move.
             moved_roots.push(src.clone());
+            done.moves.push((src.clone(), target.clone()));
             undo_moves.push((src.clone(), target));
             continue;
         }
         // Another file system: the system `mv` keeps owners, xattrs and ACLs.
         if job.op == FileOp::Move && super::mv::move_item(job, src, &target)? {
             moved_roots.push(src.clone());
+            done.moves.push((src.clone(), target.clone()));
             undo_moves.push((src.clone(), target));
             continue;
         }
@@ -922,7 +978,7 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
                 // Copying a folder into its own parent makes "foo (копия)/" instead of writing inside `foo/`.
                 target = imp::unique_name(&target);
             } else if job.op == FileOp::Move && std::fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir()) {
-                match job.decide(&crate::fs::display_name(&target)) {
+                match job.decide_between(src, &target) {
                     Conflict::Skip => continue,
                     Conflict::Rename => target = imp::unique_name(&target),
                     Conflict::Replace => return Err(format!("{}: существует файл с таким именем", target.display())),
@@ -930,7 +986,12 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
             }
             root_dirs.push((src.clone(), target.clone(), std::fs::symlink_metadata(&target).is_ok()));
             let mut stack = vec![(src.clone(), target)];
+            *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
             while let Some((from, to)) = stack.pop() {
+                // A big tree takes long to list: pause and cancel work here too.
+                if !job.proceed() {
+                    return Err(tr("отменено").into());
+                }
                 dirs.push(to.clone());
                 for item in std::fs::read_dir(&from).map_err(|e| format!("{}: {e}", from.display()))? {
                     let item = item.map_err(|e| e.to_string())?;
@@ -963,6 +1024,9 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
     job.total_bytes.store(files.iter().map(|f| f.2).sum::<u64>() + moved_bytes, Ordering::Relaxed);
 
     for d in &dirs {
+        if !job.proceed() {
+            return Err(tr("отменено").into());
+        }
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     #[allow(unused_mut)]
@@ -975,7 +1039,7 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
                 }
                 to = imp::unique_name(&to);
             } else if std::fs::symlink_metadata(&to).is_ok() {
-                match job.decide(&crate::fs::display_name(&to)) {
+                match job.decide_between(&from, &to) {
                     Conflict::Skip => continue,
                     Conflict::Rename => to = imp::unique_name(&to),
                     Conflict::Replace => {
@@ -986,11 +1050,21 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
             let replaced = std::fs::symlink_metadata(&to).is_ok();
             let target = std::fs::read_link(&from).map_err(|e| format!("{}: {e}", from.display()))?;
             std::os::unix::fs::symlink(&target, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-            if !replaced {
-                fresh.insert(from.clone(), to);
+            if job.op == FileOp::Move
+                && let Err(e) = std::fs::remove_file(&from)
+            {
+                if !replaced {
+                    done.copies.push(to);
+                }
+                return Err(format!("{}: {e}", from.display()));
             }
-            if job.op == FileOp::Move {
-                std::fs::remove_file(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+            if !replaced {
+                if job.op == FileOp::Move {
+                    done.moves.push((from.clone(), to.clone()));
+                } else {
+                    done.copies.push(to.clone());
+                }
+                fresh.insert(from.clone(), to);
             }
         }
         // Making a link needs special rights on Windows.
@@ -1001,7 +1075,7 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
         }
     }
     let mut buf = vec![0u8; 1 << 20];
-    for (from, mut to, _) in files {
+    for (from, mut to, size) in files {
         if !job.proceed() {
             return Err(tr("отменено").into());
         }
@@ -1015,9 +1089,11 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
             // A copy onto itself makes "name (копия)".
             to = imp::unique_name(&to);
         } else if std::fs::symlink_metadata(&to).is_ok() {
-            match job.decide(&crate::fs::display_name(&to)) {
+            match job.decide_between(&from, &to) {
                 Conflict::Skip => {
                     job.done_files.fetch_add(1, Ordering::Relaxed);
+                    // Not to be written: the bar measures what is.
+                    let _ = job.total_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| Some(t.saturating_sub(size)));
                     continue;
                 }
                 Conflict::Rename => to = imp::unique_name(&to),
@@ -1025,10 +1101,8 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
             }
         }
         let replaced = std::fs::symlink_metadata(&to).is_ok();
-        copy_file(job, &from, &to, &mut buf).map_err(|e| format!("{}: {e}", from.display()))?;
-        if !replaced {
-            fresh.insert(from.clone(), to);
-        }
+        // The error names the side and the step itself.
+        copy_file(job, &from, &to, &mut buf).map_err(|e| e.to_string())?;
         if job.op == FileOp::Move
             && let Err(e) = std::fs::remove_file(&from) {
                 #[cfg(windows)]
@@ -1048,10 +1122,25 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
                 #[cfg(not(windows))]
                 let removed = false;
                 if !removed {
+                    if !replaced {
+                        done.copies.push(to);
+                    }
                     return Err(format!("{}: {e}", from.display()));
                 }
             }
+        if !replaced {
+            if job.op == FileOp::Move {
+                done.moves.push((from.clone(), to.clone()));
+            } else {
+                done.copies.push(to.clone());
+            }
+            fresh.insert(from.clone(), to);
+        }
         job.done_files.fetch_add(1, Ordering::Relaxed);
+    }
+    // Cancelled at the last question: the skip it answered is no success.
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err(tr("отменено").into());
     }
     // A move removes the emptied source folders.
     if job.op == FileOp::Move {
@@ -1090,9 +1179,16 @@ pub(super) fn run_job_undo(job: &Job, sources: &[PathBuf], dest: &Path) -> Resul
     }
 }
 
+/// An error of one step, with the file it was about: reading the source,
+/// writing the copy, or putting it in place of the target.
+fn step_error(e: std::io::Error, step: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{} — {step}: {e}", path.display()))
+}
+
 pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> std::io::Result<()> {
     use std::io::{Read as _, Write as _};
-    let mut input = std::fs::File::open(from)?;
+    let read = |e| step_error(e, tr("чтение"), from);
+    let mut input = std::fs::File::open(from).map_err(read)?;
     let meta = input.metadata().ok();
     let modified = meta.as_ref().and_then(|m| m.modified().ok());
     // Write next to the target with a unique hidden name so errors/cancels
@@ -1100,39 +1196,24 @@ pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> st
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let part = to.with_file_name(format!(".folderfox-{pid}-{seq}.part"));
+    let write = |e| step_error(e, tr("запись копии"), to);
     let result = (|| -> std::io::Result<()> {
-        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(write)?;
         loop {
             if !job.proceed() {
                 return Err(std::io::Error::other(tr("отменено")));
             }
-            let n = input.read(buf)?;
+            let n = input.read(buf).map_err(read)?;
             if n == 0 {
                 break;
             }
-            output.write_all(&buf[..n])?;
-            let _done_b = job.done_bytes.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-            #[cfg(windows)]
-            {
-                let total_b = job.total_bytes.load(Ordering::Relaxed);
-                if total_b > 0 {
-                    let hwnd = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize
-                    };
-                    folderfox_win::taskbar_progress::set_progress(
-                        hwnd,
-                        folderfox_win::taskbar_progress::ProgressState::Normal {
-                            done: _done_b.min(total_b),
-                            total: total_b,
-                        },
-                    );
-                }
-            }
+            output.write_all(&buf[..n]).map_err(write)?;
+            job.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
         if let Some(t) = modified {
             let _ = output.set_modified(t);
         }
-        output.sync_all()?;
+        output.sync_all().map_err(write)?;
         drop(output);
         if let Some(m) = &meta {
             let _ = std::fs::set_permissions(&part, m.permissions());
@@ -1146,12 +1227,21 @@ pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> st
                 let _ = std::fs::set_permissions(to, perms);
             }
         }
-        std::fs::rename(&part, to)
+        let existed = std::fs::symlink_metadata(to).is_ok();
+        std::fs::rename(&part, to).map_err(|e| {
+            // A failed rename leaves the target as it was.
+            let step = if existed { tr("замена (прежний файл сохранён)") } else { tr("сохранение под своим именем") };
+            step_error(e, step, to)
+        })
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&part);
+    if let Err(e) = result {
+        // Said when the partial copy could not be removed either.
+        if std::fs::remove_file(&part).is_err() && std::fs::symlink_metadata(&part).is_ok() {
+            return Err(std::io::Error::new(e.kind(), format!("{e}; {} {}", tr("неполная копия осталась:"), part.display())));
+        }
+        return Err(e);
     }
-    result
+    Ok(())
 }
 
 pub(super) fn remove_empty_dirs(dir: &Path) -> std::io::Result<()> {

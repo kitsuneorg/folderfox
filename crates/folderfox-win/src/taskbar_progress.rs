@@ -23,14 +23,20 @@ pub fn set_progress(hwnd: isize, state: ProgressState) {
         return;
     }
     crate::sta::post(move |_| unsafe {
-        let Ok(tb): windows::core::Result<ITaskbarList3> =
-            CoCreateInstance(&TaskbarList, None, CLSCTX_ALL)
-        else {
+        thread_local! {
+            // Made once on the STA thread, not for every update.
+            static LIST: std::cell::RefCell<Option<ITaskbarList3>> = const { std::cell::RefCell::new(None) };
+        }
+        let made = LIST.with_borrow_mut(|list| {
+            if list.is_none() {
+                let tb: Option<ITaskbarList3> = CoCreateInstance(&TaskbarList, None, CLSCTX_ALL).ok();
+                *list = tb.filter(|tb| tb.HrInit().is_ok());
+            }
+            list.clone()
+        });
+        let Some(tb) = made else {
             return;
         };
-        if tb.HrInit().is_err() {
-            return;
-        }
         let w = HWND(hwnd as *mut _);
         match state {
             ProgressState::None => {
