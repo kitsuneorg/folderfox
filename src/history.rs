@@ -61,7 +61,8 @@ pub fn undo() -> Result<UndoResult, String> {
         let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
         s.undo.pop().ok_or_else(|| tr("Нечего отменять").to_string())?
     };
-    match apply_inverse(&entry, false) {
+    let mut fixed = None;
+    match apply_inverse(&entry, false, &mut fixed) {
         Ok((inv, res)) => {
             if let Some(inv) = inv {
                 let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,8 +75,9 @@ pub fn undo() -> Result<UndoResult, String> {
             Ok(res)
         }
         Err(e) => {
-            // Keep failed entry on stack so user can inspect/resolve conflict.
-            STACKS.lock().unwrap_or_else(|e| e.into_inner()).undo.push(entry);
+            // Keep failed entry on stack so user can inspect/resolve conflict;
+            // where items now are elsewhere, the entry says so.
+            STACKS.lock().unwrap_or_else(|e| e.into_inner()).undo.push(fixed.unwrap_or(entry));
             Err(e)
         }
     }
@@ -86,7 +88,8 @@ pub fn redo() -> Result<UndoResult, String> {
         let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
         s.redo.pop().ok_or_else(|| tr("Нечего повторять").to_string())?
     };
-    match apply_inverse(&entry, true) {
+    let mut fixed = None;
+    match apply_inverse(&entry, true, &mut fixed) {
         Ok((inv, res)) => {
             if let Some(inv) = inv {
                 let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -99,7 +102,7 @@ pub fn redo() -> Result<UndoResult, String> {
             Ok(res)
         }
         Err(e) => {
-            STACKS.lock().unwrap_or_else(|e| e.into_inner()).redo.push(entry);
+            STACKS.lock().unwrap_or_else(|e| e.into_inner()).redo.push(fixed.unwrap_or(entry));
             Err(e)
         }
     }
@@ -119,7 +122,22 @@ fn collect_dirs(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     dirs
 }
 
-fn apply_inverse(entry: &UndoEntry, is_redo: bool) -> Result<(Option<UndoEntry>, UndoResult), String> {
+/// `fixed`: on an error, the entry as it is now (items that moved to other
+/// places than it said), to keep instead of `entry`.
+fn apply_inverse(entry: &UndoEntry, is_redo: bool, fixed: &mut Option<UndoEntry>) -> Result<(Option<UndoEntry>, UndoResult), String> {
+    apply_inverse_with(entry, is_redo, fixed, &relocate)
+}
+
+/// [`apply_inverse`] with the way items are moved back (tests force the
+/// way across disks).
+type Relocate<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), crate::ops::Across>;
+
+fn apply_inverse_with(
+    entry: &UndoEntry,
+    is_redo: bool,
+    fixed: &mut Option<UndoEntry>,
+    relocate: Relocate,
+) -> Result<(Option<UndoEntry>, UndoResult), String> {
     match entry {
         UndoEntry::Rename { from, to } => {
             safe_rename(to, from)?;
@@ -201,18 +219,38 @@ fn apply_inverse(entry: &UndoEntry, is_redo: bool) -> Result<(Option<UndoEntry>,
                 }
             }
             let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
-            for (orig, curr) in pairs {
-                let ok = orig.parent().is_none_or(|p| std::fs::create_dir_all(p).is_ok())
-                    && std::fs::symlink_metadata(orig).is_err()
-                    && relocate(curr, orig);
-                if !ok {
-                    // Put back what was already moved: the entry stays whole.
-                    for (back_from, back_to) in moved.iter().rev() {
-                        let _ = relocate(back_to, back_from);
-                    }
-                    return Err(trf("Не удалось вернуть {}", &[&crate::fs::display_name(curr)]));
+            for (k, (orig, curr)) in pairs.iter().enumerate() {
+                let result = if orig.parent().is_some_and(|p| std::fs::create_dir_all(p).is_err()) {
+                    Err(crate::ops::Across { message: trf("Не удалось создать папку для {}", &[&crate::fs::display_name(orig)]), now_at: None })
+                } else if std::fs::symlink_metadata(orig).is_ok() && !crate::util::path_eq(curr, orig) {
+                    Err(crate::ops::Across { message: trf("Уже существует: {}", &[&crate::fs::display_name(orig)]), now_at: None })
+                } else {
+                    relocate(curr, orig)
+                };
+                let Err(failed) = result else {
+                    moved.push((curr.clone(), orig.clone()));
+                    continue;
+                };
+                // Where each item is now, for the entry kept on the stack.
+                let mut now: Vec<(PathBuf, PathBuf)> = pairs.clone();
+                if let Some(at) = &failed.now_at {
+                    now[k].1 = at.clone();
                 }
-                moved.push((curr.clone(), orig.clone()));
+                // Put back what was already moved: the entry stays whole.
+                for (i, (back_from, back_to)) in moved.iter().enumerate().rev() {
+                    match relocate(back_to, back_from) {
+                        Ok(()) => {}
+                        Err(e) => now[i].1 = e.now_at.unwrap_or_else(|| back_to.clone()),
+                    }
+                }
+                let mut message = trf("Не удалось вернуть {}: {}", &[&crate::fs::display_name(curr), &failed.message]);
+                if let Some(at) = &failed.now_at {
+                    message = trf("{}. Сейчас он в {}", &[&message, &at.display()]);
+                }
+                if now != *pairs {
+                    *fixed = Some(UndoEntry::Move(now));
+                }
+                return Err(message);
             }
             crate::tags::queue_moves(&moved);
             let dirs = collect_dirs(moved.iter().flat_map(|(a, b)| [a.clone(), b.clone()]));
@@ -236,8 +274,15 @@ fn apply_inverse(entry: &UndoEntry, is_redo: bool) -> Result<(Option<UndoEntry>,
 }
 
 /// A rename, or across file systems (where a rename fails) a real move.
-fn relocate(from: &Path, to: &Path) -> bool {
-    std::fs::rename(from, to).is_ok() || crate::ops::move_across(from, to).is_ok()
+fn relocate(from: &Path, to: &Path) -> Result<(), crate::ops::Across> {
+    std::fs::rename(from, to).or_else(|_| crate::ops::move_across(from, to))?;
+    // Brought out of the hidden folder a failed undo left it in: it goes too.
+    if let Some(stage) = from.parent()
+        && stage.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".folderfox-undo-"))
+    {
+        let _ = std::fs::remove_dir(stage);
+    }
+    Ok(())
 }
 
 fn safe_rename(from: &Path, to: &Path) -> Result<(), String> {
@@ -312,20 +357,20 @@ mod tests {
         std::fs::write(&a, b"hi").unwrap();
         std::fs::rename(&a, &b).unwrap();
 
-        let (inv, _) = apply_inverse(&UndoEntry::Rename { from: a.clone(), to: b.clone() }, false).unwrap();
+        let (inv, _) = apply_inverse(&UndoEntry::Rename { from: a.clone(), to: b.clone() }, false, &mut None).unwrap();
         assert!(a.exists() && !b.exists());
-        let (_, _) = apply_inverse(&inv.unwrap(), true).unwrap();
+        let (_, _) = apply_inverse(&inv.unwrap(), true, &mut None).unwrap();
         assert!(!a.exists() && b.exists());
 
         // New folder undo refuses non-empty folder.
         let nf = dir.join("sub");
         std::fs::create_dir(&nf).unwrap();
         std::fs::write(nf.join("keep.txt"), b"x").unwrap();
-        assert!(apply_inverse(&UndoEntry::NewFolder(nf.clone()), false).is_err());
+        assert!(apply_inverse(&UndoEntry::NewFolder(nf.clone()), false, &mut None).is_err());
         std::fs::remove_file(nf.join("keep.txt")).unwrap();
-        let (inv_nf, _) = apply_inverse(&UndoEntry::NewFolder(nf.clone()), false).unwrap();
+        let (inv_nf, _) = apply_inverse(&UndoEntry::NewFolder(nf.clone()), false, &mut None).unwrap();
         assert!(!nf.exists());
-        let _ = apply_inverse(&inv_nf.unwrap(), true).unwrap();
+        let _ = apply_inverse(&inv_nf.unwrap(), true, &mut None).unwrap();
         assert!(nf.exists());
 
         // Batch rename cycle undo (a <-> b).
@@ -335,15 +380,45 @@ mod tests {
         std::fs::write(&y, b"2").unwrap();
         let (inv_b, _) = apply_inverse(
             &UndoEntry::BatchRename(vec![(x.clone(), y.clone()), (y.clone(), x.clone())]),
-            false,
-        )
+            false, &mut None)
         .unwrap();
         assert_eq!(std::fs::read(&x).unwrap(), b"2");
         assert_eq!(std::fs::read(&y).unwrap(), b"1");
-        let _ = apply_inverse(&inv_b.unwrap(), true).unwrap();
+        let _ = apply_inverse(&inv_b.unwrap(), true, &mut None).unwrap();
         assert_eq!(std::fs::read(&x).unwrap(), b"1");
         assert_eq!(std::fs::read(&y).unwrap(), b"2");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_failed_undo_remembers_where_the_item_is_now() {
+        let d = std::env::temp_dir().join(format!("folderfox-undo-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::create_dir_all(d.join("b")).unwrap();
+        // "Keep both" moved a/x to b/x (2); its undo must bring it back as a/x.
+        std::fs::write(d.join("b/x (2)"), "2").unwrap();
+        let entry = UndoEntry::Move(vec![(d.join("a/x"), d.join("b/x (2)"))]);
+        crate::ops::FAIL_FINAL_RENAME.with(|f| f.set(true));
+        // A rename within one disk does not go through the hidden folder:
+        // force the way across.
+        let mut fixed = None;
+        let r = super::apply_inverse_with(&entry, false, &mut fixed, &|from, to| crate::ops::move_across(from, to));
+        crate::ops::FAIL_FINAL_RENAME.with(|f| f.set(false));
+        let err = r.unwrap_err();
+        let Some(UndoEntry::Move(now)) = fixed else { panic!("the entry is fixed: {err}") };
+        let at = &now[0].1;
+        assert!(at.to_string_lossy().contains(".folderfox-undo-"), "{at:?}");
+        assert_eq!(std::fs::read_to_string(at).unwrap(), "2");
+        assert!(err.contains(&at.display().to_string()), "{err}");
+        // The next undo finds it there.
+        let (_, _) = super::apply_inverse(&UndoEntry::Move(now), false, &mut None).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("a/x")).unwrap(), "2");
+        let mut left: Vec<_> = std::fs::read_dir(d.join("a")).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, vec![std::ffi::OsString::from("x")], "no hidden folder is left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
 }

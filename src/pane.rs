@@ -1113,6 +1113,9 @@ pub struct FilePane {
     name_input: Option<Entity<InputState>>,
     /// A rename or a new item is being made off the window's thread.
     name_busy: bool,
+    /// The open name dialog, closed by its id (never "the top one": a
+    /// conflict question may be over it).
+    name_dialog: Option<gpui_kit::component::dialog::DialogId>,
     name_mode: NameMode,
     /// Rebuild generation: a background rebuild applies only if still current.
     rebuild_rev: u64,
@@ -1255,6 +1258,7 @@ impl FilePane {
             _typeahead_task: None,
             name_input: None,
             name_busy: false,
+            name_dialog: None,
             name_mode: NameMode::NewFolder,
             prop_cache: HashMap::new(),
             prop_pending: HashSet::new(),
@@ -4061,14 +4065,27 @@ impl FilePane {
 
         let pane = cx.entity().downgrade();
         let first_render = Cell::new(true);
-        window.open_centered(cx, move |dialog, window, cx| {
+        let id = window.open_centered(cx, move |dialog, window, cx| {
             if first_render.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
             let pane = pane.clone();
+            // However it closes (Cancel, Esc, OK), this dialog's state goes:
+            // a late answer then finds nothing of it.
+            let (closing, mine) = (pane.clone(), input.entity_id());
             dialog
                 .title(title)
                 .w(crate::ui::s(420.))
+                .on_close(move |_, _, cx| {
+                    let _ = closing.update(cx, |pane, _| {
+                        if pane.name_input.as_ref().is_some_and(|i| i.entity_id() == mine) {
+                            pane.name_input = None;
+                            pane._name_sub = None;
+                            pane.name_dialog = None;
+                            pane.name_busy = false;
+                        }
+                    });
+                })
                 .child(Input::new(&input))
                 .footer(
                     h_flex()
@@ -4087,6 +4104,17 @@ impl FilePane {
                         )),
                 )
         });
+        self.name_dialog = Some(id);
+    }
+
+    /// Closes the name dialog (by its id) and forgets it.
+    fn close_name_dialog(&mut self, window: &mut Window, cx: &mut App) {
+        use gpui_kit::component::WindowExt as _;
+        if let Some(id) = self.name_dialog.take() {
+            window.close_dialog_by_id(id, cx);
+        }
+        self.name_input = None;
+        self._name_sub = None;
     }
 
     fn commit_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4108,9 +4136,7 @@ impl FilePane {
         if let Some(old) = cloud_target {
             let dir = self.path.clone();
             let new_name = name.clone();
-            window.close_dialog(cx);
-            self.name_input = None;
-            self._name_sub = None;
+            self.close_name_dialog(window, cx);
             self.pending_select = Some(name);
             cx.spawn_in(window, async move |this, cx| {
                 let res = cx
@@ -4140,9 +4166,7 @@ impl FilePane {
         };
         if let Some(old) = archive_old {
             let new_name = name.clone();
-            window.close_dialog(cx);
-            self.name_input = None;
-            self._name_sub = None;
+            self.close_name_dialog(window, cx);
             self.pending_select = Some(name);
             cx.spawn_in(window, async move |this, cx| {
                 let res = cx
@@ -4187,9 +4211,7 @@ impl FilePane {
                 match result {
                     Ok(()) => {
                         if same {
-                            window.close_dialog(cx);
-                            this.name_input = None;
-                            this._name_sub = None;
+                            this.close_name_dialog(window, cx);
                         }
                         // Gone to another folder meanwhile: nothing to select here.
                         if !crate::util::path_eq(&this.path, &dir) {

@@ -2193,5 +2193,7 @@ SHA-256 НЕ совпадает с буфером обмена: {}	SHA-256 does 
 Применить к остальным конфликтам	Apply to the other conflicts
 «{}» уже есть	“{}” already exists
 Копия полная, часть источника осталась	The copy is whole; part of the source stayed
-Неясно, полная ли копия: источник изменился или недоступен. Она оставлена как	It is unclear whether the copy is whole: the source changed or cannot be read. It is kept as
-Уже существует: {}; возвращённое лежит в {}	Already exists: {}; what was brought back is in {}
+Неясно, полная ли копия: части источника уже нет или она недоступна. Копия оставлена как	It is unclear whether the copy is whole: part of the source is gone or cannot be read. The copy is kept as
+Не удалось создать папку для {}	Could not create the folder for {}
+Не удалось вернуть {}: {}	Could not bring back {}: {}
+{}. Сейчас он в {}	{}. It is now in {}

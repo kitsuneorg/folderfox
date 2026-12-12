@@ -5,6 +5,9 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ## [Unreleased]
 
+- **A cancelled or failed move of a folder to another drive on Linux removes its partial copy only when every file of it is still in the source**; otherwise the copy stays under its temporary name. Totals proved nothing: a file mv had already removed and another one added meanwhile could add up to the same.
+- **A failed undo says where the item is now** and remembers it, so the next undo finds it.
+- **The name dialog is closed by its own id**: a rename that finishes late no longer closes another dialog on top, such as a conflict question.
 - **A move to another drive on Linux names the copy only when `mv` says it is whole.** A source that grew meanwhile (a log) or a disk that went away (its empty mount point is still there) no longer passes for a finished move: the copy stays under its temporary name and the error says where. Only "cannot remove" errors mean the copy is whole and some of the source stayed.
 - **Esc in the "file already exists" dialog cancels the operation**, and Enter decides nothing. Before, Esc closed the dialog without an answer: the operation waited forever and no window asked about conflicts any more.
 - **The conflict dialog opens at once on a slow share**: sizes and times of both files are read by the operation, not the window.
@@ -13,7 +16,7 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 - **Permanent delete needs a click on its button**: Enter no longer confirms it.
 - **Cancel at the last conflict of a cloud copy cancels**, as it does for local files.
 - **A rename that finishes after its dialog was closed** no longer closes the next dialog.
-- **Pause and cancel work inside one folder of very many files**, and while a move to another drive on Linux counts the source.
+- **Pause and cancel work inside one folder of very many files**, while a move to another drive on Linux counts the source, and right before it starts.
 - **Undo of "keep both" across drives** brings the item back under its own name.
 - **Thumbnails count against the decode memory budget until they are small**, also when decoded from memory.
 - **Each window's taskbar button shows only its own operations.**

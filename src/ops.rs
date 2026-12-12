@@ -735,17 +735,37 @@ pub use queue::{Conflict, ExtractOutcome, JOBS, Job, JobKind, configure_queue, e
 pub(crate) use queue::bin_item_paths;
 use queue::{start_archive_job, start_fetch_job, start_job};
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the last rename of [`move_across`] fails as if the name was taken.
+    pub(crate) static FAIL_FINAL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Why [`move_across`] failed, and where the item is now when it is no
+/// longer at `from` (left in its hidden folder, or at the target).
+#[derive(Debug, PartialEq)]
+pub struct Across {
+    pub message: String,
+    pub now_at: Option<PathBuf>,
+}
+
+impl Across {
+    fn just(message: impl Into<String>) -> Self {
+        Self { message: message.into(), now_at: None }
+    }
+}
+
 /// Moves `from` to the free path `to` on another file system: copy, then
 /// delete, as a move job does, without a panel. For undo, where a rename
 /// cannot cross volumes. A job keeps the name, so for another one ("keep
 /// both" gave it "a (2)") it moves into a hidden folder next to `to` first
-/// and is renamed there.
-pub fn move_across(from: &Path, to: &Path) -> Result<(), String> {
+/// and is renamed there; if that rename fails, the error says where it is.
+pub fn move_across(from: &Path, to: &Path) -> Result<(), Across> {
     let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else {
-        return Err(tr("плохое имя").into());
+        return Err(Across::just(tr("плохое имя")));
     };
     if std::fs::symlink_metadata(to).is_ok() {
-        return Err(crate::i18n::trf("Уже существует: {}", &[&crate::fs::display_name(to)]));
+        return Err(Across::just(crate::i18n::trf("Уже существует: {}", &[&crate::fs::display_name(to)])));
     }
     if from.file_name() != Some(name) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -754,20 +774,28 @@ pub fn move_across(from: &Path, to: &Path) -> Result<(), String> {
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
         let Some(own) = from.file_name() else {
-            let _ = std::fs::remove_dir(&stage);
-            return Err(tr("плохое имя").into());
+            return Err(Across::just(tr("плохое имя")));
         };
-        if let Err(e) = move_across(from, &stage.join(own)) {
+        std::fs::create_dir(&stage).map_err(|e| Across::just(format!("{}: {e}", stage.display())))?;
+        let staged = stage.join(own);
+        if let Err(e) = move_across(from, &staged) {
             let _ = std::fs::remove_dir(&stage);
             return Err(e);
         }
         // Same file system now: a rename, unless the name was taken meanwhile.
-        if std::fs::symlink_metadata(to).is_ok() {
-            return Err(crate::i18n::trf("Уже существует: {}; возвращённое лежит в {}", &[&crate::fs::display_name(to), &stage.display()]));
+        #[cfg(test)]
+        let taken = std::fs::symlink_metadata(to).is_ok() || FAIL_FINAL_RENAME.with(|f| f.get());
+        #[cfg(not(test))]
+        let taken = std::fs::symlink_metadata(to).is_ok();
+        let renamed = if taken {
+            Err(crate::i18n::trf("Уже существует: {}", &[&crate::fs::display_name(to)]))
+        } else {
+            std::fs::rename(&staged, to).map_err(|e| format!("{}: {e}", to.display()))
+        };
+        if let Err(message) = renamed {
+            return Err(Across { message, now_at: Some(staged) });
         }
-        std::fs::rename(stage.join(own), to).map_err(|e| format!("{}: {e}; {}", to.display(), stage.display()))?;
         let _ = std::fs::remove_dir(&stage);
         return Ok(());
     }
@@ -775,11 +803,14 @@ pub fn move_across(from: &Path, to: &Path) -> Result<(), String> {
     let job = queue::new_job(FileOp::Move, &sources, dir.to_path_buf());
     // Nothing may ask: no one sees this job.
     *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Skip);
-    queue::run_job_undo_into(&job, &sources, dir, &mut Default::default())?;
-    if std::fs::symlink_metadata(from).is_ok() {
-        return Err(crate::i18n::trf("Не удалось вернуть {}", &[&crate::fs::display_name(from)]));
+    let moved = queue::run_job_undo_into(&job, &sources, dir, &mut Default::default());
+    let gone = std::fs::symlink_metadata(from).is_err();
+    let now_at = (gone && std::fs::symlink_metadata(to).is_ok()).then(|| to.to_path_buf());
+    match moved {
+        Err(message) => Err(Across { message, now_at }),
+        Ok(_) if !gone => Err(Across::just(crate::i18n::trf("Не удалось вернуть {}", &[&crate::fs::display_name(from)]))),
+        Ok(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// Downloads a cloud file into the cache as a progress-panel job; the

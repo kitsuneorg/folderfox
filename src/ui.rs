@@ -197,17 +197,18 @@ pub fn slider(
 /// Dialogs of FolderFox sit in the middle of the window over a dimmed
 /// background (gpui-kit puts them a tenth from the top by default).
 pub trait CenteredDialog {
-    fn open_centered<F>(&mut self, cx: &mut App, build: F)
+    /// Its id closes exactly this dialog later, whatever opened above it.
+    fn open_centered<F>(&mut self, cx: &mut App, build: F) -> gpui_kit::component::dialog::DialogId
     where
         F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static;
 }
 
 impl CenteredDialog for Window {
-    fn open_centered<F>(&mut self, cx: &mut App, build: F)
+    fn open_centered<F>(&mut self, cx: &mut App, build: F) -> gpui_kit::component::dialog::DialogId
     where
         F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static,
     {
         use gpui_kit::component::WindowExt as _;
-        self.open_dialog(cx, move |dialog, window, cx| build(dialog, window, cx).centered());
+        self.open_dialog(cx, move |dialog, window, cx| build(dialog, window, cx).centered())
     }
 }
