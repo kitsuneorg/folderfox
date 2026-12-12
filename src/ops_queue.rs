@@ -987,9 +987,11 @@ pub(super) fn run_job_undo_into(
                     continue;
                 }
                 // The whole copy is there, some of the source stayed: undo
-                // takes the copy away, as for a copy.
-                super::mv::Moved::Copied(why) => {
-                    done.copies.push(target);
+                // brings back only what really moved (never a Copy entry:
+                // the copy may hold the only version of what moved).
+                super::mv::Moved::Partial { moved, why } => {
+                    let at = |root: &Path, rel: &Path| if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) };
+                    done.moves.extend(moved.iter().map(|rel| (at(src, rel), at(&target, rel))));
                     return Err(why);
                 }
             }

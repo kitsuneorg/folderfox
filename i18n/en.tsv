@@ -2196,4 +2196,6 @@ SHA-256 НЕ совпадает с буфером обмена: {}	SHA-256 does 
 Не удалось вернуть {}: {}	Could not bring back {}: {}
 {}. Сейчас он в {}	{}. It is now in {}
 удаление источника…	deleting the source…
-Скопировано в «{}», но в источнике осталось объектов: {} (изменены или новые, не удалились или отменено)	Copied to “{}”, but {} items of the source stayed (changed or new, could not be deleted, or cancelled)
+«{}» не читается после копирования: источник больше не удаляется	“{}” cannot be read after the copy: nothing more is deleted from the source
+отменено: «{}» скопировано полностью, из источника удалена часть	cancelled: “{}” is copied in full, part of the source is deleted
+Скопировано в «{}», но в источнике осталось объектов: {} (изменены, новые или не удаляются)	Copied to “{}”, but {} items of the source stayed (changed, new or not deletable)

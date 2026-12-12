@@ -8,9 +8,13 @@
 //!    not touched, so a cancel or an error here only drops the part.
 //! 2. The whole part is renamed to the target, never replacing anything that
 //!    appeared there meanwhile.
-//! 3. From the source only what was copied and is unchanged since (same kind,
-//!    size and time; a link with the same target) is deleted. A file another
-//!    program made or changed meanwhile stays, and the job reports it.
+//! 3. From the source only what is unchanged since before the copy began is
+//!    deleted: device, inode, ctime (which no program can set back), size
+//!    and time are recorded first and must all match. A file another program
+//!    made, replaced or changed meanwhile stays, and the job reports it; the
+//!    history then holds only what really moved. A cancel or pause stops
+//!    this at once; a target that cannot be read stops it before anything
+//!    is deleted.
 //!
 //! The job's panel shows progress by the size written, pause stops `cp`
 //! (SIGSTOP) and cancel kills it.
@@ -29,8 +33,78 @@ pub enum Moved {
     /// Moved: the copy is at the target, the source is gone.
     Moved,
     /// The whole copy is at the target, but some of the source stayed
-    /// (changed or new meanwhile, cannot be deleted, or cancelled): why.
-    Copied(String),
+    /// (changed or new meanwhile, cannot be deleted, cancelled, or the
+    /// target could not be read): what was deleted from the source (paths
+    /// relative to it, files and links: these really moved) and why.
+    Partial { moved: Vec<PathBuf>, why: String },
+}
+
+/// What a file of the source was before the copy: if any of it differs
+/// after, the file was changed or replaced meanwhile and is not deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+    size: u64,
+    mode: u32,
+}
+
+#[cfg(unix)]
+fn stamp(path: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some(Stamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        ctime: (m.ctime(), m.ctime_nsec()),
+        mtime: (m.mtime(), m.mtime_nsec()),
+        size: m.size(),
+        mode: m.mode(),
+    })
+}
+
+#[cfg(not(unix))]
+fn stamp(_: &Path) -> Option<Stamp> {
+    None
+}
+
+/// The stamps of every file and link under `src` (relative paths; the
+/// empty path for `src` itself), with the totals; None when `stop` said so.
+type Survey = ((u64, u64, u64), std::collections::HashMap<PathBuf, Stamp>);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn survey(src: &Path, stop: &dyn Fn() -> bool) -> Option<Survey> {
+    let mut stamps = std::collections::HashMap::new();
+    let (mut bytes, mut files, mut dirs) = (0u64, 0u64, 0u64);
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        if stop() {
+            return None;
+        }
+        let p = if rel.as_os_str().is_empty() { src.to_path_buf() } else { src.join(&rel) };
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.is_dir() {
+            dirs += 1;
+            if let Ok(rd) = std::fs::read_dir(&p) {
+                for (n, e) in rd.flatten().enumerate() {
+                    if n % 1024 == 1023 && stop() {
+                        return None;
+                    }
+                    stack.push(rel.join(e.file_name()));
+                }
+            }
+        } else {
+            bytes += meta.len();
+            files += 1;
+            if let Some(st) = stamp(&p) {
+                stamps.insert(rel, st);
+            }
+        }
+    }
+    Some(((bytes, files, dirs), stamps))
 }
 
 /// Bytes, files and folders under `path` (not following links).
@@ -98,11 +172,10 @@ fn drop_part(part: &Path) {
     }
 }
 
-/// Whether `source` is still what was copied to `copy`: the same kind; for
-/// a file the same size and modification time (`cp -a` keeps it); for a
-/// link the same target. Anything unreadable: no.
+/// A sanity check on top of the stamps: the copy is of the same kind, a
+/// file of the same size, a link to the same target.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn same_as_copied(source: &Path, copy: &Path) -> bool {
+fn copy_matches(source: &Path, copy: &Path) -> bool {
     let (Ok(s), Ok(c)) = (std::fs::symlink_metadata(source), std::fs::symlink_metadata(copy)) else {
         return false;
     };
@@ -112,45 +185,90 @@ fn same_as_copied(source: &Path, copy: &Path) -> bool {
     if s.file_type().is_symlink() {
         return matches!((std::fs::read_link(source), std::fs::read_link(copy)), (Ok(a), Ok(b)) if a == b);
     }
-    s.len() == c.len() && matches!((s.modified(), c.modified()), (Ok(a), Ok(b)) if a == b)
+    s.len() == c.len()
 }
 
-/// Stage 3: deletes from `src` what was copied to `copy` and is unchanged
-/// since, then the folders that became empty. `Err(n)`: n items of the
-/// source stayed (changed or new, not deletable, or `stop` said so).
+/// Why stage 3 did not delete all of the source.
+#[derive(Debug, PartialEq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn remove_copied(src: &Path, copy: &Path, stop: &dyn Fn() -> bool) -> Result<(), usize> {
+struct Cleanup {
+    /// Deleted from the source (relative paths of files and links).
+    moved: Vec<PathBuf>,
+    /// Items of the source that stayed.
+    left: usize,
+    /// Stopped by a cancel.
+    stopped: bool,
+    /// The copy could not be read (gone, unreadable): nothing more deleted.
+    target_unreadable: bool,
+}
+
+/// Stage 3: deletes from `src` the files and links whose stamp is still the
+/// one in `before` and whose copy is in `copy`, then (only if nothing went
+/// wrong) the folders that became empty. `stop` is asked before every item;
+/// once it says so nothing more is deleted.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn remove_copied(
+    src: &Path,
+    copy: &Path,
+    before: &std::collections::HashMap<PathBuf, Stamp>,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), Cleanup> {
     let at = |root: &Path, rel: &Path| if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) };
+    let mut out = Cleanup { moved: Vec::new(), left: 0, stopped: false, target_unreadable: false };
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut stack = vec![PathBuf::new()];
-    let mut left = 0usize;
-    let mut stopped = false;
     while let Some(rel) = stack.pop() {
-        if !stopped && stop() {
-            stopped = true;
+        if stop() {
+            out.stopped = true;
+            break;
         }
         let (s, c) = (at(src, &rel), at(copy, &rel));
-        let Ok(cm) = std::fs::symlink_metadata(&c) else { continue };
+        let Ok(cm) = std::fs::symlink_metadata(&c) else {
+            out.target_unreadable = true;
+            break;
+        };
         if cm.is_dir() {
             dirs.push(rel.clone());
-            if let Ok(rd) = std::fs::read_dir(&c) {
-                stack.extend(rd.flatten().map(|e| rel.join(e.file_name())));
+            match std::fs::read_dir(&c) {
+                Ok(rd) => {
+                    for e in rd {
+                        let Ok(e) = e else {
+                            out.target_unreadable = true;
+                            break;
+                        };
+                        stack.push(rel.join(e.file_name()));
+                    }
+                }
+                Err(_) => out.target_unreadable = true,
+            }
+            if out.target_unreadable {
+                break;
             }
             continue;
         }
-        if (stopped || !same_as_copied(&s, &c) || std::fs::remove_file(&s).is_err()) && std::fs::symlink_metadata(&s).is_ok() {
-            left += 1;
+        let unchanged = before.get(&rel).is_some_and(|b| stamp(&s).as_ref() == Some(b));
+        if unchanged && copy_matches(&s, &c) && std::fs::remove_file(&s).is_ok() {
+            out.moved.push(rel);
+        } else if std::fs::symlink_metadata(&s).is_ok() {
+            out.left += 1;
         }
     }
-    // Deepest first; a folder that still holds something stays.
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    for rel in dirs {
-        let s = at(src, &rel);
-        if std::fs::symlink_metadata(&s).is_ok_and(|m| m.is_dir()) && std::fs::remove_dir(&s).is_err() {
-            left += 1;
+    let clean = !out.stopped && !out.target_unreadable;
+    if clean {
+        // Deepest first; a folder that still holds something stays.
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for rel in dirs {
+            if stop() {
+                out.stopped = true;
+                break;
+            }
+            let s = at(src, &rel);
+            if std::fs::symlink_metadata(&s).is_ok_and(|m| m.is_dir()) && std::fs::remove_dir(&s).is_err() {
+                out.left += 1;
+            }
         }
     }
-    if left == 0 { Ok(()) } else { Err(left) }
+    if out.left == 0 && !out.stopped && !out.target_unreadable { Ok(()) } else { Err(out) }
 }
 
 /// Moves `src` to the free `target` (see the module). `Err`: nothing is
@@ -189,7 +307,10 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
         return Ok(Moved::NotDone);
     }
     // Pause waits here, cancel stops (`proceed`), also inside a big folder.
-    let (before, _) = walk(src, &|| !job.proceed());
+    // The stamps tell later what did not change while it was copied.
+    let Some((before, stamps)) = survey(src, &|| !job.proceed()) else {
+        return Err(tr("отменено").into());
+    };
     // And once more right before cp starts.
     if !job.proceed() {
         return Err(tr("отменено").into());
@@ -283,14 +404,24 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
     }
     job.done_bytes.store(base + bytes, Ordering::Relaxed);
     job.done_files.fetch_add(files, Ordering::Relaxed);
-    // Stage 3: a cancel now only stops the deleting.
+    // Stage 3: a cancel now only stops the deleting; pause waits.
     *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("удаление источника…").to_string();
-    match remove_copied(src, target, &|| job.cancel.load(Ordering::Relaxed)) {
+    match remove_copied(src, target, &stamps, &|| !job.proceed()) {
         Ok(()) => Ok(Moved::Moved),
-        Err(left) => Ok(Moved::Copied(crate::i18n::trf(
-            "Скопировано в «{}», но в источнике осталось объектов: {} (изменены или новые, не удалились или отменено)",
-            &[&crate::fs::display_name(target), &left],
-        ))),
+        Err(c) => {
+            let name = crate::fs::display_name(target);
+            let why = if c.target_unreadable {
+                crate::i18n::trf("«{}» не читается после копирования: источник больше не удаляется", &[&name])
+            } else if c.stopped {
+                crate::i18n::trf("отменено: «{}» скопировано полностью, из источника удалена часть", &[&name])
+            } else {
+                crate::i18n::trf(
+                    "Скопировано в «{}», но в источнике осталось объектов: {} (изменены, новые или не удаляются)",
+                    &[&name, &c.left],
+                )
+            };
+            Ok(Moved::Partial { moved: c.moved, why })
+        }
     }
 }
 
@@ -337,6 +468,11 @@ mod tests {
         let mut v: Vec<_> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
+    }
+
+    /// The stamps of `src` as stage 1 takes them, before the copy.
+    fn stamps(src: &Path) -> std::collections::HashMap<PathBuf, Stamp> {
+        survey(src, &|| false).unwrap().1
     }
 
     /// A file with contents and a set time, as `cp -a` leaves its copy.
@@ -439,9 +575,11 @@ mod tests {
             put(&root.join("a"), b"alpha", 1_000);
             put(&root.join("b"), b"beta", 1_000);
         }
+        let st = stamps(&src);
         std::fs::remove_file(src.join("a")).unwrap();
         put(&src.join("c"), b"gamma", 2_000);
-        assert_eq!(remove_copied(&src, &dst, &|| false), Err(1), "the folder holding c stays");
+        let r = remove_copied(&src, &dst, &st, &|| false).unwrap_err();
+        assert_eq!((r.moved, r.left), (vec![PathBuf::from("b")], 1), "only b moved; the folder holding c stays");
         assert_eq!(std::fs::read(dst.join("a")).unwrap(), b"alpha");
         assert_eq!(std::fs::read(src.join("c")).unwrap(), b"gamma");
         assert_eq!(names(&src), vec!["c"]);
@@ -459,9 +597,10 @@ mod tests {
             put(&root.join("app.log"), b"older", 1_000);
             put(&root.join("keep.txt"), b"B", 1_000);
         }
+        let st = stamps(&src);
         std::fs::remove_file(src.join("app.log")).unwrap();
         put(&src.join("app.log"), b"newer", 3_000);
-        assert!(remove_copied(&src, &dst, &|| false).is_err());
+        assert!(remove_copied(&src, &dst, &st, &|| false).is_err());
         assert_eq!(std::fs::read(src.join("app.log")).unwrap(), b"newer");
         assert_eq!(std::fs::read(dst.join("app.log")).unwrap(), b"older", "the original log survives");
         assert!(!src.join("keep.txt").exists(), "what is unchanged goes");
@@ -476,11 +615,12 @@ mod tests {
         let (src, dst) = (d.join("src"), d.join("dst"));
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::create_dir_all(dst.join("sub")).unwrap();
-        assert_eq!(remove_copied(&src, &dst, &|| false), Ok(()));
+        let st = stamps(&src);
+        assert_eq!(remove_copied(&src, &dst, &st, &|| false), Ok(()));
         assert!(dst.join("sub").is_dir());
         assert!(!src.exists());
         // A source already gone: nothing to delete, the copy stays.
-        assert_eq!(remove_copied(&src, &dst, &|| false), Ok(()));
+        assert_eq!(remove_copied(&src, &dst, &st, &|| false), Ok(()));
         assert!(dst.join("sub").is_dir());
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -493,7 +633,8 @@ mod tests {
             std::fs::create_dir(root).unwrap();
             put(&root.join("a"), b"A", 1_000);
         }
-        assert!(remove_copied(&src, &dst, &|| true).is_err());
+        let st = stamps(&src);
+        assert!(remove_copied(&src, &dst, &st, &|| true).is_err());
         assert_eq!(std::fs::read(src.join("a")).unwrap(), b"A");
         assert_eq!(std::fs::read(dst.join("a")).unwrap(), b"A");
         std::fs::remove_dir_all(d).unwrap();
@@ -507,8 +648,107 @@ mod tests {
         std::fs::create_dir(&dst).unwrap();
         std::os::unix::fs::symlink("one", src.join("l")).unwrap();
         std::os::unix::fs::symlink("two", dst.join("l")).unwrap();
-        assert!(remove_copied(&src, &dst, &|| false).is_err());
+        let st = stamps(&src);
+        assert!(remove_copied(&src, &dst, &st, &|| false).is_err());
         assert_eq!(std::fs::read_link(src.join("l")).unwrap(), Path::new("one"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn same_length_and_timestamp_do_not_prove_same_contents() {
+        let d = tmp("same-metadata");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        // (Review test, given the stamps stage 1 takes.) Copied as "older"...
+        put(&src, b"older", 1_000);
+        put(&dst, b"older", 1_000);
+        let st = stamps(&src);
+        // ...then a restore or sync put a different version with the same
+        // length and time in its place.
+        std::fs::remove_file(&src).unwrap();
+        put(&src, b"newer", 1_000);
+        let result = remove_copied(&src, &dst, &st, &|| false);
+        assert_eq!(std::fs::read(&src).ok().as_deref(), Some(&b"newer"[..]), "{result:?}");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"older");
+        assert!(result.is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cancellation_before_cleanup_keeps_empty_source_folders() {
+        let d = tmp("stop-empty");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        let result = remove_copied(&src, &dst, &stamps(&src), &|| true);
+        assert!(src.join("sub").is_dir(), "cancelled cleanup still removed directories: {result:?}");
+        assert!(dst.join("sub").is_dir());
+        assert!(result.is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_disappeared_target_cannot_mean_move_completed() {
+        let d = tmp("target-gone");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        put(&src, b"original", 1_000);
+        // The destination volume went away just after publication.
+        let result = remove_copied(&src, &dst, &stamps(&src), &|| false);
+        assert!(result.is_err(), "reported a completed move with an intact source and no target");
+        assert_eq!(std::fs::read(&src).unwrap(), b"original");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn undo_of_partial_move_must_not_trash_the_only_copy() {
+        use super::super::queue;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Exercise the real cross-device branch without touching the user's trash.
+        let d = tmp("mixed-undo");
+        let shm = Path::new("/dev/shm");
+        let Ok(meta) = shm.metadata() else { return };
+        if meta.dev() == d.metadata().unwrap().dev() || unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let out = shm.join(format!("folderfox-mixed-undo-{}", std::process::id()));
+        std::fs::create_dir(&out).unwrap();
+        let src = d.join("src");
+        let dst = out.join("src");
+        std::fs::create_dir_all(src.join("locked")).unwrap();
+        put(&src.join("locked/b"), b"B", 1_000);
+        put(&src.join("a"), b"A", 1_000);
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(&src.join("locked"), 0o555);
+        let sources = [src.clone()];
+        let job = queue::new_job(FileOp::Move, &sources, out.clone());
+        let mut done = queue::Done::default();
+        let result = queue::run_job_undo_into(&job, &sources, &out, &mut done);
+        mode(&src.join("locked"), 0o755);
+        mode(&dst.join("locked"), 0o755);
+        let only_at_dst = !src.join("a").exists() && std::fs::read(dst.join("a")).unwrap() == b"A";
+        let entries = done.entries();
+        let trashes_only_copy = entries.iter().any(|e| match e {
+            crate::history::UndoEntry::Copy(paths) => paths.iter().any(|p| dst.join("a").starts_with(p)),
+            _ => false,
+        });
+        let both_b = src.join("locked/b").exists() && dst.join("locked/b").exists();
+        std::fs::remove_dir_all(out).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(result.is_err() && both_b, "expected a partial move: {result:?}");
+        assert!(!(only_at_dst && trashes_only_copy), "Undo would trash the only copy of a: {entries:?}");
+    }
+
+    #[test]
+    fn a_file_written_in_place_stays() {
+        // Same inode, same length, time set back: ctime still tells.
+        let d = tmp("in-place");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        put(&src, b"older", 1_000);
+        put(&dst, b"older", 1_000);
+        let st = stamps(&src);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(&src, b"newer", 1_000);
+        assert!(remove_copied(&src, &dst, &st, &|| false).is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"newer");
         std::fs::remove_dir_all(d).unwrap();
     }
 
