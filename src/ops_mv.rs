@@ -8,13 +8,16 @@
 //!    not touched, so a cancel or an error here only drops the part.
 //! 2. The whole part is renamed to the target, never replacing anything that
 //!    appeared there meanwhile.
-//! 3. From the source only what is unchanged since before the copy began is
-//!    deleted: device, inode, ctime (which no program can set back), size
-//!    and time are recorded first and must all match. A file another program
-//!    made, replaced or changed meanwhile stays, and the job reports it; the
+//! 3. The whole copy is read through first (every folder of it must be
+//!    readable, or nothing is deleted). Then a source file is deleted only
+//!    if it is unchanged since before the copy began (device, inode, ctime,
+//!    size, time and mode recorded first; for hard links the change our own
+//!    deleting makes is followed) AND its contents equal the copy's at that
+//!    moment, read again from both. A file another program made, replaced or
+//!    changed meanwhile, on either side, stays, and the job reports it; the
 //!    history then holds only what really moved. A cancel or pause stops
-//!    this at once; a target that cannot be read stops it before anything
-//!    is deleted.
+//!    this at once; a copy that goes away midway stops it too. Checking and
+//!    deleting by path are still two steps: a write in between is not seen.
 //!
 //! The job's panel shows progress by the size written, pause stops `cp`
 //! (SIGSTOP) and cancel kills it.
@@ -54,16 +57,20 @@ struct Stamp {
 
 #[cfg(unix)]
 fn stamp(path: &Path) -> Option<Stamp> {
+    Some(stamp_of(&std::fs::symlink_metadata(path).ok()?))
+}
+
+#[cfg(unix)]
+fn stamp_of(m: &std::fs::Metadata) -> Stamp {
     use std::os::unix::fs::MetadataExt as _;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    Some(Stamp {
+    Stamp {
         dev: m.dev(),
         ino: m.ino(),
         ctime: (m.ctime(), m.ctime_nsec()),
         mtime: (m.mtime(), m.mtime_nsec()),
         size: m.size(),
         mode: m.mode(),
-    })
+    }
 }
 
 #[cfg(not(unix))]
@@ -202,10 +209,111 @@ struct Cleanup {
     target_unreadable: bool,
 }
 
-/// Stage 3: deletes from `src` the files and links whose stamp is still the
-/// one in `before` and whose copy is in `copy`, then (only if nothing went
-/// wrong) the folders that became empty. `stop` is asked before every item;
-/// once it says so nothing more is deleted.
+/// What became of one source file in stage 3.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum Step {
+    Removed,
+    Kept,
+    CopyGone,
+    Stopped,
+}
+
+/// Whether the rest of `a` (an open file) holds exactly what `b` holds;
+/// None once `stop` says so.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn same_contents(a: &mut std::fs::File, b: &Path, stop: &dyn Fn() -> bool) -> Option<bool> {
+    use std::io::Read as _;
+    let Ok(mut b) = std::fs::File::open(b) else { return Some(false) };
+    let (mut x, mut y) = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+    loop {
+        if stop() {
+            return None;
+        }
+        let n = match a.read(&mut x) {
+            Ok(n) => n,
+            Err(_) => return Some(false),
+        };
+        // Fill the same length from b (short reads are allowed).
+        let mut got = 0;
+        while got < n {
+            match b.read(&mut y[got..n]) {
+                Ok(0) | Err(_) => return Some(false),
+                Ok(k) => got += k,
+            }
+        }
+        if x[..n] != y[..n] {
+            return Some(false);
+        }
+        if n == 0 {
+            // a is done: b must be too.
+            return Some(matches!(b.read(&mut y[..1]), Ok(0)));
+        }
+    }
+}
+
+/// Deletes the source file `s` if it is still what was stamped before the
+/// copy (`current` follows hard links whose other names we deleted) and
+/// equals its copy `c`.
+#[cfg(unix)]
+fn remove_if_same(
+    s: &Path,
+    c: &Path,
+    before: Option<&Stamp>,
+    current: &mut std::collections::HashMap<(u64, u64), Stamp>,
+    stop: &dyn Fn() -> bool,
+) -> Step {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let Some(b) = before else { return Step::Kept };
+    let expected = *current.get(&(b.dev, b.ino)).unwrap_or(b);
+    let Ok(cm) = std::fs::symlink_metadata(c) else { return Step::CopyGone };
+    if stamp(s) != Some(expected) || !copy_matches(s, c) {
+        return Step::Kept;
+    }
+    if !cm.is_file() {
+        // A link (its target is compared) or a special file: no contents.
+        return if std::fs::remove_file(s).is_ok() { Step::Removed } else { Step::Kept };
+    }
+    // Compare through an open handle of the very file that was checked.
+    let Ok(mut f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(s) else {
+        return Step::Kept;
+    };
+    if f.metadata().map(|m| stamp_of(&m)).ok() != Some(expected) {
+        return Step::Kept;
+    }
+    match same_contents(&mut f, c, stop) {
+        None => return Step::Stopped,
+        Some(false) => return Step::Kept,
+        Some(true) => {}
+    }
+    if std::fs::remove_file(s).is_err() {
+        return Step::Kept;
+    }
+    // Our deleting changed the ctime (and link count) of a file with other
+    // names: they are expected with the new ctime.
+    if let Ok(m) = f.metadata()
+        && m.nlink() > 0
+    {
+        current.insert((b.dev, b.ino), stamp_of(&m));
+    }
+    Step::Removed
+}
+
+#[cfg(not(unix))]
+fn remove_if_same(
+    _: &Path,
+    _: &Path,
+    _: Option<&Stamp>,
+    _: &mut std::collections::HashMap<(u64, u64), Stamp>,
+    _: &dyn Fn() -> bool,
+) -> Step {
+    Step::Kept
+}
+
+/// Stage 3: reads the whole copy first (any unreadable folder: nothing is
+/// deleted), then deletes the source files `remove_if_same` allows and,
+/// only if nothing went wrong, the folders that became empty. `stop` is
+/// asked before every item and while comparing; once it says so nothing
+/// more is deleted.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn remove_copied(
     src: &Path,
@@ -215,46 +323,65 @@ fn remove_copied(
 ) -> Result<(), Cleanup> {
     let at = |root: &Path, rel: &Path| if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) };
     let mut out = Cleanup { moved: Vec::new(), left: 0, stopped: false, target_unreadable: false };
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    // The plan: everything in the copy, read through before any deleting.
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         if stop() {
             out.stopped = true;
-            break;
+            return Err(out);
         }
-        let (s, c) = (at(src, &rel), at(copy, &rel));
+        let c = at(copy, &rel);
         let Ok(cm) = std::fs::symlink_metadata(&c) else {
             out.target_unreadable = true;
-            break;
+            return Err(out);
         };
-        if cm.is_dir() {
-            dirs.push(rel.clone());
-            match std::fs::read_dir(&c) {
-                Ok(rd) => {
-                    for e in rd {
-                        let Ok(e) = e else {
-                            out.target_unreadable = true;
-                            break;
-                        };
-                        stack.push(rel.join(e.file_name()));
-                    }
-                }
-                Err(_) => out.target_unreadable = true,
-            }
-            if out.target_unreadable {
-                break;
-            }
+        if !cm.is_dir() {
+            files.push(rel);
             continue;
         }
-        let unchanged = before.get(&rel).is_some_and(|b| stamp(&s).as_ref() == Some(b));
-        if unchanged && copy_matches(&s, &c) && std::fs::remove_file(&s).is_ok() {
-            out.moved.push(rel);
-        } else if std::fs::symlink_metadata(&s).is_ok() {
-            out.left += 1;
+        let Ok(rd) = std::fs::read_dir(&c) else {
+            out.target_unreadable = true;
+            return Err(out);
+        };
+        for (n, e) in rd.enumerate() {
+            let Ok(e) = e else {
+                out.target_unreadable = true;
+                return Err(out);
+            };
+            if n % 1024 == 1023 && stop() {
+                out.stopped = true;
+                return Err(out);
+            }
+            stack.push(rel.join(e.file_name()));
+        }
+        dirs.push(rel);
+    }
+    let mut current = std::collections::HashMap::new();
+    for rel in files {
+        if stop() {
+            out.stopped = true;
+            break;
+        }
+        let s = at(src, &rel);
+        match remove_if_same(&s, &at(copy, &rel), before.get(&rel), &mut current, stop) {
+            Step::Removed => out.moved.push(rel),
+            Step::Kept => {
+                if std::fs::symlink_metadata(&s).is_ok() {
+                    out.left += 1;
+                }
+            }
+            Step::CopyGone => {
+                out.target_unreadable = true;
+                break;
+            }
+            Step::Stopped => {
+                out.stopped = true;
+                break;
+            }
         }
     }
-    let clean = !out.stopped && !out.target_unreadable;
-    if clean {
+    if !out.stopped && !out.target_unreadable {
         // Deepest first; a folder that still holds something stays.
         dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
         for rel in dirs {
@@ -411,7 +538,7 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
         Err(c) => {
             let name = crate::fs::display_name(target);
             let why = if c.target_unreadable {
-                crate::i18n::trf("«{}» не читается после копирования: источник больше не удаляется", &[&name])
+                crate::i18n::trf("«{}» не читается после копирования: источник удаляется не дальше этого места", &[&name])
             } else if c.stopped {
                 crate::i18n::trf("отменено: «{}» скопировано полностью, из источника удалена часть", &[&name])
             } else {
@@ -734,6 +861,9 @@ mod tests {
         std::fs::remove_dir_all(out).unwrap();
         std::fs::remove_dir_all(d).unwrap();
         assert!(result.is_err() && both_b, "expected a partial move: {result:?}");
+        assert!(only_at_dst);
+        assert!(matches!(entries.as_slice(), [crate::history::UndoEntry::Move(pairs)]
+            if pairs == &vec![(src.join("a"), dst.join("a"))]), "unexpected history: {entries:?}");
         assert!(!(only_at_dst && trashes_only_copy), "Undo would trash the only copy of a: {entries:?}");
     }
 
@@ -750,6 +880,92 @@ mod tests {
         assert!(remove_copied(&src, &dst, &st, &|| false).is_err());
         assert_eq!(std::fs::read(&src).unwrap(), b"newer");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn destination_rewritten_after_publication_keeps_original() {
+        let d = tmp("dst-rewritten");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        put(&src, b"alpha", 1_000);
+        let before = stamps(&src);
+        put(&dst, b"alpha", 1_000);
+        // A sync client updates the published file before cleanup reaches it.
+        put(&dst, b"bravo", 2_000);
+        let result = remove_copied(&src, &dst, &before, &|| false);
+        let original = std::fs::read(&src).ok();
+        let other = std::fs::read(&dst).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(original.as_deref(), Some(&b"alpha"[..]), "{result:?}");
+        assert_eq!(other, b"bravo");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rapid_rewrite_preserving_mtime_keeps_new_source() {
+        let d = tmp("rapid-write");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        put(&src, b"older", 1_000);
+        let before = stamps(&src);
+        let copied = std::fs::read(&src).unwrap();
+        // No sleep: ctime can stay the same over successive writes.
+        put(&src, b"newer", 1_000);
+        let equal = before == stamps(&src);
+        put(&dst, &copied, 1_000);
+        let result = remove_copied(&src, &dst, &before, &|| false);
+        let kept = std::fs::read(&src).ok();
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(kept.as_deref(), Some(&b"newer"[..]), "equal stamps: {equal}, {result:?}");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn moving_two_hard_links_does_not_leave_one_behind() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tmp("hard-links");
+        let shm = Path::new("/dev/shm");
+        let out = if shm.metadata().is_ok_and(|m| m.dev() != d.metadata().unwrap().dev()) {
+            shm.join(format!("folderfox-hardlinks-{}", std::process::id()))
+        } else {
+            d.join("out")
+        };
+        std::fs::create_dir(&out).unwrap();
+        let (src, dst) = (d.join("src"), out.join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        put(&src.join("a"), b"same", 1_000);
+        std::fs::hard_link(src.join("a"), src.join("b")).unwrap();
+        let job = super::super::queue::new_job(FileOp::Move, &[], out.clone());
+        let result = move_item(&job, &src, &dst);
+        let remaining = src.exists().then(|| names(&src));
+        let linked = dst.join("a").metadata().unwrap().ino() == dst.join("b").metadata().unwrap().ino();
+        std::fs::remove_dir_all(out).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+        assert_eq!(result, Ok(Moved::Moved), "left behind: {remaining:?}");
+        assert!(remaining.is_none() && linked);
+    }
+
+    #[test]
+    fn unreadable_subtree_is_detected_before_source_deletion() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("unreadable-subtree");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        for root in [&src, &dst] {
+            for sub in ["one", "two"] {
+                std::fs::create_dir_all(root.join(sub)).unwrap();
+                put(&root.join(sub).join("a"), b"A", 1_000);
+            }
+        }
+        // Stack traversal visits the first directory entry last.
+        let last = std::fs::read_dir(&dst).unwrap().next().unwrap().unwrap().path();
+        std::fs::set_permissions(&last, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&last).is_err();
+        let result = remove_copied(&src, &dst, &stamps(&src), &|| false);
+        std::fs::set_permissions(&last, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let intact = src.join("one/a").exists() && src.join("two/a").exists();
+        std::fs::remove_dir_all(d).unwrap();
+        if unreadable {
+            assert!(intact, "source deletion started before preflight completed: {result:?}");
+            assert!(result.unwrap_err().target_unreadable);
+        }
     }
 
     #[test]
