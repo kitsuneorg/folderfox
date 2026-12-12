@@ -100,5 +100,11 @@
   },
   "menuAccount": {
     "message": "Download all photos of this account"
+  },
+  "newer": {
+    "message": "The plugin has updated the extension to $1. Press Reload (↻) at FolderFox on the extensions page."
+  },
+  "newerOpen": {
+    "message": "Open the extensions page"
   }
 }

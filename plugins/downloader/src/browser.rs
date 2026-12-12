@@ -63,25 +63,49 @@ impl Link {
     }
 }
 
-/// Folder the browser loads the extension from.
+/// Folder Chrome and Edge load the extension from.
 pub fn extension_dir(data: &Path) -> PathBuf {
     data.join("browser-extension")
 }
 
-/// Writes the extension out; again after an update.
-pub fn unpack(data: &Path) -> std::io::Result<PathBuf> {
-    let dir = extension_dir(data);
-    for (name, bytes) in FILES {
-        let path = dir.join(name);
-        if std::fs::read(&path).is_ok_and(|b| b == bytes) {
-            continue;
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, bytes)?;
+/// The same for Firefox: its manifest keeps the background scripts and the
+/// id, which Chrome warns about.
+fn firefox_dir(data: &Path) -> PathBuf {
+    data.join("browser-extension-firefox")
+}
+
+/// The manifest without what only Firefox reads.
+fn chrome_manifest() -> Vec<u8> {
+    let mut m: serde_json::Value = serde_json::from_slice(FILES[0].1).unwrap_or_default();
+    if let Some(o) = m.as_object_mut() {
+        o.remove("browser_specific_settings");
     }
-    Ok(dir)
+    if let Some(b) = m.get_mut("background").and_then(|b| b.as_object_mut()) {
+        b.remove("scripts");
+    }
+    let mut out = serde_json::to_vec_pretty(&m).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
+/// Writes the extension out, for Chrome and Edge and for Firefox; again
+/// after an update. Gives the folder of the first.
+pub fn unpack(data: &Path) -> std::io::Result<PathBuf> {
+    let chrome = chrome_manifest();
+    for (dir, firefox) in [(extension_dir(data), false), (firefox_dir(data), true)] {
+        for (name, bytes) in FILES {
+            let bytes = if name == "manifest.json" && !firefox { &chrome[..] } else { bytes };
+            let path = dir.join(name);
+            if std::fs::read(&path).is_ok_and(|b| b == bytes) {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, bytes)?;
+        }
+    }
+    Ok(extension_dir(data))
 }
 
 fn manifest(program: &Path, firefox: bool) -> Vec<u8> {
@@ -248,9 +272,15 @@ pub fn serve(data: &Path, caller: &[String]) {
     if stdin.read_exact(&mut text).is_err() {
         return;
     }
+    // After an update of the plugin the browser gets the new extension from
+    // here: the extension sees the version and reloads itself.
+    if Link::load(data).connected {
+        let _ = unpack(data);
+    }
+    let version = env!("CARGO_PKG_VERSION");
     let answer = match take(data, &text) {
-        Ok(()) => json!({ "ok": true }),
-        Err(e) => json!({ "ok": false, "error": e }),
+        Ok(()) => json!({ "ok": true, "version": version }),
+        Err(e) => json!({ "ok": false, "error": e, "version": version }),
     };
     let answer = answer.to_string();
     let mut out = std::io::stdout().lock();
@@ -260,6 +290,10 @@ pub fn serve(data: &Path, caller: &[String]) {
 
 fn take(data: &Path, text: &[u8]) -> Result<(), String> {
     let msg: Message = serde_json::from_slice(text).map_err(|e| e.to_string())?;
+    // Asks only for the version.
+    if msg.what == "hello" {
+        return Ok(());
+    }
     if msg.what != "add" {
         return Err("unknown message".into());
     }
@@ -386,6 +420,7 @@ mod tests {
         let _ = take(&dir, text);
         assert_eq!(inbox(&dir, true)[0].cookies.len(), 1);
         assert!(take(&dir, br#"{"type":"run","links":[]}"#).is_err());
+        assert!(take(&dir, br#"{"type":"hello"}"#).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -397,6 +432,12 @@ mod tests {
         unpack(&dir).unwrap();
         assert_eq!(std::fs::read(out.join("popup.js")).unwrap(), FILES[3].1);
         assert!(out.join("_locales/ru/messages.json").is_file());
+        // Chrome gets no Firefox keys, Firefox keeps them; the key stays.
+        let read = |p: PathBuf| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap();
+        let (chrome, firefox) = (read(out.join("manifest.json")), read(firefox_dir(&dir).join("manifest.json")));
+        assert!(chrome["background"].get("scripts").is_none() && chrome.get("browser_specific_settings").is_none());
+        assert!(chrome["background"]["service_worker"].is_string() && chrome["key"].is_string());
+        assert!(firefox["background"]["scripts"].is_array() && firefox["browser_specific_settings"].is_object());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

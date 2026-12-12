@@ -30,15 +30,55 @@ async function sendAll(wanted) {
     links.push({ url, kind, agent: navigator.userAgent, referer, name, stream, quality, cookies });
   }
   const reply = await api.runtime.sendNativeMessage(HOST, { type: "add", links });
+  freshen(reply);
   if (!reply?.ok) throw new Error(reply?.error ?? "no answer");
 }
+
+/**
+ * The plugin was updated and has put out the new extension: the browser loads
+ * it only when asked (a reload from the extension itself loses an unpacked
+ * one), so the badge and the popup tell to.
+ */
+async function freshen(reply) {
+  const theirs = reply?.version;
+  if (!theirs) return;
+  const newer = theirs === api.runtime.getManifest().version ? "" : theirs;
+  await api.storage.local.set({ newer });
+  await showNewer(newer);
+}
+
+async function showNewer(newer) {
+  if (newer) await api.action.setBadgeBackgroundColor({ color: "#1565c0" });
+  await api.action.setBadgeText({ text: newer ? "↑" : "" });
+  await api.action.setTitle({ title: newer ? api.i18n.getMessage("newer", [newer]) : text("name") });
+}
+
+api.storage.local.get({ newer: "" }).then(({ newer }) => {
+  // Loaded since: the note is over.
+  if (newer === api.runtime.getManifest().version) freshen({ version: newer });
+  else if (newer) showNewer(newer);
+});
+
+/** Asks the plugin for its version now and then. */
+async function hello() {
+  const { helloAt } = await api.storage.local.get({ helloAt: 0 });
+  if (Date.now() - helloAt < 3600_000) return;
+  await api.storage.local.set({ helloAt: Date.now() });
+  try {
+    freshen(await api.runtime.sendNativeMessage(HOST, { type: "hello" }));
+  } catch {
+    // The browser is not connected to FolderFox.
+  }
+}
+api.runtime.onStartup.addListener(hello);
+hello();
 
 const send = (url, kind, extra = {}) => sendAll([{ url, kind, ...extra }]);
 
 async function badge(good) {
   await api.action.setBadgeBackgroundColor({ color: good ? "#2e7d32" : "#b3261e" });
   await api.action.setBadgeText({ text: good ? "+" : "!" });
-  setTimeout(() => api.action.setBadgeText({ text: "" }), 2500);
+  setTimeout(() => api.storage.local.get({ newer: "" }).then(({ newer }) => showNewer(newer)), 2500);
 }
 
 const sendAndShow = (...args) => send(...args).then(() => badge(true), () => badge(false));

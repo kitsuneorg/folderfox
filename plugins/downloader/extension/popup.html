@@ -23,10 +23,13 @@
   #take { width: 100%; }
   [hidden] { display: none !important; }
   #megabytes { width: 56px; font: inherit; }
+  #newer { margin: 0 0 12px; padding: 8px 10px; border-radius: 7px; background: color-mix(in srgb, #1565c0 16%, Canvas); }
+  #newer button { margin-top: 6px; }
   hr { margin: 12px 0 0; border: 0; border-top: 1px solid color-mix(in srgb, CanvasText 15%, Canvas); }
 </style>
 </head>
 <body>
+<p id="newer" hidden><span id="newerText"></span> <button id="reload" data-text="newerOpen"></button></p>
 <h1 data-text="page"></h1>
 <div class="row">
   <button data-kind="video" data-text="video"></button>

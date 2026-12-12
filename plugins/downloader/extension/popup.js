@@ -5,6 +5,17 @@ const $ = (id) => document.getElementById(id);
 for (const el of document.querySelectorAll("[data-text]")) el.textContent = text(el.dataset.text);
 document.documentElement.lang = api.i18n.getUILanguage();
 
+// The plugin has put out a newer extension: the browser loads it on a reload.
+api.storage.local.get({ newer: "" }).then(({ newer }) => {
+  if (!newer || newer === api.runtime.getManifest().version) return;
+  $("newerText").textContent = api.i18n.getMessage("newer", [newer]);
+  $("newer").hidden = false;
+});
+$("reload").addEventListener("click", () => {
+  const firefox = typeof browser !== "undefined" && api.runtime.getURL("").startsWith("moz-extension:");
+  api.tabs.create({ url: firefox ? "about:debugging#/runtime/this-firefox" : `chrome://extensions/?id=${api.runtime.id}` });
+});
+
 for (const button of document.querySelectorAll("[data-kind]")) {
   button.addEventListener("click", async () => {
     const [tab] = await api.tabs.query({ active: true, currentWindow: true });
