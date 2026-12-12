@@ -1096,6 +1096,13 @@ pub struct FilePane {
     dirty_watch: bool,
     _watcher: Option<notify::RecommendedWatcher>,
     _watch_task: Option<Task<()>>,
+    /// The folder read again every WATCH_POLL when it is on a network share
+    /// (shares may not tell of changes), on a fixed beat of its own: events
+    /// and failed subscriptions do not move it.
+    polled: Option<PathBuf>,
+    _poll_task: Option<Task<()>>,
+    /// The last subscription failed: changes meanwhile were missed.
+    watch_failed: bool,
     _load_task: Option<Task<()>>,
     typeahead: String,
     typeahead_at: Instant,
@@ -1238,6 +1245,9 @@ impl FilePane {
             dirty_watch: false,
             _watcher: None,
             _watch_task: None,
+            polled: None,
+            _poll_task: None,
+            watch_failed: false,
             _load_task: None,
             typeahead: String::new(),
             typeahead_at: Instant::now(),
@@ -1715,6 +1725,8 @@ impl FilePane {
             self._watcher = None;
             self._watch_task = None;
             self.watched = None;
+            self.polled = None;
+            self._poll_task = None;
             self.listing.clear();
             self.selected.clear();
             self.cursor = None;
@@ -1942,9 +1954,8 @@ impl FilePane {
                     Ok((entries, None))
                 }
                 Err(err) => {
-                    if is_net && let Some(mut cached) = crate::netcache::load(&path) {
-                        let entries = std::mem::take(&mut cached.entries);
-                        let banner = cached.banner();
+                    if is_net && let Some(cached) = crate::netcache::load(&path) {
+                        let (entries, banner) = cached.into_listing();
                         Ok((entries, Some(banner)))
                     } else {
                         Err(err)
@@ -2105,6 +2116,37 @@ impl FilePane {
         self.watched = Some(self.path.clone());
 
         let dir = self.path.clone();
+        if self.polled.as_ref() != Some(&dir) {
+            self.polled = Some(dir.clone());
+            self._poll_task = Some(cx.spawn({
+                let dir = dir.clone();
+                async move |this, cx| {
+                    let is_net = cx.background_spawn({
+                        let dir = dir.clone();
+                        async move { fs::is_network(&dir) }
+                    });
+                    if !is_net.await {
+                        return;
+                    }
+                    loop {
+                        cx.background_executor().timer(WATCH_POLL).await;
+                        let go_on = this.update(cx, |this, cx| {
+                            if !crate::util::path_eq(&this.path, &dir) || this.search.is_some() {
+                                return false;
+                            }
+                            // A read in flight brings everything anyway.
+                            if !this.loading {
+                                this.reload(cx);
+                            }
+                            true
+                        });
+                        if !go_on.unwrap_or(false) {
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
         // Changes are gathered here, not queued: a burst of them costs at
         // most WATCH_PATCH_MAX names, then one "read it all again".
         let pending: Arc<std::sync::Mutex<Pending>> = Arc::default();
@@ -2124,17 +2166,17 @@ impl FilePane {
                 .ok()?;
                 use notify::Watcher as _;
                 watcher.watch(&dir, notify::RecursiveMode::NonRecursive).ok()?;
-                // A share may not tell of changes: it is also read now and then.
-                Some((watcher, fs::is_network(&dir)))
+                Some(watcher)
             }
         });
         self._watch_task = Some(cx.spawn(async move |this, cx| {
-            let Some((watcher, poll)) = setup.await else {
+            let Some(watcher) = setup.await else {
                 let _ = this.update(cx, |this, cx| {
                     if this.watched.as_ref() != Some(&dir) {
                         return;
                     }
                     this.watched = None;
+                    this.watch_failed = true;
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(WATCH_RETRY).await;
                         let _ = this.update(cx, |this, cx| {
@@ -2147,26 +2189,18 @@ impl FilePane {
                 });
                 return;
             };
-            if this.update(cx, |this, _| this._watcher = Some(watcher)).is_err() {
+            let watching = this.update(cx, |this, cx| {
+                this._watcher = Some(watcher);
+                // Watched again after a failure: what changed meanwhile.
+                if std::mem::take(&mut this.watch_failed) && !this.loading {
+                    this.reload(cx);
+                }
+            });
+            if watching.is_err() {
                 return;
             }
             loop {
-                let next = wake_rx.next();
-                let woke = if poll {
-                    let timer = Box::pin(cx.background_executor().timer(WATCH_POLL));
-                    match futures::future::select(next, timer).await {
-                        futures::future::Either::Left((woke, _)) => woke.is_some(),
-                        futures::future::Either::Right(_) => {
-                            if this.update(cx, |this, cx| this.reload(cx)).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                } else {
-                    next.await.is_some()
-                };
-                if !woke {
+                if wake_rx.next().await.is_none() {
                     break;
                 }
                 // Gather what comes within 150 ms into one update.
@@ -3564,7 +3598,9 @@ impl FilePane {
             .and_then(|p| p.parent())
             .map(fs::display_name)
             .unwrap_or_default();
-        // Enter confirms (the dialog's Confirm action), Esc cancels.
+        // Only the button deletes: Enter (the dialog's Confirm action) does
+        // nothing here, as a key pressed by habit must not destroy files.
+        // Esc cancels.
         window.open_centered(cx, move |dialog, _, _| {
             let (pane, paths) = (pane.clone(), paths.clone());
             let confirm = {
@@ -3581,7 +3617,7 @@ impl FilePane {
                     true
                 }
             };
-            let on_click = confirm.clone();
+            let on_click = confirm;
             dialog
                 .title(tr("Удалить навсегда?"))
                 .child(if in_trash {
@@ -3589,7 +3625,7 @@ impl FilePane {
                 } else {
                     trf("Объектов: {} в папке «{}». Корзина не используется, отменить нельзя.", &[&count, &place])
                 })
-                .on_ok(confirm)
+                .on_ok(|_, _, _| false)
                 .on_cancel(|_, _, _| true)
                 .footer(
                     h_flex()
@@ -4019,6 +4055,8 @@ impl FilePane {
             }
         }));
         self.name_input = Some(input.clone());
+        // A new dialog: a name still being made for a closed one is not its.
+        self.name_busy = false;
         self.name_mode = mode;
 
         let pane = cx.entity().downgrade();
@@ -4131,6 +4169,7 @@ impl FilePane {
             return;
         }
         self.name_busy = true;
+        let asked = self.name_input.as_ref().map(|i| i.entity_id());
         let (mode, dir, wanted) = (self.name_mode.clone(), self.path.clone(), name.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn({
@@ -4139,14 +4178,25 @@ impl FilePane {
             })
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.name_busy = false;
+                // The dialog may have been closed and another opened meanwhile:
+                // that one is left alone.
+                let same = this.name_input.as_ref().map(|i| i.entity_id()) == asked;
+                if same {
+                    this.name_busy = false;
+                }
                 match result {
                     Ok(()) => {
-                        window.close_dialog(cx);
-                        this.name_input = None;
-                        this._name_sub = None;
+                        if same {
+                            window.close_dialog(cx);
+                            this.name_input = None;
+                            this._name_sub = None;
+                        }
                         // Gone to another folder meanwhile: nothing to select here.
                         if !crate::util::path_eq(&this.path, &dir) {
+                            return;
+                        }
+                        if !same {
+                            this.reload(cx);
                             return;
                         }
                         let key = match (&mode, this.search.is_some()) {

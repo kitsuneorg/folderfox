@@ -1,13 +1,16 @@
 name: build
 
-# Releases only. Tests of every change run in test.yml on both systems; a
-# tag should be pushed for a revision that passed there.
+# Releases only. Tests of every change run in test.yml on both systems; for
+# a tag they run here too, and the release waits for them.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   windows:
     runs-on: windows-latest
     steps:
@@ -201,7 +204,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [windows, linux, test]
     runs-on: ubuntu-latest
     permissions:
       # Needed to create the GitHub release.

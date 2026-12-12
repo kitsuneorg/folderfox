@@ -44,7 +44,13 @@ fn image_limits() -> image::Limits {
 /// Decodes an image file with size/memory limits and applies EXIF orientation.
 /// Returns `(image, optional_orientation_note)`.
 pub fn decode_image_path(path: &Path) -> Result<(image::DynamicImage, Option<String>), String> {
-    calm(|| decode_path(path))
+    calm(|| decode_path(path).map(|(img, note, _)| (img, note)))
+}
+
+/// A thumbnail of the image file: the full picture is held (and counted in
+/// the budget) only until it is made small.
+pub fn thumbnail_path(path: &Path, max_side: u32) -> Result<Bgra, String> {
+    calm(|| decode_path(path).map(|(img, _, _held)| dynamic_to_bgra(img, max_side)))
 }
 
 /// Runs a decoder; its panic over a damaged file is an error like others.
@@ -81,15 +87,20 @@ impl Drop for Reserved {
     }
 }
 
-fn decode_path(path: &Path) -> Result<(image::DynamicImage, Option<String>), String> {
+/// Its share of the budget for the image it is about to make.
+fn reserve_for(decoder: &impl image::ImageDecoder) -> Reserved {
+    let (w, h) = decoder.dimensions();
+    // No more than one decoder may take (the limits above).
+    reserve((u64::from(w) * u64::from(h) * 4).min(256 << 20))
+}
+
+fn decode_path(path: &Path) -> Result<(image::DynamicImage, Option<String>, Reserved), String> {
     use image::ImageDecoder as _;
     crate::photo_codecs::register();
     let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
     reader.limits(image_limits());
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
-    let (w, h) = decoder.dimensions();
-    // No more than one decoder may take (the limits above).
-    let _reserved = reserve((u64::from(w) * u64::from(h) * 4).min(256 << 20));
+    let reserved = reserve_for(&decoder);
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     let note = match orientation {
@@ -99,7 +110,7 @@ fn decode_path(path: &Path) -> Result<(image::DynamicImage, Option<String>), Str
             Some(format!("{other:?}"))
         }
     };
-    Ok((img, note))
+    Ok((img, note, reserved))
 }
 
 /// Decodes in-memory image bytes with explicit allocation limits and EXIF orientation.
@@ -111,6 +122,7 @@ fn decode_bytes(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
     reader.limits(image_limits());
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let _reserved = reserve_for(&decoder);
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     if orientation != image::metadata::Orientation::NoTransforms {

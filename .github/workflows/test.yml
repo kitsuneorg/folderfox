@@ -1,7 +1,7 @@
 name: test
 
-# Tests of every change on both systems, so a tag is built from a revision
-# whose results can be seen here. Hosted runners only.
+# Tests of every change on both systems. build.yml also calls it for a tag
+# and publishes the release only when it passed. Hosted runners only.
 on:
   push:
     branches: [main]
@@ -9,6 +9,7 @@ on:
   pull_request:
     paths-ignore: ["**.md", "docs/**", "packaging/**"]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

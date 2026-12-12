@@ -591,10 +591,14 @@ fn view_icon(mode: ViewMode) -> Lucide {
 /// The running file operations together: how much is done (0..=100), and
 /// whether all of them are paused. None: nothing runs.
 #[cfg(windows)]
-fn jobs_progress() -> Option<(u8, bool)> {
+fn jobs_progress(window: u64) -> Option<(u8, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
     let jobs = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner());
-    let running: Vec<_> = jobs.iter().filter(|j| !j.finished.load(Relaxed) && j.kind != ops::JobKind::Plugin).collect();
+    // Each window shows its own jobs (one of unknown origin shows everywhere).
+    let running: Vec<_> = jobs
+        .iter()
+        .filter(|j| !j.finished.load(Relaxed) && j.kind != ops::JobKind::Plugin && (j.window == 0 || j.window == window))
+        .collect();
     if running.is_empty() {
         return None;
     }
@@ -629,7 +633,7 @@ pub(super) fn downloads_on_taskbar(
     use folderfox_win::taskbar_progress::set_progress;
     let on = General::get(cx).ui.show_downloads;
     let downloads = crate::downloads::running().filter(|_| on).map(|r| r.share);
-    let state = taskbar_state(jobs_progress(), downloads);
+    let state = taskbar_state(jobs_progress(window.window_handle().window_id().as_u64()), downloads);
     if std::mem::replace(shown, Some(state)) == Some(state) {
         return;
     }

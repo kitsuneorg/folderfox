@@ -1252,6 +1252,8 @@ impl Ctx<'_> {
             target = self.free_name(to, name)?;
         } else if let Some(is_folder) = taken {
             match job.decide(name) {
+                // A cancel while asked also answers Skip: it is no skip.
+                Conflict::Skip if job.cancel.load(Ordering::Relaxed) => return Err(tr("отменено").into()),
                 Conflict::Skip => {
                     job.done_files.fetch_add(1, Ordering::Relaxed);
                     self.skipped = true;

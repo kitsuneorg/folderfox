@@ -737,13 +737,39 @@ use queue::{start_archive_job, start_fetch_job, start_job};
 
 /// Moves `from` to the free path `to` on another file system: copy, then
 /// delete, as a move job does, without a panel. For undo, where a rename
-/// cannot cross volumes. Names must match (the job keeps the name).
+/// cannot cross volumes. A job keeps the name, so for another one ("keep
+/// both" gave it "a (2)") it moves into a hidden folder next to `to` first
+/// and is renamed there.
 pub fn move_across(from: &Path, to: &Path) -> Result<(), String> {
     let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else {
         return Err(tr("плохое имя").into());
     };
-    if from.file_name() != Some(name) || std::fs::symlink_metadata(to).is_ok() {
+    if std::fs::symlink_metadata(to).is_ok() {
         return Err(crate::i18n::trf("Уже существует: {}", &[&crate::fs::display_name(to)]));
+    }
+    if from.file_name() != Some(name) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let stage = dir.join(format!(
+            ".folderfox-undo-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+        let Some(own) = from.file_name() else {
+            let _ = std::fs::remove_dir(&stage);
+            return Err(tr("плохое имя").into());
+        };
+        if let Err(e) = move_across(from, &stage.join(own)) {
+            let _ = std::fs::remove_dir(&stage);
+            return Err(e);
+        }
+        // Same file system now: a rename, unless the name was taken meanwhile.
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Err(crate::i18n::trf("Уже существует: {}; возвращённое лежит в {}", &[&crate::fs::display_name(to), &stage.display()]));
+        }
+        std::fs::rename(stage.join(own), to).map_err(|e| format!("{}: {e}; {}", to.display(), stage.display()))?;
+        let _ = std::fs::remove_dir(&stage);
+        return Ok(());
     }
     let sources = [from.to_path_buf()];
     let job = queue::new_job(FileOp::Move, &sources, dir.to_path_buf());
@@ -2125,8 +2151,17 @@ mod tests {
         std::fs::write(d.join("a/x"), "1").unwrap();
         std::fs::write(d.join("b/x"), "2").unwrap();
         assert!(move_across(&d.join("a/x"), &d.join("b/x")).is_err());
-        assert!(move_across(&d.join("a/x"), &d.join("b/y")).is_err(), "the name must stay");
         assert_eq!(std::fs::read_to_string(d.join("b/x")).unwrap(), "2");
+        // "Keep both" named it "x (2)": its undo moves it back under "x".
+        assert_eq!(move_across(&d.join("b/x"), &d.join("a/x (2)")), Ok(()));
+        let names_in = |p: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(p).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(std::fs::read_to_string(d.join("a/x (2)")).unwrap(), "2");
+        assert_eq!(std::fs::read_to_string(d.join("a/x")).unwrap(), "1");
+        assert_eq!(names_in(&d.join("a")), vec!["x", "x (2)"], "no stage folder is left");
         let _ = std::fs::remove_dir_all(&d);
     }
 

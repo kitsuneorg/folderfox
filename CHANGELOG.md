@@ -5,6 +5,20 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ## [Unreleased]
 
+- **A move to another drive on Linux names the copy only when `mv` says it is whole.** A source that grew meanwhile (a log) or a disk that went away (its empty mount point is still there) no longer passes for a finished move: the copy stays under its temporary name and the error says where. Only "cannot remove" errors mean the copy is whole and some of the source stayed.
+- **Esc in the "file already exists" dialog cancels the operation**, and Enter decides nothing. Before, Esc closed the dialog without an answer: the operation waited forever and no window asked about conflicts any more.
+- **The conflict dialog opens at once on a slow share**: sizes and times of both files are read by the operation, not the window.
+- **The offline banner of a network folder shows the real number of items** ("20 000 of 50 000"); 0.3.4 showed 0.
+- **A network folder is read again every 30 seconds on a beat of its own**, also when watching it failed, and once more when watching works again; changes in the folder no longer put it off.
+- **Permanent delete needs a click on its button**: Enter no longer confirms it.
+- **Cancel at the last conflict of a cloud copy cancels**, as it does for local files.
+- **A rename that finishes after its dialog was closed** no longer closes the next dialog.
+- **Pause and cancel work inside one folder of very many files**, and while a move to another drive on Linux counts the source.
+- **Undo of "keep both" across drives** brings the item back under its own name.
+- **Thumbnails count against the decode memory budget until they are small**, also when decoded from memory.
+- **Each window's taskbar button shows only its own operations.**
+- A release is published only when the tests passed.
+
 ## [0.3.4] - 2026-12-12
 
 - **Permanent delete always asks first**, on Windows too: Shift+Delete there used to delete at once, counting on a question of Windows that never came. The question names the folder and the number of items.

@@ -1969,9 +1969,7 @@ async fn thumbnail_any(path: PathBuf) -> Option<Arc<RenderImage>> {
     let (tx, rx) = futures::channel::oneshot::channel();
     let p = path.clone();
     std::thread::spawn(move || {
-        let decoded = viewers::util::decode_image_path(&p)
-            .ok()
-            .map(|(img, _)| viewers::util::dynamic_to_bgra(img, THUMB_SIZE as u32));
+        let decoded = viewers::util::thumbnail_path(&p, THUMB_SIZE as u32).ok();
         let _ = tx.send(decoded);
     });
     match rx.await.ok().flatten() {
@@ -1988,7 +1986,7 @@ async fn cloud_thumbnail(path: PathBuf, size: u32) -> Option<Arc<RenderImage>> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
         let decoded = crate::cloud_vfs::thumbnail_source(&path).and_then(|local| {
-            viewers::util::decode_image_path(&local).ok().map(|(img, _)| viewers::util::dynamic_to_bgra(img, size))
+            viewers::util::thumbnail_path(&local, size).ok()
         });
         let _ = tx.send(decoded);
     });

@@ -33,8 +33,15 @@ pub struct Cached {
 }
 
 impl Cached {
+    /// The listing of the snapshot and its banner. The banner counts the
+    /// entries, so it is made before they are moved out.
+    pub fn into_listing(self) -> (Vec<Entry>, String) {
+        let banner = self.banner();
+        (self.entries, banner)
+    }
+
     /// The banner over a folder shown from its snapshot.
-    pub fn banner(&self) -> String {
+    fn banner(&self) -> String {
         use crate::i18n::trf;
         let when = format_cached_at(self.saved_unix);
         match self.total {
@@ -249,15 +256,24 @@ mod tests {
             let got = load_from(&tmp, share).unwrap();
             assert_eq!(got.entries.len(), n.min(MAX_ENTRIES_PER_FOLDER));
             assert_eq!(got.total, Some(n));
-            let banner = got.banner();
+            let (entries, banner) = got.into_listing();
+            assert_eq!(entries.len(), n.min(MAX_ENTRIES_PER_FOLDER));
             assert_eq!(banner.contains(&n.to_string()), cut, "{banner}");
+            // The shown number is that of the snapshot, never 0.
+            if cut {
+                assert!(banner.contains(&format!("{MAX_ENTRIES_PER_FOLDER} ")), "{banner}");
+            }
         }
         // A snapshot from before: completeness unknown.
         let file = tmp.join(path_key(share));
         let mut snap: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         snap.as_object_mut().unwrap().remove("total");
         std::fs::write(&file, snap.to_string()).unwrap();
-        assert_eq!(load_from(&tmp, share).unwrap().total, None);
+        let old = load_from(&tmp, share).unwrap();
+        assert_eq!(old.total, None);
+        let (entries, banner) = old.into_listing();
+        assert_eq!(entries.len(), MAX_ENTRIES_PER_FOLDER);
+        assert!(banner.contains("полнота неизвестна") || banner.contains("unknown"), "{banner}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

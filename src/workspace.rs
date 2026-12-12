@@ -195,7 +195,8 @@ impl Mains {
 }
 
 const RECENT_CLOSED_MAX: usize = 20;
-static ASKING_CONFLICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The window showing the conflict question (one at a time for all windows).
+static ASKING_CONFLICT: std::sync::Mutex<Option<WindowId>> = std::sync::Mutex::new(None);
 
 pub struct Workspace {
     /// The window that restores and saves the session (the first one).
@@ -2948,33 +2949,48 @@ impl Workspace {
             return None;
         }
         // Ask about the first pending conflict (globally guarded across windows).
-        if let Some(job) = jobs.iter().find(|j| j.asking.lock().unwrap_or_else(|e| e.into_inner()).is_some())
-            && ASKING_CONFLICT
-                .compare_exchange(
-                    false,
-                    true,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                )
-                .is_ok()
+        // A window that showed it and is gone gives the question back.
         {
+            let mut owner = ASKING_CONFLICT.lock().unwrap_or_else(|e| e.into_inner());
+            if owner.is_some_and(|w| !cx.windows().iter().any(|h| h.window_id() == w)) {
+                *owner = None;
+            }
+        }
+        let pending = jobs.iter().find(|j| j.asking.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        let mine = window.window_handle().window_id();
+        let claimed = pending.is_some() && {
+            let mut owner = ASKING_CONFLICT.lock().unwrap_or_else(|e| e.into_inner());
+            owner.is_none() && owner.replace(mine).is_none()
+        };
+        if let Some(job) = pending.filter(|_| claimed) {
             let name = job.asking.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
-            // Both versions side by side: size and time, the newer marked.
-            // Read once, when the question comes.
-            let rows = job.asking_paths.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(from, to)| {
-                let read = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
-                (from.clone(), read(&from), to.clone(), read(&to))
-            });
+            // Read by the job's thread before it asked.
+            let rows = job.asking_versions.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let job = job.clone();
             let for_all = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // Answered once, by whatever comes first: a button, Esc, the
+            // dialog closing. No answer = the operation is cancelled.
+            let settled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let settle = {
+                let (job, settled) = (job.clone(), settled.clone());
+                std::rc::Rc::new(move |answer: Option<(ops::Conflict, bool)>| {
+                    if settled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    match answer {
+                        Some((c, all)) => job.answer(c, all),
+                        None => job.request_cancel(),
+                    }
+                    *ASKING_CONFLICT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                })
+            };
             window.open_centered(cx, move |dialog, _, cx| {
                 let muted = cx.theme().muted_foreground;
                 let all_on = for_all.load(std::sync::atomic::Ordering::Relaxed);
                 let choice = |id: &'static str, label: &'static str, c: ops::Conflict| {
-                    let (job, for_all) = (job.clone(), for_all.clone());
+                    let (settle, for_all) = (settle.clone(), for_all.clone());
                     Button::new(id).small().label(label).on_click(move |_, window, cx| {
-                        job.answer(c, for_all.load(std::sync::atomic::Ordering::Relaxed));
-                        ASKING_CONFLICT.store(false, std::sync::atomic::Ordering::SeqCst);
+                        settle(Some((c, for_all.load(std::sync::atomic::Ordering::Relaxed))));
                         window.close_dialog(cx);
                     })
                 };
@@ -2990,22 +3006,21 @@ impl Workspace {
                                 .child(if newer { trf("{} · новее", &[&when]) } else { when }),
                         )
                 };
-                let table = rows.clone().map(|(from, a, to, b)| {
-                    let (ta, tb) = (a.and_then(|x| x.1), b.and_then(|x| x.1));
+                let table = rows.clone().map(|v| {
+                    let (ta, tb) = (v.new.and_then(|x| x.1), v.old.and_then(|x| x.1));
                     let a_newer = matches!((ta, tb), (Some(x), Some(y)) if x > y);
                     let b_newer = matches!((ta, tb), (Some(x), Some(y)) if y > x);
                     let place = |p: &std::path::Path| p.parent().map(fs::display_name).unwrap_or_default();
                     v_flex()
                         .gap_1()
                         .text_sm()
-                        .child(version(trf("Новый, из «{}»", &[&place(&from)]), a, a_newer))
-                        .child(version(trf("Уже есть, в «{}»", &[&place(&to)]), b, b_newer))
+                        .child(version(trf("Новый, из «{}»", &[&place(&v.from)]), v.new, a_newer))
+                        .child(version(trf("Уже есть, в «{}»", &[&place(&v.to)]), v.old, b_newer))
                 });
                 let cancel = {
-                    let job = job.clone();
+                    let settle = settle.clone();
                     Button::new("c-cancel").small().ghost().label(tr("Отменить операцию")).on_click(move |_, window, cx| {
-                        job.request_cancel();
-                        ASKING_CONFLICT.store(false, std::sync::atomic::Ordering::SeqCst);
+                        settle(None);
                         window.close_dialog(cx);
                     })
                 };
@@ -3023,11 +3038,20 @@ impl Workspace {
                             window.refresh();
                         })
                 };
+                let (on_esc, on_closed) = (settle.clone(), settle.clone());
                 dialog
                     .title(trf("«{}» уже есть", &[&name]))
                     .w(crate::ui::s(560.))
                     .close_button(false)
                     .overlay_closable(false)
+                    // Enter decides nothing: only a chosen button does.
+                    .on_ok(|_, _, _| false)
+                    // Esc = "Cancel the operation".
+                    .on_cancel(move |_, _, _| {
+                        on_esc(None);
+                        true
+                    })
+                    .on_close(move |_, _, _| on_closed(None))
                     .child(
                         v_flex()
                             .gap_3()
@@ -3431,6 +3455,9 @@ impl Render for Workspace {
         // Each window is drawn on its own: its panes and icons in this frame
         // take its monitor's scale factor, not that of the last window.
         crate::ui::set_dpi(window.scale_factor());
+        if window.is_window_active() {
+            crate::ui::set_active_window(window.window_handle().window_id().as_u64());
+        }
         let _part = crate::perf::part("workspace");
         let _frame = crate::perf::frame();
         // FOLDERFOX_PERF_SPIN=1: redraw every frame (measuring without input).

@@ -29,6 +29,18 @@ pub fn set_scale(v: f32) {
     SCALE_BITS.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
 }
 
+static ACTIVE_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The FolderFox window in front (0: none yet), set by each window when it
+/// draws as the active one. A job started by the user belongs to it.
+pub fn active_window() -> u64 {
+    ACTIVE_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_active_window(id: u64) {
+    ACTIVE_WINDOW.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
 static DPI_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
 /// The OS scale factor of the window being drawn (device px per logical

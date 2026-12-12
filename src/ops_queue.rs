@@ -194,7 +194,21 @@ pub enum JobKind {
 }
 
 /// A running or finished copy/move, shown in the progress panel.
+/// Both sides of a conflict: size and time of the new file and of the one
+/// already there.
+#[derive(Clone)]
+pub struct Versions {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub new: Option<(u64, Option<std::time::SystemTime>)>,
+    pub old: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
 pub struct Job {
+    /// The window that started it ([`crate::ui::active_window`] then; 0:
+    /// unknown), whose taskbar button shows its progress (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub window: u64,
     pub id: u64,
     pub kind: JobKind,
     pub op: FileOp,
@@ -214,9 +228,9 @@ pub struct Job {
     pub title: Mutex<String>,
     /// A file name waiting for a conflict decision, and the answer.
     pub asking: Mutex<Option<String>>,
-    /// The two files of the question, when both are on disk: the new one
-    /// and the one already there, for the dialog to compare.
-    pub asking_paths: Mutex<Option<(PathBuf, PathBuf)>>,
+    /// The two files of the question, when both are on disk, read by the
+    /// job's thread (never the window's: a slow share would stop it).
+    pub asking_versions: Mutex<Option<Versions>>,
     answer: Mutex<Option<(Conflict, bool)>>,
     answered: Condvar,
     pause_lock: Mutex<()>,
@@ -254,9 +268,14 @@ impl Job {
 
     /// [`Job::decide`] for `from` that would land on the existing `to`.
     pub(crate) fn decide_between(&self, from: &Path, to: &Path) -> Conflict {
-        *self.asking_paths.lock().unwrap_or_else(|e| e.into_inner()) = Some((from.to_path_buf(), to.to_path_buf()));
+        if let Some(p) = *self.policy.lock().unwrap_or_else(|e| e.into_inner()) {
+            return p;
+        }
+        let read = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+        let versions = Versions { from: from.to_path_buf(), to: to.to_path_buf(), new: read(from), old: read(to) };
+        *self.asking_versions.lock().unwrap_or_else(|e| e.into_inner()) = Some(versions);
         let choice = self.decide(&crate::fs::display_name(to));
-        *self.asking_paths.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.asking_versions.lock().unwrap_or_else(|e| e.into_inner()) = None;
         choice
     }
 
@@ -316,6 +335,7 @@ pub(super) fn same_path(a: &Path, b: &Path) -> bool {
 pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
     Job {
         id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
+        window: crate::ui::active_window(),
         kind: JobKind::Transfer,
         op,
         dest: dest.clone(),
@@ -332,7 +352,7 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         current: Mutex::new(String::new()),
         title: Mutex::new(String::new()),
         asking: Mutex::new(None),
-        asking_paths: Mutex::new(None),
+        asking_versions: Mutex::new(None),
         answer: Mutex::new(None),
         answered: Condvar::new(),
         skipped: Mutex::new(Vec::new()),
@@ -993,7 +1013,11 @@ pub(super) fn run_job_undo_into(
                     return Err(tr("отменено").into());
                 }
                 dirs.push(to.clone());
-                for item in std::fs::read_dir(&from).map_err(|e| format!("{}: {e}", from.display()))? {
+                for (n, item) in std::fs::read_dir(&from).map_err(|e| format!("{}: {e}", from.display()))?.enumerate() {
+                    // One folder of a million files: checked inside it too.
+                    if n % 1024 == 1023 && !job.proceed() {
+                        return Err(tr("отменено").into());
+                    }
                     let item = item.map_err(|e| e.to_string())?;
                     let ft = item.file_type().map_err(|e| e.to_string())?;
                     let (f, t) = (item.path(), to.join(item.file_name()));

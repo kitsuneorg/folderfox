@@ -15,20 +15,25 @@
 use super::Job;
 use crate::i18n::tr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Bytes, files and folders under `path` (not following links).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn size(path: &Path) -> (u64, u64, u64) {
-    walk(path).0
+    walk(path, &AtomicBool::new(false)).0
 }
 
 /// [`size`], and whether every entry could be read: a device that went away
 /// reads as less, not as deleted.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn walk(path: &Path) -> ((u64, u64, u64), bool) {
+/// Stops early (and says not all was read) when `stop` is set.
+fn walk(path: &Path, stop: &AtomicBool) -> ((u64, u64, u64), bool) {
     let mut stack = vec![path.to_path_buf()];
     let (mut bytes, mut files, mut dirs, mut all) = (0u64, 0u64, 0u64, true);
     while let Some(p) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return ((bytes, files, dirs), false);
+        }
         let meta = match std::fs::symlink_metadata(&p) {
             Ok(m) => m,
             // Deleted meanwhile: that is what mv does.
@@ -60,33 +65,41 @@ fn walk(path: &Path) -> ((u64, u64, u64), bool) {
     ((bytes, files, dirs), all)
 }
 
-/// What is left of the source after `mv` ended.
+/// Whether `src` is still all there, as it was before `mv` (`before`):
+/// then nothing of it was deleted and the part is at most a partial copy.
+/// Anything else (changed, gone, unreadable) says nothing about the copy:
+/// a file may have grown, an unmounted disk leaves an empty mount point.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unchanged(src: &Path, before: (u64, u64, u64)) -> bool {
+    std::fs::symlink_metadata(src).is_ok() && walk(src, &AtomicBool::new(false)) == (before, true)
+}
+
+/// How `mv` ended, from its own report.
 #[derive(Debug, PartialEq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-enum Left {
-    /// All of it: nothing was deleted, the part is at most a partial copy.
-    Whole,
-    /// Some or all of it was deleted, which mv does only after a whole copy.
-    Deleted,
-    /// It could not be read: the copy may be partial and the source intact.
-    Unknown,
+enum Outcome {
+    /// Exit 0: moved.
+    Done,
+    /// Only "cannot remove" errors: GNU mv deletes the source only after
+    /// the whole copy is made, so the copy is whole and some of the source
+    /// stayed.
+    CopiedNotRemoved(String),
+    /// Anything else, a cancel included: the copy may be partial.
+    Failed(String),
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn left_of(src: &Path, before: (u64, u64, u64)) -> Left {
-    match std::fs::symlink_metadata(src) {
-        Ok(_) => match walk(src) {
-            (now, true) if now == before => Left::Whole,
-            (_, true) => Left::Deleted,
-            (_, false) => Left::Unknown,
-        },
-        // Gone from a folder that can still be read: deleted.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let parent = src.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            if std::fs::read_dir(parent).is_ok() { Left::Deleted } else { Left::Unknown }
+fn outcome(problem: Option<String>, stderr: &str) -> Outcome {
+    let Some(problem) = problem else { return Outcome::Done };
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if problem.starts_with("mv:") && !lines.is_empty() {
+        let text = lines.join("\n");
+        if lines.iter().all(|l| l.starts_with("mv: cannot remove")) {
+            return Outcome::CopiedNotRemoved(text);
         }
-        Err(_) => Left::Unknown,
+        return Outcome::Failed(text);
     }
+    Outcome::Failed(problem)
 }
 
 /// Moves `src` to the free `target` with `mv`. `Ok(true)`: moved;
@@ -127,7 +140,10 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<bool, String> {
     if std::fs::symlink_metadata(&part).is_ok() {
         return Ok(false);
     }
-    let before = size(src);
+    let (before, _) = walk(src, &job.cancel);
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err(tr("отменено").into());
+    }
     let (bytes, files, _) = before;
     job.total_bytes.fetch_add(bytes, Ordering::Relaxed);
     job.total_files.fetch_add(files, Ordering::Relaxed);
@@ -190,14 +206,13 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<bool, String> {
         // Progress by what is written so far, once a second (it is a walk).
         if !stopped && measured.elapsed() >= Duration::from_secs(1) {
             measured = Instant::now();
-            let done = size(&part).0.min(bytes);
+            let done = walk(&part, &job.cancel).0.0.min(bytes);
             job.done_bytes.store(base + done, Ordering::Relaxed);
         }
         std::thread::sleep(Duration::from_millis(150));
     };
     let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
-    let problem = problem.map(|p| if p.starts_with("mv:") && !err.trim().is_empty() { err.trim().to_string() } else { p });
-    let result = finish(src, &part, target, before, problem);
+    let result = finish(src, &part, target, before, outcome(problem, &err));
     if result == Ok(true) {
         job.done_bytes.store(base + bytes, Ordering::Relaxed);
         job.done_files.fetch_add(files, Ordering::Relaxed);
@@ -207,51 +222,35 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<bool, String> {
     result
 }
 
-/// After `mv` to `part` ended (`problem`: why it did not finish), settles
-/// the part from what is left of `src` (`before`: its size at the start).
+/// After `mv` to `part` ended, settles the part. It gets the final name
+/// only when mv itself says the copy is whole; it is removed only when the
+/// source is still all there (`before`: its size at the start); otherwise
+/// both stay, and the error names the part.
 #[cfg(target_os = "linux")]
-fn finish(src: &Path, part: &Path, target: &Path, before: (u64, u64, u64), problem: Option<String>) -> Result<bool, String> {
-    let left = left_of(src, before);
-    if left == Left::Unknown
-        && let Some(p) = &problem
-    {
-        // Neither side is touched: the part may be partial and the source
-        // whole. Both stay for the user to compare.
-        if std::fs::symlink_metadata(part).is_err() {
-            return Err(p.clone());
+fn finish(src: &Path, part: &Path, target: &Path, before: (u64, u64, u64), outcome: Outcome) -> Result<bool, String> {
+    let publish = |problem: Option<String>| {
+        if let Err(e) = rename_noreplace(part, target) {
+            return Err(format!("{}: {e}; {} {}", target.display(), tr("перемещено как"), part.display()));
         }
-        return Err(format!(
-            "{p}. {} {}",
-            tr("Источник недоступен: неясно, полная ли копия. Она оставлена как"),
-            part.display()
-        ));
-    }
-    if left == Left::Whole {
-        if problem.is_none() {
-            // mv did nothing (`-n` found the part taken): not ours to remove.
-            return Ok(false);
+        match problem {
+            None => Ok(true),
+            Some(p) => Err(format!("{p}. {}", tr("Копия полная, часть источника осталась"))),
         }
+    };
+    let problem = match outcome {
+        Outcome::Done => return publish(None),
+        Outcome::CopiedNotRemoved(p) => return publish(Some(p)),
+        Outcome::Failed(p) => p,
+    };
+    let Ok(meta) = std::fs::symlink_metadata(part) else {
+        return Err(problem);
+    };
+    if unchanged(src, before) {
         // Nothing of the source is gone: what is at the part is a partial copy.
-        match std::fs::symlink_metadata(part) {
-            Ok(m) if m.is_dir() => {
-                let _ = std::fs::remove_dir_all(part);
-            }
-            Ok(_) => {
-                let _ = std::fs::remove_file(part);
-            }
-            Err(_) => {}
-        }
-        return Err(problem.unwrap_or_default());
+        let _ = if meta.is_dir() { std::fs::remove_dir_all(part) } else { std::fs::remove_file(part) };
+        return Err(problem);
     }
-    // The source is (partly) deleted, so the copy at the part is whole (or
-    // mv said it is done).
-    if let Err(e) = rename_noreplace(part, target) {
-        return Err(format!("{}: {e}; {} {}", target.display(), tr("перемещено как"), part.display()));
-    }
-    match problem {
-        None => Ok(true),
-        Some(p) => Err(p),
-    }
+    Err(format!("{problem}. {} {}", tr("Неясно, полная ли копия: источник изменился или недоступен. Она оставлена как"), part.display()))
 }
 
 /// rename(2) that fails instead of replacing an existing `to`.
@@ -346,27 +345,71 @@ mod tests {
         let before = size(&d.join("src"));
         std::fs::create_dir_all(d.join(".part")).unwrap();
         std::fs::write(d.join(".part/a"), "AA").unwrap();
-        let r = finish(&d.join("src"), &d.join(".part"), &d.join("dst"), before, Some("x".into()));
+        let r = finish(&d.join("src"), &d.join(".part"), &d.join("dst"), before, Outcome::Failed("x".into()));
         assert_eq!(r, Err("x".into()));
         assert_eq!(names(&d), vec!["src"]);
     }
 
     #[test]
-    fn cancel_while_deleting_the_source_keeps_the_copy() {
+    fn cancel_while_deleting_the_source_keeps_the_copy_under_its_own_name() {
         let d = tmp("e");
         std::fs::create_dir_all(d.join("src")).unwrap();
         std::fs::write(d.join("src/a"), "A").unwrap();
         std::fs::write(d.join("src/b"), "B").unwrap();
         let before = size(&d.join("src"));
-        // mv copied everything, then deleted `a` before it was killed.
+        // mv copied everything, then deleted `a` before it was killed: from
+        // outside that looks like a copy that stopped, so nothing is named.
         std::fs::create_dir_all(d.join(".part")).unwrap();
         std::fs::write(d.join(".part/a"), "A").unwrap();
         std::fs::write(d.join(".part/b"), "B").unwrap();
         std::fs::remove_file(d.join("src/a")).unwrap();
-        let r = finish(&d.join("src"), &d.join(".part"), &d.join("dst"), before, Some("x".into()));
-        assert_eq!(r, Err("x".into()));
-        assert_eq!(names(&d.join("dst")), vec!["a", "b"]);
-        assert!(!d.join(".part").exists());
+        let r = finish(&d.join("src"), &d.join(".part"), &d.join("dst"), before, Outcome::Failed("x".into()));
+        assert!(r.as_ref().is_err_and(|e| e.contains(".part")), "{r:?}");
+        assert!(!d.join("dst").exists());
+        assert_eq!(names(&d.join(".part")), vec!["a", "b"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_source_that_grew_is_no_sign_of_a_whole_copy() {
+        let d = tmp("i");
+        std::fs::write(d.join("log"), "A").unwrap();
+        let before = size(&d.join("log"));
+        std::fs::write(d.join(".part"), "A").unwrap();
+        std::fs::write(d.join("log"), "AB").unwrap();
+        let r = finish(&d.join("log"), &d.join(".part"), &d.join("dst"), before, Outcome::Failed("x".into()));
+        assert!(r.as_ref().is_err_and(|e| e.contains(".part")), "{r:?}");
+        assert!(!d.join("dst").exists());
+        assert_eq!(std::fs::read_to_string(d.join("log")).unwrap(), "AB");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_source_gone_with_its_disk_keeps_the_part() {
+        // An unmounted disk leaves its empty, readable mount point.
+        let d = tmp("j");
+        std::fs::create_dir_all(d.join("mnt")).unwrap();
+        std::fs::write(d.join(".part"), "AA").unwrap();
+        let r = finish(&d.join("mnt/src"), &d.join(".part"), &d.join("dst"), (4, 1, 0), Outcome::Failed("mv: read error".into()));
+        assert!(r.as_ref().is_err_and(|e| e.contains(".part")), "{r:?}");
+        assert!(!d.join("dst").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_cannot_remove_means_the_copy_is_whole() {
+        let d = tmp("k");
+        std::fs::create_dir_all(d.join(".part")).unwrap();
+        std::fs::write(d.join(".part/a"), "A").unwrap();
+        let o = outcome(Some("mv: exit status: 1".into()), "mv: cannot remove 'src/a': Permission denied\n");
+        assert!(matches!(o, Outcome::CopiedNotRemoved(_)));
+        let r = finish(&d.join("src"), &d.join(".part"), &d.join("dst"), (1, 1, 1), o);
+        assert!(r.is_err());
+        assert_eq!(names(&d.join("dst")), vec!["a"]);
+        let mixed = "mv: cannot remove 'a': Permission denied\nmv: error reading 'b': Input/output error";
+        assert!(matches!(outcome(Some("mv: exit status: 1".into()), mixed), Outcome::Failed(_)));
+        assert!(matches!(outcome(Some("отменено".into()), ""), Outcome::Failed(_)));
+        assert_eq!(outcome(None, ""), Outcome::Done);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -381,7 +424,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(d.join("dev"), std::fs::Permissions::from_mode(0o000)).unwrap();
         let readable = std::fs::read_dir(d.join("dev")).is_ok();
-        let r = finish(&d.join("dev/src"), &d.join(".part"), &d.join("dst"), before, Some("mv: exit 1".into()));
+        let r = finish(&d.join("dev/src"), &d.join(".part"), &d.join("dst"), before, Outcome::Failed("mv: exit 1".into()));
         std::fs::set_permissions(d.join("dev"), std::fs::Permissions::from_mode(0o755)).unwrap();
         if !readable {
             assert!(r.as_ref().is_err_and(|e| e.contains(".part")), "{r:?}");
@@ -401,16 +444,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(d.join("src/sub"), std::fs::Permissions::from_mode(0o000)).unwrap();
         let readable = std::fs::read_dir(d.join("src/sub")).is_ok();
-        let left = left_of(&d.join("src"), before);
+        let whole = unchanged(&d.join("src"), before);
         std::fs::set_permissions(d.join("src/sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
         // Root reads everything: nothing to check then.
         if !readable {
-            assert_eq!(left, Left::Unknown);
+            assert!(!whole);
         }
-        assert_eq!(left_of(&d.join("src"), before), Left::Whole);
+        assert!(unchanged(&d.join("src"), before));
         std::fs::remove_file(d.join("src/sub/a")).unwrap();
-        assert_eq!(left_of(&d.join("src"), before), Left::Deleted);
-        assert_eq!(left_of(&d.join("nothing"), before), Left::Deleted);
+        assert!(!unchanged(&d.join("src"), before));
+        assert!(!unchanged(&d.join("nothing"), before));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -419,7 +462,7 @@ mod tests {
         let d = tmp("f");
         std::fs::write(d.join(".part"), "moved").unwrap();
         std::fs::write(d.join("dst"), "mine").unwrap();
-        let r = finish(&d.join("gone"), &d.join(".part"), &d.join("dst"), (5, 1, 0), None);
+        let r = finish(&d.join("gone"), &d.join(".part"), &d.join("dst"), (5, 1, 0), Outcome::Done);
         assert!(r.is_err());
         assert_eq!(std::fs::read_to_string(d.join("dst")).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(d.join(".part")).unwrap(), "moved");
