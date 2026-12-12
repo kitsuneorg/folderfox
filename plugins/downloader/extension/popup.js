@@ -64,6 +64,9 @@ api.storage.local.get({ intercept: false, cookies: false, media: false, button: 
   if (saved.media) api.permissions.contains(NEEDS.media).then(showFiles);
 });
 
+api.storage.local.get({ buttonPlace: "center" }).then(({ buttonPlace }) => { $("buttonPlace").value = buttonPlace; });
+$("buttonPlace").addEventListener("change", () => api.storage.local.set({ buttonPlace: $("buttonPlace").value }));
+
 $("megabytes").addEventListener("change", () => {
   const value = Math.min(Math.max(Number($("megabytes").value) || 0, 0), 100000);
   $("megabytes").value = value;

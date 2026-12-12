@@ -106,5 +106,23 @@
   },
   "newerOpen": {
     "message": "Open the extensions page"
+  },
+  "qualityBest": {
+    "message": "As in the plugin settings"
+  },
+  "qualityAudio": {
+    "message": "Only the sound"
+  },
+  "buttonPlace": {
+    "message": "Place of the button over a video:"
+  },
+  "placeCenter": {
+    "message": "top, middle"
+  },
+  "placeLeft": {
+    "message": "top left"
+  },
+  "placeRight": {
+    "message": "top right"
   }
 }

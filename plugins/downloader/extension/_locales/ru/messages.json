@@ -106,5 +106,23 @@
   },
   "newerOpen": {
     "message": "Открыть страницу расширений"
+  },
+  "qualityBest": {
+    "message": "Как в настройках плагина"
+  },
+  "qualityAudio": {
+    "message": "Только звук"
+  },
+  "buttonPlace": {
+    "message": "Место кнопки над видео:"
+  },
+  "placeCenter": {
+    "message": "сверху по центру"
+  },
+  "placeLeft": {
+    "message": "сверху слева"
+  },
+  "placeRight": {
+    "message": "сверху справа"
   }
 }

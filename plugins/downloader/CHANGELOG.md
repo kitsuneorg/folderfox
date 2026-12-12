@@ -4,6 +4,12 @@ The plugin is released apart from FolderFox, by the tag `plugin-downloader-v<ver
 The section of a version becomes its release notes.
 Earlier versions came with FolderFox, see its CHANGELOG.
 
+## [0.4.3] - 2026-12-12
+
+- **The button over a video takes that video only.** In a feed it sends the link of the video's own card; on a page that is not one video and has no such link it sends what plays, not the page, which yt-dlp read as a list of all its videos.
+- **Quality on the button:** ▾ next to it opens a menu (as in the plugin settings, 2160p to 360p, only the sound); the choice is kept for the next videos.
+- **The button stays out of the player's way:** a small icon at the middle of the top edge, which opens with its text under the mouse. Its place (top middle, left or right) is chosen in the extension's window.
+
 ## [0.4.2] - 2026-12-12
 
 - **The browser gets the new extension after an update** without "Connect the browser": every call of the extension puts out the files of the new version, and the extension shows ↑ on its button and a note with a button to the extensions page, where one press of Reload loads them.

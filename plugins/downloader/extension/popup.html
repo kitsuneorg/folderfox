@@ -22,6 +22,7 @@
   #found select { margin-left: auto; font: inherit; font-size: 12px; }
   #take { width: 100%; }
   [hidden] { display: none !important; }
+  #buttonPlace { font: inherit; font-size: 12px; }
   #megabytes { width: 56px; font: inherit; }
   #newer { margin: 0 0 12px; padding: 8px 10px; border-radius: 7px; background: color-mix(in srgb, #1565c0 16%, Canvas); }
   #newer button { margin-top: 6px; }
@@ -52,6 +53,11 @@
 <p class="hint" data-text="mediaHint"></p>
 <label><input type="checkbox" id="button"><span data-text="button"></span></label>
 <p class="hint" data-text="buttonHint"></p>
+<p class="hint"><span data-text="buttonPlace"></span> <select id="buttonPlace">
+  <option value="center" data-text="placeCenter"></option>
+  <option value="left" data-text="placeLeft"></option>
+  <option value="right" data-text="placeRight"></option>
+</select></p>
 <label><input type="checkbox" id="cookies"><span data-text="cookies"></span></label>
 <p class="hint" data-text="cookiesHint"></p>
 <script src="media.js"></script>

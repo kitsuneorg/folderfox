@@ -235,10 +235,16 @@ async function listMedia(tab) {
 const plain = (title) => (title ?? "").replace(/\s+/g, " ").trim().slice(0, 150);
 
 /** The button over a video was pressed. */
-async function grab({ src }, sender) {
+// A page of one video; any other page may be a feed of many.
+const ONE_VIDEO = /[?&]v=|\/(?:status|post|posts|video|videos|reel|reels|shorts|clip|clips|embed|v)\/[^/]+/i;
+
+async function grab({ src, link, quality }, sender) {
   const page = sender.url;
   if (!/^https?:/i.test(page ?? "")) throw new Error("no page");
   const name = plain(sender.tab.title);
+  quality = /^(audio|\d{3,4})$/.test(quality ?? "") ? quality : "";
+  // The card of a feed knows its video; the same site only.
+  const own = /^https?:/i.test(link ?? "") && originOf(link) === originOf(page) ? link : "";
   if (/^https?:/i.test(src) && classify(src, "media", "video/mp4") === "video") {
     // The page must not choose another kind of file.
     const ext = VIDEO_EXT.exec(pathOf(src))?.[1] ?? "mp4";
@@ -246,10 +252,13 @@ async function grab({ src }, sender) {
   }
   // Players feed a video in pieces: their list is what to load.
   const streams = (await listMedia(sender.tab.id)).filter((m) => m.kind === "stream");
-  const own = streams.filter((m) => m.frame === sender.frameId);
+  const here = streams.filter((m) => m.frame === sender.frameId);
   const best = (list) => list.find((m) => m.heights?.length) ?? highest(list);
-  const stream = best(own.length ? own : streams)?.url ?? "";
-  return send(page, "video", { referer: page, name, stream });
+  const stream = best(here.length ? here : streams)?.url ?? "";
+  if (own) return send(own, "video", { referer: page, quality });
+  // Given a feed, yt-dlp takes every video of it: then only what plays.
+  if (!ONE_VIDEO.test(page) && stream) return send(stream, "video", { referer: page, name, stream, quality });
+  return send(page, "video", { referer: page, name, stream, quality });
 }
 
 api.runtime.onMessage.addListener((msg, sender, reply) => {
