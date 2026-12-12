@@ -1001,6 +1001,11 @@ pub struct FilePane {
     /// The side F5/F6 copy from (set by the workspace; always on with one
     /// pane). Apart from keyboard focus: the address bar may hold that.
     side_active: bool,
+    /// List width (window px) the header and the rows of this frame are both
+    /// laid out for: one measure, so a column never shows under another's
+    /// header. Taken at the start of `render`; rows that find another width
+    /// ask for the next frame.
+    list_w: std::cell::Cell<f32>,
     /// Keyboard focus row and the anchor of Shift ranges.
     cursor: Option<usize>,
     /// The cursor row is drawn: false right after a folder opens (no file
@@ -1197,6 +1202,7 @@ impl FilePane {
             selected: HashSet::new(),
             sel_stats: (0, 0, None),
             side_active: true,
+            list_w: std::cell::Cell::new(0.),
             cursor: None,
             cursor_shown: false,
             band: None,
@@ -3021,9 +3027,7 @@ impl FilePane {
         if crate::picker::try_activate(vec![target.clone()], window, cx) {
             return;
         }
-        if let Err(e) = ops::open(&target) {
-            window.push_notification(trf("Не удалось открыть {}: {}", &[&entry.name, &crate::i18n::say(&e)]), cx);
-        }
+        ops::open_reporting(target, window, cx);
     }
 
     /// Downloads a cloud file into the cache (a job of the progress panel),
@@ -3043,9 +3047,7 @@ impl FilePane {
                     }
                 }
                 Ok(Ok(local)) => {
-                    if let Err(e) = ops::open(&local) {
-                        window.push_notification(trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]), cx);
-                    }
+                    ops::open_reporting(local, window, cx);
                 }
                 Ok(Err(e)) if e == tr("отменено") => {}
                 Ok(Err(e)) => window.push_notification(crate::i18n::say(&e), cx),
@@ -4816,7 +4818,7 @@ impl FilePane {
     /// the name keeps its least width and is never cut to a few letters.
     fn shown_cols(&self, cx: &App) -> [bool; 4] {
         let mut shown = [true; 4];
-        let avail = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width);
+        let avail = self.list_w.get();
         if avail <= 0. {
             return shown;
         }
@@ -4847,7 +4849,7 @@ impl FilePane {
 
     /// Fixed width of the name column in design px; None = it fills the row.
     fn name_col_w(&self, cols: &crate::columns::Columns, shown: [bool; 4], cx: &App) -> Option<f32> {
-        let avail = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width) / crate::ui::scale();
+        let avail = self.list_w.get() / crate::ui::scale();
         cols.name_width(avail, self.other_columns_w(cols, shown, cx), self.listing.longest)
     }
 
@@ -4868,7 +4870,7 @@ impl FilePane {
         let shown = self.shown_cols(cx);
         let cols = self.columns(cx);
         let name_w = self.name_col_w(&cols, shown, cx);
-        let list_w = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width) / crate::ui::scale();
+        let list_w = self.list_w.get() / crate::ui::scale();
         // Where a drag of the name's edge starts from.
         let name_now = name_w.unwrap_or((list_w - self.other_columns_w(&cols, shown, cx)).max(cols.width(COL_NAME)));
         let drop_bg = theme.drag_border;
@@ -5349,6 +5351,10 @@ impl FilePane {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let _part = crate::perf::part("rows");
+        let measured = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width);
+        if (measured - self.list_w.get()).abs() > 0.5 {
+            cx.notify();
+        }
         let focused = self.focus_handle.is_focused(window);
         let theme = cx.theme();
         let (muted, primary) = (theme.muted_foreground, theme.primary);
@@ -5768,6 +5774,7 @@ impl Render for FilePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         prof_scope!("pane render");
         let _part = crate::perf::part("pane");
+        self.list_w.set(f32::from(self.scroll.0.borrow().base_handle.bounds().size.width));
         if crate::perf::spin() == Some("pane") && self.focus_handle.is_focused(window) {
             window.request_animation_frame();
         }

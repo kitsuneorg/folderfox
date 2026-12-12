@@ -2325,8 +2325,8 @@ impl Render for Preview {
                                                 }
                                             } else if is_dir {
                                                 this.archive_enter(child.clone(), cx);
-                                            } else if let Err(e) = crate::ops::open(&open_path) {
-                                                window.push_notification(trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]), cx);
+                                            } else {
+                                                crate::ops::open_reporting(open_path.clone(), window, cx);
                                             }
                                             cx.notify();
                                         }),

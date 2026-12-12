@@ -521,7 +521,8 @@ mod tests {
                         stack.push(p);
                     }
                 } else if p.extension().is_some_and(|x| x == "rs") {
-                    let text = std::fs::read_to_string(&p).unwrap();
+                    // CRLF checkouts (Windows, autocrlf) split on the same marker.
+                    let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
                     let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
                     let code: String =
                         code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");

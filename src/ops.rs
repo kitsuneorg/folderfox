@@ -27,6 +27,29 @@ fn open_temp_dir(key_a: &str, key_b: &str) -> PathBuf {
 }
 
 pub fn open(path: &Path) -> Result<(), String> {
+    open_with(path, imp::open)
+}
+
+/// Opens `path` off the window's thread and tells the user if it fails; the
+/// file joins the recent files only once its program has started.
+pub fn open_reporting(path: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+    use gpui_kit::{AppContext as _, component::WindowExt as _};
+    let task = cx.background_spawn(async move {
+        let name = crate::fs::display_name(&path);
+        (name, open_with(&path, imp::open_wait))
+    });
+    window
+        .spawn(cx, async move |cx| {
+            if let (name, Err(e)) = task.await {
+                let _ = cx.update(|window, cx| {
+                    window.push_notification(crate::i18n::trf("Не удалось открыть {}: {}", &[&name, &crate::i18n::say(&e)]), cx);
+                });
+            }
+        })
+        .detach();
+}
+
+fn open_with(path: &Path, open: fn(&Path) -> Result<(), String>) -> Result<(), String> {
     // A file inside an archive is extracted to a private temp folder first.
     if let Some((arc, inner)) = crate::fs::archive::split(path).filter(|(_, i)| !i.is_empty()) {
         let dir = open_temp_dir(&arc.to_string_lossy(), &inner);
@@ -36,9 +59,9 @@ pub fn open(path: &Path) -> Result<(), String> {
             let _ = std::fs::remove_file(dir.join(leaf));
         }
         let out = crate::fs::archive::extract(&arc, &inner, &dir)?;
-        return imp::open(&out);
+        return open(&out);
     }
-    imp::open(path)?;
+    open(path)?;
     crate::recent_files::add(path);
     Ok(())
 }
@@ -1000,31 +1023,30 @@ use std::path::{Path, PathBuf};
         Err(tr("файл не скопировался").to_string())
     }
 
-    /// Opens `path` with its program. The shell call runs on a thread of
-    /// its own: launching a program can show SmartScreen, UAC or a
-    /// compatibility prompt, whose modal message loop on the window's thread
-    /// ran the app's timers while it was busy and crashed it ("RefCell
-    /// already borrowed"). The window waits a moment for the answer, without
-    /// pumping messages; a later error only goes to the log.
+    /// Opens `path` with its program, never on the window's thread:
+    /// launching a program can show SmartScreen, UAC or a compatibility
+    /// prompt, whose modal message loop there ran the app's timers while it
+    /// was busy and crashed it ("RefCell already borrowed"). Returns at once;
+    /// an error only goes to the log. Callers that tell the user about a
+    /// failure use `ops::open_reporting`.
     pub fn open(path: &Path) -> Result<(), String> {
-        let (tx, rx) = std::sync::mpsc::channel();
         let owned = path.to_path_buf();
         std::thread::Builder::new()
             .name("folderfox-open".into())
             .spawn(move || {
-                let _com = crate::winutil::ComGuard::sta();
-                let result = open_here(&owned);
-                if let Err(e) = &result {
+                if let Err(e) = open_wait(&owned) {
                     crate::report::note(format!("open failed: {e}"));
                 }
-                let _ = tx.send(result);
             })
-            .map_err(|e| e.to_string())?;
-        match rx.recv_timeout(std::time::Duration::from_millis(1500)) {
-            Ok(result) => result,
-            // Still in a prompt: it goes on by itself.
-            Err(_) => Ok(()),
-        }
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The shell call itself; blocks until the program starts or fails.
+    /// Off the window's thread only.
+    pub fn open_wait(path: &Path) -> Result<(), String> {
+        let _com = crate::winutil::ComGuard::sta();
+        open_here(path)
     }
 
     fn open_here(path: &Path) -> Result<(), String> {
@@ -1330,6 +1352,10 @@ mod imp {
     use std::sync::Mutex;
 
     static CLIPBOARD: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
+
+    pub fn open_wait(path: &Path) -> Result<(), String> {
+        open(path)
+    }
 
     pub fn open(path: &Path) -> Result<(), String> {
         let mut child = std::process::Command::new("xdg-open")

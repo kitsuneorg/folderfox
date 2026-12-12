@@ -1557,3 +1557,49 @@ mod task_job_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A same-disk move renames without counting bytes: after a cancel the
+/// counters cannot tell "nothing changed", which is why the ops center says
+/// only "cancelled" when no bytes were counted.
+#[cfg(test)]
+mod review_803187e {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cancelled_batch_can_have_a_completed_move_and_zero_bytes() {
+        let d = std::env::temp_dir().join(format!("ff-batch-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dest = d.join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let files = [d.join("a.txt"), d.join("b.txt")];
+        std::fs::write(&files[0], b"moved").unwrap();
+        std::fs::write(&files[1], b"source").unwrap();
+        std::fs::write(dest.join("b.txt"), b"existing").unwrap();
+        let job = new_job(FileOp::Move, &files, dest.clone());
+        let mut done = Done::default();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_job_undo_into(&job, &files, &dest, &mut done));
+            let started = Instant::now();
+            let mut asked = false;
+            while started.elapsed() < Duration::from_secs(8) {
+                if job.asking.lock().unwrap().is_some() {
+                    asked = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            job.request_cancel();
+            let err = worker.join().unwrap().err().unwrap();
+            assert!(asked);
+            assert_eq!(err, tr("отменено"));
+        });
+        assert!(!files[0].exists());
+        assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"moved");
+        assert_eq!(std::fs::read(&files[1]).unwrap(), b"source");
+        assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"existing");
+        let bytes = job.done_bytes.load(Ordering::Relaxed);
+        assert_eq!(done.moves.len(), 1);
+        assert_eq!(bytes, 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}

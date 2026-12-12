@@ -423,7 +423,7 @@ impl SettingsView {
                 Button::new(("ui-preset", i))
                     .small()
                     .label(tr(label))
-                    .selected(ui == *set || self.preset_pick == Some(i))
+                    .selected(apply_preset(&ui, set) == ui || self.preset_pick == Some(i))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.preset_pick = Some(i);
                         cx.notify();
@@ -431,9 +431,12 @@ impl SettingsView {
             );
         }
         let preview = self.preset_pick.and_then(|i| sets.get(i)).map(|(_, set)| {
-            let (on, off) = ui_changes(&ui, set);
+            // Preview and Apply share one result: the preset's switches over
+            // the current set, the rest (disk view, notes...) as it is.
+            let applied = apply_preset(&ui, set);
+            let (on, off) = ui_changes(&ui, &applied);
             let list = |names: &[&'static str]| names.iter().map(|n| tr(n)).collect::<Vec<_>>().join(", ");
-            let next = General { ui: set.clone(), ..general.clone() };
+            let next = General { ui: applied, ..general.clone() };
             let before = ui.clone();
             v_flex()
                 .gap_1()
@@ -1043,46 +1046,30 @@ impl SettingsView {
 
 /// What a set of panels and modules turns on and hides compared to `now`,
 /// as names a person knows.
+/// `now` with the switches a preset governs taken from `set`; every other
+/// field keeps the user's value.
+fn apply_preset(now: &UiConfig, set: &UiConfig) -> UiConfig {
+    let (Ok(serde_json::Value::Object(mut a)), Ok(serde_json::Value::Object(b))) =
+        (serde_json::to_value(now), serde_json::to_value(set))
+    else {
+        return now.clone();
+    };
+    for (key, _) in PRESET_NAMES {
+        if let Some(v) = b.get(*key) {
+            a.insert((*key).to_string(), v.clone());
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(a)).unwrap_or_else(|_| now.clone())
+}
+
 fn ui_changes(now: &UiConfig, next: &UiConfig) -> (Vec<&'static str>, Vec<&'static str>) {
-    const NAMES: &[(&str, &str)] = &[
-        ("show_sidebar", "боковая панель"),
-        ("show_sidebar_tools", "инструменты внизу боковой панели"),
-        ("command_bar", "панель команд"),
-        ("ops_button", "кнопка файловых операций"),
-        ("show_status_bar", "строка состояния"),
-        ("show_status_git", "Git в строке состояния"),
-        ("show_downloads", "загрузки"),
-        ("hover_cards", "карточки при наведении"),
-        ("feat_git", "Git"),
-        ("feat_disk_usage", "анализ диска"),
-        ("feat_shelf", "полка"),
-        ("feat_tags", "метки"),
-        ("feat_organizer", "сортировщик"),
-        ("feat_clouds", "облака"),
-        ("feat_localsend", "LocalSend"),
-        ("feat_ftp", "FTP"),
-        ("feat_dupes", "поиск дубликатов"),
-        ("feat_speedtest", "тест скорости"),
-        ("feat_terminal", "терминал"),
-        ("feat_propcols", "колонки свойств"),
-        ("feat_recycle", "корзина в боковой панели"),
-        ("feat_quicklook", "быстрый просмотр"),
-        ("feat_wsl", "WSL"),
-        ("feat_convert", "конвертация"),
-        ("feat_new_file", "новые файлы по шаблону"),
-        ("feat_open_location", "открыть расположение"),
-        ("feat_open_with", "открыть с помощью"),
-        ("feat_timeline", "лента по датам"),
-        ("feat_run_as_admin", "запуск от администратора"),
-        ("feat_pin_start", "закрепить в Пуске"),
-    ];
     let (Ok(serde_json::Value::Object(a)), Ok(serde_json::Value::Object(b))) =
         (serde_json::to_value(now), serde_json::to_value(next))
     else {
         return (Vec::new(), Vec::new());
     };
     let (mut on, mut off) = (Vec::new(), Vec::new());
-    for (key, name) in NAMES {
+    for (key, name) in PRESET_NAMES {
         match (a.get(*key).and_then(|v| v.as_bool()), b.get(*key).and_then(|v| v.as_bool())) {
             (Some(false), Some(true)) => on.push(*name),
             (Some(true), Some(false)) => off.push(*name),
@@ -1091,6 +1078,40 @@ fn ui_changes(now: &UiConfig, next: &UiConfig) -> (Vec<&'static str>, Vec<&'stat
     }
     (on, off)
 }
+
+/// The switches a module set governs, with their names in the preview.
+const PRESET_NAMES: &[(&str, &str)] = &[
+    ("show_sidebar", "боковая панель"),
+    ("show_sidebar_tools", "инструменты внизу боковой панели"),
+    ("command_bar", "панель команд"),
+    ("ops_button", "кнопка файловых операций"),
+    ("show_status_bar", "строка состояния"),
+    ("show_status_git", "Git в строке состояния"),
+    ("show_downloads", "загрузки"),
+    ("hover_cards", "карточки при наведении"),
+    ("feat_git", "Git"),
+    ("feat_disk_usage", "анализ диска"),
+    ("feat_shelf", "полка"),
+    ("feat_tags", "метки"),
+    ("feat_organizer", "сортировщик"),
+    ("feat_clouds", "облака"),
+    ("feat_localsend", "LocalSend"),
+    ("feat_ftp", "FTP"),
+    ("feat_dupes", "поиск дубликатов"),
+    ("feat_speedtest", "тест скорости"),
+    ("feat_terminal", "терминал"),
+    ("feat_propcols", "колонки свойств"),
+    ("feat_recycle", "корзина в боковой панели"),
+    ("feat_quicklook", "быстрый просмотр"),
+    ("feat_wsl", "WSL"),
+    ("feat_convert", "конвертация"),
+    ("feat_new_file", "новые файлы по шаблону"),
+    ("feat_open_location", "открыть расположение"),
+    ("feat_open_with", "открыть с помощью"),
+    ("feat_timeline", "лента по датам"),
+    ("feat_run_as_admin", "запуск от администратора"),
+    ("feat_pin_start", "закрепить в Пуске"),
+];
 
 #[cfg(test)]
 mod preset_tests {
@@ -1104,5 +1125,27 @@ mod preset_tests {
         let (on, off) = ui_changes(&UiConfig::all(), &UiConfig::minimal());
         assert!(on.is_empty() && !off.is_empty());
         assert_eq!(ui_changes(&UiConfig::standard(), &UiConfig::standard()), (Vec::new(), Vec::new()));
+    }
+}
+
+#[cfg(test)]
+mod review_803187e {
+    use super::*;
+    use core::prelude::v1::test;
+
+    /// A preset governs module switches only: the user's own choices
+    /// elsewhere survive Apply, and the preview lists exactly what Apply does.
+    #[test]
+    fn preset_keeps_user_preferences() {
+        let mut custom = UiConfig::all();
+        custom.disk_rings = true;
+        custom.download_notes = false;
+        let applied = apply_preset(&custom, &UiConfig::all());
+        assert!(applied.disk_rings && !applied.download_notes);
+        assert_eq!(ui_changes(&custom, &applied), (Vec::new(), Vec::new()));
+        let minimal = apply_preset(&custom, &UiConfig::minimal());
+        assert!(minimal.disk_rings && !minimal.download_notes);
+        let (_, off) = ui_changes(&custom, &minimal);
+        assert!(!off.is_empty());
     }
 }

@@ -110,6 +110,9 @@ const PREVIEW_W: f32 = 320.;
 const PREVIEW_H: f32 = 280.;
 /// Width a file list wants before the sidebar folds and the preview moves.
 const PANE_MIN_W: f32 = 240.;
+/// Height the lists keep above a preview under them: side header, column
+/// header and three rows (design px).
+const LISTS_MIN_H: f32 = 26. + 28. + 3. * 28.;
 /// Path completions shown under the address bar at most.
 const SUGGEST_MAX: usize = 12;
 
@@ -264,10 +267,13 @@ pub struct Workspace {
     /// Divider being dragged: which, mouse position at start, value at start.
     dragging: Option<(Splitter, f32, f32)>,
     /// The folder the search field's hint names ("Search in …").
-    search_scope: PathBuf,
+    search_scope: (PathBuf, crate::everything::Engine),
     /// Where the two panes (with their splitter) were last painted: the dual
     /// splitter follows the pointer within it, whatever sits left or right.
     center_box: Rc<Cell<Bounds<Pixels>>>,
+    /// The row under the toolbars (lists, sidebar, preview) as last painted:
+    /// a preview under the lists takes only what leaves them a few rows.
+    body_box: Rc<Cell<Bounds<Pixels>>>,
     /// The preview sits under the panes instead of on the right.
     preview_bottom: bool,
     preview_h: f32,
@@ -424,7 +430,7 @@ impl Workspace {
             // Input hints and sidebar places follow the interface language & engine.
             cx.observe_global_in::<crate::settings::General>(window, |this, window, cx| {
                 this.address.update(cx, |a, cx| a.set_placeholder(tr("Путь"), window, cx));
-                this.search_scope = PathBuf::new();
+                this.search_scope = (PathBuf::new(), crate::everything::Engine::Auto);
                 this.places = places();
                 this.sync_wide(window, cx);
                 cx.notify();
@@ -521,8 +527,9 @@ impl Workspace {
             preview_w: PREVIEW_W,
             split: 0.5,
             dragging: None,
-            search_scope: PathBuf::new(),
+            search_scope: (PathBuf::new(), crate::everything::Engine::Auto),
             center_box: Rc::default(),
+            body_box: Rc::default(),
             preview_bottom: false,
             wide: (false, false, false),
             wide_preview_open: false,
@@ -1883,9 +1890,7 @@ impl Workspace {
                     if crate::picker::try_activate(vec![path.clone()], window, cx) {
                         return;
                     }
-                    if let Err(e) = ops::open(&path) {
-                        window.push_notification(trf("Не удалось открыть: {}", &[&crate::i18n::say(&e)]), cx);
-                    }
+                    ops::open_reporting(path.clone(), window, cx);
                     let pane = self.pane().clone();
                     pane.update(cx, |pane, cx| pane.focus(window, cx));
                 } else if let Some(first) = first {
@@ -3220,6 +3225,11 @@ impl Workspace {
             return div().flex_1().min_w_0().h_full().overflow_hidden().bg(crate::glass::files(cx)).child(view).into_any_element();
         };
         let center_box = self.center_box.clone();
+        // A saved 15/85 split may leave one side too narrow: each keeps
+        // PANE_MIN_W while the two fit (the saved share stays).
+        let width = f32::from(center_box.get().size.width);
+        let low = if width > 0. { (crate::ui::sf(PANE_MIN_W) / width).min(0.5) } else { 0. };
+        let split = self.split.clamp(low, 1. - low);
         h_flex()
             .relative()
             .flex_1()
@@ -3231,7 +3241,7 @@ impl Workspace {
                     .h_full()
                     .min_w_0()
                     .flex_shrink_0()
-                    .w(relative(self.split))
+                    .w(relative(split))
                     .child(self.render_side(&tab.left, !tab.right_active, cx)),
             )
             .child(self.render_splitter(Splitter::Dual, cx))
@@ -3540,11 +3550,19 @@ impl Render for Workspace {
         }
         crate::glass::sync(&mut self.glass_seen, window, cx);
         // The search field says where it looks: the active folder and below.
+        // Only the folder walks are bound to it; an index looks everywhere,
+        // and Auto picks one of the two per search.
         let here = self.pane().read(cx).path.clone();
-        if here != self.search_scope {
-            let hint = if fs::is_home(&here) { tr("Поиск").to_string() } else { trf("Поиск в «{}»", &[&fs::display_name(&here)]) };
+        let engine = crate::settings::General::get(cx).search_engine();
+        if (here.clone(), engine) != self.search_scope {
+            use crate::everything::Engine;
+            let hint = match engine {
+                Engine::Builtin | Engine::Fzf if !fs::is_home(&here) => trf("Поиск в «{}»", &[&fs::display_name(&here)]),
+                Engine::Index | Engine::FolderFox => tr("Поиск по индексу").to_string(),
+                _ => tr("Поиск").to_string(),
+            };
             self.search.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
-            self.search_scope = here;
+            self.search_scope = (here, engine);
         }
         #[cfg(debug_assertions)]
         self.debug_open(window, cx);
@@ -3838,8 +3856,13 @@ impl Render for Workspace {
                     .when(self.show_filters && !focus, |d| d.child(self.render_filter_bar(cx)))
                     .child(
                         h_flex()
+                            .relative()
                             .flex_1()
                             .min_h_0()
+                            .child({
+                                let body_box = self.body_box.clone();
+                                canvas(move |b, _, _| body_box.set(b), |_, _, _, _| {}).absolute().size_full()
+                            })
                             .when(ui.show_sidebar && !focus && effective_rail && ui.sidebar_hover, |row| {
                                 row.relative().child(self.render_sidebar_strip(cx))
                             })
@@ -3992,7 +4015,18 @@ impl Render for Workspace {
                                 }
                             })
                             .map(|row| match self.preview.clone().filter(|_| !focus) {
-                                Some(preview) if preview_down => row.child(
+                                Some(preview) if preview_down => {
+                                    // The saved height, but never so much that the lists
+                                    // lose their header and three rows; too little room
+                                    // for even a small preview: none this frame.
+                                    let body = f32::from(self.body_box.get().size.height) / crate::ui::scale();
+                                    let reserve = LISTS_MIN_H + if self.per_pane { 30. } else { 0. };
+                                    let room = if body > 0. { body - reserve - SPLITTER_W } else { self.preview_h };
+                                    let preview_h = self.preview_h.min(room);
+                                    if preview_h < 80. {
+                                        return row.child(self.render_center(cx));
+                                    }
+                                    row.child(
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
@@ -4001,13 +4035,14 @@ impl Render for Workspace {
                                         .child(self.render_splitter(Splitter::PreviewBottom, cx))
                                         .child(
                                             div()
-                                                .h(crate::ui::s(self.preview_h))
+                                                .h(crate::ui::s(preview_h))
                                                 .w_full()
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
                                                 .child(cached_view(preview)),
                                         ),
-                                ),
+                                )
+                                }
                                 Some(preview) => row
                                     .child(self.render_center(cx))
                                     .child(self.render_splitter(Splitter::Preview, cx))

@@ -764,7 +764,9 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
             "{} → {}: отменено, сделано {} из {}",
             &[&verb, &place, &fs::format_size(done), &fs::format_size(total)],
         ),
-        (None, true, _) if cancelled => trf("{} → {}: отменено, ничего не изменено", &[&verb, &place]),
+        // No bytes counted says nothing: a same-disk move renames without
+        // copying, so files may have moved before the cancel.
+        (None, true, _) if cancelled => trf("{} → {}: отменено", &[&verb, &place]),
         (None, false, _) if asking => trf("{} → {}: ждёт решения о конфликте", &[&verb, &place]),
         (None, false, _) if verifying => trf(
             "{} → {} · проверка копии · {} из {}{}",

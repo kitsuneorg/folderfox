@@ -2199,7 +2199,6 @@ Git в строке состояния	Git in the status bar
 {} пикс.	{} px
 {} → {} · проверка копии · {} из {}{}	{} → {} · checking the copy · {} of {}{}
 {} → {}: ждёт решения о конфликте	{} → {}: waiting for a conflict decision
-{} → {}: отменено, ничего не изменено	{} → {}: cancelled, nothing changed
 {} → {}: отменено, сделано {} из {}	{} → {}: cancelled, {} of {} done
 {}% от «{}»	{}% of “{}”
 «Оставить оба» назовёт копию «{}»	“Keep both” names the copy “{}”
