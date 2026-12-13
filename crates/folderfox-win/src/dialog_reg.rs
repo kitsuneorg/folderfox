@@ -133,7 +133,12 @@ pub fn heal_on_startup(folderfox_exe: &Path) {
 
 fn grant_app_packages(dir: &Path) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("icacls")
+    let icacls = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("icacls.exe");
+    let _ = std::process::Command::new(icacls)
         .arg(dir)
         .args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)"])
         .stdout(std::process::Stdio::null())

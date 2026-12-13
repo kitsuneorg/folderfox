@@ -729,7 +729,7 @@ impl Preview {
                 let new = rendered.ok().and_then(|(bgra, region)| Some(Detail { region, image: to_image(bgra)? }));
                 // On failure the old part goes too: it may no longer fit.
                 if let Some(old) = std::mem::replace(&mut this.detail, new) {
-                    this.retired.push(old.image);
+                    cx.drop_image(old.image, None);
                 }
                 cx.notify();
             });
@@ -784,13 +784,13 @@ impl Preview {
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     if let Some(image) = image {
-                        this.retired.push(image);
+                        cx.drop_image(image, None);
                     }
                     return;
                 }
                 let Content::Model(m) = &mut this.content else { return };
                 if let Some(old) = std::mem::replace(&mut m.image, image) {
-                    this.retired.push(old);
+                    cx.drop_image(old, None);
                 }
                 let Content::Model(m) = &mut this.content else { return };
                 m.rendering = false;
@@ -850,12 +850,12 @@ impl Preview {
                 match page_image.ok().and_then(to_image) {
                     Some(image) => {
                         if let Some(old) = p.image.replace(image) {
-                            this.retired.push(old);
+                            cx.drop_image(old, None);
                         }
                     }
                     None => {
                         if let Some(old) = p.image.take() {
-                            this.retired.push(old);
+                            cx.drop_image(old, None);
                         }
                     }
                 }
@@ -934,7 +934,7 @@ impl Preview {
                     if let Some(image) = v.player.take_frame().and_then(to_image)
                         && let Some(old) = v.image.replace(image)
                     {
-                        this.retired.push(old);
+                        cx.drop_image(old, None);
                     }
                     cx.notify();
                     true
@@ -2103,7 +2103,7 @@ impl Render for Preview {
         // First: it may retire the sharp part drawn before.
         self.update_detail(window, cx);
         for image in self.retired.drain(..) {
-            let _ = window.drop_image(image);
+            cx.drop_image(image, None);
         }
         if let Content::HandlerPending(path) = &self.content {
             let path = path.clone();

@@ -682,7 +682,22 @@ fn open_with_row(rows: &mut Rows, spec: &Spec, pane: &WeakEntity<FilePane>) {
             for (name, prog) in editors {
                 let (prog, targets) = (prog.clone(), files.clone());
                 sub = sub.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, _| {
-                    if let Ok(mut child) = std::process::Command::new(&prog).args(&targets).spawn() {
+                    let mut cmd = std::process::Command::new(&prog);
+                    let safe_targets: Vec<std::path::PathBuf> = targets
+                        .iter()
+                        .map(|p| {
+                            if p.to_string_lossy().starts_with('-') {
+                                std::path::Path::new(".").join(p)
+                            } else {
+                                p.clone()
+                            }
+                        })
+                        .collect();
+                    #[cfg(unix)]
+                    if targets.iter().any(|p| p.to_string_lossy().starts_with('-')) {
+                        cmd.arg("--");
+                    }
+                    if let Ok(mut child) = cmd.args(&safe_targets).spawn() {
                         std::thread::spawn(move || {
                             let _ = child.wait();
                         });

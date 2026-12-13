@@ -2275,3 +2275,14 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Слишком много заголовков ответа	Too many HTTP response headers
 Копии отправлены в корзину ({}); изменённые или новые элементы сохранены	Copies moved to Trash ({}); modified or new items were kept
 не удалось запустить потоки распаковки	could not spawn extraction worker threads
+Очередь отмены недоступна	Undo queue is unavailable
+По размеру и дате отличий на этом уровне нет (вложенные папки и содержимое не проверялись)	No size or date differences at this level (subfolders and file contents were not checked)
+Слева: {}, справа: {}, отличаются: {}. Выделено для копирования (F5)	Left only: {}, right only: {}, differing: {}. Selected to copy (F5)
+Только различия	Differences only
+Показано {} из {}	Showing {} of {}
+Повторить сканирование	Retry scan
+Ошибка чтения левой папки: {}	Failed to read left folder: {}
+Ошибка чтения правой папки: {}	Failed to read right folder: {}
+Пропущено элементов с ошибками чтения: {}	Skipped unreadable items: {}
+Не удалось прочитать при проверке SHA-256: {}	Failed to read during SHA-256 check: {}
+Нет элементов для отображения	No items to display

@@ -1073,8 +1073,14 @@ impl Workspace {
     }
 
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        // Enqueue synchronously on the UI thread to preserve exact keypress FIFO order.
+        let rx = crate::history::dispatch_undo();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_spawn(async { crate::history::undo() }).await;
+            let res = cx
+                .background_spawn(async move {
+                    rx.recv().unwrap_or_else(|_| Err(tr("Очередь отмены недоступна").to_string()))
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(done) => {
                     this.reload_affected_panes(&done.affected_dirs, cx);
@@ -1088,8 +1094,13 @@ impl Workspace {
     }
 
     fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = crate::history::dispatch_redo();
         cx.spawn_in(window, async move |this, cx| {
-            let res = cx.background_spawn(async { crate::history::redo() }).await;
+            let res = cx
+                .background_spawn(async move {
+                    rx.recv().unwrap_or_else(|_| Err(tr("Очередь отмены недоступна").to_string()))
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(done) => {
                     this.reload_affected_panes(&done.affected_dirs, cx);
@@ -1141,7 +1152,6 @@ impl Workspace {
     /// Marks entries that differ between the two panes and selects in each
     /// what the other lacks or has older (F5 then copies them across).
     fn on_compare(&mut self, _: &ComparePanes, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::pane::Mark;
         let tab = &self.tabs[self.active];
         let Some(right) = tab.right.clone() else {
             window.push_notification(tr("Сравнение работает в двух панелях (Ctrl+\\)"), cx);
@@ -1152,61 +1162,31 @@ impl Workspace {
             window.push_notification(tr("В обеих панелях открыта одна папка"), cx);
             return;
         }
-        let index = |p: &Entity<FilePane>, cx: &App| -> HashMap<String, (bool, u64, Option<std::time::SystemTime>)> {
+        let snap = |p: &Entity<FilePane>, cx: &App| -> Vec<CompareEntry> {
             p.read(cx)
                 .entries()
                 .iter()
-                .map(|e| (crate::util::name_key(&e.name), (e.is_dir, e.size, e.modified)))
+                .map(|e| CompareEntry {
+                    entry_key: e.key(),
+                    name: e.name.clone(),
+                    is_dir: e.is_dir,
+                    size: e.size,
+                    modified: e.modified,
+                })
                 .collect()
         };
-        let (l, r) = (index(&left, cx), index(&right, cx));
-        let marks = |a: &HashMap<String, (bool, u64, Option<std::time::SystemTime>)>,
-                     b: &HashMap<String, (bool, u64, Option<std::time::SystemTime>)>,
-                     p: &Entity<FilePane>,
-                     cx: &App| {
-            let mut out = HashMap::new();
-            for e in p.read(cx).entries() {
-                let key = crate::util::name_key(&e.name);
-                let Some(&(_, size, modified)) = a.get(&key) else { continue };
-                let mark = match b.get(&key) {
-                    None => Some(Mark::Only),
-                    Some((true, _, _)) if e.is_dir => None,
-                    Some((_, osize, omod)) => {
-                        // Two seconds of slack: FAT and network shares round times.
-                        let newer = match (modified, omod) {
-                            (Some(m), Some(o)) => m.duration_since(*o).map(|d| d.as_secs() > 2).unwrap_or(false),
-                            _ => false,
-                        };
-                        let older = match (modified, omod) {
-                            (Some(m), Some(o)) => o.duration_since(m).map(|d| d.as_secs() > 2).unwrap_or(false),
-                            _ => false,
-                        };
-                        if newer {
-                            Some(Mark::Newer)
-                        } else if older {
-                            Some(Mark::Older)
-                        } else if size != *osize {
-                            Some(Mark::Differs)
-                        } else {
-                            None
-                        }
-                    }
-                };
-                if let Some(m) = mark {
-                    out.insert(e.key(), m);
-                }
-            }
-            out
-        };
-        let (lm, rm) = (marks(&l, &r, &left, cx), marks(&r, &l, &right, cx));
-        let total = lm.len() + rm.len();
-        left.update(cx, |p, cx| p.set_marks(lm, cx));
-        right.update(cx, |p, cx| p.set_marks(rm, cx));
+        let res = compare_pane_entries(&snap(&left, cx), &snap(&right, cx));
+        let has_diffs = res.only_left + res.only_right + res.differing_pairs > 0;
+        left.update(cx, |p, cx| p.set_marks(res.left_marks, cx));
+        right.update(cx, |p, cx| p.set_marks(res.right_marks, cx));
         window.push_notification(
-            if total == 0 {
-                tr("Папки одинаковые").to_string()
+            if !has_diffs {
+                tr("По размеру и дате отличий на этом уровне нет (вложенные папки и содержимое не проверялись)").to_string()
             } else {
-                trf("Отличий: {}. Выделено то, чего нет или что старее в другой панели: F5 скопирует", &[&total])
+                trf(
+                    "Слева: {}, справа: {}, отличаются: {}. Выделено для копирования (F5)",
+                    &[&res.only_left, &res.only_right, &res.differing_pairs],
+                )
             },
             cx,
         );
@@ -4934,6 +4914,141 @@ mod scale_window_tests {
         assert_eq!(fit_rect(b(5000., 3000., 800., 600.), &d), b(560., 240., 800., 600.));
         // Partly off the right edge: pulled back.
         assert_eq!(fit_rect(b(1500., 100., 800., 600.), &d), b(1120., 100., 800., 600.));
+    }
+
+    #[test]
+    fn compare_pane_entries_counts_unique_pairs_and_file_dir_collision() {
+        use crate::pane::Mark;
+        use std::time::{Duration, UNIX_EPOCH};
+        let t0 = Some(UNIX_EPOCH + Duration::from_secs(1_000));
+        let t1 = Some(UNIX_EPOCH + Duration::from_secs(1_010));
+        let mk = |name: &str, is_dir: bool, size: u64, modified| CompareEntry {
+            entry_key: name.to_string(),
+            name: name.to_string(),
+            is_dir,
+            size,
+            modified,
+        };
+
+        // Identical size+mtime and shared subfolder -> 0 top-level differences.
+        let same = compare_pane_entries(
+            &[mk("same.txt", false, 42, t0), mk("sub", true, 0, t0)],
+            &[mk("same.txt", false, 42, t0), mk("sub", true, 0, t1)],
+        );
+        assert_eq!((same.only_left, same.only_right, same.differing_pairs), (0, 0, 0));
+        assert!(same.left_marks.is_empty() && same.right_marks.is_empty());
+
+        // 1 left-only, 1 right-only, 1 newer/older pair (counted ONCE, not twice!),
+        // and 1 file-vs-dir collision (marked Differs on both sides, counted ONCE).
+        let diff = compare_pane_entries(
+            &[
+                mk("only_l.txt", false, 1, t0),
+                mk("shared.txt", false, 10, t1),
+                mk("clash", false, 10, t0),
+            ],
+            &[
+                mk("only_r.txt", false, 2, t0),
+                mk("shared.txt", false, 10, t0),
+                mk("clash", true, 0, t0),
+            ],
+        );
+        assert_eq!(diff.only_left, 1);
+        assert_eq!(diff.only_right, 1);
+        assert_eq!(diff.differing_pairs, 2, "each conflicting pair must be counted once");
+        assert_eq!(diff.left_marks.get("shared.txt"), Some(&Mark::Newer));
+        assert_eq!(diff.right_marks.get("shared.txt"), Some(&Mark::Older));
+        assert_eq!(diff.left_marks.get("clash"), Some(&Mark::Differs));
+        assert_eq!(diff.right_marks.get("clash"), Some(&Mark::Differs));
+    }
+}
+
+struct CompareEntry {
+    entry_key: String,
+    name: String,
+    is_dir: bool,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+struct ComparePanesResult {
+    left_marks: HashMap<String, crate::pane::Mark>,
+    right_marks: HashMap<String, crate::pane::Mark>,
+    only_left: usize,
+    only_right: usize,
+    differing_pairs: usize,
+}
+
+fn compare_pane_entries(left: &[CompareEntry], right: &[CompareEntry]) -> ComparePanesResult {
+    use crate::pane::Mark;
+    let to_map = |list: &[CompareEntry]| -> HashMap<String, (bool, u64, Option<std::time::SystemTime>)> {
+        list.iter()
+            .map(|e| (crate::util::name_key(&e.name), (e.is_dir, e.size, e.modified)))
+            .collect()
+    };
+    let (lmap, rmap) = (to_map(left), to_map(right));
+    let mut only_left = 0usize;
+    let mut only_right = 0usize;
+    let mut differing_keys = std::collections::HashSet::new();
+
+    let mut build_marks = |list: &[CompareEntry],
+                           other: &HashMap<String, (bool, u64, Option<std::time::SystemTime>)>,
+                           only_counter: &mut usize| {
+        let mut out = HashMap::new();
+        for e in list {
+            let key = crate::util::name_key(&e.name);
+            let mark = match other.get(&key) {
+                None => {
+                    *only_counter += 1;
+                    Some(Mark::Only)
+                }
+                Some(&(other_dir, osize, omod)) => {
+                    if e.is_dir && other_dir {
+                        None
+                    } else if e.is_dir != other_dir {
+                        // File on one side, folder with the same name on the other.
+                        differing_keys.insert(key);
+                        Some(Mark::Differs)
+                    } else {
+                        // Two seconds of slack: FAT and network shares round times.
+                        let newer = match (e.modified, omod) {
+                            (Some(m), Some(o)) => m.duration_since(o).map(|d| d.as_secs() > 2).unwrap_or(false),
+                            _ => false,
+                        };
+                        let older = match (e.modified, omod) {
+                            (Some(m), Some(o)) => o.duration_since(m).map(|d| d.as_secs() > 2).unwrap_or(false),
+                            _ => false,
+                        };
+                        let m = if newer {
+                            Some(Mark::Newer)
+                        } else if older {
+                            Some(Mark::Older)
+                        } else if e.size != osize {
+                            Some(Mark::Differs)
+                        } else {
+                            None
+                        };
+                        if m.is_some() {
+                            differing_keys.insert(key);
+                        }
+                        m
+                    }
+                }
+            };
+            if let Some(m) = mark {
+                out.insert(e.entry_key.clone(), m);
+            }
+        }
+        out
+    };
+
+    let left_marks = build_marks(left, &rmap, &mut only_left);
+    let right_marks = build_marks(right, &lmap, &mut only_right);
+    ComparePanesResult {
+        left_marks,
+        right_marks,
+        only_left,
+        only_right,
+        differing_pairs: differing_keys.len(),
     }
 }
 

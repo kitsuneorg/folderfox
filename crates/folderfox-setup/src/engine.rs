@@ -32,14 +32,31 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    pub fn rollback(self) {
+    /// Undoes placed files in reverse order and reports every failure instead of
+    /// swallowing errors. If a target cannot be removed, its `.folderfox-old`
+    /// backup is left intact on disk so recovery remains possible.
+    pub fn rollback(self) -> Vec<String> {
+        let mut errors = Vec::new();
         for (target, backup) in self.placed.iter().rev() {
-            let _ = std::fs::remove_file(target);
+            let mut target_removed = true;
+            if let Err(e) = std::fs::remove_file(target)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                target_removed = false;
+                errors.push(format!("{}: {e}", target.display()));
+            }
             if let Some(b) = backup {
-                let _ = std::fs::rename(b, target);
+                if target_removed {
+                    if let Err(e) = std::fs::rename(b, target) {
+                        errors.push(format!("{} -> {}: {e}", b.display(), target.display()));
+                    }
+                } else {
+                    errors.push(format!("backup kept: {}", b.display()));
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&self.stage);
+        errors
     }
 
     pub fn finish(self) {
@@ -65,6 +82,14 @@ pub fn recover_leftovers(dir: &Path) {
         if !target.exists() && e.path().is_file() {
             let _ = std::fs::rename(e.path(), &target);
         }
+    }
+}
+
+fn with_rollback_errors(primary: String, rb: &[String]) -> String {
+    if rb.is_empty() {
+        primary
+    } else {
+        format!("{primary}; rollback failed: {}", rb.join("; "))
     }
 }
 
@@ -137,17 +162,20 @@ pub fn install_files(
             let b = backup_path(&target);
             let _ = std::fs::remove_file(&b);
             if let Err(e) = std::fs::rename(&target, &b) {
-                tx.rollback();
-                return Err(format!("{name}: {e}"));
+                let rb = tx.rollback();
+                return Err(with_rollback_errors(format!("{name}: {e}"), &rb));
             }
             backup = Some(b);
         }
         if let Err(e) = std::fs::rename(stage.join(name), &target) {
-            if let Some(b) = &backup {
-                let _ = std::fs::rename(b, &target);
+            let mut rb = Vec::new();
+            if let Some(b) = &backup
+                && let Err(re) = std::fs::rename(b, &target)
+            {
+                rb.push(format!("{} -> {}: {re}", b.display(), target.display()));
             }
-            tx.rollback();
-            return Err(format!("{name}: {e}"));
+            rb.extend(tx.rollback());
+            return Err(with_rollback_errors(format!("{name}: {e}"), &rb));
         }
         tx.placed.push((target, backup));
         sink(0.75 + 0.15 * ((i + 1) as f32 / staged.len() as f32), name);
@@ -172,8 +200,8 @@ pub fn run_install(
     let tx = install_files(payload_bytes, &plan, self_exe, sink)?;
     sink(0.93, "");
     if let Err(e) = platform.apply(&plan) {
-        tx.rollback();
-        return Err(e);
+        let rb = tx.rollback();
+        return Err(with_rollback_errors(e, &rb));
     }
     tx.finish();
     sink(1.0, "");
@@ -365,6 +393,30 @@ mod tests {
         std::fs::write(dir.join("mine.txt"), "keep").unwrap();
         remove_files(&dir, &mut |_, _| true).unwrap();
         assert!(dir.join("mine.txt").exists() && !dir.join("folderfox.exe").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rollback_reports_errors_and_preserves_backup_when_target_unremovable() {
+        let d = temp("rb-err");
+        let dir = d.join("app");
+        let stage = dir.join(".stage-test");
+        std::fs::create_dir_all(&stage).unwrap();
+        let target = dir.join("folderfox.exe");
+        let backup = backup_path(&target);
+        std::fs::write(&backup, b"old-version").unwrap();
+        // Make target a directory so remove_file(target) fails deterministically on Unix and Windows.
+        std::fs::create_dir_all(target.join("nested")).unwrap();
+
+        let tx = Transaction {
+            stage,
+            placed: vec![(target.clone(), Some(backup.clone()))],
+        };
+        let errors = tx.rollback();
+        assert!(!errors.is_empty(), "rollback must report failed restore");
+        assert!(errors.iter().any(|e| e.contains("folderfox.exe")), "{errors:?}");
+        assert!(backup.exists(), "backup must remain on disk when target cannot be removed");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-version");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

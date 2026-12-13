@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use crate::i18n::{tr, trf};
 
@@ -100,6 +100,49 @@ struct Stacks {
 }
 
 static STACKS: Mutex<Stacks> = Mutex::new(Stacks { undo: Vec::new(), redo: Vec::new() });
+/// Serializes actual filesystem undo/redo I/O across threads and windows without blocking `record()`.
+static APPLY_LOCK: Mutex<()> = Mutex::new(());
+
+type HistoryJob = (bool, mpsc::SyncSender<Result<UndoResult, String>>);
+static WORKER: OnceLock<mpsc::Sender<HistoryJob>> = OnceLock::new();
+
+fn worker_tx() -> &'static mpsc::Sender<HistoryJob> {
+    WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<HistoryJob>();
+        let _ = std::thread::Builder::new()
+            .name("folderfox-history".into())
+            .spawn(move || {
+                while let Ok((is_redo, reply)) = rx.recv() {
+                    let res = if is_redo { redo() } else { undo() };
+                    let _ = reply.send(res);
+                }
+            });
+        tx
+    })
+}
+
+/// Enqueues an undo operation into the single FIFO history worker so rapid
+/// Ctrl+Z / Ctrl+Y presses never interleave or race on intermediate paths.
+pub fn dispatch_undo() -> mpsc::Receiver<Result<UndoResult, String>> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if worker_tx().send((false, reply_tx)).is_err() {
+        let (fb_tx, fb_rx) = mpsc::sync_channel(1);
+        let _ = fb_tx.send(Err(tr("Очередь отмены недоступна").to_string()));
+        return fb_rx;
+    }
+    reply_rx
+}
+
+/// Enqueues a redo operation into the single FIFO history worker.
+pub fn dispatch_redo() -> mpsc::Receiver<Result<UndoResult, String>> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if worker_tx().send((true, reply_tx)).is_err() {
+        let (fb_tx, fb_rx) = mpsc::sync_channel(1);
+        let _ = fb_tx.send(Err(tr("Очередь отмены недоступна").to_string()));
+        return fb_rx;
+    }
+    reply_rx
+}
 
 pub fn record(entry: UndoEntry) {
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,6 +165,7 @@ pub fn can_redo() -> bool {
 }
 
 pub fn undo() -> Result<UndoResult, String> {
+    let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let entry = {
         let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
         s.undo.pop().ok_or_else(|| tr("Нечего отменять").to_string())?
@@ -149,6 +193,7 @@ pub fn undo() -> Result<UndoResult, String> {
 }
 
 pub fn redo() -> Result<UndoResult, String> {
+    let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let entry = {
         let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
         s.redo.pop().ok_or_else(|| tr("Нечего повторять").to_string())?
@@ -657,6 +702,50 @@ mod tests {
         super::apply_inverse(&redo.unwrap(), true, &mut None).unwrap();
         assert_eq!(std::fs::read(d.join("b/x (2)")).ok().as_deref(), Some(&b"2"[..]));
         assert!(!d.join("a/x").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn concurrent_undo_is_serialized_on_chain() {
+        let _test_lock = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("folderfox-undo-serial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        let c = d.join("c.txt");
+        std::fs::write(&c, b"payload").unwrap();
+
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+            s.undo.push(UndoEntry::Rename { from: a.clone(), to: b.clone() });
+            s.undo.push(UndoEntry::Rename { from: b.clone(), to: c.clone() });
+        }
+        drop(_test_lock);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b_ref = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b_ref.wait();
+                undo()
+            }));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results.iter().all(|r| r.is_ok()), "both undos must succeed in order: {results:?}");
+        assert!(a.exists() && !b.exists() && !c.exists());
+        assert_eq!(std::fs::read(&a).unwrap(), b"payload");
+
+        // Now verify FIFO dispatch: redo -> redo returns to C deterministically.
+        let r1 = dispatch_redo();
+        let r2 = dispatch_redo();
+        assert!(r1.recv().unwrap().is_ok());
+        assert!(r2.recv().unwrap().is_ok());
+        assert!(c.exists() && !a.exists() && !b.exists());
+
         let _ = std::fs::remove_dir_all(&d);
     }
 
