@@ -225,7 +225,7 @@ impl Workspace {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Close)
-                                .tooltip(tr("Отключить"))
+                                .named_tooltip(tr("Отключить"))
                                 .on_click(cx.listener(move |_, _, window, cx| {
                                     cx.stop_propagation();
                                     crate::cloud_ui::remove_asking(id_del.clone(), &name_del, window, cx);
@@ -762,9 +762,9 @@ impl Workspace {
                         .ghost()
                         .map(|b| match (hover_mode, self.rail_collapsed) {
                             // Slid out over the files: pin it in place.
-                            (true, true) => b.icon(Lucide::Pin).tooltip(tr("Закрепить панель (Alt+Shift+R)")),
-                            (true, false) => b.icon(Lucide::PinOff).tooltip(tr("Открепить панель (Alt+Shift+R)")),
-                            _ => b.icon(Icon::new(IconName::PanelLeftClose)).tooltip(tr("Свернуть в Rail (Alt+Shift+R)")),
+                            (true, true) => b.icon(Lucide::Pin).named_tooltip(tr("Закрепить панель (Alt+Shift+R)")),
+                            (true, false) => b.icon(Lucide::PinOff).named_tooltip(tr("Открепить панель (Alt+Shift+R)")),
+                            _ => b.icon(Icon::new(IconName::PanelLeftClose)).named_tooltip(tr("Свернуть в Rail (Alt+Shift+R)")),
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.rail_collapsed = !this.rail_collapsed;
@@ -805,7 +805,7 @@ impl Workspace {
                             .ghost()
                             .xsmall().selected(dock_shelf_n > 0)
                             .icon(Lucide::Layers)
-                            .tooltip(trf("Полка  {}", &[&keymap::shortcut("OpenShelf", cx)]))
+                            .named_tooltip(trf("Полка  {}", &[&keymap::shortcut("OpenShelf", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_shelf(&OpenShelf, window, cx);
                             })),
@@ -817,7 +817,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::GitBranch)
-                            .tooltip(trf("Git-репозиторий  {}", &[&keymap::shortcut("OpenGitPanel", cx)]))
+                            .named_tooltip(trf("Git-репозиторий  {}", &[&keymap::shortcut("OpenGitPanel", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_git(&OpenGitPanel, window, cx);
                             })),
@@ -829,7 +829,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Download)
-                            .tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
+                            .named_tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_downloads(&OpenDownloads, window, cx);
                             })),
@@ -841,7 +841,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::ChartPie)
-                            .tooltip(trf("Анализ диска  {}", &[&keymap::shortcut("OpenDiskUsage", cx)]))
+                            .named_tooltip(trf("Анализ диска  {}", &[&keymap::shortcut("OpenDiskUsage", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_disk_usage(&OpenDiskUsage, window, cx);
                             })),
@@ -853,7 +853,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::WandSparkles)
-                            .tooltip(trf("Автоорганизатор  {}", &[&keymap::shortcut("OpenOrganizer", cx)]))
+                            .named_tooltip(trf("Автоорганизатор  {}", &[&keymap::shortcut("OpenOrganizer", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_organizer(&OpenOrganizer, window, cx);
                             })),
@@ -865,7 +865,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Cloud)
-                            .tooltip(tr("Облака и FTP"))
+                            .named_tooltip(tr("Облака и FTP"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_clouds(&OpenCloudManager, window, cx);
                             })),
@@ -877,7 +877,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Send)
-                            .tooltip(tr("LocalSend (LAN)"))
+                            .named_tooltip(tr("LocalSend (LAN)"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_localsend(&OpenLocalSend, window, cx);
                             })),
@@ -889,7 +889,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Files)
-                            .tooltip(tr("Найти дубликаты…"))
+                            .named_tooltip(tr("Найти дубликаты…"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_find_duplicates(&FindDuplicates, window, cx);
                             })),
@@ -901,7 +901,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Gauge)
-                            .tooltip(tr("Тест скорости диска/сети…"))
+                            .named_tooltip(tr("Тест скорости диска/сети…"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let _ = this; crate::speedtest::open(window, cx);
                             })),
@@ -913,7 +913,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Terminal)
-                            .tooltip(trf("Терминал здесь  {}", &[&keymap::shortcut("OpenTerminal", cx)]))
+                            .named_tooltip(trf("Терминал здесь  {}", &[&keymap::shortcut("OpenTerminal", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_terminal(&OpenTerminal, window, cx);
                             })),
@@ -936,7 +936,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Trash)
-                            .tooltip(tr("Корзина"))
+                            .named_tooltip(tr("Корзина"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.navigate(PathBuf::from(crate::trash::URI), window, cx);
                             })),
@@ -1041,7 +1041,7 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .icon(Lucide::Pencil)
-                                    .tooltip(tr("Псевдоним отображения"))
+                                    .named_tooltip(tr("Псевдоним отображения"))
                                     .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
                                         crate::place_names::open_rename_dialog(
@@ -1057,7 +1057,7 @@ impl Workspace {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
-                                    .tooltip(tr("Открепить"))
+                                    .named_tooltip(tr("Открепить"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.unpin(&target, cx);
@@ -1203,7 +1203,7 @@ impl Workspace {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Close)
-                        .tooltip(tr("Отключить"))
+                        .named_tooltip(tr("Отключить"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             let target = target.clone();
@@ -1229,7 +1229,7 @@ impl Workspace {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ArrowUp)
-                        .tooltip(tr("Извлечь"))
+                        .named_tooltip(tr("Извлечь"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.eject_removable(d.clone(), window, cx);

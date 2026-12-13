@@ -193,8 +193,11 @@ impl IconCache {
     /// Like `get`, for an icon drawn `px` logical pixels wide (the size only
     /// matters for freedesktop themes, which have per-size files).
     pub fn get_sized(&mut self, key: IconKey, px: f32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        for img in crate::icon_theme::take_retired_images() {
+            cx.drop_image(img, None);
+        }
         if crate::icon_theme::freedesktop_active() {
-            match self.pack_get(&key, px) {
+            match self.pack_get(&key, px, cx) {
                 PackState::Loading => return None,
                 PackState::Ready(img) => return Some(img),
                 PackState::Missing => {}
@@ -237,11 +240,15 @@ impl IconCache {
         None
     }
 
-    fn pack_get(&mut self, key: &IconKey, px: f32) -> PackState {
+    fn pack_get(&mut self, key: &IconKey, px: f32, cx: &mut Context<Self>) -> PackState {
         let generation = crate::icon_theme::generation();
         if generation != self.pack_gen {
             self.pack_gen = generation;
-            self.pack.clear();
+            for (_, img) in self.pack.drain() {
+                if let Some(img) = img {
+                    cx.drop_image(img, None);
+                }
+            }
             self.pack_pending.clear();
         }
         let pk = (key.clone(), pack_bucket(px * crate::ui::dpi()));

@@ -26,6 +26,16 @@ pub enum UndoEntry {
     /// user put it, where it is now). Undo brings it from where it is now;
     /// redo puts it where the user put it, never in the hidden folder.
     MoveBack(Vec<(PathBuf, PathBuf, PathBuf)>),
+    /// A folder-merge move that also created destination folders and/or pruned
+    /// emptied source folders (including moving empty subdirectories).
+    MoveMerge {
+        moves: Vec<(PathBuf, PathBuf)>,
+        /// Destination directories newly created by the forward move (shallowest first).
+        created_dirs: Vec<PathBuf>,
+        /// Source directories removed once empty by the forward move (shallowest first).
+        pruned_dirs: Vec<PathBuf>,
+    },
+    #[allow(dead_code)]
     Copy(Vec<PathBuf>),
     /// Manifest of files and newly created directories from a Copy job:
     /// Undo only trashes files that are still unchanged and removes only empty dirs.
@@ -342,6 +352,68 @@ fn apply_inverse_with(
             move_back(triples, is_redo, fixed, relocate)
         }
         UndoEntry::MoveBack(triples) => move_back(triples.clone(), is_redo, fixed, relocate),
+        UndoEntry::MoveMerge { moves, created_dirs, pruned_dirs } => {
+            // 1. Recreate pruned source directories top-down, tracking newly created ones for Redo.
+            let mut recreated = Vec::new();
+            for d in pruned_dirs {
+                let existed = std::fs::symlink_metadata(d).is_ok();
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+                if !existed {
+                    recreated.push(d.clone());
+                }
+            }
+            // 2. Move files back if any were moved.
+            let (inv_moves, mut res) = if !moves.is_empty() {
+                let triples = moves.iter().map(|(orig, curr)| (orig.clone(), curr.clone(), curr.clone())).collect();
+                match move_back(triples, is_redo, fixed, relocate) {
+                    Ok((inv, res)) => {
+                        let inv_pairs = match inv {
+                            Some(UndoEntry::Move(p)) => p,
+                            _ => Vec::new(),
+                        };
+                        (inv_pairs, res)
+                    }
+                    Err(e) => {
+                        // Roll back any empty directories we just recreated before returning error.
+                        for d in recreated.iter().rev() {
+                            let _ = std::fs::remove_dir(d);
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                let n = created_dirs.len().max(pruned_dirs.len());
+                let msg = if is_redo {
+                    trf("Повторено перемещение ({})", &[&n])
+                } else {
+                    trf("Отменено перемещение ({})", &[&n])
+                };
+                (Vec::new(), UndoResult { message: msg, affected_dirs: Vec::new() })
+            };
+            // 3. Remove only newly created destination directories that are STILL empty
+            // (deepest first), preserving any foreign/user files inside them.
+            let mut pruned_for_redo = Vec::new();
+            for d in created_dirs.iter().rev() {
+                if std::fs::symlink_metadata(d).is_ok() && std::fs::remove_dir(d).is_ok() {
+                    pruned_for_redo.push(d.clone());
+                }
+            }
+            pruned_for_redo.reverse();
+            let dir_affected = collect_dirs(created_dirs.iter().chain(pruned_dirs.iter()).cloned());
+            for d in dir_affected {
+                if !res.affected_dirs.contains(&d) {
+                    res.affected_dirs.push(d);
+                }
+            }
+            let inv = (!inv_moves.is_empty() || !recreated.is_empty() || !pruned_for_redo.is_empty()).then_some(
+                UndoEntry::MoveMerge {
+                    moves: inv_moves,
+                    created_dirs: recreated,
+                    pruned_dirs: pruned_for_redo,
+                },
+            );
+            Ok((inv, res))
+        }
         UndoEntry::Copy(created) => {
             let existing: Vec<PathBuf> = created.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
             if existing.is_empty() {

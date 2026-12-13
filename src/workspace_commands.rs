@@ -66,7 +66,7 @@ impl Workspace {
     /// An icon button that runs `f` on the active pane.
     fn pane_button(&self, id: &'static str, icon: Lucide, tip: String, on: bool, f: PaneFn) -> Button {
         let pane = self.pane().clone();
-        Button::new(id).ghost().small().icon(icon).tooltip(tip).disabled(!on).on_click(move |_, window, cx| {
+        Button::new(id).ghost().small().icon(icon).named_tooltip(tip).disabled(!on).on_click(move |_, window, cx| {
             pane.update(cx, |p, cx| {
                 p.focus(window, cx);
                 f(p, window, cx);
@@ -214,7 +214,7 @@ impl Workspace {
             .ghost()
             .small()
             .icon(Lucide::Share2)
-            .tooltip(tr("Поделиться"))
+            .named_tooltip(tr("Поделиться"))
             .disabled(!on)
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
                 let mut menu = menu.action_context(focus.clone()).min_w(crate::ui::s(240.));
@@ -412,7 +412,7 @@ impl Workspace {
         let (per_pane, filters) = (self.per_pane, self.show_filters);
         let (previewing, bottom) = (self.preview.is_some(), self.preview_bottom);
         let focus = self.pane().read(cx).focus_handle();
-        Button::new("cb-more").ghost().small().icon(Lucide::Ellipsis).tooltip(tr("Ещё")).dropdown_menu_with_anchor(
+        Button::new("cb-more").ghost().small().icon(Lucide::Ellipsis).named_tooltip(tr("Ещё")).dropdown_menu_with_anchor(
             Anchor::TopLeft,
             move |menu, _, cx| {
                 let ui = General::get(cx).ui;
@@ -849,6 +849,7 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
                     .xsmall()
                     .ghost()
                     .icon(if paused { IconName::Play } else { IconName::Pause })
+                    .named_tooltip(if paused { tr("Продолжить") } else { tr("Пауза") })
                     .on_click(move |_, _, _| {
                         let p = j1.paused.load(Relaxed);
                         j1.set_paused(!p);
@@ -859,6 +860,7 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
                     .xsmall()
                     .ghost()
                     .icon(IconName::Close)
+                    .named_tooltip(tr("Отмена"))
                     .on_click(move |_, _, _| j2.request_cancel()),
             )
         })
@@ -868,6 +870,7 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
                     .xsmall()
                     .ghost()
                     .icon(IconName::Close)
+                    .named_tooltip(tr("Закрыть"))
                     .on_click(move |_, _, _| {
                         ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| j.id != j3.id)
                     }),

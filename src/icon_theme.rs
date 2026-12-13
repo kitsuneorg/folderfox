@@ -353,30 +353,43 @@ pub fn set_active(setting: &str) {
     });
 }
 
+static RETIRED_PACK_IMAGES: Mutex<Vec<Arc<RenderImage>>> = Mutex::new(Vec::new());
+
+/// Drains GPU images evicted when a custom folder icon pack was replaced or disabled.
+pub fn take_retired_images() -> Vec<Arc<RenderImage>> {
+    std::mem::take(&mut *RETIRED_PACK_IMAGES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn retire_pack(old: Option<PackCache>) {
+    let Some(old) = old else { return };
+    let mut retired = RETIRED_PACK_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    retired.extend(old.images.into_values().flatten());
+}
+
 /// Activates a legacy folder pack by name (empty = none).
 fn set_active_folder(pack_name: &str) {
     let mut g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
     if pack_name.trim().is_empty() {
-        *g = None;
+        retire_pack(g.take());
         return;
     }
     if g.as_ref().is_some_and(|c| c.name == pack_name) {
         return;
     }
     let Some(dir) = crate::util::config_dir().map(|d| d.join("themes").join(pack_name).join("icons")) else {
-        *g = None;
+        retire_pack(g.take());
         return;
     };
     if !dir.is_dir() {
-        *g = None;
+        retire_pack(g.take());
         return;
     }
-    *g = Some(PackCache {
+    retire_pack(g.replace(PackCache {
         name: pack_name.to_string(),
         dir,
         images: HashMap::new(),
         loading: std::collections::HashSet::new(),
-    });
+    }));
 }
 
 fn pack_stem(is_dir: bool, ext: &str) -> String {

@@ -895,8 +895,12 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
         Ok(entry) => entry,
         Err(e) => {
             for entry in done.entries() {
-                if let crate::history::UndoEntry::Move(pairs) = &entry {
-                    crate::tags::queue_moves(pairs);
+                match &entry {
+                    crate::history::UndoEntry::Move(pairs)
+                    | crate::history::UndoEntry::MoveMerge { moves: pairs, .. } => {
+                        crate::tags::queue_moves(pairs);
+                    }
+                    _ => {}
                 }
                 crate::history::record(entry);
             }
@@ -904,8 +908,12 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
         }
     };
     if let Some(entry) = entry {
-        if let crate::history::UndoEntry::Move(pairs) = &entry {
-            crate::tags::queue_moves(pairs);
+        match &entry {
+            crate::history::UndoEntry::Move(pairs)
+            | crate::history::UndoEntry::MoveMerge { moves: pairs, .. } => {
+                crate::tags::queue_moves(pairs);
+            }
+            _ => {}
         }
         crate::history::record(entry);
     }
@@ -937,14 +945,18 @@ fn is_special(kind: std::fs::FileType) -> bool {
 #[derive(Default, Debug)]
 pub(super) struct Done {
     pub(super) moves: Vec<(PathBuf, PathBuf)>,
-    pub(super) copies: Vec<PathBuf>,
+    pub(super) copied_files: Vec<crate::history::CopiedFile>,
+    pub(super) copied_dirs: Vec<PathBuf>,
 }
 
 impl Done {
     pub(super) fn entries(self) -> Vec<crate::history::UndoEntry> {
         let mut out = Vec::new();
-        if !self.copies.is_empty() {
-            out.push(crate::history::UndoEntry::Copy(self.copies));
+        if !self.copied_files.is_empty() || !self.copied_dirs.is_empty() {
+            out.push(crate::history::UndoEntry::CopyManifest {
+                files: self.copied_files,
+                dirs: self.copied_dirs,
+            });
         }
         // Last on the stack: undone first.
         if !self.moves.is_empty() {
@@ -1103,6 +1115,9 @@ pub(super) fn run_job_undo_into(
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         if !existed_dir {
             undo_created_dirs.push(d.clone());
+            if job.op == FileOp::Copy {
+                done.copied_dirs.push(d.clone());
+            }
         }
     }
     #[allow(unused_mut)]
@@ -1167,7 +1182,7 @@ pub(super) fn run_job_undo_into(
                             });
                             if !unchanged {
                                 if !replaced {
-                                    done.copies.push(to);
+                                    done.copied_files.push(crate::history::CopiedFile::from_disk(to, None));
                                 }
                                 return Err(crate::i18n::trf(
                                     "«{}» изменился во время переноса: исходник сохранён",
@@ -1176,7 +1191,7 @@ pub(super) fn run_job_undo_into(
                             }
                             if let Err(e) = std::fs::remove_file(&from) {
                                 if !replaced {
-                                    done.copies.push(to);
+                                    done.copied_files.push(crate::history::CopiedFile::from_disk(to, None));
                                 }
                                 return Err(format!("{}: {e}", from.display()));
                             }
@@ -1185,8 +1200,9 @@ pub(super) fn run_job_undo_into(
                             if job.op == FileOp::Move {
                                 done.moves.push((from.clone(), to.clone()));
                             } else {
-                                done.copies.push(to.clone());
-                                undo_copied_files.push(crate::history::CopiedFile::from_disk(to.clone(), None));
+                                let cf = crate::history::CopiedFile::from_disk(to.clone(), None);
+                                done.copied_files.push(cf.clone());
+                                undo_copied_files.push(cf);
                             }
                             fresh.insert(from.clone(), to);
                         }
@@ -1280,7 +1296,7 @@ pub(super) fn run_job_undo_into(
             let same_source = source_still_matches(&from, &receipt, &mut buf);
             if !same_source {
                 if !replaced {
-                    done.copies.push(to);
+                    done.copied_files.push(crate::history::CopiedFile::from_disk(to, receipt.sha256));
                 }
                 return Err(crate::i18n::trf(
                     "«{}» изменился во время переноса: исходник сохранён",
@@ -1306,7 +1322,7 @@ pub(super) fn run_job_undo_into(
                 let removed = false;
                 if !removed {
                     if !replaced {
-                        done.copies.push(to);
+                        done.copied_files.push(crate::history::CopiedFile::from_disk(to, receipt.sha256));
                     }
                     return Err(format!("{}: {e}", from.display()));
                 }
@@ -1316,8 +1332,9 @@ pub(super) fn run_job_undo_into(
             if job.op == FileOp::Move {
                 done.moves.push((from.clone(), to.clone()));
             } else {
-                done.copies.push(to.clone());
-                undo_copied_files.push(crate::history::CopiedFile::from_disk(to.clone(), receipt.sha256));
+                let cf = crate::history::CopiedFile::from_disk(to.clone(), receipt.sha256);
+                done.copied_files.push(cf.clone());
+                undo_copied_files.push(cf);
             }
             fresh.insert(from.clone(), to);
         }
@@ -1330,29 +1347,49 @@ pub(super) fn run_job_undo_into(
     // A move removes only the exact source directories that entered the move plan
     // (deepest first), never touching skipped folders or newly created external dirs.
     if job.op == FileOp::Move {
+        let mut pruned_src_dirs = Vec::new();
         for dir in src_dirs_to_prune.into_iter().rev() {
-            let _ = std::fs::remove_dir(&dir);
+            if std::fs::remove_dir(&dir).is_ok() {
+                pruned_src_dirs.push(dir);
+            }
         }
+        pruned_src_dirs.reverse();
         // Collapse a whole folder into one Move entry only when it was newly created
         // and completely emptied; every other moved item (including merged folders!)
         // is taken from the authoritative `done.moves` log.
-        let mut collapsed_roots: Vec<PathBuf> = Vec::new();
+        let mut collapsed_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (src, target, existed) in &root_dirs {
             if !existed && std::fs::symlink_metadata(src).is_err() {
                 undo_moves.push((src.clone(), target.clone()));
-                collapsed_roots.push(target.clone());
+                collapsed_roots.push((src.clone(), target.clone()));
             }
         }
         for (from, to) in &done.moves {
-            if collapsed_roots.iter().any(|r| to == r || to.starts_with(r)) {
+            if collapsed_roots.iter().any(|(_, r)| to == r || to.starts_with(r)) {
                 continue;
             }
             if !undo_moves.iter().any(|(f, t)| f == from && t == to) {
                 undo_moves.push((from.clone(), to.clone()));
             }
         }
+        let extra_created: Vec<PathBuf> = undo_created_dirs
+            .into_iter()
+            .filter(|d| !collapsed_roots.iter().any(|(_, r)| d == r || d.starts_with(r)))
+            .collect();
+        let extra_pruned: Vec<PathBuf> = pruned_src_dirs
+            .into_iter()
+            .filter(|d| !collapsed_roots.iter().any(|(s, _)| d == s || d.starts_with(s)))
+            .collect();
         let _ = &root_files;
-        Ok((!undo_moves.is_empty()).then_some(crate::history::UndoEntry::Move(undo_moves)))
+        if !extra_created.is_empty() || !extra_pruned.is_empty() {
+            Ok(Some(crate::history::UndoEntry::MoveMerge {
+                moves: undo_moves,
+                created_dirs: extra_created,
+                pruned_dirs: extra_pruned,
+            }))
+        } else {
+            Ok((!undo_moves.is_empty()).then_some(crate::history::UndoEntry::Move(undo_moves)))
+        }
     } else {
         let _ = &fresh;
         Ok((!undo_copied_files.is_empty() || !undo_created_dirs.is_empty()).then_some(

@@ -128,11 +128,8 @@ pub fn trusted_worker_path() -> Option<PathBuf> {
         return Some(sibling);
     }
     #[cfg(test)]
-    if let Some(parent) = exe.parent()
-        && parent.file_name().and_then(|n| n.to_str()) == Some("deps")
-        && let Some(profile_dir) = parent.parent()
-    {
-        let target_bin = profile_dir.join(bin_name);
+    for anc in exe.ancestors().skip(1).take(6) {
+        let target_bin = anc.join(bin_name);
         if target_bin.is_file() {
             return Some(target_bin);
         }
@@ -925,10 +922,14 @@ mod tests {
         {
             // When CI already built the worker in a dedicated step, reuse it directly
             // without spawning a nested `cargo build` that contends on the target lock.
-            if std::env::var_os("FOLDERFOX_PREBUILT_WORKER").is_some()
-                && let Some(exe) = trusted_worker_path().filter(|p| p.is_file())
-            {
-                return exe;
+            if let Some(val) = std::env::var_os("FOLDERFOX_PREBUILT_WORKER") {
+                let explicit = PathBuf::from(&val);
+                if explicit.is_file() {
+                    return explicit;
+                }
+                if let Some(exe) = trusted_worker_path().filter(|p| p.is_file()) {
+                    return exe;
+                }
             }
             // Local dev runs: build so the binary next to the test exe cannot predate test hooks.
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());

@@ -2669,7 +2669,13 @@ mod tests {
         assert!(queue::run_job_undo_into(&job, &sources, &dst, &mut done).is_err());
         let entries = done.entries();
         assert!(
-            matches!(entries.as_slice(), [UndoEntry::Copy(c)] if c == &vec![dst.join("box/a.txt")]),
+            matches!(
+                entries.as_slice(),
+                [UndoEntry::CopyManifest { files, dirs }]
+                    if files.len() == 1
+                        && files[0].path == dst.join("box/a.txt")
+                        && dirs == &vec![dst.join("box")]
+            ),
             "{entries:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
@@ -2765,7 +2771,14 @@ mod tests {
         // Move with keep both: undo brings back the moved copy only; a
         // folder merged into an existing one is not moved back whole.
         let job = job_with(FileOp::Move, &sources, &dst, Conflict::Rename);
-        let Some(UndoEntry::Move(got)) = run_job_undo(&job, &sources, &dst).unwrap() else { panic!() };
+        let got = match run_job_undo(&job, &sources, &dst).unwrap() {
+            Some(UndoEntry::Move(g)) => g,
+            Some(UndoEntry::MoveMerge { moves, created_dirs, .. }) => {
+                assert!(!created_dirs.contains(&dst.join("box")), "pre-existing box must not be in created_dirs");
+                moves
+            }
+            other => panic!("unexpected undo entry: {other:?}"),
+        };
         assert!(got.contains(&(d.join("src/a.txt"), dst.join("a (копия) (1).txt")))
             || got.contains(&(d.join("src/a.txt"), dst.join("a (копия 2).txt")))
             || got.iter().any(|(s, t)| s == &d.join("src/a.txt") && t != &dst.join("a.txt")), "{got:?}");
@@ -3037,6 +3050,59 @@ mod tests {
             assert!(r.is_err(), "late destination must fail with AlreadyExists instead of overwriting");
             assert_eq!(std::fs::read_to_string(&to).unwrap(), "other");
         });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn audit8_partial_copy_manifest() {
+        use crate::history::UndoEntry;
+        let d = tmp("audit8-partial");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(dst.join("b")).unwrap();
+        std::fs::write(d.join("a"), "A").unwrap();
+        std::fs::write(d.join("b"), "B").unwrap();
+        let sources = vec![d.join("a"), d.join("b")];
+        let job = job_with(FileOp::Copy, &sources, &dst, Conflict::Replace);
+        let mut done = queue::Done::default();
+        let r = queue::run_job_undo_into(&job, &sources, &dst, &mut done);
+        assert!(r.is_err() && dst.join("a").is_file());
+        std::fs::write(dst.join("a"), "new edit").unwrap();
+        let entries = done.entries();
+        let guarded = matches!(entries.as_slice(), [UndoEntry::CopyManifest { files, .. }] if files.len() == 1 && !files[0].unchanged_on_disk());
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(guarded, "partial operation must record version, not only path: {entries:?}");
+    }
+
+    #[test]
+    fn audit8_empty_merge_undo() {
+        let d = tmp("audit8-empty");
+        let from = d.join("src/box");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(from.join("empty")).unwrap();
+        std::fs::create_dir_all(dst.join("box")).unwrap();
+        let sources = vec![from.clone()];
+        let job = job_with(FileOp::Move, &sources, &dst, Conflict::Skip);
+        let entry = run_job_undo(&job, &sources, &dst).unwrap();
+        assert!(!from.exists() && dst.join("box/empty").is_dir());
+        let entry = entry.expect("empty directory move must produce undo entry");
+
+        // Undo restores src/box/empty and removes newly created empty dst/box/empty, keeping dst/box.
+        crate::history::record(entry);
+        crate::history::undo().unwrap();
+        assert!(from.join("empty").is_dir(), "undo must restore pruned empty source dir");
+        assert!(!dst.join("box/empty").exists(), "undo must remove newly created empty dest dir");
+        assert!(dst.join("box").is_dir(), "pre-existing dest dir must stay");
+
+        // Redo moves it back cleanly.
+        crate::history::redo().unwrap();
+        assert!(!from.exists() && dst.join("box/empty").is_dir(), "redo must replay empty merge");
+
+        // Foreign file placed inside dst/box/empty before undo must NOT be deleted on undo.
+        std::fs::write(dst.join("box/empty/keep.txt"), "foreign").unwrap();
+        crate::history::undo().unwrap();
+        assert!(from.join("empty").is_dir());
+        assert_eq!(std::fs::read_to_string(dst.join("box/empty/keep.txt")).unwrap(), "foreign");
+
         let _ = std::fs::remove_dir_all(&d);
     }
 

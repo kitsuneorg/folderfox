@@ -47,13 +47,21 @@ jobs:
       # Separate steps, so the step that fails or hangs shows in the run.
       - name: Build tests
         run: cargo test --workspace --locked --no-run
-      # The preview tests reuse this prebuilt worker via FOLDERFOX_PREBUILT_WORKER=1.
+      # The preview tests reuse the exact prebuilt worker binary without nested cargo builds.
       - name: Build preview worker
-        run: cargo build -p folderfox-preview-worker --locked
+        id: worker
+        shell: bash
+        run: |
+          cargo build -p folderfox-preview-worker --locked
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            echo "path=${GITHUB_WORKSPACE}/target/debug/folderfox-preview-worker.exe" >> "${GITHUB_OUTPUT}"
+          else
+            echo "path=${GITHUB_WORKSPACE}/target/debug/folderfox-preview-worker" >> "${GITHUB_OUTPUT}"
+          fi
       - name: Test
         timeout-minutes: 30
         env:
-          FOLDERFOX_PREBUILT_WORKER: "1"
+          FOLDERFOX_PREBUILT_WORKER: ${{ steps.worker.outputs.path }}
         run: cargo test --workspace --locked --no-fail-fast
       # Verify release-mode compilation (catches #[cfg(not(debug_assertions))] issues on every PR).
       - name: Release check

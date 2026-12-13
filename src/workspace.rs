@@ -4013,7 +4013,7 @@ impl Render for Workspace {
                                                     .ghost()
                                                     .small()
                                                     .icon(Icon::new(IconName::PanelLeftOpen))
-                                                    .tooltip(tr("Развернуть панель (Alt+Shift+R)"))
+                                                    .named_tooltip(tr("Развернуть панель (Alt+Shift+R)"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.rail_collapsed = false;
                                                         this.schedule_save(cx);
@@ -4033,7 +4033,7 @@ impl Render for Workspace {
                                                             .small()
                                                             .selected(on_home)
                                                             .icon(Lucide::House)
-                                                            .tooltip(tr("Главная"))
+                                                            .named_tooltip(tr("Главная"))
                                                             .on_click(cx.listener(|this, _, window, cx| {
                                                                 this.navigate(PathBuf::from(fs::HOME), window, cx);
                                                             })),
@@ -4044,7 +4044,7 @@ impl Render for Workspace {
                                                     .ghost()
                                                     .small()
                                                     .icon(Lucide::Terminal)
-                                                    .tooltip(tr("Палитра команд (Ctrl+K)"))
+                                                    .named_tooltip(tr("Палитра команд (Ctrl+K)"))
                                                     .on_click(cx.listener(|_, _, window, cx| {
                                                         window.dispatch_action(Box::new(OpenPalette), cx);
                                                     })),
@@ -4057,7 +4057,7 @@ impl Render for Workspace {
                                                         .small()
                                                         .selected(shelf_n > 0)
                                                         .icon(Lucide::Layers)
-                                                        .tooltip(trf("Полка  {}", &[&keymap::shortcut("OpenShelf", cx)]))
+                                                        .named_tooltip(trf("Полка  {}", &[&keymap::shortcut("OpenShelf", cx)]))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_shelf(&OpenShelf, window, cx);
                                                         })),
@@ -4286,7 +4286,7 @@ impl Render for Workspace {
                                                 .xsmall()
                                                 .icon(Lucide::List)
                                                 .selected(!grid)
-                                                .tooltip(tr("Таблица"))
+                                                .named_tooltip(tr("Таблица"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.pane().clone().update(cx, |p, cx| p.show_table(cx));
                                                     cx.notify();
@@ -4298,7 +4298,7 @@ impl Render for Workspace {
                                                 .xsmall()
                                                 .icon(Lucide::LayoutGrid)
                                                 .selected(grid)
-                                                .tooltip(tr("Плитка"))
+                                                .named_tooltip(tr("Плитка"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.pane().clone().update(cx, |p, cx| p.show_grid(cx));
                                                     cx.notify();

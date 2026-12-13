@@ -53,34 +53,38 @@ fn dedupe_target(out: PathBuf, seen: &mut std::collections::HashSet<String>) -> 
 }
 
 /// Writes `entry` to a newly created file at `out` (or a free sibling name),
-/// removing the partial file on error. `left` caps the bytes written.
+/// reserving every chunk against the shared `used`/`limit` budget BEFORE writing.
+/// On any failure only `actual` (the file created by this call) is removed — never
+/// a pre-existing file at `out` — and `obs.file_done()` is not invoked.
 fn write_entry(
     entry: &mut dyn io::Read,
     out: &Path,
-    left: u64,
+    used: &std::sync::atomic::AtomicU64,
+    limit: u64,
     limit_err: &str,
     obs: &dyn Observer,
-) -> Result<u64, String> {
+) -> Result<(PathBuf, u64), String> {
     if obs.cancelled() {
         return Err(crate::CANCELLED.to_string());
     }
     obs.begin_file(&out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let (mut file, actual) = crate::create_new_unique(out).map_err(|e| e.to_string())?;
     let res = (|| -> Result<u64, String> {
-        let n = crate::copy_observed(&mut entry.take(left.saturating_add(1)), &mut file, obs)
-            .map_err(|e| e.to_string())?;
-        if n > left {
-            return Err(limit_err.to_string());
-        }
+        let n = crate::copy_observed_limited(entry, &mut file, used, limit, limit_err, obs)?;
         file.flush().map_err(|e| e.to_string())?;
-        obs.file_done();
         Ok(n)
     })();
-    if res.is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(&actual);
+    match res {
+        Ok(n) => {
+            obs.file_done();
+            Ok((actual, n))
+        }
+        Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(&actual);
+            Err(e)
+        }
     }
-    res
 }
 
 /// The name of an entry: UTF-8, or the old DOS code page when it is not.
@@ -206,17 +210,7 @@ pub fn unpack(
                                 break;
                             }
                         };
-                        let used = written_total.load(std::sync::atomic::Ordering::Acquire);
-                        let left = limit.saturating_sub(used);
-                        let res = write_entry(&mut entry, out_path, left, limit_err, obs).and_then(|n| {
-                            let prev = written_total.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
-                            if prev.saturating_add(n) > limit {
-                                let _ = std::fs::remove_file(out_path);
-                                Err(limit_err.to_string())
-                            } else {
-                                Ok(())
-                            }
-                        });
+                        let res = write_entry(&mut entry, out_path, &written_total, limit, limit_err, obs).map(|_| ());
                         if let Err(err) = res {
                             let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if g.is_none() {
@@ -232,7 +226,7 @@ pub fn unpack(
             return Err(err);
         }
     } else {
-        let mut written = 0u64;
+        let written_total = std::sync::atomic::AtomicU64::new(0);
         for (zip_ix, out) in tasks {
             let mut e = match pw_bytes.as_deref() {
                 Some(pw) => zip
@@ -245,9 +239,7 @@ pub fn unpack(
             if let Some(dir) = out.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             }
-            let left = limit.saturating_sub(written);
-            let n = write_entry(&mut e, &out, left, limit_err, obs)?;
-            written = written.saturating_add(n);
+            let _ = write_entry(&mut e, &out, &written_total, limit, limit_err, obs)?;
         }
     }
     Ok(())
@@ -693,6 +685,68 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "limit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_unpack_budget_preserves_existing_files_and_cleans_own_partials() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct CountObs(AtomicU64);
+        impl Observer for CountObs {
+            fn file_done(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("ff-zip-budget-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dst = dir.join("out");
+        std::fs::create_dir_all(&dst).unwrap();
+        // Pre-existing user file at the exact colliding path.
+        std::fs::write(dst.join("f0.bin"), b"PREEXISTING_USER_FILE").unwrap();
+
+        let arc = dir.join("many.zip");
+        {
+            let f = std::fs::File::create(&arc).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..10 {
+                zw.start_file(format!("f{i}.bin"), opts).unwrap();
+                std::io::Write::write_all(&mut zw, &[b'X'; 128]).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let obs = CountObs(AtomicU64::new(0));
+        // Budget allows at most 3 files (384 bytes) out of 10 (1280 bytes).
+        let res = unpack(
+            &arc,
+            &|p| Some(p.to_string()),
+            &|p| Some(dst.join(p)),
+            400,
+            None,
+            "LIMIT_EXCEEDED",
+            "pw",
+            "badpw",
+            &obs,
+        );
+        assert_eq!(res.unwrap_err(), "LIMIT_EXCEEDED");
+        // Pre-existing user file MUST remain completely untouched!
+        assert_eq!(std::fs::read(dst.join("f0.bin")).unwrap(), b"PREEXISTING_USER_FILE");
+        // Every surviving newly written file must be a complete 128-byte file (no partial leftovers),
+        // total newly written bytes must never exceed 400, and file_done must match surviving new files.
+        let mut new_files = 0u64;
+        let mut new_bytes = 0u64;
+        for entry in std::fs::read_dir(&dst).unwrap().flatten() {
+            if entry.file_name() == "f0.bin" {
+                continue;
+            }
+            let len = entry.metadata().unwrap().len();
+            assert_eq!(len, 128, "partial file leaked: {:?}", entry.path());
+            new_files += 1;
+            new_bytes += len;
+        }
+        assert!(new_bytes <= 400, "budget exceeded: {new_bytes}");
+        assert_eq!(obs.0.load(Ordering::Relaxed), new_files, "file_done must count only accepted files");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1157,8 +1157,13 @@ pub struct FilePane {
     dirty_watch: bool,
     /// True while a large-directory watcher patch runs off the UI thread.
     patch_busy: bool,
+    /// Generation of the active directory for async watcher patches (separate from `rebuild_rev`).
+    patch_gen: u64,
     /// Watcher changes queued while an async large-directory patch is running.
     pending_watch_patch: Vec<(String, Option<Entry>)>,
+    /// Background task for large-directory watcher patches (separate from `_rebuild_task`
+    /// so changing filter/sort never cancels an in-flight watcher patch).
+    _patch_task: Option<Task<()>>,
     _watcher: Option<notify::RecommendedWatcher>,
     _watch_task: Option<Task<()>>,
     /// The folder read again every WATCH_POLL when it is on a network share
@@ -1316,7 +1321,9 @@ impl FilePane {
             watched: None,
             dirty_watch: false,
             patch_busy: false,
+            patch_gen: 0,
             pending_watch_patch: Vec::new(),
+            _patch_task: None,
             _watcher: None,
             _watch_task: None,
             polled: None,
@@ -2000,6 +2007,8 @@ impl FilePane {
         self.fresh = fresh;
         self.reveal = fresh;
         self.loading = true;
+        self.patch_gen = self.patch_gen.wrapping_add(1);
+        self._patch_task = None;
         self.patch_busy = false;
         self.pending_watch_patch.clear();
         if fresh {
@@ -2339,6 +2348,15 @@ impl FilePane {
             return;
         }
         if self.patch_busy {
+            if self.pending_watch_patch.len().saturating_add(changed.len()) > WATCH_PATCH_MAX {
+                // Burst overflowed the bounded queue: drop pending incremental work and rescan.
+                self.patch_gen = self.patch_gen.wrapping_add(1);
+                self._patch_task = None;
+                self.patch_busy = false;
+                self.pending_watch_patch.clear();
+                self.reload(cx);
+                return;
+            }
             self.pending_watch_patch.extend(changed);
             return;
         }
@@ -2347,32 +2365,29 @@ impl FilePane {
         crate::preview::forget_stats(dir);
         self.refresh_git(cx);
 
-        // For large folders, clone/patch entries AND rebuild rows off the UI thread
-        // so watcher bursts never block rendering with a 100k-entry Vec clone.
+        // For large folders, clone/patch entries off the UI thread on a dedicated
+        // `_patch_task` (separate from `_rebuild_task` so filter/sort changes never
+        // cancel an in-flight watcher patch or strand `patch_busy = true`).
         if self.listing.entries.len() >= ASYNC_REBUILD_MIN {
             self.patch_busy = true;
-            self.rebuild_rev = self.rebuild_rev.wrapping_add(1);
-            let rev = self.rebuild_rev;
-            let mut input = self.listing.input();
+            self.patch_gen = self.patch_gen.wrapping_add(1);
+            let pgen = self.patch_gen;
+            let base_entries = self.listing.entries.clone();
             let dir_owned = dir.to_path_buf();
-            self._rebuild_task = Some(cx.spawn(async move |this, cx| {
-                let (new_entries, out) = cx
-                    .background_spawn(async move {
-                        let patched = Arc::new(apply_watch_patch(&input.entries, changed));
-                        input.entries = patched.clone();
-                        let out = compute_rows(input);
-                        (patched, out)
-                    })
+            self._patch_task = Some(cx.spawn(async move |this, cx| {
+                let new_entries = cx
+                    .background_spawn(async move { Arc::new(apply_watch_patch(&base_entries, changed)) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.patch_busy = false;
-                    if this.rebuild_rev != rev || !crate::util::path_eq(&this.path, &dir_owned) || this.search.is_some() {
-                        this.pending_watch_patch.clear();
+                    if this.patch_gen != pgen || !crate::util::path_eq(&this.path, &dir_owned) || this.search.is_some() {
                         return;
                     }
+                    this.patch_busy = false;
                     this.listing.entries = new_entries;
-                    this.listing.apply(out);
-                    this.finish_rebuild(keep, last_row, false, false, false, cx);
+                    // Rebuild with whatever filter / sort / spec is active RIGHT NOW.
+                    let cur_keep = this.cursor_entry().map(|e| e.key()).or(keep);
+                    let cur_row = this.cursor.or(last_row);
+                    this.after_rebuild(cur_keep, cur_row, false, false, false, cx);
                     if !this.sizes_busy
                         && this.listing.entries.iter().any(|e| e.is_dir && !e.link && !this.listing.dir_sizes.contains_key(&e.key()))
                     {
@@ -2389,14 +2404,17 @@ impl FilePane {
         }
 
         // Small folder: drop `view`'s shared Arc before mutating so `Arc::make_mut`
-        // updates in place without cloning.
+        // updates in place without cloning, keeping only the last event per name.
         if Arc::ptr_eq(&self.listing.entries, &self.listing.view) {
             self.listing.view = Arc::new(Vec::new());
         }
-        let names: HashSet<String> = changed.iter().map(|(n, _)| crate::util::name_key(n)).collect();
+        let mut latest: HashMap<String, Option<Entry>> = HashMap::with_capacity(changed.len());
+        for (n, e) in changed {
+            latest.insert(crate::util::name_key(&n), e);
+        }
         let entries = Arc::make_mut(&mut self.listing.entries);
-        entries.retain(|e| !names.contains(&crate::util::name_key(e.key_ref().as_ref())));
-        entries.extend(changed.into_iter().filter_map(|(_, e)| e));
+        entries.retain(|e| !latest.contains_key(&crate::util::name_key(e.key_ref().as_ref())));
+        entries.extend(latest.into_values().flatten());
         self.after_rebuild(keep, last_row, false, false, false, cx);
         if !self.sizes_busy && self.listing.entries.iter().any(|e| e.is_dir && !e.link && !self.listing.dir_sizes.contains_key(&e.key())) {
             self.compute_sizes(cx);
@@ -6476,14 +6494,19 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
 }
 
 fn apply_watch_patch(base: &[Entry], changed: Vec<(String, Option<Entry>)>) -> Vec<Entry> {
-    let names: HashSet<String> = changed.iter().map(|(n, _)| crate::util::name_key(n)).collect();
-    let mut out = Vec::with_capacity(base.len() + changed.len());
+    // Coalesce repeated events for the same normalized name, keeping ONLY the last
+    // event so a modify followed by delete removes the row and double edits never duplicate.
+    let mut latest: HashMap<String, Option<Entry>> = HashMap::with_capacity(changed.len());
+    for (n, e) in changed {
+        latest.insert(crate::util::name_key(&n), e);
+    }
+    let mut out = Vec::with_capacity(base.len() + latest.len());
     for e in base {
-        if !names.contains(&crate::util::name_key(e.key_ref().as_ref())) {
+        if !latest.contains_key(&crate::util::name_key(e.key_ref().as_ref())) {
             out.push(e.clone());
         }
     }
-    out.extend(changed.into_iter().filter_map(|(_, e)| e));
+    out.extend(latest.into_values().flatten());
     out
 }
 
@@ -6857,6 +6880,75 @@ mod grid_cache_tests {
         });
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit8_coalesce() {
+        let f = |size| Entry::new("edited.txt".into(), false, false, size, None);
+        let updates = vec![
+            ("edited.txt".into(), Some(f(2))),
+            ("edited.txt".into(), None),
+        ];
+        let r = apply_watch_patch(&[f(1)], updates);
+        assert!(r.is_empty(), "deleted file survived queued modify + delete: {r:?}");
+        // Two edits for the same name must produce a single entry with the last version.
+        let r2 = apply_watch_patch(
+            &[f(1)],
+            vec![("edited.txt".into(), Some(f(2))), ("edited.txt".into(), Some(f(3)))],
+        );
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].size, 3);
+    }
+
+    #[::gpui::test]
+    fn audit8_filter_while_patching(cx: &mut ::gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::General::default());
+            crate::motion::init(cx);
+            crate::place_names::init(cx);
+            crate::tags::init(cx);
+            crate::prop_chooser::init(cx);
+            icons::IconCache::init(cx);
+            crate::preview::ThumbCache::init(cx);
+        });
+        let d = std::env::temp_dir().join(format!("audit8-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let win = cx.add_window(|w, c| FilePane::new(d.clone(), w, c));
+        cx.run_until_parked();
+        win.update(cx, |pane, _, c| {
+            let entries = (0..ASYNC_REBUILD_MIN)
+                .map(|i| Entry::new(format!("f{i}.txt"), false, false, 10, None))
+                .collect::<Vec<_>>();
+            pane.listing.entries = Arc::new(entries);
+            pane.listing.rebuild();
+            pane.patch_listing(&d, vec![("f3.txt".into(), None)], c);
+            assert!(pane.patch_busy);
+            pane.set_filter("f1".into(), c);
+            // Also toggle sort while the patch is still running.
+            pane.sort_by(COL_SIZE, c);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        win.update(cx, |pane, _, c| {
+            pane.patch_listing(&d, vec![("f5.txt".into(), None)], c);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let state = win
+            .update(cx, |pane, _, _| {
+                (
+                    pane.patch_busy,
+                    pane.pending_watch_patch.len(),
+                    pane.listing.entries.len(),
+                    pane.listing.filter.clone(),
+                )
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(state, (false, 0, ASYNC_REBUILD_MIN - 2, "f1".to_string()));
     }
 
     #[::gpui::test]

@@ -51,6 +51,24 @@ where
 
 /// The entry path as UTF-8, or an error when the entry cannot be copied
 /// faithfully by a rewrite (non-UTF-8 name, GNU sparse data).
+fn open_regular_nofollow(path: &Path, lmeta: &std::fs::Metadata) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    let f = std::fs::File::open(path)?;
+    let fmeta = f.metadata()?;
+    if !fmeta.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(io::Error::other("path changed during archive creation"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lmeta;
+    Ok((f, fmeta))
+}
+
 fn rewritable_path<R: io::Read>(e: &tar::Entry<'_, R>) -> Result<String, String> {
     let raw = e.path_bytes();
     let Ok(path) = std::str::from_utf8(&raw) else {
@@ -126,8 +144,19 @@ pub fn write_plan_observed(
                 h.set_size(0);
                 b.append_data(&mut h, dir, io::empty()).map_err(|e| e.to_string())?;
             } else {
-                let f = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
-                let meta = f.metadata().map_err(|e| format!("{}: {e}", src.display()))?;
+                let lmeta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+                if lmeta.file_type().is_symlink() {
+                    let target = std::fs::read_link(src).map_err(|e| format!("{}: {e}", src.display()))?;
+                    let mut h = tar::Header::new_gnu();
+                    h.set_metadata(&lmeta);
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_size(0);
+                    obs.begin_file(name);
+                    b.append_link(&mut h, name, &target).map_err(|e| format!("{}: {e}", src.display()))?;
+                    obs.file_done();
+                    continue;
+                }
+                let (f, meta) = open_regular_nofollow(src, &lmeta).map_err(|e| format!("{}: {e}", src.display()))?;
                 let mut h = tar::Header::new_gnu();
                 h.set_metadata(&meta);
                 obs.begin_file(name);

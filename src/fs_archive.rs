@@ -395,7 +395,7 @@ fn extract_limited_observed(
     }
     match kind_of(arc) {
         Kind::Rar => return folderfox_archive::rar::extract(arc, inner, dest, None, obs),
-        Kind::Iso => return folderfox_archive::iso::extract(arc, inner, dest),
+        Kind::Iso => return folderfox_archive::iso::extract_limited(arc, inner, dest, limit),
         _ => {}
     }
     let name = inner.rsplit('/').next().unwrap_or(inner);
@@ -1280,13 +1280,16 @@ fn free_inner(taken: &BTreeSet<String>, base: &str, name: &str) -> String {
         .unwrap_or(first)
 }
 
-/// Walks `src` into `plan`. Symlinks to files are stored as the file;
-/// symlinks to folders are skipped (no loops).
+/// Walks `src` into `plan`. Symlinks (to files or folders) are never followed
+/// so creating an archive cannot silently exfiltrate target files outside the tree.
 fn collect(src: &Path, name: &str, plan: &mut Vec<(PathBuf, String)>, depth: usize) -> Result<(), String> {
     if depth > 64 {
         return Ok(());
     }
     let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
     if meta.is_dir() {
         plan.push((src.to_path_buf(), format!("{name}/")));
         let mut kids: Vec<PathBuf> = std::fs::read_dir(src)
@@ -1299,7 +1302,7 @@ fn collect(src: &Path, name: &str, plan: &mut Vec<(PathBuf, String)>, depth: usi
             let kid_name = kid.file_name().unwrap_or_default().to_string_lossy().into_owned();
             collect(&kid, &format!("{name}/{kid_name}"), plan, depth + 1)?;
         }
-    } else if meta.is_file() || std::fs::metadata(src).is_ok_and(|m| m.is_file()) {
+    } else if meta.is_file() {
         plan.push((src.to_path_buf(), name.to_string()));
     }
     Ok(())

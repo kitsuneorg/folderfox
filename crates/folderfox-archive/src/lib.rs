@@ -96,6 +96,56 @@ pub fn copy_observed(
     }
 }
 
+/// Reserves `n` bytes atomically from a shared `used` counter without exceeding `limit`.
+pub fn reserve_budget(used: &std::sync::atomic::AtomicU64, n: u64, limit: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    if limit == u64::MAX {
+        used.fetch_add(n, Ordering::Relaxed);
+        return true;
+    }
+    let mut cur = used.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(n).filter(|&v| v <= limit) else {
+            return false;
+        };
+        match used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Like [`copy_observed`], reserving every chunk against a shared atomic byte
+/// budget BEFORE writing it to disk so parallel extractors can never overshoot `limit`.
+pub fn copy_observed_limited(
+    r: &mut dyn std::io::Read,
+    w: &mut dyn std::io::Write,
+    used: &std::sync::atomic::AtomicU64,
+    limit: u64,
+    limit_err: &str,
+    obs: &dyn Observer,
+) -> Result<u64, String> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        if obs.cancelled() {
+            return Err(CANCELLED.to_string());
+        }
+        let n = match r.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if !reserve_budget(used, n as u64, limit) {
+            return Err(limit_err.to_string());
+        }
+        w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        total += n as u64;
+        obs.bytes(n as u64);
+    }
+}
+
 /// A reader that reports to an [`Observer`] and fails with [`CANCELLED`] once
 /// it asks for it (checked before every read). With `count` the bytes read are
 /// reported as progress; without, only cancel/pause is honoured (for data that
