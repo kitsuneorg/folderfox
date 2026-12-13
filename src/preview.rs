@@ -1958,33 +1958,43 @@ impl ThumbCache {
             cx.spawn(async move |this, cx| {
                 let image = thumbnail_any(key.0.clone()).await;
                 let _ = this.update(cx, |c, cx| {
-                    if c.generation != generation {
-                        // Cache was cleared while this decode was in flight: drop GPU image and do not refill.
-                        if let Some(img) = image {
-                            cx.drop_image(img, None);
-                        }
-                        return;
-                    }
-                    c.running.remove(&key);
-                    c.start_next(cx);
-                    // A failed cloud thumbnail is remembered (until evicted or
-                    // the file changes), else every frame would retry it.
-                    let failed_cloud = image.is_none() && crate::cloud_vfs::is_cloud(&key.0);
-                    if image.is_some() || failed_cloud {
-                        let evicted = c.keep_returning_evicted(key, image);
-                        for img in evicted {
-                            cx.drop_image(img, None);
-                        }
-                        cx.notify();
-                    } else {
-                        if c.failed.len() >= THUMB_FAILED {
-                            c.failed.clear();
-                        }
-                        c.failed.insert(key, std::time::Instant::now());
-                    }
+                    c.finish_decode(generation, key, image, cx);
                 });
             })
             .detach();
+        }
+    }
+
+    fn finish_decode(
+        &mut self,
+        generation: u64,
+        key: ThumbKey,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.generation != generation {
+            // Cache was cleared while this decode was in flight: drop GPU image and do not refill.
+            if let Some(img) = image {
+                cx.drop_image(img, None);
+            }
+            return;
+        }
+        self.running.remove(&key);
+        self.start_next(cx);
+        // A failed cloud thumbnail is remembered (until evicted or
+        // the file changes), else every frame would retry it.
+        let failed_cloud = image.is_none() && crate::cloud_vfs::is_cloud(&key.0);
+        if image.is_some() || failed_cloud {
+            let evicted = self.keep_returning_evicted(key, image);
+            for img in evicted {
+                cx.drop_image(img, None);
+            }
+            cx.notify();
+        } else {
+            if self.failed.len() >= THUMB_FAILED {
+                self.failed.clear();
+            }
+            self.failed.insert(key, std::time::Instant::now());
         }
     }
 
@@ -2013,15 +2023,6 @@ impl ThumbCache {
         evicted
     }
 
-    #[cfg(test)]
-    fn finish_decoded_for_test(&mut self, generation: u64, key: ThumbKey, image: Option<Arc<RenderImage>>) -> bool {
-        if self.generation != generation {
-            return false;
-        }
-        self.running.remove(&key);
-        self.keep_returning_evicted(key, image);
-        true
-    }
 }
 
 /// Shell thumbnails on Windows; elsewhere images decoded and scaled here.
@@ -3636,29 +3637,42 @@ mod thumb_cache_tests {
     use super::*;
     use core::prelude::v1::test;
 
-    #[test]
-    fn clear_all_generation_discards_inflight_results_and_queue_is_deduped() {
-        let mut cache = ThumbCache::new_empty();
+    #[::gpui::test]
+    fn clear_all_generation_discards_inflight_results_and_queue_is_deduped(cx: &mut ::gpui::TestAppContext) {
+        let img1 = to_image((2, 2, vec![255; 16])).expect("valid 2x2 image");
+        let img2 = to_image((2, 2, vec![128; 16])).expect("valid 2x2 image");
+        let cache = cx.new(|_| ThumbCache::new_empty());
         let k1 = (PathBuf::from("/tmp/a.png"), None);
         let k2 = (PathBuf::from("/tmp/b.png"), None);
-        cache.enqueue(k1.clone());
-        cache.enqueue(k1.clone());
-        cache.enqueue(k2.clone());
-        assert_eq!(cache.queue.len(), 2);
-        let old_gen = cache.generation;
-        cache.running.insert(k1.clone());
-        // Simulate clear_all bumping generation while k1 is still decoding
-        cache.generation = cache.generation.wrapping_add(1);
-        cache.running.clear();
-        assert!(!cache.finish_decoded_for_test(old_gen, k1.clone(), None));
-        assert!(cache.map.is_empty(), "stale decode must not refill cleared cache");
-        // Current generation decode succeeds and compacts order on repeated hits
-        let cur_gen = cache.generation;
-        assert!(cache.finish_decoded_for_test(cur_gen, k2.clone(), None));
-        for _ in 0..300 {
-            assert!(cache.touch_hit(&k2).is_some());
-        }
-        assert!(cache.order.len() <= 128, "order queue leaked: {}", cache.order.len());
+
+        let old_gen = cache.update(cx, |c, cx| {
+            c.enqueue(k1.clone());
+            c.enqueue(k1.clone());
+            c.enqueue(k2.clone());
+            assert_eq!(c.queue.len(), 2);
+            let old_gen = c.generation;
+            c.running.insert(k1.clone());
+            // Real clear_all while k1 is in flight: bumps generation and clears queues.
+            c.clear_all(cx);
+            old_gen
+        });
+
+        // Stale completion passes through real production `finish_decode` and must be discarded.
+        cache.update(cx, |c, cx| {
+            c.finish_decode(old_gen, k1.clone(), Some(img1), cx);
+            assert!(c.map.is_empty(), "stale decode must not refill cleared cache");
+            assert_eq!(c.bytes, 0);
+
+            // Current-generation completion populates cache via real `finish_decode` and compacts LRU order.
+            let cur_gen = c.generation;
+            c.running.insert(k2.clone());
+            c.finish_decode(cur_gen, k2.clone(), Some(img2), cx);
+            assert!(c.map.contains_key(&k2));
+            for _ in 0..300 {
+                assert!(c.touch_hit(&k2).is_some());
+            }
+            assert!(c.order.len() <= 128, "order queue leaked: {}", c.order.len());
+        });
     }
 
     struct ThumbHost {

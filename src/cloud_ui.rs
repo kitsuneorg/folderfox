@@ -72,7 +72,16 @@ struct LightCache {
 }
 
 static LIGHT_PROFILES_CACHE: std::sync::Mutex<Option<LightCache>> = std::sync::Mutex::new(None);
+static LIGHT_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LIGHT_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct ResetRefreshing;
+
+impl Drop for ResetRefreshing {
+    fn drop(&mut self) {
+        LIGHT_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 fn file_stamp(path: &std::path::Path) -> Option<(Option<SystemTime>, u64)> {
     let m = std::fs::metadata(path).ok()?;
@@ -80,7 +89,22 @@ fn file_stamp(path: &std::path::Path) -> Option<(Option<SystemTime>, u64)> {
 }
 
 pub fn invalidate_light_cache() {
-    *LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut g = LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    LIGHT_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    *g = None;
+}
+
+fn commit_light_refresh(expected_gen: u64, profiles: CloudProfiles, stamp: Option<(Option<SystemTime>, u64)>) -> bool {
+    let mut g = LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+        return false;
+    }
+    *g = Some(LightCache {
+        profiles,
+        stamp,
+        checked_at: std::time::Instant::now(),
+    });
+    true
 }
 
 /// The accounts as stored, without decrypting any secret (cached in RAM;
@@ -95,21 +119,21 @@ pub fn load_profiles_light() -> CloudProfiles {
         {
             cached.checked_at = std::time::Instant::now();
             let prev_stamp = cached.stamp;
+            let cache_gen = LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
             drop(g);
-            let _ = std::thread::Builder::new().name("clouds-cache-check".into()).spawn(move || {
+            let spawned = std::thread::Builder::new().name("clouds-cache-check".into()).spawn(move || {
+                let _reset = ResetRefreshing;
                 if let Some(f) = profiles_file() {
                     let cur_stamp = file_stamp(&f);
                     if cur_stamp != prev_stamp {
                         let reloaded: CloudProfiles = crate::util::load_json_resilient(&f);
-                        *LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(LightCache {
-                            profiles: reloaded,
-                            stamp: cur_stamp,
-                            checked_at: std::time::Instant::now(),
-                        });
+                        commit_light_refresh(cache_gen, reloaded, cur_stamp);
                     }
                 }
-                LIGHT_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
             });
+            if spawned.is_err() {
+                LIGHT_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
         return out;
     }
@@ -619,4 +643,37 @@ pub fn ask_host_key(req: crate::cloud_vfs::HostKeyRequest, window: &mut Window, 
                     })),
             )
     });
+}
+
+#[cfg(test)]
+mod light_cache_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn stale_refresh_does_not_overwrite_after_invalidation_and_guard_resets() {
+        invalidate_light_cache();
+        let gen_before = LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+        // Simulate save_profiles invalidating while a background refresh is mid-flight.
+        invalidate_light_cache();
+        assert!(
+            !commit_light_refresh(gen_before, CloudProfiles::default(), None),
+            "stale background refresh must be discarded after invalidation"
+        );
+        assert!(LIGHT_PROFILES_CACHE.lock().unwrap().is_none());
+
+        // Verify current generation commits cleanly.
+        let gen_now = LIGHT_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
+        assert!(commit_light_refresh(gen_now, CloudProfiles::default(), None));
+        assert!(LIGHT_PROFILES_CACHE.lock().unwrap().is_some());
+        invalidate_light_cache();
+
+        // Verify RAII guard clears LIGHT_REFRESHING even on unwind.
+        LIGHT_REFRESHING.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = ResetRefreshing;
+            panic!("simulated panic in refresh thread");
+        });
+        assert!(!LIGHT_REFRESHING.load(std::sync::atomic::Ordering::Acquire));
+    }
 }

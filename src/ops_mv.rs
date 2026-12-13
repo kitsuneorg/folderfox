@@ -555,22 +555,57 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
             return Err(msg);
         }
     }
-    // Stage 2: flush copied data to durable storage and atomically expose `target`
-    // BEFORE Stage 3 ever touches the original source.
-    if let Err(e) = sync_copied_tree(&part) {
-        drop_part(&part);
+    publish_and_remove_source(
+        job,
+        src,
+        &part,
+        target,
+        &stamps,
+        base,
+        bytes,
+        files,
+        &undo_totals,
+        &|p| sync_copied_tree(p, &|| job.proceed()),
+        &sync_dir,
+    )
+}
+
+/// Stage 2 (durable sync + atomic expose) and Stage 3 (verified source removal).
+/// Guarantees `src` is left untouched if either tree sync, rename, or parent dir sync fails.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn publish_and_remove_source(
+    job: &Job,
+    src: &Path,
+    part: &Path,
+    target: &Path,
+    stamps: &std::collections::HashMap<PathBuf, Stamp>,
+    base: u64,
+    bytes: u64,
+    files: u64,
+    undo_totals: &dyn Fn(),
+    sync_tree: &dyn Fn(&Path) -> std::io::Result<()>,
+    sync_parent: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<Moved, String> {
+    use std::sync::atomic::Ordering;
+    if let Err(e) = sync_tree(part) {
+        drop_part(part);
         undo_totals();
+        if e.kind() == std::io::ErrorKind::Interrupted || job.cancel.load(Ordering::Relaxed) {
+            return Err(tr("отменено").into());
+        }
         return Err(format!("{}: {e}", target.display()));
     }
-    if let Err(e) = rename_noreplace(&part, target) {
-        drop_part(&part);
+    if let Err(e) = rename_noreplace(part, target) {
+        drop_part(part);
         undo_totals();
         return Err(format!("{}: {e}", target.display()));
     }
     if let Some(parent) = target.parent()
-        && let Err(e) = sync_dir(parent)
+        && let Err(e) = sync_parent(parent)
     {
         // Keep the original source intact if the target directory entry cannot be synced.
+        undo_totals();
         return Err(format!("{}: {e}", target.display()));
     }
     job.done_bytes.store(base + bytes, Ordering::Relaxed);
@@ -582,7 +617,7 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
     job.verified.store(0, Ordering::Relaxed);
     job.verify_total.store(bytes, Ordering::Relaxed);
     job.verifying.store(true, Ordering::Relaxed);
-    let result = remove_copied(src, target, &stamps, &|| {
+    let result = remove_copied(src, target, stamps, &|| {
         job.verified.store(COMPARED.with(|c| c.get()), Ordering::Relaxed);
         !job.proceed()
     });
@@ -687,19 +722,26 @@ fn run_cp(
     Ok(())
 }
 
-/// Flushes a copied file or directory tree to durable storage without following symlinks.
+/// Flushes a copied file or directory tree to durable storage without following symlinks,
+/// honoring pause and cancellation via `proceed`.
 #[cfg(target_os = "linux")]
-fn sync_copied_tree(root: &Path) -> std::io::Result<()> {
+fn sync_copied_tree(root: &Path, proceed: &dyn Fn() -> bool) -> std::io::Result<()> {
     let mut stack = vec![root.to_path_buf()];
     let mut dirs_to_sync = Vec::new();
     while let Some(path) = stack.pop() {
+        if !proceed() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, tr("отменено")));
+        }
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
             dirs_to_sync.push(path.clone());
-            for entry in std::fs::read_dir(&path)? {
+            for (n, entry) in std::fs::read_dir(&path)?.enumerate() {
+                if n % 64 == 63 && !proceed() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, tr("отменено")));
+                }
                 stack.push(entry?.path());
             }
         } else if meta.is_file() {
@@ -709,13 +751,23 @@ fn sync_copied_tree(root: &Path) -> std::io::Result<()> {
         }
     }
     for dir in dirs_to_sync.into_iter().rev() {
+        if !proceed() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, tr("отменено")));
+        }
         sync_dir(&dir)?;
     }
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+/// Only virtual/network filesystems that do not implement directory fsync return EINVAL/EOPNOTSUPP.
+/// EROFS MUST fail: a volume that remounted read-only on I/O error must never delete the source.
+#[cfg(unix)]
+pub(crate) fn is_tolerable_dir_sync_err(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP))
+}
+
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -723,27 +775,9 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
         .open(dir)?;
     match f.sync_all() {
         Ok(()) => Ok(()),
-        // Some virtual/network mounts (e.g. FUSE/SMB) return EINVAL/EOPNOTSUPP on dir fsync.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::EROFS)) => Ok(()),
+        Err(e) if is_tolerable_dir_sync_err(&e) => Ok(()),
         Err(e) => Err(e),
     }
-}
-
-/// Executes Stage 2 sync + rename followed by Stage 3 source removal; keeps source intact if sync fails.
-#[cfg(all(test, target_os = "linux"))]
-fn finish_move_with_sync(
-    src: &Path,
-    part: &Path,
-    target: &Path,
-    stamps: &std::collections::HashMap<PathBuf, Stamp>,
-    sync_fn: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<(), String> {
-    if let Err(e) = sync_fn(part) {
-        drop_part(part);
-        return Err(e.to_string());
-    }
-    rename_noreplace(part, target).map_err(|e| e.to_string())?;
-    remove_copied(src, target, stamps, &|| false).map_err(|_| "partial".to_string())
 }
 
 /// rename(2) that fails instead of replacing an existing `to`.
@@ -962,21 +996,81 @@ mod tests {
     }
 
     #[test]
-    fn sync_failure_preserves_source_untouched() {
+    fn sync_failure_and_erofs_preserve_source_via_production_stage2() {
+        assert!(!is_tolerable_dir_sync_err(&std::io::Error::from_raw_os_error(libc::EROFS)));
+        assert!(!is_tolerable_dir_sync_err(&std::io::Error::from_raw_os_error(libc::EIO)));
+        assert!(is_tolerable_dir_sync_err(&std::io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(is_tolerable_dir_sync_err(&std::io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
+
+        // 1) Tree sync EIO fails via real publish_and_remove_source: cleans part, preserves source, hides target.
         let d = tmp("sync-fail");
         let src = d.join("orig.bin");
         let part = d.join(".part");
         let target = d.join("dst.bin");
         std::fs::write(&src, b"precious").unwrap();
         std::fs::write(&part, b"precious").unwrap();
-        let stamps = stamps(&src);
-        let err = finish_move_with_sync(&src, &part, &target, &stamps, |_| {
-            Err(std::io::Error::from_raw_os_error(libc::EIO))
-        });
+        let st = stamps(&src);
+        let job = super::super::queue::new_job(super::super::FileOp::Move, std::slice::from_ref(&src), d.clone());
+        let err = publish_and_remove_source(
+            &job,
+            &src,
+            &part,
+            &target,
+            &st,
+            0,
+            8,
+            1,
+            &|| {},
+            &|_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            &sync_dir,
+        );
         assert!(err.is_err());
-        assert_eq!(std::fs::read(&src).unwrap(), b"precious", "source must survive sync failure");
+        assert_eq!(std::fs::read(&src).unwrap(), b"precious", "source must survive tree sync failure");
         assert!(!part.exists(), "staged part must be cleaned up");
-        assert!(!target.exists(), "target must not be exposed after sync failure");
+        assert!(!target.exists(), "target must not be exposed after tree sync failure");
+
+        // 2) Parent dir sync EROFS fails via real publish_and_remove_source: source MUST NOT be deleted.
+        let part2 = d.join(".part2");
+        let target2 = d.join("dst2.bin");
+        std::fs::write(&part2, b"precious").unwrap();
+        let err2 = publish_and_remove_source(
+            &job,
+            &src,
+            &part2,
+            &target2,
+            &st,
+            0,
+            8,
+            1,
+            &|| {},
+            &|p| sync_copied_tree(p, &|| job.proceed()),
+            &|_| Err(std::io::Error::from_raw_os_error(libc::EROFS)),
+        );
+        assert!(err2.is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"precious", "source must survive EROFS parent dir sync failure");
+
+        // 3) Cancellation during sync_copied_tree aborts promptly and preserves source.
+        let part3 = d.join(".part3");
+        let target3 = d.join("dst3.bin");
+        std::fs::write(&part3, b"precious").unwrap();
+        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err3 = publish_and_remove_source(
+            &job,
+            &src,
+            &part3,
+            &target3,
+            &st,
+            0,
+            8,
+            1,
+            &|| {},
+            &|p| sync_copied_tree(p, &|| job.proceed()),
+            &sync_dir,
+        );
+        assert!(err3.is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"precious", "source must survive cancel during sync");
+        assert!(!part3.exists(), "staged part must be cleaned up on cancel");
+        assert!(!target3.exists(), "target must not be exposed on cancel");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -995,7 +1089,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        sync_copied_tree(&part).unwrap();
+        sync_copied_tree(&part, &|| true).unwrap();
         let got = std::fs::metadata(&part).unwrap().modified().unwrap();
         assert_eq!(
             got.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),

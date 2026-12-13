@@ -238,9 +238,9 @@ fn main() {
         });
         folderfox_win::removal::start(|drive, done| {
             // Release live directory watches on the ejected drive and trim cached buffers.
-            let _ = index::unwatch_drive(drive);
+            let released = index::unwatch_drive(drive);
             index::release_memory();
-            let _ = done.send(());
+            let _ = done.send(released);
         });
     }
     run_app(move |cx: &mut App| {

@@ -16,17 +16,18 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEQUERYREMOVE, DBT_DEVICEQUERYREMOVEFAILED,
-    DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_HANDLE, DEV_BROADCAST_HANDLE, DEV_BROADCAST_HDR,
-    DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, GetMessageW, HDEVNOTIFY, MSG,
-    RegisterClassW, RegisterDeviceNotificationW, SetTimer, TranslateMessage,
-    UnregisterDeviceNotification, WM_DEVICECHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    BROADCAST_QUERY_DENY, CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEQUERYREMOVE,
+    DBT_DEVICEQUERYREMOVEFAILED, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_HANDLE,
+    DEV_BROADCAST_HANDLE, DEV_BROADCAST_HDR, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
+    DispatchMessageW, GetMessageW, HDEVNOTIFY, MSG, RegisterClassW, RegisterDeviceNotificationW,
+    SetTimer, TranslateMessage, UnregisterDeviceNotification, WM_DEVICECHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::wide::wide;
 
-type OnQueryRemove = Box<dyn Fn(char, mpsc::Sender<()>) + Send>;
+type OnQueryRemove = Box<dyn Fn(char, mpsc::Sender<bool>) + Send>;
 type OnArrival = Box<dyn Fn(char) + Send>;
 
 struct Reg {
@@ -57,7 +58,9 @@ fn state() -> &'static Mutex<State> {
 }
 
 /// Starts listening for volume removal queries (idempotent).
-pub fn start(on_query_remove: impl Fn(char, mpsc::Sender<()>) + Send + 'static) {
+/// The callback must send `true` only once all live handles/watchers on the drive
+/// were released cleanly, or `false` to deny the removal query.
+pub fn start(on_query_remove: impl Fn(char, mpsc::Sender<bool>) + Send + 'static) {
     let cb = CALLBACK.get_or_init(|| Mutex::new(None));
     {
         let mut g = cb.lock().unwrap_or_else(|e| e.into_inner());
@@ -234,11 +237,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 };
                 if let Some(l) = letter {
                     let (tx, rx) = mpsc::channel();
-                    if let Some(cb) = CALLBACK.get()
+                    let allowed = if let Some(cb) = CALLBACK.get()
                         && let Some(f) = cb.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                     {
                         f(l, tx);
-                        let _ = rx.recv_timeout(Duration::from_secs(2));
+                        matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(true))
+                    } else {
+                        true
+                    };
+                    if !allowed {
+                        state().lock().unwrap_or_else(|e| e.into_inner()).released.remove(&l);
+                        return LRESULT(BROADCAST_QUERY_DENY as isize);
                     }
                 }
                 return LRESULT(1); // TRUE: allow removal

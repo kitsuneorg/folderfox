@@ -109,6 +109,22 @@ enum WatchCmd {
 static WATCH_CMD_TX: Mutex<Option<std::sync::mpsc::Sender<WatchCmd>>> = Mutex::new(None);
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn handle_watch_cmd(watcher: &mut impl notify::Watcher, cmd: WatchCmd) {
+    match cmd {
+        WatchCmd::Unwatch(root, done) => {
+            let res = watcher.unwatch(&root).map_err(|e| WatchCmdErr::Watcher(e.to_string()));
+            let _ = done.send(res);
+        }
+        WatchCmd::Watch(root, done) => {
+            let res = watcher
+                .watch(&root, notify::RecursiveMode::Recursive)
+                .map_err(|e| WatchCmdErr::Watcher(e.to_string()));
+            let _ = done.send(res);
+        }
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn send_watch_cmd(
     tx: &std::sync::mpsc::Sender<WatchCmd>,
     build: impl FnOnce(std::sync::mpsc::Sender<Result<(), WatchCmdErr>>) -> WatchCmd,
@@ -350,17 +366,7 @@ pub fn start_live_watcher() {
         loop {
             #[cfg(windows)]
             while let Ok(cmd) = watch_cmd_rx.try_recv() {
-                use notify::{RecursiveMode, Watcher as _};
-                match cmd {
-                    WatchCmd::Unwatch(root, done) => {
-                        let res = watcher.unwatch(&root).map_err(|e| WatchCmdErr::Watcher(e.to_string()));
-                        let _ = done.send(res);
-                    }
-                    WatchCmd::Watch(root, done) => {
-                        let res = watcher.watch(&root, RecursiveMode::Recursive).map_err(|e| WatchCmdErr::Watcher(e.to_string()));
-                        let _ = done.send(res);
-                    }
-                }
+                handle_watch_cmd(&mut watcher, cmd);
             }
             match rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(Ok(ev)) => {
@@ -1599,37 +1605,36 @@ mod watch_cmd_tests {
     use super::*;
 
     #[test]
-    fn watch_cmd_unwatch_and_rewatch_roundtrip() {
+    fn watch_cmd_unwatch_and_rewatch_real_notify_watcher() {
+        let dir = std::env::temp_dir().join(format!("folderfox-watch-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
         let (tx, rx) = std::sync::mpsc::channel::<WatchCmd>();
         let worker = std::thread::spawn(move || {
-            let mut watched = std::collections::HashSet::new();
-            watched.insert(PathBuf::from("E:\\"));
+            let mut watcher = notify::recommended_watcher(|_| {}).expect("recommended_watcher");
             while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    WatchCmd::Unwatch(p, done) => {
-                        let ok = if watched.remove(&p) { Ok(()) } else { Err(WatchCmdErr::Watcher("missing".into())) };
-                        let _ = done.send(ok);
-                    }
-                    WatchCmd::Watch(p, done) => {
-                        watched.insert(p);
-                        let _ = done.send(Ok(()));
-                    }
-                }
+                handle_watch_cmd(&mut watcher, cmd);
             }
         });
-        // Disconnect (unwatch) succeeds, duplicate unwatch reports error, reconnect (watch) succeeds.
-        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(PathBuf::from("E:\\"), d), Duration::from_secs(1)).is_ok());
+
+        // Attach real OS watcher -> detach (USB eject) -> duplicate detach errors via real notify -> re-attach (USB reconnect).
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Watch(dir.clone(), d), Duration::from_secs(2)).is_ok());
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)).is_ok());
         assert!(matches!(
-            send_watch_cmd(&tx, |d| WatchCmd::Unwatch(PathBuf::from("E:\\"), d), Duration::from_secs(1)),
+            send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)),
             Err(WatchCmdErr::Watcher(_))
         ));
-        assert!(send_watch_cmd(&tx, |d| WatchCmd::Watch(PathBuf::from("E:\\"), d), Duration::from_secs(1)).is_ok());
-        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(PathBuf::from("E:\\"), d), Duration::from_secs(1)).is_ok());
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Watch(dir.clone(), d), Duration::from_secs(2)).is_ok());
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)).is_ok());
         drop(tx);
-        let _ = worker.join();
-        // Timeout handling when receiver never responds
+        worker.join().unwrap();
+
+        // Timeout handling when watcher thread stalls / never acknowledges.
         let (tx2, _rx2) = std::sync::mpsc::channel::<WatchCmd>();
-        let err = send_watch_cmd(&tx2, |d| WatchCmd::Unwatch(PathBuf::from("E:\\"), d), Duration::from_millis(20)).unwrap_err();
+        let err = send_watch_cmd(&tx2, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_millis(20)).unwrap_err();
         assert_eq!(err, WatchCmdErr::TimedOut);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

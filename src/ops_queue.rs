@@ -1327,6 +1327,14 @@ fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBu
         }
         return Err(e);
     }
+    // Cross-device Move unlinks the source right after `copy_file` returns:
+    // sync the destination directory entry before the caller removes the original.
+    #[cfg(unix)]
+    if job.op == FileOp::Move
+        && let Some(parent) = to.parent()
+    {
+        super::mv::sync_dir(parent).map_err(|e| step_error(e, tr("сохранение под своим именем"), parent))?;
+    }
     Ok(())
 }
 

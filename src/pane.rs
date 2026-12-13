@@ -6500,46 +6500,75 @@ mod grid_cache_tests {
     use super::*;
     use core::prelude::v1::test;
 
-    fn empty_listing() -> Listing {
-        Listing {
-            entries: Arc::new(Vec::new()),
-            view: Arc::new(Vec::new()),
-            rows: Vec::new(),
-            display: Vec::new(),
-            row_disp: Vec::new(),
-            row_index: HashMap::new(),
-            longest: 0,
-            groups: Vec::new(),
-            filter: String::new(),
-            spec: FilterSpec::default(),
-            group: Group::None,
-            collapsed: HashSet::new(),
-            dir_sizes: HashMap::new(),
-            show_hidden: false,
-            show_system: false,
-            sort_col: COL_NAME,
-            sort_desc: false,
-        }
-    }
+    #[::gpui::test]
+    fn navigate_during_async_search_invalidates_grid_cache_and_loads_target(cx: &mut ::gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::General::default());
+            crate::motion::init(cx);
+            crate::place_names::init(cx);
+            crate::tags::init(cx);
+            crate::prop_chooser::init(cx);
+            icons::IconCache::init(cx);
+            crate::preview::ThumbCache::init(cx);
+        });
 
-    #[test]
-    fn grid_lines_key_invalidates_when_display_clears() {
-        // Verify that clearing a listing during folder navigation / async search
-        // empties rows, view, row_index, and display and invalidates the grid cache key.
-        let mut listing = empty_listing();
-        listing.rows = vec![0, 1, 2];
-        listing.display = vec![Disp::Item(0), Disp::Item(1), Disp::Item(2)];
-        listing.row_disp = vec![0, 1, 2];
-        listing.row_index.insert("a.txt".into(), 0);
-        let rows_rev = 7u64;
-        let cols = 2usize;
-        let key_before = (rows_rev, listing.display.len(), cols);
-        listing.clear();
-        let key_after_clear = (rows_rev.wrapping_add(1), listing.display.len(), cols);
-        assert_ne!(key_before, key_after_clear);
-        assert!(listing.display.is_empty());
-        assert!(listing.rows.is_empty());
-        assert!(listing.row_index.is_empty());
-        assert!(listing.view.is_empty());
+        let base = std::env::temp_dir().join(format!("folderfox-pane-nav-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        for i in 0..5 {
+            std::fs::write(dir_a.join(format!("alpha_{i}.txt")), b"a").unwrap();
+        }
+        for i in 0..2 {
+            std::fs::write(dir_b.join(format!("beta_{i}.txt")), b"b").unwrap();
+        }
+
+        let dir_a_init = dir_a.clone();
+        let win = cx.add_window(|window, cx| FilePane::new(dir_a_init, window, cx));
+        cx.run_until_parked();
+
+        // Populate real grid lines in `dir_a`, then kick off an async search and immediately navigate to `dir_b`.
+        let dir_b_nav = dir_b.clone();
+        let _ = win.update(cx, |pane, window, cx| {
+            assert_eq!(pane.listing.rows.len(), 5);
+            pane.build_lines(2);
+            assert_eq!(pane.lines.len(), 3, "5 items at 2 cols = 3 grid lines");
+            let rev_before = pane.rows_rev;
+
+            pane.search("alpha".into(), window, cx);
+            assert!(pane.is_search());
+            assert!(pane.lines.is_empty(), "starting search must invalidate grid lines immediately");
+            assert_eq!(pane.lines_key, (u64::MAX, 0, 0));
+            assert_ne!(pane.rows_rev, rev_before);
+
+            // Navigate away while the async search is still in flight.
+            pane.navigate(dir_b_nav, window, cx);
+            assert!(!pane.is_search(), "navigating must leave search mode");
+            assert!(pane.lines.is_empty(), "navigating must clear cached grid lines immediately");
+            assert!(pane.listing.display.is_empty());
+        });
+
+        cx.run_until_parked();
+
+        // After `dir_b` finishes loading, no stale `dir_a` search results may appear, and grid lines rebuild for `dir_b`.
+        let _ = win.update(cx, |pane, window, cx| {
+            assert_eq!(pane.path, dir_b);
+            assert!(!pane.is_search());
+            assert_eq!(pane.listing.rows.len(), 2);
+            pane.build_lines(2);
+            assert_eq!(pane.lines.len(), 1, "2 items at 2 cols = 1 grid line");
+
+            // Also verify navigating to the SAME folder exits active search mode.
+            pane.search("beta".into(), window, cx);
+            assert!(pane.is_search());
+            pane.navigate(dir_b.clone(), window, cx);
+            assert!(!pane.is_search(), "navigating to current folder must exit search");
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
