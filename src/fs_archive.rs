@@ -347,7 +347,7 @@ pub fn extract(arc: &Path, inner: &str, dest: &Path) -> Result<PathBuf, String> 
             .fold(0u64, |a, i| a.saturating_add(i.size));
         check_extract_budget(total, dest, MAX_EXTRACT_BYTES)?;
     }
-    extract_limited(arc, inner, dest, u64::MAX)
+    extract_limited(arc, inner, dest, MAX_EXTRACT_BYTES)
 }
 
 /// `extract` that fails once more than `limit` bytes would be written.
@@ -380,7 +380,7 @@ pub fn extract_observed(arc: &Path, inner: &str, dest: &Path, obs: &dyn Observer
     if let Some((total, _)) = inner_totals(arc, inner) {
         check_extract_budget(total, dest, MAX_EXTRACT_BYTES)?;
     }
-    extract_limited_observed(arc, inner, dest, u64::MAX, obs)
+    extract_limited_observed(arc, inner, dest, MAX_EXTRACT_BYTES, obs)
 }
 
 fn extract_limited_observed(
@@ -547,7 +547,7 @@ pub fn extract_all_observed(
         Kind::Iso => {
             let target = if subfolder { free_name(dest.join(stem(arc))) } else { dest.to_path_buf() };
             std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            folderfox_archive::iso::extract(arc, "", &target)?;
+            folderfox_archive::iso::extract_limited(arc, "", &target, MAX_EXTRACT_BYTES)?;
             return Ok(target);
         }
         _ => {}
@@ -560,7 +560,7 @@ pub fn extract_all_observed(
         let target = free_name(dest.join(stem(arc)));
         std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
         if let Err(e) =
-            unpack_with_password(arc, &wanted, &|p| safe_rel(p).map(|r| target.join(r)), u64::MAX, password, obs)
+            unpack_with_password(arc, &wanted, &|p| safe_rel(p).map(|r| target.join(r)), MAX_EXTRACT_BYTES, password, obs)
         {
             drop_if_password_error(&e, &target);
             return Err(e);
@@ -595,7 +595,7 @@ pub fn extract_all_observed(
             safe_rel(p).map(|r| dest.join(r))
         }
     };
-    unpack_with_password(arc, &wanted, &place, u64::MAX, password, obs)?;
+    unpack_with_password(arc, &wanted, &place, MAX_EXTRACT_BYTES, password, obs)?;
     Ok(dest.to_path_buf())
 }
 

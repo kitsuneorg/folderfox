@@ -154,7 +154,7 @@ pub fn unpack(
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
 
-    if tasks.len() >= 8 && limit == u64::MAX {
+    if tasks.len() >= 8 {
         for (_, out) in &tasks {
             if let Some(dir) = out.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -165,12 +165,14 @@ pub fn unpack(
             .clamp(2, 8)
             .min(tasks.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let written_total = std::sync::atomic::AtomicU64::new(0);
         let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         let tasks_ref = &tasks;
         let pw_ref = pw_bytes.as_deref();
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let next_idx = &next_idx;
+                let written_total = &written_total;
                 let first_err = &first_err;
                 s.spawn(move || {
                     let Ok(f) = crate::volume::open_source(arc) else { return };
@@ -204,7 +206,17 @@ pub fn unpack(
                                 break;
                             }
                         };
-                        let res = write_entry(&mut entry, out_path, u64::MAX - 1, limit_err, obs).map(|_| ());
+                        let used = written_total.load(std::sync::atomic::Ordering::Acquire);
+                        let left = limit.saturating_sub(used);
+                        let res = write_entry(&mut entry, out_path, left, limit_err, obs).and_then(|n| {
+                            let prev = written_total.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+                            if prev.saturating_add(n) > limit {
+                                let _ = std::fs::remove_file(out_path);
+                                Err(limit_err.to_string())
+                            } else {
+                                Ok(())
+                            }
+                        });
                         if let Err(err) = res {
                             let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if g.is_none() {
@@ -648,5 +660,39 @@ mod tests {
         std::fs::rename(d.join("plain.part"), &plain).unwrap();
         assert!(list(&plain).unwrap().iter().all(|i| !i.encrypted));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parallel_unpack_enforces_shared_byte_limit() {
+        let dir = std::env::temp_dir().join(format!("ff-zip-parlim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arc = dir.join("many.zip");
+        {
+            let f = std::fs::File::create(&arc).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            for i in 0..10 {
+                z.start_file(format!("f{i}.bin"), opts).unwrap();
+                std::io::Write::write_all(&mut z, &[b'x'; 200]).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let err = unpack(
+            &arc,
+            &|p| Some(p.to_string()),
+            &|p| Some(out.join(p)),
+            500, // 10 * 200 = 2000 bytes > 500 byte limit
+            None,
+            "limit",
+            "pw",
+            "badpw",
+            &crate::NoObserver,
+        )
+        .unwrap_err();
+        assert_eq!(err, "limit");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

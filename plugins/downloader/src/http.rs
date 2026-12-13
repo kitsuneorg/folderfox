@@ -620,9 +620,43 @@ fn put(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
                 return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            // FAT and some network drives have no links.
-            Err(_) => return std::fs::rename(part, &path).map(|()| path),
+            // FAT and some network drives have no links: rename only without replacing.
+            Err(_) => match rename_no_replace(part, &path) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            },
         }
+    }
+}
+
+fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let s: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+        let d: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), MOVEFILE_COPY_ALLOWED) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(80 | 183)) {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+        return Err(err);
+    }
+    #[cfg(not(windows))]
+    {
+        if dst.symlink_metadata().is_ok() {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+        }
+        std::fs::rename(src, dst)
     }
 }
 

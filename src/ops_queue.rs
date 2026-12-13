@@ -983,6 +983,9 @@ pub(super) fn run_job_undo_into(
     // Top-level files and links: source -> final target if written fresh.
     let mut root_files: Vec<PathBuf> = Vec::new();
     let mut fresh: HashMap<PathBuf, PathBuf> = HashMap::new();
+    // Exact source directories that entered the plan (so skipped dirs and
+    // newly created external empty dirs are never pruned on Move cleanup).
+    let mut src_dirs_to_prune: Vec<PathBuf> = Vec::new();
 
     for src in sources {
         if !job.proceed() {
@@ -994,7 +997,10 @@ pub(super) fn run_job_undo_into(
             moved_roots.push(src.clone());
             continue;
         }
-        if job.op == FileOp::Move && std::fs::symlink_metadata(&target).is_err() && std::fs::rename(src, &target).is_ok() {
+        if job.op == FileOp::Move
+            && std::fs::symlink_metadata(&target).is_err()
+            && folderfox_core::fsmove::rename_no_replace(src, &target).is_ok()
+        {
             // Same volume: a rename is the whole move.
             moved_roots.push(src.clone());
             done.moves.push((src.clone(), target.clone()));
@@ -1053,6 +1059,7 @@ pub(super) fn run_job_undo_into(
                     return Err(tr("отменено").into());
                 }
                 dirs.push(to.clone());
+                src_dirs_to_prune.push(from.clone());
                 for (n, item) in std::fs::read_dir(&from).map_err(|e| format!("{}: {e}", from.display()))?.enumerate() {
                     // One folder of a million files: checked inside it too.
                     if n % 1024 == 1023 && !job.proceed() {
@@ -1097,38 +1104,101 @@ pub(super) fn run_job_undo_into(
     for (from, mut to) in links {
         #[cfg(unix)]
         {
-            if same_path(&from, &to) {
-                if job.op == FileOp::Move {
-                    continue;
+            // Read the link target BEFORE mutating anything at the destination.
+            let target = std::fs::read_link(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+            let src_stamp = std::fs::symlink_metadata(&from).ok().map(|m| FileStamp::of(&m));
+            let mut replace_expected: Option<FileStamp> = None;
+            let mut skipped_link = false;
+            for attempt in 0..8 {
+                if same_path(&from, &to) {
+                    if job.op == FileOp::Move {
+                        skipped_link = true;
+                        break;
+                    }
+                    to = imp::unique_name(&to);
+                    replace_expected = None;
+                } else if replace_expected.is_none()
+                    && let Ok(tm) = std::fs::symlink_metadata(&to)
+                {
+                    match job.decide_between(&from, &to) {
+                        Conflict::Skip => {
+                            skipped_link = true;
+                            break;
+                        }
+                        Conflict::Rename => {
+                            to = imp::unique_name(&to);
+                            replace_expected = None;
+                        }
+                        Conflict::Replace => {
+                            if tm.is_dir() {
+                                return Err(format!("{}: существует папка с таким именем", to.display()));
+                            }
+                            replace_expected = Some(FileStamp::of(&tm));
+                        }
+                    }
                 }
-                to = imp::unique_name(&to);
-            } else if std::fs::symlink_metadata(&to).is_ok() {
-                match job.decide_between(&from, &to) {
-                    Conflict::Skip => continue,
-                    Conflict::Rename => to = imp::unique_name(&to),
-                    Conflict::Replace => {
-                        std::fs::remove_file(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+                let replaced = replace_expected.is_some();
+                let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                let part_link = to.with_file_name(format!(".folderfox-{}-{seq}.lnk", std::process::id()));
+                std::os::unix::fs::symlink(&target, &part_link)
+                    .map_err(|e| format!("{}: {e}", to.display()))?;
+                let pub_res = if let Some(expected) = &replace_expected {
+                    match std::fs::symlink_metadata(&to) {
+                        Ok(now) if FileStamp::of(&now) == *expected => std::fs::rename(&part_link, &to),
+                        Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            folderfox_core::fsmove::rename_no_replace(&part_link, &to)
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    folderfox_core::fsmove::rename_no_replace(&part_link, &to)
+                };
+                match pub_res {
+                    Ok(()) => {
+                        if job.op == FileOp::Move {
+                            let unchanged = src_stamp.as_ref().is_some_and(|s| {
+                                std::fs::symlink_metadata(&from).ok().map(|m| FileStamp::of(&m)) == Some(s.clone())
+                            });
+                            if !unchanged {
+                                if !replaced {
+                                    done.copies.push(to);
+                                }
+                                return Err(crate::i18n::trf(
+                                    "«{}» изменился во время переноса: исходник сохранён",
+                                    &[&crate::fs::display_name(&from)],
+                                ));
+                            }
+                            if let Err(e) = std::fs::remove_file(&from) {
+                                if !replaced {
+                                    done.copies.push(to);
+                                }
+                                return Err(format!("{}: {e}", from.display()));
+                            }
+                        }
+                        if !replaced {
+                            if job.op == FileOp::Move {
+                                done.moves.push((from.clone(), to.clone()));
+                            } else {
+                                done.copies.push(to.clone());
+                            }
+                            fresh.insert(from.clone(), to);
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 7 => {
+                        let _ = std::fs::remove_file(&part_link);
+                        replace_expected = None;
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&part_link);
+                        return Err(format!("{}: {e}", to.display()));
                     }
                 }
             }
-            let replaced = std::fs::symlink_metadata(&to).is_ok();
-            let target = std::fs::read_link(&from).map_err(|e| format!("{}: {e}", from.display()))?;
-            std::os::unix::fs::symlink(&target, &to).map_err(|e| format!("{}: {e}", to.display()))?;
-            if job.op == FileOp::Move
-                && let Err(e) = std::fs::remove_file(&from)
-            {
-                if !replaced {
-                    done.copies.push(to);
-                }
-                return Err(format!("{}: {e}", from.display()));
-            }
-            if !replaced {
-                if job.op == FileOp::Move {
-                    done.moves.push((from.clone(), to.clone()));
-                } else {
-                    done.copies.push(to.clone());
-                }
-                fresh.insert(from.clone(), to);
+            if skipped_link {
+                continue;
             }
         }
         // Making a link needs special rights on Windows.
@@ -1144,31 +1214,74 @@ pub(super) fn run_job_undo_into(
             return Err(tr("отменено").into());
         }
         *job.current.lock().unwrap_or_else(|e| e.into_inner()) = crate::fs::display_name(&from);
-        if same_path(&from, &to) {
-            if job.op == FileOp::Move {
-                // Already there.
-                job.done_files.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            // A copy onto itself makes "name (копия)".
-            to = imp::unique_name(&to);
-        } else if std::fs::symlink_metadata(&to).is_ok() {
-            match job.decide_between(&from, &to) {
-                Conflict::Skip => {
+        let mut replace_expected: Option<FileStamp> = None;
+        let mut skipped_file = false;
+        let mut copied: Option<(bool, CopyReceipt)> = None;
+        for attempt in 0..8 {
+            if same_path(&from, &to) {
+                if job.op == FileOp::Move {
+                    // Already there.
                     job.done_files.fetch_add(1, Ordering::Relaxed);
-                    // Not to be written: the bar measures what is.
-                    let _ = job.total_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| Some(t.saturating_sub(size)));
+                    skipped_file = true;
+                    break;
+                }
+                // A copy onto itself makes "name (копия)".
+                to = imp::unique_name(&to);
+                replace_expected = None;
+            } else if replace_expected.is_none()
+                && let Ok(tm) = std::fs::symlink_metadata(&to)
+            {
+                match job.decide_between(&from, &to) {
+                    Conflict::Skip => {
+                        job.done_files.fetch_add(1, Ordering::Relaxed);
+                        // Not to be written: the bar measures what is.
+                        let _ = job.total_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| Some(t.saturating_sub(size)));
+                        skipped_file = true;
+                        break;
+                    }
+                    Conflict::Rename => {
+                        to = imp::unique_name(&to);
+                        replace_expected = None;
+                    }
+                    Conflict::Replace => {
+                        replace_expected = Some(FileStamp::of(&tm));
+                    }
+                }
+            }
+            let replaced = replace_expected.is_some();
+            // The error names the side and the step itself.
+            match copy_file_checked(job, &from, &to, &mut buf, replace_expected.as_ref()) {
+                Ok(receipt) => {
+                    copied = Some((replaced, receipt));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 7 => {
+                    // Target appeared or changed while `.part` was written: re-resolve conflict.
+                    replace_expected = None;
                     continue;
                 }
-                Conflict::Rename => to = imp::unique_name(&to),
-                Conflict::Replace => {}
+                Err(e) => return Err(e.to_string()),
             }
         }
-        let replaced = std::fs::symlink_metadata(&to).is_ok();
-        // The error names the side and the step itself.
-        copy_file(job, &from, &to, &mut buf).map_err(|e| e.to_string())?;
-        if job.op == FileOp::Move
-            && let Err(e) = std::fs::remove_file(&from) {
+        if skipped_file {
+            continue;
+        }
+        let Some((replaced, receipt)) = copied else {
+            return Err(format!("{}: файл постоянно меняется", to.display()));
+        };
+        if job.op == FileOp::Move {
+            // Prove the source at `from` is still the exact version we copied before unlinking it.
+            let same_source = source_still_matches(&from, &receipt, &mut buf);
+            if !same_source {
+                if !replaced {
+                    done.copies.push(to);
+                }
+                return Err(crate::i18n::trf(
+                    "«{}» изменился во время переноса: исходник сохранён",
+                    &[&crate::fs::display_name(&from)],
+                ));
+            }
+            if let Err(e) = std::fs::remove_file(&from) {
                 #[cfg(windows)]
                 let removed = if let Ok(m) = std::fs::metadata(&from) {
                     let mut perms = m.permissions();
@@ -1192,6 +1305,7 @@ pub(super) fn run_job_undo_into(
                     return Err(format!("{}: {e}", from.display()));
                 }
             }
+        }
         if !replaced {
             if job.op == FileOp::Move {
                 done.moves.push((from.clone(), to.clone()));
@@ -1206,12 +1320,11 @@ pub(super) fn run_job_undo_into(
     if job.cancel.load(Ordering::Relaxed) {
         return Err(tr("отменено").into());
     }
-    // A move removes the emptied source folders.
+    // A move removes only the exact source directories that entered the move plan
+    // (deepest first), never touching skipped folders or newly created external dirs.
     if job.op == FileOp::Move {
-        for src in sources.iter().filter(|s| !moved_roots.contains(s)) {
-            if std::fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) {
-                let _ = remove_empty_dirs(src);
-            }
+        for dir in src_dirs_to_prune.into_iter().rev() {
+            let _ = std::fs::remove_dir(&dir);
         }
         // A folder moved back whole only when it was new here and nothing
         // was left behind (skipped files keep the source folder alive).
@@ -1249,18 +1362,144 @@ fn step_error(e: std::io::Error, step: &str, path: &Path) -> std::io::Error {
     std::io::Error::new(e.kind(), format!("{} — {step}: {e}", path.display()))
 }
 
+/// Captures file identity and version metadata to detect concurrent changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(unix)]
+    mtime_ns: (i64, i64),
+    #[cfg(windows)]
+    created: u64,
+    #[cfg(windows)]
+    written: u64,
+}
+
+impl FileStamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt as _;
+        Self {
+            len: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            dev: m.dev(),
+            #[cfg(unix)]
+            ino: m.ino(),
+            #[cfg(unix)]
+            ctime: (m.ctime(), m.ctime_nsec()),
+            #[cfg(unix)]
+            mtime_ns: (m.mtime(), m.mtime_nsec()),
+            #[cfg(windows)]
+            created: m.creation_time(),
+            #[cfg(windows)]
+            written: m.last_write_time(),
+        }
+    }
+}
+
+struct CopyReceipt {
+    src_stamp: Option<FileStamp>,
+    bytes_copied: u64,
+    sha256: Option<[u8; 32]>,
+}
+
+/// Verifies that `from` still matches the exact identity and contents copied before Move deletes it.
+fn source_still_matches(from: &Path, receipt: &CopyReceipt, buf: &mut [u8]) -> bool {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let Ok(now_meta) = std::fs::symlink_metadata(from) else {
+        return false;
+    };
+    if !now_meta.is_file() || now_meta.len() != receipt.bytes_copied {
+        return false;
+    }
+    if let Some(expected) = &receipt.src_stamp
+        && FileStamp::of(&now_meta) != *expected
+    {
+        return false;
+    }
+    if let Some(expected_hash) = receipt.sha256 {
+        let Ok(mut f) = std::fs::File::open(from) else {
+            return false;
+        };
+        let mut hasher = sha2::Sha256::new();
+        let mut total = 0u64;
+        loop {
+            match f.read(buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    total = total.saturating_add(n as u64);
+                }
+                Err(_) => return false,
+            }
+        }
+        if total != receipt.bytes_copied || hasher.finalize().as_slice() != expected_hash.as_slice() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Copies `from` to `to` without ever replacing an existing `to` (fails with `AlreadyExists`).
 pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> std::io::Result<()> {
+    copy_file_checked(job, from, to, buf, None).map(|_| ())
+}
+
+#[cfg(test)]
+pub(super) fn copy_then_check_source_for_move_test(
+    job: &Job,
+    from: &Path,
+    to: &Path,
+    mutate_before_unlink: impl FnOnce(),
+) -> bool {
+    let mut buf = [0u8; 32];
+    let receipt = copy_file_checked(job, from, to, &mut buf, None).expect("copy succeeded");
+    mutate_before_unlink();
+    source_still_matches(from, &receipt, &mut buf)
+}
+
+fn copy_file_checked(
+    job: &Job,
+    from: &Path,
+    to: &Path,
+    buf: &mut [u8],
+    replace_expected: Option<&FileStamp>,
+) -> std::io::Result<CopyReceipt> {
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let part = to.with_file_name(format!(".folderfox-{pid}-{seq}.part"));
-    copy_file_via(job, from, to, buf, part)
+    copy_file_via_checked(job, from, to, buf, part, replace_expected)
 }
 
+#[cfg(test)]
 fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBuf) -> std::io::Result<()> {
+    copy_file_via_checked(job, from, to, buf, part, None).map(|_| ())
+}
+
+fn copy_file_via_checked(
+    job: &Job,
+    from: &Path,
+    to: &Path,
+    buf: &mut [u8],
+    part: PathBuf,
+    replace_expected: Option<&FileStamp>,
+) -> std::io::Result<CopyReceipt> {
+    use sha2::Digest as _;
     use std::io::{Read as _, Write as _};
     let read = |e| step_error(e, tr("чтение"), from);
     let mut input = std::fs::File::open(from).map_err(read)?;
     let meta = input.metadata().ok();
+    let src_stamp = meta.as_ref().map(FileStamp::of);
     let modified = meta.as_ref().and_then(|m| m.modified().ok());
     let write = |e| step_error(e, tr("запись копии"), to);
     // A name collision gives us no ownership of the existing file. Enter
@@ -1270,6 +1509,8 @@ fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBu
     // back when the replace fails and the same file is still there.
     #[cfg(windows)]
     let mut unlocked: Option<std::fs::Metadata> = None;
+    let mut bytes_copied = 0u64;
+    let mut hasher = (job.op == FileOp::Move).then(sha2::Sha256::new);
     let result = (|| -> std::io::Result<()> {
         loop {
             if !job.proceed() {
@@ -1279,7 +1520,11 @@ fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBu
             if n == 0 {
                 break;
             }
+            if let Some(h) = hasher.as_mut() {
+                h.update(&buf[..n]);
+            }
             output.write_all(&buf[..n]).map_err(write)?;
+            bytes_copied = bytes_copied.saturating_add(n as u64);
             job.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
         if let Some(t) = modified {
@@ -1294,23 +1539,44 @@ fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBu
         if let Some(m) = &meta {
             let _ = std::fs::set_permissions(&part, m.permissions());
         }
-        #[cfg(windows)]
-        if let Ok(tm) = std::fs::symlink_metadata(to) {
-            let mut perms = tm.permissions();
-            if perms.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                if std::fs::set_permissions(to, perms).is_ok() {
-                    unlocked = Some(tm);
+        if let Some(expected) = replace_expected {
+            // Explicit Replace: verify target still matches the version the user agreed to replace.
+            match std::fs::symlink_metadata(to) {
+                Ok(tm) => {
+                    if FileStamp::of(&tm) != *expected {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            tr("целевой файл изменился во время копирования"),
+                        ));
+                    }
+                    #[cfg(windows)]
+                    {
+                        let mut perms = tm.permissions();
+                        if perms.readonly() {
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perms.set_readonly(false);
+                            if std::fs::set_permissions(to, perms).is_ok() {
+                                unlocked = Some(tm);
+                            }
+                        }
+                    }
+                    std::fs::rename(&part, to).map_err(|e| {
+                        step_error(e, tr("замена (прежний файл сохранён)"), to)
+                    })
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    folderfox_core::fsmove::rename_no_replace(&part, to).map_err(|e| {
+                        step_error(e, tr("сохранение под своим именем"), to)
+                    })
+                }
+                Err(e) => Err(step_error(e, tr("замена (прежний файл сохранён)"), to)),
             }
+        } else {
+            // Default: atomic publish without replacing a target that appeared meanwhile.
+            folderfox_core::fsmove::rename_no_replace(&part, to).map_err(|e| {
+                step_error(e, tr("сохранение под своим именем"), to)
+            })
         }
-        let existed = std::fs::symlink_metadata(to).is_ok();
-        std::fs::rename(&part, to).map_err(|e| {
-            // A failed rename leaves the target as it was.
-            let step = if existed { tr("замена (прежний файл сохранён)") } else { tr("сохранение под своим именем") };
-            step_error(e, step, to)
-        })
     })();
     if let Err(e) = result {
         #[cfg(windows)]
@@ -1335,7 +1601,12 @@ fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBu
     {
         super::mv::sync_parent_dir(parent).map_err(|e| step_error(e, tr("сохранение под своим именем"), parent))?;
     }
-    Ok(())
+    let sha256 = hasher.map(|h| {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&h.finalize());
+        out
+    });
+    Ok(CopyReceipt { src_stamp, bytes_copied, sha256 })
 }
 
 /// Clears the read-only attribute of `path`, if any.
@@ -1368,15 +1639,7 @@ fn relock_if_same(path: &Path, old: &std::fs::Metadata) {
     }
 }
 
-pub(super) fn remove_empty_dirs(dir: &Path) -> std::io::Result<()> {
-    for item in std::fs::read_dir(dir)? {
-        let item = item?;
-        if item.file_type()?.is_dir() {
-            let _ = remove_empty_dirs(&item.path());
-        }
-    }
-    std::fs::remove_dir(dir)
-}
+
 
 #[cfg(test)]
 mod archive_job_tests {

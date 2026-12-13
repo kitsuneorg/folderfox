@@ -2980,6 +2980,96 @@ mod tests {
     }
 
     #[test]
+    fn audit7_late_dest() {
+        let d = tmp("audit7-late");
+        let from = d.join("a");
+        let to = d.join("b");
+        std::fs::write(&from, "planned").unwrap();
+        let j = job_with(FileOp::Copy, std::slice::from_ref(&from), &d, Conflict::Skip);
+        j.set_paused(true);
+        std::thread::scope(|s| {
+            let work = s.spawn(|| queue::copy_file(&j, &from, &to, &mut [0u8; 32]));
+            let started = std::time::Instant::now();
+            let ready = loop {
+                if std::fs::read_dir(&d)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.path().extension() == Some("part".as_ref()))
+                {
+                    break true;
+                }
+                if started.elapsed().as_secs() > 5 {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let wrote = std::fs::write(&to, "other");
+            j.set_paused(false);
+            let r = work.join().unwrap();
+            wrote.unwrap();
+            assert!(ready);
+            assert!(r.is_err(), "late destination must fail with AlreadyExists instead of overwriting");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "other");
+        });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn audit7_skipped_dir() {
+        let d = tmp("audit7-skip");
+        let from = d.join("src/test");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("test"), "mine").unwrap();
+        let src = vec![from.clone()];
+        let job = job_with(FileOp::Move, &src, &dst, Conflict::Skip);
+        let _ = run_job_undo(&job, &src, &dst).unwrap();
+        assert!(from.join("sub").exists(), "skipped folder subtree must not be pruned by Move cleanup");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn move_preserves_equal_length_modified_source() {
+        let d = tmp("move-src-modified");
+        let from = d.join("doc.txt");
+        let to = d.join("dst.txt");
+        std::fs::write(&from, b"AAAA").unwrap();
+        let old_mtime = std::fs::metadata(&from).unwrap().modified().unwrap();
+        let j = job_with(FileOp::Move, std::slice::from_ref(&from), &d, Conflict::Replace);
+        // Copy AAAA completely, then overwrite `from` in place with equal-length BBBB keeping identical mtime
+        // (even within the same filesystem timestamp tick): SHA-256 verification must reject unlinking `from`.
+        let same = queue::copy_then_check_source_for_move_test(&j, &from, &to, || {
+            std::fs::write(&from, b"BBBB").unwrap();
+            let _ = std::fs::File::options().write(true).open(&from).unwrap().set_modified(old_mtime);
+        });
+        assert!(!same, "source_still_matches must reject equal-length modified source before Move unlink");
+        assert_eq!(std::fs::read(&from).unwrap(), b"BBBB", "newer source bytes must survive");
+        assert_eq!(std::fs::read(&to).unwrap(), b"AAAA", "copied bytes remain intact at destination");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_replace_keeps_old_target_when_link_cannot_be_replaced() {
+        let d = tmp("symlink-replace-safe");
+        let src = d.join("src_link");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let existing_dir = dst.join("src_link");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        std::fs::write(existing_dir.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", &src).unwrap();
+
+        let srcs = vec![src.clone()];
+        let j = job_with(FileOp::Copy, &srcs, &dst, Conflict::Replace);
+        let res = run_job_undo(&j, &srcs, &dst);
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(existing_dir.join("keep.txt")).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn disk_queue_serializes_same_disk_and_allows_parallel_other_disks() {
         use std::sync::atomic::Ordering;
         let sched = DiskScheduler::new();

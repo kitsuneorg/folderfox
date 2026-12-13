@@ -317,7 +317,11 @@ fn move_back(
 
 /// A rename, or across file systems (where a rename fails) a real move.
 fn relocate(from: &Path, to: &Path) -> Result<(), crate::ops::Across> {
-    std::fs::rename(from, to).or_else(|_| crate::ops::move_across(from, to))?;
+    match folderfox_core::fsmove::rename_no_replace(from, to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(crate::ops::Across { message: trf("Уже существует: {}", &[&crate::fs::display_name(to)]), now_at: None }),
+        Err(_) => crate::ops::move_across(from, to)?,
+    }
     // Brought out of the hidden folder a failed undo left it in: it goes too.
     if let Some(stage) = from.parent()
         && stage.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".folderfox-undo-"))
@@ -332,10 +336,16 @@ fn safe_rename(from: &Path, to: &Path) -> Result<(), String> {
         return Err(trf("Не найден файл: {}", &[&crate::fs::display_name(from)]));
     }
     let same_ci = crate::util::path_eq(from, to) && from != to;
-    if !same_ci && std::fs::symlink_metadata(to).is_ok() {
-        return Err(trf("Уже существует: {}", &[&crate::fs::display_name(to)]));
+    if same_ci {
+        return std::fs::rename(from, to).map_err(|e| e.to_string());
     }
-    std::fs::rename(from, to).map_err(|e| e.to_string())
+    folderfox_core::fsmove::rename_no_replace(from, to).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            trf("Уже существует: {}", &[&crate::fs::display_name(to)])
+        } else {
+            e.to_string()
+        }
+    })
 }
 
 /// Renames `[(src, dst)]` cleanly, staging through temp names if a cycle or

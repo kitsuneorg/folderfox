@@ -647,23 +647,42 @@ fn stream_file_exact<R: Read, W: Write>(
     Ok(())
 }
 
+const MAX_RESP_HEADERS: usize = 128;
+
 fn read_http_response<S: Read>(stream: S) -> Result<(u16, Vec<u8>), String> {
     let mut r = BufReader::new(stream);
     let mut status_line = String::new();
-    r.read_line(&mut status_line).map_err(|e| e.to_string())?;
+    let n = r
+        .by_ref()
+        .take(MAX_REQ_LINE_BYTES)
+        .read_line(&mut status_line)
+        .map_err(|e| e.to_string())?;
+    if n as u64 >= MAX_REQ_LINE_BYTES && !status_line.ends_with('\n') {
+        return Err("Слишком длинная строка ответа".into());
+    }
     let code: u16 = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let mut content_len: Option<usize> = None;
+    let mut headers_seen = 0usize;
     loop {
         let mut line = String::new();
-        if r.read_line(&mut line).map_err(|e| e.to_string())? == 0
-            || line == "\r\n"
-            || line == "\n"
-        {
+        let n = r
+            .by_ref()
+            .take(MAX_REQ_LINE_BYTES)
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?;
+        if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if n as u64 >= MAX_REQ_LINE_BYTES && !line.ends_with('\n') {
+            return Err("Слишком длинный заголовок ответа".into());
+        }
+        headers_seen += 1;
+        if headers_seen > MAX_RESP_HEADERS {
+            return Err("Слишком много заголовков ответа".into());
         }
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("content-length")
@@ -797,5 +816,18 @@ mod security_tests {
         let mut dst = Vec::new();
         let err = copy_limited(&mut &b"abc"[..], &mut dst, 10, 10, |_| true).unwrap_err();
         assert!(matches!(err, CopyError::Incomplete));
+    }
+
+    #[test]
+    fn read_http_response_rejects_oversized_header_and_too_many_headers() {
+        let huge_status = format!("HTTP/1.1 200 {}\r\n\r\n", "X".repeat(MAX_REQ_LINE_BYTES as usize + 64));
+        assert!(read_http_response(huge_status.as_bytes()).is_err());
+
+        let mut many_headers = String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..=MAX_RESP_HEADERS + 5 {
+            many_headers.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        many_headers.push_str("\r\n");
+        assert!(read_http_response(many_headers.as_bytes()).is_err());
     }
 }

@@ -2266,3 +2266,10 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 В буфере нет файла, изображения или текста	Clipboard has no file, image or text
 Не удалось прочитать буфер обмена	Could not read clipboard
 Размер файла изменился во время передачи	File size changed during transfer
+«{}» изменился во время переноса: исходник сохранён	"{}" changed during move: original kept
+целевой файл изменился во время копирования	target file changed while copying
+«{}»: размер исходника неизвестен, исходник сохранён	"{}": source size unknown, original kept
+«{}»: получено {} байт вместо {}, исходник сохранён	"{}": received {} bytes instead of {}, original kept
+Слишком длинная строка ответа	HTTP status line too long
+Слишком длинный заголовок ответа	HTTP response header too long
+Слишком много заголовков ответа	Too many HTTP response headers

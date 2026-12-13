@@ -90,7 +90,7 @@ pub fn write_plan_observed(
     let built = (|| -> Result<(), String> {
         let out = std::fs::File::create(plain).map_err(|e| e.to_string())?;
         let mut b = tar::Builder::new(io::BufWriter::new(out));
-        b.follow_symlinks(true);
+        b.follow_symlinks(false);
         let mut old = if arc.exists() {
             Some(tar::Archive::new(open_stream(arc, comp)?))
         } else {

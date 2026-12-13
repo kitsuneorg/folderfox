@@ -593,7 +593,13 @@ fn part_name() -> String {
 
 /// Downloads `entry` to `dest` through a temporary file next to it. The
 /// file is renamed into place only once its size matches the server's.
-fn download_to(prof: &CloudProfile, entry: &RemoteEntry, dest: &Path, progress: &dyn Progress) -> Result<(), String> {
+fn download_to(
+    prof: &CloudProfile,
+    entry: &RemoteEntry,
+    dest: &Path,
+    overwrite: bool,
+    progress: &dyn Progress,
+) -> Result<u64, String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -606,8 +612,12 @@ fn download_to(prof: &CloudProfile, entry: &RemoteEntry, dest: &Path, progress: 
         if let (Some(t), Ok(f)) = (entry.modified_unix.filter(|&t| t > 0), std::fs::OpenOptions::new().write(true).open(&part)) {
             let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(t as u64));
         }
-        // Rename replaces an existing file; the old copy stays if it fails.
-        std::fs::rename(&part, dest).map_err(|e| e.to_string())
+        if overwrite {
+            std::fs::rename(&part, dest).map_err(|e| e.to_string())?;
+        } else {
+            folderfox_core::fsmove::rename_no_replace(&part, dest).map_err(|e| e.to_string())?;
+        }
+        Ok(got)
     });
     if result.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -618,6 +628,45 @@ fn download_to(prof: &CloudProfile, entry: &RemoteEntry, dest: &Path, progress: 
 /// A download is complete when it has the announced size (unknown = 0).
 pub fn size_matches(got: u64, announced: u64) -> bool {
     announced == 0 || got == announced
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(windows)]
+    written: u64,
+}
+
+fn local_file_stamp(path: &Path) -> std::io::Result<LocalFileStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+    #[cfg(windows)]
+    use std::os::windows::fs::MetadataExt as _;
+    let m = std::fs::symlink_metadata(path)?;
+    Ok(LocalFileStamp {
+        len: m.len(),
+        modified: m.modified().ok(),
+        #[cfg(unix)]
+        ino: m.ino(),
+        #[cfg(unix)]
+        ctime: (m.ctime(), m.ctime_nsec()),
+        #[cfg(windows)]
+        written: m.last_write_time(),
+    })
+}
+
+/// Strict upload verification for cloud Move: exact byte match required (never accepts 0 for non-empty files).
+fn verify_remote_entry_size(found: Option<&RemoteEntry>, name: &str, expected: u64) -> Result<(), String> {
+    match found {
+        Some(e) if e.size == expected => Ok(()),
+        Some(e) => Err(trf("«{}»: на сервере {} байт вместо {}", &[&name, &e.size, &expected])),
+        None => Err(trf("«{}»: загруженный файл не найден на сервере", &[&name])),
+    }
 }
 
 /// Downloads the file at `path` into the cache (unless a fresh copy is there)
@@ -640,7 +689,7 @@ pub fn run_fetch(job: &Job, path: &Path) -> Result<PathBuf, String> {
         return Ok(dest);
     }
     prune_cache_once();
-    download_to(&prof, &entry, &dest, &JobProgress(job)).map_err(|e| describe_err(&e))?;
+    download_to(&prof, &entry, &dest, true, &JobProgress(job)).map_err(|e| describe_err(&e))?;
     job.done_files.fetch_add(1, Ordering::Relaxed);
     Ok(dest)
 }
@@ -763,7 +812,7 @@ pub fn thumbnail_source(path: &Path) -> Option<PathBuf> {
         return None;
     }
     prune_cache_once();
-    download_to(&prof, &entry, &dest, &folderfox_cloud::NoProgress).ok()?;
+    download_to(&prof, &entry, &dest, true, &folderfox_cloud::NoProgress).ok()?;
     Some(dest)
 }
 
@@ -1197,18 +1246,15 @@ impl Ctx<'_> {
         }
     }
 
-    /// After a move, checks the uploaded file really is on the server.
-    fn verify_upload(&mut self, acc: &str, rel: &str, name: &str, expected: u64) -> Result<(), String> {
+    /// After a move, checks the uploaded file really is on the server with the exact expected size.
+    /// Never treats an unknown or zero server size as matching a non-empty source file.
+    fn verify_upload(&mut self, acc: &str, rel: &str, name: &str, expected: Option<u64>) -> Result<(), String> {
+        let Some(expected) = expected else {
+            return Err(trf("«{}»: размер исходника неизвестен, исходник сохранён", &[&name]));
+        };
         let prof = self.prof(acc)?;
-        if prof.kind == CloudKind::Immich {
-            return Ok(());
-        }
         let list = folderfox_cloud::list_complete(&prof, rel).map_err(|e| describe_err(&e))?;
-        match list.iter().find(|e| e.name == name) {
-            Some(e) if expected == 0 || e.size == 0 || e.size == expected => Ok(()),
-            Some(e) => Err(trf("«{}»: на сервере {} байт вместо {}", &[&name, &e.size, &expected])),
-            None => Err(trf("«{}»: загруженный файл не найден на сервере", &[&name])),
-        }
+        verify_remote_entry_size(list.iter().find(|e| e.name == name), name, expected)
     }
 
     fn do_file(&mut self, from: &Src, to: &Place, name: &str) -> Result<(), String> {
@@ -1268,26 +1314,36 @@ impl Ctx<'_> {
         }
         *job.current.lock().unwrap_or_else(|e| e.into_inner()) = name.to_string();
         let progress = JobProgress(job);
-        let mut verify: Option<(String, String, u64)> = None;
+        let mut verify: Option<(String, String, Option<u64>)> = None;
+        let mut local_before: Option<LocalFileStamp> = None;
         match (from, to) {
             (Src::Local(p), Place::Remote { acc, rel }) => {
                 let prof = self.prof(acc)?;
+                let before = local_file_stamp(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let len = before.len;
+                local_before = Some(before);
                 folderfox_cloud::put_to(&prof, p, rel, dest_id(&prof, rel).as_deref(), &target, overwrite, &progress).map_err(fail)?;
-                let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                verify = Some((acc.clone(), rel.clone(), len));
+                verify = Some((acc.clone(), rel.clone(), Some(len)));
             }
             (Src::Remote { acc, entry }, Place::Local(dir)) => {
                 let prof = self.prof(acc)?;
-                download_to(&prof, entry, &dir.join(&target), &progress).map_err(fail)?;
+                let got = download_to(&prof, entry, &dir.join(&target), overwrite, &progress).map_err(fail)?;
+                // On Move from remote to local, require exact size match (never delete remote when provider hid size).
+                if self.moving && got != entry.size {
+                    return Err(trf("«{}»: получено {} байт вместо {}, исходник сохранён", &[&name, &got, &entry.size]));
+                }
             }
             (Src::Remote { acc, entry }, Place::Remote { acc: dacc, rel }) => {
                 let (sprof, dprof) = (self.prof(acc)?, self.prof(dacc)?);
                 let tmp = cache_root().join(".tmp").join(part_name());
-                let res = download_to(&sprof, entry, &tmp, &progress)
-                    .and_then(|()| folderfox_cloud::put_to(&dprof, &tmp, rel, dest_id(&dprof, rel).as_deref(), &target, overwrite, &progress));
+                let res = download_to(&sprof, entry, &tmp, true, &progress).and_then(|got| {
+                    folderfox_cloud::put_to(&dprof, &tmp, rel, dest_id(&dprof, rel).as_deref(), &target, overwrite, &progress)?;
+                    Ok(got)
+                });
                 let _ = std::fs::remove_file(&tmp);
-                res.map_err(fail)?;
-                verify = Some((dacc.clone(), rel.clone(), entry.size));
+                let got = res.map_err(fail)?;
+                let expected = if entry.size == 0 && got > 0 { None } else { Some(got) };
+                verify = Some((dacc.clone(), rel.clone(), expected));
             }
             (Src::Local(_), Place::Local(_)) => return Err(tr("для облака это действие недоступно").into()),
         }
@@ -1302,7 +1358,18 @@ impl Ctx<'_> {
         job.done_files.fetch_add(1, Ordering::Relaxed);
         if self.moving {
             match from {
-                Src::Local(p) => std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?,
+                Src::Local(p) => {
+                    let unchanged = local_before
+                        .as_ref()
+                        .is_some_and(|b| local_file_stamp(p).ok().as_ref() == Some(b));
+                    if !unchanged {
+                        return Err(trf(
+                            "«{}» изменился во время переноса: исходник сохранён",
+                            &[&crate::fs::display_name(p)],
+                        ));
+                    }
+                    std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
                 Src::Remote { acc, entry } => {
                     let prof = self.prof(acc)?;
                     folderfox_cloud::delete(&prof, entry).map_err(fail)?;
@@ -1789,6 +1856,23 @@ mod tests {
     fn download_size_check() {
         assert!(size_matches(10, 10) && size_matches(5, 0));
         assert!(!size_matches(9, 10), "a short download is refused");
+        let zero = RemoteEntry {
+            name: "a.bin".into(),
+            rel_path: "a.bin".into(),
+            is_dir: false,
+            size: 0,
+            modified_unix: None,
+            remote_id: None,
+            media: None,
+            parent_id: None,
+            thumbnail_url: None,
+        };
+        assert!(verify_remote_entry_size(Some(&zero), "a.bin", 0).is_ok());
+        assert!(
+            verify_remote_entry_size(Some(&zero), "a.bin", 128).is_err(),
+            "zero server size must not validate a non-empty move"
+        );
+        assert!(verify_remote_entry_size(None, "a.bin", 0).is_err());
     }
 
     #[test]

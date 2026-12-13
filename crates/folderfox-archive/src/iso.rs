@@ -114,18 +114,23 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveItem>, String> {
 
 /// Extracts all entries matching `inner` (empty = everything; file or folder prefix) into `dest`.
 pub fn extract(path: &Path, inner: &str, dest: &Path) -> Result<PathBuf, String> {
+    extract_limited(path, inner, dest, 50u64 * 1024 * 1024 * 1024)
+}
+
+/// Extracts entries matching `inner` into `dest`, aborting if total written bytes exceed `limit`.
+pub fn extract_limited(path: &Path, inner: &str, dest: &Path, limit: u64) -> Result<PathBuf, String> {
     if let Ok(dev) = device(path)
         && let Ok(mut udf) = UdfFs::mount(dev, MountOptions::new())
     {
-        return extract_fs(&mut udf, inner, dest);
+        return extract_fs(&mut udf, inner, dest, limit);
     }
     let dev = device(path)?;
     let mut iso = IsoFs::mount(dev, MountOptions::new())
         .map_err(|e| format!("Не удалось смонтировать ISO: {e}"))?;
-    extract_fs(&mut iso, inner, dest)
+    extract_fs(&mut iso, inner, dest, limit)
 }
 
-fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path) -> Result<PathBuf, String> {
+fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path, limit: u64) -> Result<PathBuf, String> {
     let nodes = walk(fs)?;
     let inner = inner.trim_matches('/');
     let prefix = if inner.is_empty() {
@@ -135,6 +140,7 @@ fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path) -> Result<Pat
     };
     let mut first_out: Option<PathBuf> = None;
     let mut buf = vec![0u8; 256 * 1024];
+    let mut written = 0u64;
 
     for n in &nodes {
         let rel_str = if inner.is_empty() {
@@ -146,7 +152,7 @@ fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path) -> Result<Pat
             let combined = format!("{root_name}/{rest}");
             let Some(rel) = safe_rel(&combined) else { continue };
             let target = dest.join(rel);
-            write_node(fs, n, &target, &mut buf)?;
+            written = write_node(fs, n, &target, &mut buf, written, limit)?;
             if first_out.is_none() {
                 first_out = Some(dest.join(root_name));
             }
@@ -157,7 +163,7 @@ fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path) -> Result<Pat
 
         let Some(rel) = safe_rel(rel_str) else { continue };
         let target = dest.join(rel);
-        write_node(fs, n, &target, &mut buf)?;
+        written = write_node(fs, n, &target, &mut buf, written, limit)?;
         if first_out.is_none() {
             first_out = Some(target);
         }
@@ -170,10 +176,12 @@ fn write_node<F: FileSystem>(
     n: &Node,
     target: &Path,
     buf: &mut [u8],
-) -> Result<(), String> {
+    written: u64,
+    limit: u64,
+) -> Result<u64, String> {
     if n.is_dir {
         std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
-        return Ok(());
+        return Ok(written);
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -181,6 +189,7 @@ fn write_node<F: FileSystem>(
     fs.open(n.id, OpenMode::Read)
         .map_err(|e| format!("Ошибка открытия файла ISO: {e}"))?;
     let mut created: Option<PathBuf> = None;
+    let mut total = written;
     let res = (|| -> Result<(), String> {
         let (mut f, actual) = crate::create_new_unique(target).map_err(|e| e.to_string())?;
         created = Some(actual);
@@ -191,6 +200,10 @@ fn write_node<F: FileSystem>(
                 .map_err(|e| format!("Ошибка чтения ISO: {e}"))?;
             if k == 0 {
                 break;
+            }
+            total = total.saturating_add(k as u64);
+            if total > limit {
+                return Err("распакованный файл больше допустимого".into());
             }
             f.write_all(&buf[..k]).map_err(|e| e.to_string())?;
             off += k as u64;
@@ -207,5 +220,5 @@ fn write_node<F: FileSystem>(
         // Do not leave a truncated file behind.
         let _ = std::fs::remove_file(partial);
     }
-    res
+    res.map(|()| total)
 }
