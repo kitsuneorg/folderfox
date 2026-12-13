@@ -83,20 +83,20 @@ impl rarchive::Sink for Sink<'_> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let (file, _) = crate::create_new_unique(&target)?;
+        let (file, actual) = crate::create_new_unique(&target)?;
         self.st.obs.begin_file(&rel_str);
         {
             let mut first = self.st.first_out.lock().unwrap();
             if first.is_none() {
-                *first = Some(if self.st.inner.is_empty() {
-                    target.clone()
+                *first = Some(if self.st.inner.is_empty() || rel.components().count() == 1 {
+                    actual.clone()
                 } else {
                     let root_name = self.st.inner.rsplit('/').next().unwrap_or(self.st.inner);
                     self.st.dest.join(root_name)
                 });
             }
         }
-        self.open = Some((BufWriter::with_capacity(256 * 1024, file), target, e.mtime));
+        self.open = Some((BufWriter::with_capacity(256 * 1024, file), actual, e.mtime));
         Ok(true)
     }
 
@@ -186,4 +186,70 @@ pub fn extract(
     }
     let out = st.first_out.into_inner().unwrap();
     out.ok_or_else(|| format!("Запись не найдена в RAR: {inner}"))
+}
+
+#[cfg(test)]
+mod collision_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelAfterBegin(AtomicBool);
+    impl Observer for CancelAfterBegin {
+        fn begin_file(&self, _: &str) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+        fn cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    fn check(inner: &str, cancel: bool) {
+        use std::time::UNIX_EPOCH;
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("ff-rar-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let out = d.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let old = out.join("report.txt");
+        let copy = out.join("report (2).txt");
+        std::fs::write(&old, b"old").unwrap();
+        // rarchive accepts ZIP. Exercise this module's extract and Sink,
+        // including cancellation after creation, independently of the codec.
+        let archive = d.join("fixture.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+        writer.start_file("report.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"new").unwrap();
+        drop(writer.finish().unwrap());
+        let observer = CancelAfterBegin(AtomicBool::new(false));
+        let obs: &dyn Observer = if cancel { &observer } else { &crate::NoObserver };
+        let result = extract(&archive, inner, &out, None, obs);
+        let kept = std::fs::read(&old).ok();
+        let created = std::fs::read(&copy).ok();
+        let count = std::fs::read_dir(&out).unwrap().count();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(kept.as_deref(), Some(&b"old"[..]), "existing file must survive");
+        if cancel {
+            assert_eq!(result.unwrap_err(), crate::CANCELLED);
+            assert_eq!(count, 1);
+            assert!(created.is_none());
+        } else {
+            assert_eq!(created.as_deref(), Some(&b"new"[..]));
+            assert_eq!(result.unwrap(), copy);
+        }
+    }
+
+    #[test]
+    fn cancel_preserves_existing_file() {
+        check("", true);
+    }
+
+    #[test]
+    fn whole_archive_returns_actual_file() {
+        check("", false);
+    }
+
+    #[test]
+    fn single_member_returns_actual_file() {
+        check("report.txt", false);
+    }
 }

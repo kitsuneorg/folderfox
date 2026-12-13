@@ -2251,3 +2251,7 @@ Git в строке состояния	Git in the status bar
 цель F5/F6	F5/F6 target
 ● источник	● source
 проверка копии и удаление источника…	checking the copy and deleting the source…
+Не удалось вернуть прежнее имя, файл сохранён как {}	Could not restore the old name, the file is kept as {}
+остались временные имена:	temporary names are left:
+Не открыто {} из {}. {}: {}	Not opened: {} of {}. {}: {}
+xdg-open завершился с кодом {}	xdg-open exited with code {}

@@ -33,20 +33,66 @@ pub fn open(path: &Path) -> Result<(), String> {
 /// Opens `path` off the window's thread and tells the user if it fails; the
 /// file joins the recent files only once its program has started.
 pub fn open_reporting(path: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    open_all_reporting(vec![path], window, cx);
+}
+
+/// Resolve cloud items and open files off the window thread. Report errors
+/// in selection order, even when downloads finish out of order.
+pub fn open_all_reporting(paths: Vec<PathBuf>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     use gpui_kit::{AppContext as _, component::WindowExt as _};
+    let total = paths.len();
     let task = cx.background_spawn(async move {
-        let name = crate::fs::display_name(&path);
-        (name, open_with(&path, imp::open_wait))
+        let results = futures::future::join_all(paths.into_iter().map(|path| async move {
+            open_for_report(&path).await.err().map(|e| (crate::fs::display_name(&path), e))
+        })).await;
+        results.into_iter().flatten().collect::<Vec<_>>()
     });
     window
         .spawn(cx, async move |cx| {
-            if let (name, Err(e)) = task.await {
-                let _ = cx.update(|window, cx| {
-                    window.push_notification(crate::i18n::trf("Не удалось открыть {}: {}", &[&name, &crate::i18n::say(&e)]), cx);
-                });
+            let failed = task.await;
+            if let Some(msg) = open_failures_message(&failed, total) {
+                let _ = cx.update(|window, cx| window.push_notification(msg, cx));
             }
         })
         .detach();
+}
+
+async fn open_for_report(path: &Path) -> Result<(), String> {
+    let local = if crate::cloud_vfs::is_cloud(path) {
+        match cloud_fetch_job(path.to_path_buf()).await {
+            Ok(Ok(local)) => local,
+            Ok(Err(e)) if e == tr("отменено") => return Ok(()),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    #[cfg(windows)]
+    {
+        open_with(&local, imp::open_wait)
+    }
+    #[cfg(not(windows))]
+    {
+        // xdg-open can stay alive for the lifetime of the app. Keep its
+        // wait out of the executor and launch the rest of the selection.
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(open_with(&local, imp::open_wait));
+        }).map_err(|e| e.to_string())?;
+        rx.await.map_err(|e| e.to_string())?
+    }
+}
+
+/// What the user is told about files that did not open out of `total`.
+fn open_failures_message(failed: &[(String, String)], total: usize) -> Option<String> {
+    use crate::i18n::{say, trf};
+    let (name, e) = failed.first()?;
+    Some(if total == 1 {
+        trf("Не удалось открыть {}: {}", &[name, &say(e)])
+    } else {
+        trf("Не открыто {} из {}. {}: {}", &[&failed.len(), &total, name, &say(e)])
+    })
 }
 
 fn open_with(path: &Path, open: fn(&Path) -> Result<(), String>) -> Result<(), String> {
@@ -288,7 +334,7 @@ pub fn trash_paths(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 /// A free "name (копия).ext" next to `path`.
-fn unique_sibling(path: &Path) -> PathBuf {
+pub(crate) fn unique_sibling(path: &Path) -> PathBuf {
     let dir = path.parent().unwrap_or(Path::new(""));
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (stem, ext) = match name.rfind('.') {
@@ -1354,7 +1400,27 @@ mod imp {
     static CLIPBOARD: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
 
     pub fn open_wait(path: &Path) -> Result<(), String> {
-        open(path)
+        let status = Command::new("xdg-open").arg(path).status().map_err(|e| e.to_string())?;
+        opener_result(status)
+    }
+
+    fn opener_result(status: std::process::ExitStatus) -> Result<(), String> {
+        if status.success() {
+            Ok(())
+        } else if let Some(code) = status.code() {
+            Err(crate::i18n::trf("xdg-open завершился с кодом {}", &[&code]))
+        } else {
+            Err(tr("прервано").to_string())
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    #[test]
+    fn failed_opener_is_reported() {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert!(opener_result(std::process::ExitStatus::from_raw(0)).is_ok());
+        assert!(opener_result(std::process::ExitStatus::from_raw(3 << 8)).unwrap_err().contains('3'));
+        assert!(opener_result(std::process::ExitStatus::from_raw(9)).is_err());
     }
 
     pub fn open(path: &Path) -> Result<(), String> {
@@ -2041,6 +2107,18 @@ mod imp {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn open_failures_make_one_message() {
+        assert_eq!(open_failures_message(&[], 3), None);
+        let one = [("a.txt".to_string(), "нет программы".to_string())];
+        assert!(open_failures_message(&one, 1).unwrap().contains("a.txt"));
+        let single_failure = open_failures_message(&one, 3).unwrap();
+        assert!(single_failure.contains('1') && single_failure.contains('3') && single_failure.contains("a.txt"));
+        let two = [one[0].clone(), ("b.txt".to_string(), "x".to_string())];
+        let msg = open_failures_message(&two, 3).unwrap();
+        assert!(msg.contains('2') && msg.contains('3') && msg.contains("a.txt") && !msg.contains("b.txt"), "{msg}");
+    }
 
     #[test]
     fn finished_operations_name_the_folders_to_read_again() {

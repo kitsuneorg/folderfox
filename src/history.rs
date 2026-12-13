@@ -15,6 +15,9 @@ const MAX_STACK: usize = 50;
 pub enum UndoEntry {
     Rename { from: PathBuf, to: PathBuf },
     BatchRename(Vec<(PathBuf, PathBuf)>),
+    /// An interrupted rollback. Keep the requested names for the next
+    /// inverse, even if some items currently have temporary names.
+    BatchRenameBack { pairs: Vec<(PathBuf, PathBuf)>, current: Vec<PathBuf> },
     NewFolder(PathBuf),
     /// A file created from the menu with these contents.
     NewFile { path: PathBuf, bytes: Vec<u8> },
@@ -154,10 +157,29 @@ fn apply_inverse_with(
             };
             Ok((Some(UndoEntry::Rename { from: to.clone(), to: from.clone() }), UndoResult { message: msg, affected_dirs: dirs }))
         }
-        UndoEntry::BatchRename(pairs) => {
-            let reversed: Vec<(PathBuf, PathBuf)> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
-            rename_pairs(&reversed)?;
-            crate::tags::queue_moves(&reversed);
+        UndoEntry::BatchRename(pairs) | UndoEntry::BatchRenameBack { pairs, .. } => {
+            let reversed: Vec<_> = pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+            let mut moves = reversed.clone();
+            if let UndoEntry::BatchRenameBack { current, .. } = entry {
+                for ((src, _), path) in moves.iter_mut().zip(current) {
+                    src.clone_from(path);
+                }
+            }
+            let mut current: Vec<_> = moves.iter().map(|(src, _)| src.clone()).collect();
+            if let Err(e) = rename_pairs(&moves, &mut current) {
+                let changed: Vec<_> = moves.iter().zip(&current)
+                    .filter(|((src, _), now)| src != *now)
+                    .map(|((src, _), now)| (src.clone(), now.clone()))
+                    .collect();
+                if changed.is_empty() {
+                    return Err(e);
+                }
+                crate::tags::queue_moves(&changed);
+                let paths = changed.iter().map(|(_, p)| p.display().to_string()).collect::<Vec<_>>();
+                *fixed = Some(UndoEntry::BatchRenameBack { pairs: pairs.clone(), current });
+                return Err(format!("{e}. {} {}", tr("остались временные имена:"), paths.join(", ")));
+            }
+            crate::tags::queue_moves(&moves);
             let dirs = collect_dirs(reversed.iter().flat_map(|(a, b)| [a.clone(), b.clone()]));
             let msg = if is_redo {
                 trf("Повторено переименование ({})", &[&reversed.len()])
@@ -318,8 +340,9 @@ fn safe_rename(from: &Path, to: &Path) -> Result<(), String> {
 
 /// Renames `[(src, dst)]` cleanly, staging through temp names if a cycle or
 /// intermediate collision exists among the set itself.
-fn rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
-    let srcs: Vec<String> = pairs.iter().map(|(s, _)| crate::util::path_key(s)).collect();
+fn rename_pairs(pairs: &[(PathBuf, PathBuf)], current: &mut [PathBuf]) -> Result<(), String> {
+    use folderfox_core::fsmove::rename_no_replace;
+    let srcs: HashSet<_> = pairs.iter().map(|(s, _)| crate::util::path_key(s)).collect();
     for (src, dst) in pairs {
         if std::fs::symlink_metadata(src).is_err() {
             return Err(trf("Не найден файл: {}", &[&crate::fs::display_name(src)]));
@@ -330,33 +353,53 @@ fn rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
             return Err(trf("Уже существует: {}", &[&crate::fs::display_name(dst)]));
         }
     }
-    // Stage through short unique temporary names (a long name plus a prefix
-    // could pass NAME_MAX) to avoid swaps/chains colliding. On failure,
-    // everything not yet at its final name goes back to its source.
+    // Reserve all endpoints, including names freed during staging. Other
+    // files can appear after validation, so every move must refuse replacement.
+    let mut reserved = srcs;
+    reserved.extend(pairs.iter().map(|(_, dst)| crate::util::path_key(dst)));
     let pid = std::process::id();
-    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
-    for (i, (src, dst)) in pairs.iter().enumerate() {
-        let tmp = src.with_file_name(format!(".folderfox-undo-{pid}-{i}"));
-        if let Err(e) = std::fs::rename(src, &tmp) {
-            for (src, tmp, _) in staged.iter().rev() {
-                let _ = std::fs::rename(tmp, src);
+    let mut seq = 0u64;
+    let mut staged = Vec::with_capacity(pairs.len());
+    let mut done = 0;
+    let result = (|| -> std::io::Result<()> {
+        for (i, (src, _)) in pairs.iter().enumerate() {
+            loop {
+                let tmp = src.with_file_name(format!(".folderfox-undo-{pid}-{seq}"));
+                seq += 1;
+                if reserved.contains(&crate::util::path_key(&tmp)) {
+                    continue;
+                }
+                match rename_no_replace(src, &tmp) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    other => other?,
+                }
+                current[i].clone_from(&tmp);
+                staged.push(tmp);
+                break;
             }
-            return Err(e.to_string());
         }
-        staged.push((src.clone(), tmp, dst.clone()));
-    }
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (_, tmp, dst) in &staged {
-        if let Err(e) = std::fs::rename(tmp, dst) {
-            for (dst, tmp) in done.iter().rev() {
-                let _ = std::fs::rename(dst, tmp);
-            }
-            for (src, tmp, _) in &staged {
-                let _ = std::fs::rename(tmp, src);
-            }
-            return Err(e.to_string());
+        for (i, (_, dst)) in pairs.iter().enumerate() {
+            rename_no_replace(&staged[i], dst)?;
+            current[i].clone_from(dst);
+            done += 1;
         }
-        done.push((dst.clone(), tmp.clone()));
+        Ok(())
+    })();
+    if let Err(e) = result {
+        // Only roll back paths we actually moved. A failed rollback must
+        // never cause a different file at a temporary path to be moved.
+        for i in (0..done).rev() {
+            if rename_no_replace(&current[i], &staged[i]).is_ok() {
+                current[i].clone_from(&staged[i]);
+            }
+        }
+        for i in 0..staged.len() {
+            let src = &pairs[i].0;
+            if rename_no_replace(&current[i], src).is_ok() {
+                current[i].clone_from(src);
+            }
+        }
+        return Err(e.to_string());
     }
     Ok(())
 }
@@ -364,6 +407,66 @@ fn rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_undo_redo_preserves_occupied_staging_name() {
+        let pid = std::process::id();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ff-undo-{pid}-{stamp}"));
+        std::fs::create_dir(&dir).unwrap();
+        let (a, b, copy) = (dir.join("a"), dir.join("b"), dir.join("kept"));
+        let occupied = dir.join(format!(".folderfox-undo-{pid}-0"));
+        std::fs::write(&occupied, b"keep").unwrap();
+        std::fs::write(&b, b"A").unwrap();
+        std::fs::write(&copy, b"B").unwrap();
+        let entry = UndoEntry::BatchRename(vec![(a.clone(), b.clone()), (b.clone(), copy.clone())]);
+        let (redo, _) = apply_inverse(&entry, false, &mut None).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+        assert_eq!(std::fs::read(&b).unwrap(), b"B");
+        assert!(!copy.exists());
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"keep");
+        apply_inverse(&redo.unwrap(), true, &mut None).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&b).unwrap(), b"A");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"B");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"keep");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_batch_undo_rolls_back_and_retry_keeps_redo_names() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ff-retry-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let (x, y) = (dir.join("x"), dir.join("y"));
+        std::fs::write(&x, b"A").unwrap();
+        std::fs::write(&y, b"B").unwrap();
+        // A missing parent makes the second placement fail after the first succeeded.
+        let bad = UndoEntry::BatchRename(vec![(a.clone(), x.clone()), (dir.join("missing/b"), y.clone())]);
+        let mut fixed = None;
+        assert!(apply_inverse(&bad, false, &mut fixed).is_err());
+        assert!(fixed.is_none());
+        assert!(!a.exists());
+        assert_eq!(std::fs::read(&x).unwrap(), b"A");
+        assert_eq!(std::fs::read(&y).unwrap(), b"B");
+
+        // Simulate an interrupted rollback where x could not be restored.
+        let tmp = dir.join("retained");
+        std::fs::rename(&x, &tmp).unwrap();
+        let retry = UndoEntry::BatchRenameBack {
+            pairs: vec![(a.clone(), x.clone()), (b.clone(), y.clone())],
+            current: vec![tmp.clone(), y.clone()],
+        };
+        let (redo, _) = apply_inverse(&retry, false, &mut None).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), b"A");
+        assert_eq!(std::fs::read(&b).unwrap(), b"B");
+        apply_inverse(&redo.unwrap(), true, &mut None).unwrap();
+        assert_eq!(std::fs::read(&x).unwrap(), b"A");
+        assert_eq!(std::fs::read(&y).unwrap(), b"B");
+        assert!(!tmp.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn rename_and_new_folder_undo_redo() {

@@ -5,6 +5,14 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ## [Unreleased]
 
+### Fixes
+
+- **Extracting from a RAR no longer deletes a file that was already there.** When the name was taken, the copy was written as "name (2)" but cancelling or a failure removed the original, and a successful extraction pointed at the old file.
+- **A replace Windows refuses leaves the old file exactly as it was.** A read-only target keeps its attribute, and no hidden partial copy stays behind (a read-only source made it undeletable).
+- **Batch rename never overwrites a file.** A new name taken in the meantime fails only that item; when an item cannot get its old name back (a half-done swap), it is kept next to it under a free name and the notification says where.
+- **Opening several files reports the ones that failed** in one notification: how many, and the first reason.
+- **The splitters move at once in a compact window.** With a saved split or preview height that the window had to shrink, a drag started from the saved value and the border stood still until the pointer covered the difference.
+
 ## [0.4.0] - 2026-12-12
 
 ### Interface

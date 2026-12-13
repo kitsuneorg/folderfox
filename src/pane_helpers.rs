@@ -114,6 +114,59 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// What a batch rename did.
+#[derive(Debug, Default)]
+pub(super) struct RenameOutcome {
+    /// All actual moves, including fallback names, for undo and tag remapping.
+    pub done: Vec<(PathBuf, PathBuf)>,
+    /// A staging failure aborts the batch. Rollback may still leave moves.
+    pub error: Option<String>,
+    /// Items left without their new name.
+    pub failed: usize,
+    /// Failed items whose old name was taken meanwhile: where each is now.
+    pub kept_as: Vec<PathBuf>,
+}
+
+/// Renames in two passes through temporary names, so swaps (a↔b) work.
+/// Never replaces an existing file: a new name taken meanwhile fails that
+/// item, which goes back to its old name, or next to it under a free name
+/// when an item of the batch took the old one (a half-done swap).
+pub(super) fn run_batch_rename(todo: &[(PathBuf, String)]) -> RenameOutcome {
+    use folderfox_core::fsmove::rename_no_replace;
+    let mut out = RenameOutcome::default();
+    let mut temps: Vec<(PathBuf, &PathBuf, &String)> = Vec::new();
+    for (i, (path, new)) in todo.iter().enumerate() {
+        let tmp = path.with_file_name(format!(".folderfox-rename-{i}-{}", std::process::id()));
+        if let Err(e) = rename_no_replace(path, &tmp) {
+            out.error = Some(format!("{}: {e}", path.display()));
+            for (tmp, orig, _) in temps {
+                if rename_no_replace(&tmp, orig).is_err() {
+                    out.done.push((orig.clone(), tmp.clone()));
+                    out.kept_as.push(tmp);
+                }
+            }
+            return out;
+        }
+        temps.push((tmp, path, new));
+    }
+    for (tmp, orig, new) in temps {
+        let target = orig.with_file_name(new);
+        if rename_no_replace(&tmp, &target).is_ok() {
+            out.done.push((orig.clone(), target));
+            continue;
+        }
+        out.failed += 1;
+        if rename_no_replace(&tmp, orig).is_ok() {
+            continue;
+        }
+        let free = crate::ops::unique_sibling(orig);
+        let kept = if rename_no_replace(&tmp, &free).is_ok() { free } else { tmp };
+        out.done.push((orig.clone(), kept.clone()));
+        out.kept_as.push(kept);
+    }
+    out
+}
+
 /// Batch rename (F2 with several items selected): a name pattern, find and
 /// replace (optionally regex), case, with a live preview.
 pub struct BatchRename {
@@ -249,29 +302,17 @@ impl BatchRename {
         }
         let todo: Vec<(PathBuf, String)> =
             plan.into_iter().filter(|(p, new)| fs::display_name(p) != *new).collect();
-        let mut temps = Vec::new();
-        for (i, (path, new)) in todo.iter().enumerate() {
-            let tmp = path.with_file_name(format!(".folderfox-rename-{i}-{}", std::process::id()));
-            if let Err(e) = std::fs::rename(path, &tmp) {
-                window.push_notification(format!("{}: {e}", path.display()), cx);
-                // Put back what was moved already.
-                for (tmp, orig, _) in temps {
-                    let _ = std::fs::rename(tmp, orig);
-                }
+        let outcome = run_batch_rename(&todo);
+        if let Some(e) = outcome.error {
+            window.push_notification(e, cx);
+            if outcome.done.is_empty() {
                 return;
             }
-            temps.push((tmp, path.clone(), new.clone()));
         }
-        let mut failed = 0;
-        let mut history_pairs = Vec::new();
-        for (tmp, orig, new) in temps {
-            let target = orig.with_file_name(&new);
-            if std::fs::rename(&tmp, &target).is_err() {
-                failed += 1;
-                let _ = std::fs::rename(&tmp, &orig);
-            } else {
-                history_pairs.push((orig, target));
-            }
+        let history_pairs = outcome.done;
+        let failed = outcome.failed;
+        for kept in &outcome.kept_as {
+            window.push_notification(trf("Не удалось вернуть прежнее имя, файл сохранён как {}", &[&kept.display()]), cx);
         }
         if !history_pairs.is_empty() {
             crate::tags::remap(&history_pairs, cx);
@@ -520,5 +561,90 @@ impl FilterSpec {
         (self.kinds.is_empty() || self.kinds.contains(&fs::Category::of(e)))
             && self.size.accepts(e)
             && self.date.accepts(e)
+    }
+}
+
+#[cfg(test)]
+mod batch_rename_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "ff-brename-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn read(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn swap_works() {
+        let d = scratch("swap");
+        std::fs::write(d.join("a"), "A").unwrap();
+        std::fs::write(d.join("b"), "B").unwrap();
+        let out = run_batch_rename(&[(d.join("a"), "b".into()), (d.join("b"), "a".into())]);
+        assert!(out.error.is_none());
+        assert_eq!((out.done.len(), out.failed), (2, 0));
+        assert_eq!((read(&d.join("a")), read(&d.join("b"))), ("B".into(), "A".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn taken_new_name_is_not_replaced() {
+        let d = scratch("taken");
+        std::fs::write(d.join("a"), "A").unwrap();
+        std::fs::write(d.join("x"), "X").unwrap();
+        let out = run_batch_rename(&[(d.join("a"), "x".into())]);
+        assert!(out.error.is_none());
+        assert_eq!((out.done.len(), out.failed), (0, 1));
+        assert!(out.kept_as.is_empty());
+        assert_eq!((read(&d.join("a")), read(&d.join("x"))), ("A".into(), "X".into()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// a→b, b→c with c taken: a gets b, b cannot go back to its old name and
+    /// is kept next to it; nothing is overwritten.
+    #[test]
+    fn half_done_chain_overwrites_nothing() {
+        let d = scratch("chain");
+        for (n, t) in [("a", "A"), ("b", "B"), ("c", "C")] {
+            std::fs::write(d.join(n), t).unwrap();
+        }
+        let out = run_batch_rename(&[(d.join("a"), "b".into()), (d.join("b"), "c".into())]);
+        assert!(out.error.is_none());
+        assert_eq!((out.done.len(), out.failed), (2, 1));
+        assert_eq!(read(&d.join("b")), "A");
+        assert_eq!(read(&d.join("c")), "C");
+        assert_eq!(out.kept_as.len(), 1);
+        assert_eq!(read(&out.kept_as[0]), "B");
+        assert_eq!(out.done, [(d.join("a"), d.join("b")), (d.join("b"), out.kept_as[0].clone())]);
+        let mut tags = folderfox_core::tags::TagStore::default();
+        tags.toggle(&d.join("a"), "red");
+        tags.toggle(&d.join("b"), "blue");
+        crate::tags::remap_store(&mut tags, &out.done);
+        assert!(tags.has_tag(&d.join("b"), "red"));
+        assert!(tags.has_tag(&out.kept_as[0], "blue"));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn first_pass_failure_puts_everything_back() {
+        let d = scratch("back");
+        std::fs::write(d.join("a"), "A").unwrap();
+        let missing = d.join("gone");
+        let out = run_batch_rename(&[(d.join("a"), "b".into()), (missing, "c".into())]);
+        assert!(out.done.is_empty());
+        let err = out.error.unwrap();
+        assert!(err.contains("gone"), "{err}");
+        assert_eq!(read(&d.join("a")), "A");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

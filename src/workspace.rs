@@ -116,6 +116,21 @@ const LISTS_MIN_H: f32 = 26. + 28. + 3. * 28.;
 /// Path completions shown under the address bar at most.
 const SUGGEST_MAX: usize = 12;
 
+/// Start a drag from the painted dimensions, even if a saved value was constrained.
+fn visible_split(saved: f32, width: f32) -> f32 {
+    if width <= 0. {
+        return saved;
+    }
+    let usable = (width - SPLITTER_W).max(0.);
+    let min = PANE_MIN_W.min(usable / 2.);
+    saved.clamp(min / width, (usable - min) / width)
+}
+
+fn visible_bottom_height(saved: f32, body: f32, per_pane: bool) -> f32 {
+    let reserve = LISTS_MIN_H + if per_pane { 30. } else { 0. };
+    if body > 0. { saved.min(body - reserve - SPLITTER_W) } else { saved }
+}
+
 struct Place {
     label: SharedString,
     path: PathBuf,
@@ -3227,9 +3242,7 @@ impl Workspace {
         let center_box = self.center_box.clone();
         // A saved 15/85 split may leave one side too narrow: each keeps
         // PANE_MIN_W while the two fit (the saved share stays).
-        let width = f32::from(center_box.get().size.width);
-        let low = if width > 0. { (crate::ui::sf(PANE_MIN_W) / width).min(0.5) } else { 0. };
-        let split = self.split.clamp(low, 1. - low);
+        let split = visible_split(self.split, f32::from(center_box.get().size.width) / crate::ui::scale());
         h_flex()
             .relative()
             .flex_1()
@@ -3412,8 +3425,12 @@ impl Workspace {
                         let value = match which {
                             Splitter::Sidebar => this.sidebar_w,
                             Splitter::Preview => this.preview_w,
-                            Splitter::PreviewBottom => this.preview_h,
-                            Splitter::Dual => this.split,
+                            Splitter::PreviewBottom => visible_bottom_height(
+                                this.preview_h,
+                                f32::from(this.body_box.get().size.height) / crate::ui::scale(),
+                                this.per_pane,
+                            ),
+                            Splitter::Dual => visible_split(this.split, f32::from(this.center_box.get().size.width) / crate::ui::scale()),
                         };
                         let at = if which == Splitter::PreviewBottom { ev.position.y } else { ev.position.x };
                         this.dragging = Some((which, f32::from(at), value));
@@ -4020,9 +4037,7 @@ impl Render for Workspace {
                                     // lose their header and three rows; too little room
                                     // for even a small preview: none this frame.
                                     let body = f32::from(self.body_box.get().size.height) / crate::ui::scale();
-                                    let reserve = LISTS_MIN_H + if self.per_pane { 30. } else { 0. };
-                                    let room = if body > 0. { body - reserve - SPLITTER_W } else { self.preview_h };
-                                    let preview_h = self.preview_h.min(room);
+                                    let preview_h = visible_bottom_height(self.preview_h, body, self.per_pane);
                                     if preview_h < 80. {
                                         return row.child(self.render_center(cx));
                                     }
@@ -4819,6 +4834,22 @@ fn places() -> Vec<Place> {
 mod scale_window_tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn drag_starts_at_visible_size() {
+        let w = 800. / 1.25;
+        let left = visible_split(0.15, w);
+        assert_eq!(left * w, PANE_MIN_W);
+        let after = visible_split(left + 46. / 800., w);
+        assert!(((after - left) * 800. - 46.).abs() < 0.001);
+        assert_eq!(w - visible_split(0.85, w) * w - SPLITTER_W, PANE_MIN_W);
+        assert_eq!(visible_split(0.5, 485.) * 485., 240.);
+        assert_eq!(visible_split(0.5, 900.), 0.5);
+        let h = visible_bottom_height(280., 332., false);
+        assert_eq!(h, 189.);
+        assert_eq!(visible_bottom_height(h - 45. / 1.25, 332., false), 153.);
+        assert_eq!(visible_bottom_height(280., 332., true), 159.);
+    }
 
     fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))

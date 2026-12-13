@@ -1240,19 +1240,27 @@ fn step_error(e: std::io::Error, step: &str, path: &Path) -> std::io::Error {
 }
 
 pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> std::io::Result<()> {
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let part = to.with_file_name(format!(".folderfox-{pid}-{seq}.part"));
+    copy_file_via(job, from, to, buf, part)
+}
+
+fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBuf) -> std::io::Result<()> {
     use std::io::{Read as _, Write as _};
     let read = |e| step_error(e, tr("чтение"), from);
     let mut input = std::fs::File::open(from).map_err(read)?;
     let meta = input.metadata().ok();
     let modified = meta.as_ref().and_then(|m| m.modified().ok());
-    // Write next to the target with a unique hidden name so errors/cancels
-    // never overwrite an existing file or collide on long filenames.
-    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let part = to.with_file_name(format!(".folderfox-{pid}-{seq}.part"));
     let write = |e| step_error(e, tr("запись копии"), to);
+    // A name collision gives us no ownership of the existing file. Enter
+    // the cleanup path only after successfully creating our own copy.
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(write)?;
+    // A read-only target made writable to be replaced: its attribute comes
+    // back when the replace fails and the same file is still there.
+    #[cfg(windows)]
+    let mut unlocked: Option<std::fs::Metadata> = None;
     let result = (|| -> std::io::Result<()> {
-        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(write)?;
         loop {
             if !job.proceed() {
                 return Err(std::io::Error::other(tr("отменено")));
@@ -1278,7 +1286,9 @@ pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> st
             if perms.readonly() {
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
-                let _ = std::fs::set_permissions(to, perms);
+                if std::fs::set_permissions(to, perms).is_ok() {
+                    unlocked = Some(tm);
+                }
             }
         }
         let existed = std::fs::symlink_metadata(to).is_ok();
@@ -1289,6 +1299,14 @@ pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> st
         })
     })();
     if let Err(e) = result {
+        #[cfg(windows)]
+        if let Some(old) = unlocked {
+            relock_if_same(to, &old);
+        }
+        // The copy took the source's attributes: Windows refuses to delete a
+        // read-only file.
+        #[cfg(windows)]
+        set_writable(&part);
         // Said when the partial copy could not be removed either.
         if std::fs::remove_file(&part).is_err() && std::fs::symlink_metadata(&part).is_ok() {
             return Err(std::io::Error::new(e.kind(), format!("{e}; {} {}", tr("неполная копия осталась:"), part.display())));
@@ -1296,6 +1314,36 @@ pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> st
         return Err(e);
     }
     Ok(())
+}
+
+/// Clears the read-only attribute of `path`, if any.
+#[cfg(windows)]
+fn set_writable(path: &Path) {
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        let mut perms = m.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+/// Sets the read-only attribute back on `path` when it is still the file
+/// `old` described (same creation time, write time and size): another file
+/// put there meanwhile keeps its own attributes.
+#[cfg(windows)]
+fn relock_if_same(path: &Path, old: &std::fs::Metadata) {
+    use std::os::windows::fs::MetadataExt as _;
+    let Ok(now) = std::fs::symlink_metadata(path) else { return };
+    let same = now.creation_time() == old.creation_time()
+        && now.last_write_time() == old.last_write_time()
+        && now.file_size() == old.file_size();
+    if same && !now.permissions().readonly() {
+        let mut perms = now.permissions();
+        perms.set_readonly(true);
+        let _ = std::fs::set_permissions(path, perms);
+    }
 }
 
 pub(super) fn remove_empty_dirs(dir: &Path) -> std::io::Result<()> {
@@ -1601,5 +1649,79 @@ mod review_803187e {
         assert_eq!(done.moves.len(), 1);
         assert_eq!(bytes, 0);
         std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+/// A replace Windows refuses (the target is open without delete sharing)
+/// leaves the target as it was, read-only included, and no partial copy.
+#[cfg(test)]
+mod copy_collision_tests {
+    use super::*;
+
+    #[test]
+    fn existing_partial_copy_is_never_cleaned_up() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("ff-part-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let (from, to, part) = (d.join("from"), d.join("to"), d.join("taken.part"));
+        std::fs::write(&from, b"source").unwrap();
+        std::fs::write(&to, b"original").unwrap();
+        std::fs::write(&part, b"previous").unwrap();
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&from), d.clone());
+        let mut perms = std::fs::metadata(&part).unwrap().permissions();
+        for readonly in [false, true] {
+            if readonly {
+                perms.set_readonly(true);
+                std::fs::set_permissions(&part, perms.clone()).unwrap();
+            }
+            let err = copy_file_via(&job, &from, &to, &mut [0; 32], part.clone()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&part).unwrap(), b"previous");
+            assert_eq!(std::fs::metadata(&part).unwrap().permissions().readonly(), readonly);
+            assert_eq!(std::fs::read(&to).unwrap(), b"original");
+        }
+        #[cfg(windows)]
+        set_writable(&part);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod locked_replace_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    fn read_only(path: &Path) {
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn refused_replace_keeps_target_and_leaves_no_part() {
+        let d = std::env::temp_dir().join(format!("ff-locked-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (from, to) = (d.join("new.txt"), d.join("old.txt"));
+        std::fs::write(&from, b"new").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        read_only(&from);
+        read_only(&to);
+        // FILE_SHARE_READ | FILE_SHARE_WRITE: no FILE_SHARE_DELETE.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&to).unwrap();
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&from), d.clone());
+        let mut buf = vec![0u8; 64 * 1024];
+        let result = copy_file(&job, &from, &to, &mut buf);
+        drop(held);
+        let kept = std::fs::read(&to).unwrap();
+        let still_ro = std::fs::metadata(&to).unwrap().permissions().readonly();
+        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        for p in [&from, &to] {
+            set_writable(p);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(result.is_err());
+        assert_eq!(kept, b"old");
+        assert!(still_ro, "target must stay read-only");
+        assert_eq!(names.len(), 2, "{names:?}");
     }
 }

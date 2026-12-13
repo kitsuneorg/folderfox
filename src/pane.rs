@@ -3066,22 +3066,14 @@ impl FilePane {
             }
         } else {
             // Several: open the files with their apps, skip folders.
+            let files: Vec<PathBuf> =
+                selected.iter().filter(|e| !e.is_dir).map(|e| self.entry_path(e)).collect();
+            if crate::picker::active() && !files.iter().any(|f| crate::cloud_vfs::is_cloud(f))
+                && crate::picker::try_activate(files.clone(), window, cx)
             {
-                let files: Vec<PathBuf> =
-                    selected.iter().filter(|e| !e.is_dir).map(|e| self.entry_path(e)).collect();
-                if files.iter().any(|f| crate::cloud_vfs::is_cloud(f)) {
-                    for f in files {
-                        self.fetch_cloud(f, false, window, cx);
-                    }
-                    return;
-                }
-                if crate::picker::try_activate(files, window, cx) {
-                    return;
-                }
+                return;
             }
-            for e in selected.iter().filter(|e| !e.is_dir) {
-                let _ = ops::open(&self.entry_path(e));
-            }
+            ops::open_all_reporting(files, window, cx);
         }
     }
 
