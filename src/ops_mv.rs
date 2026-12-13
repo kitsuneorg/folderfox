@@ -566,7 +566,7 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
         files,
         &undo_totals,
         &|p| sync_copied_tree(p, &|| job.proceed()),
-        &sync_dir,
+        &sync_parent_dir,
     )
 }
 
@@ -754,7 +754,7 @@ fn sync_copied_tree(root: &Path, proceed: &dyn Fn() -> bool) -> std::io::Result<
         if !proceed() {
             return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, tr("отменено")));
         }
-        sync_dir(&dir)?;
+        sync_dir_flags(&dir, libc::O_NOFOLLOW | libc::O_DIRECTORY)?;
     }
     Ok(())
 }
@@ -767,17 +767,22 @@ pub(crate) fn is_tolerable_dir_sync_err(err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+fn sync_dir_flags(dir: &Path, flags: i32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(dir)?;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(dir)?;
     match f.sync_all() {
         Ok(()) => Ok(()),
         Err(e) if is_tolerable_dir_sync_err(&e) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Syncs a destination parent directory after `rename`. Follows symlinks to directories
+/// (unlike copied subtree syncing) because moving into a symlinked directory is valid
+/// and `rename` already resolved that symlink.
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(dir: &Path) -> std::io::Result<()> {
+    sync_dir_flags(dir, libc::O_DIRECTORY)
 }
 
 /// rename(2) that fails instead of replacing an existing `to`.
@@ -1022,7 +1027,7 @@ mod tests {
             1,
             &|| {},
             &|_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
-            &sync_dir,
+            &sync_parent_dir,
         );
         assert!(err.is_err());
         assert_eq!(std::fs::read(&src).unwrap(), b"precious", "source must survive tree sync failure");
@@ -1065,12 +1070,41 @@ mod tests {
             1,
             &|| {},
             &|p| sync_copied_tree(p, &|| job.proceed()),
-            &sync_dir,
+            &sync_parent_dir,
         );
         assert!(err3.is_err());
         assert_eq!(std::fs::read(&src).unwrap(), b"precious", "source must survive cancel during sync");
         assert!(!part3.exists(), "staged part must be cleaned up on cancel");
         assert!(!target3.exists(), "target must not be exposed on cancel");
+
+        // 4) Moving into a symlinked destination directory succeeds via real publish_and_remove_source + sync_parent_dir.
+        let real_dst = d.join("real_dst");
+        let link_dst = d.join("link_dst");
+        std::fs::create_dir(&real_dst).unwrap();
+        std::os::unix::fs::symlink(&real_dst, &link_dst).unwrap();
+        let src4 = d.join("move_me.bin");
+        let part4 = link_dst.join(".part4");
+        let target4 = link_dst.join("moved.bin");
+        std::fs::write(&src4, b"via-symlink").unwrap();
+        std::fs::write(&part4, b"via-symlink").unwrap();
+        let st4 = stamps(&src4);
+        let job4 = super::super::queue::new_job(super::super::FileOp::Move, std::slice::from_ref(&src4), link_dst.clone());
+        let res4 = publish_and_remove_source(
+            &job4,
+            &src4,
+            &part4,
+            &target4,
+            &st4,
+            0,
+            11,
+            1,
+            &|| {},
+            &|p| sync_copied_tree(p, &|| job4.proceed()),
+            &sync_parent_dir,
+        );
+        assert!(matches!(res4, Ok(Moved::Moved)), "move into symlinked dir must succeed: {res4:?}");
+        assert!(!src4.exists(), "source must be removed after synced move into symlinked dir");
+        assert_eq!(std::fs::read(real_dst.join("moved.bin")).unwrap(), b"via-symlink");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -50,115 +50,88 @@ enum OpenOutcome {
 }
 
 /// Resolve cloud items and open files off the window thread with bounded
-/// concurrency. Immediate launch errors are grouped into one notification in
-/// selection order; on Linux, long-lived `xdg-open` processes are watched in a
-/// detached task that records Recent Files on clean exit and batches late errors.
+/// concurrency. Both initial launch failures and (on Linux) late `xdg-open`
+/// completions stream immediately without waiting on slow cloud downloads or
+/// long-lived applications, while coalescing burst errors into one notification.
 pub fn open_all_reporting(paths: Vec<PathBuf>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     use futures::StreamExt as _;
-    use gpui_kit::{AppContext as _, component::WindowExt as _};
+    use gpui_kit::component::WindowExt as _;
     let total = paths.len();
-    let task = cx.background_spawn(async move {
-        let mut results: Vec<(usize, String, OpenOutcome)> = futures::stream::iter(paths.into_iter().enumerate())
-            .map(|(idx, path)| async move {
-                let name = crate::fs::display_name(&path);
-                (idx, name, open_for_report(&path).await)
-            })
-            .buffer_unordered(MAX_CONCURRENT_OPENS)
-            .collect()
+    let bg = cx.background_executor().clone();
+    let (err_tx, mut err_rx) = futures::channel::mpsc::unbounded::<Vec<(String, String)>>();
+    bg.spawn({
+        let bg = bg.clone();
+        async move {
+            run_open_batch(
+                paths,
+                MAX_CONCURRENT_OPENS,
+                std::time::Duration::from_millis(350),
+                |path| async move { open_for_report(&path).await },
+                move |d| bg.timer(d),
+                |p| crate::recent_files::add(&p),
+                |msgs| {
+                    let _ = err_tx.unbounded_send(msgs);
+                },
+            )
             .await;
-        results.sort_by_key(|(idx, _, _)| *idx);
-        let mut failed = Vec::new();
-        #[cfg(not(windows))]
-        let mut late: Vec<(usize, String, Option<PathBuf>, futures::channel::oneshot::Receiver<Result<(), String>>)> = Vec::new();
-        for (idx, name, outcome) in results {
-            match outcome {
-                OpenOutcome::Done => {}
-                OpenOutcome::Failed(e) => failed.push((name, e)),
-                #[cfg(not(windows))]
-                OpenOutcome::Running { rx, recent } => late.push((idx, name, recent, rx)),
-            }
         }
-        #[cfg(not(windows))]
-        {
-            (failed, late)
-        }
-        #[cfg(windows)]
-        {
-            failed
-        }
-    });
+    })
+    .detach();
     window
         .spawn(cx, async move |cx| {
-            #[cfg(not(windows))]
-            let (failed, late) = task.await;
-            #[cfg(windows)]
-            let failed = task.await;
-            if let Some(msg) = open_failures_message(&failed, total) {
-                let _ = cx.update(|window, cx| window.push_notification(msg, cx));
-            }
-            #[cfg(not(windows))]
-            if !late.is_empty() {
-                // Stream long-lived xdg-open processes in one detached background task:
-                // add to Recent Files immediately on clean exit and coalesce burst errors
-                // over a short debounce window without waiting for unrelated long-running apps.
-                let bg = cx.background_executor().clone();
-                let (err_tx, mut err_rx) = futures::channel::mpsc::unbounded::<Vec<(String, String)>>();
-                bg.spawn({
-                    let bg = bg.clone();
-                    async move {
-                        watch_late_openers(
-                            late,
-                            std::time::Duration::from_millis(350),
-                            move |d| bg.timer(d),
-                            |p| crate::recent_files::add(&p),
-                            |msgs| {
-                                let _ = err_tx.unbounded_send(msgs);
-                            },
-                        )
-                        .await;
-                    }
-                })
-                .detach();
-                cx.spawn(async move |cx| {
-                    use futures::StreamExt as _;
-                    while let Some(late_failed) = err_rx.next().await {
-                        if let Some(msg) = open_failures_message(&late_failed, total) {
-                            let _ = cx.update(|window, cx| window.push_notification(msg, cx));
-                        }
-                    }
-                })
-                .detach();
+            while let Some(failed) = err_rx.next().await {
+                if let Some(msg) = open_failures_message(&failed, total) {
+                    let _ = cx.update(|window, cx| window.push_notification(msg, cx));
+                }
             }
         })
         .detach();
 }
 
-/// Streams late opener completions without blocking on long-lived applications:
-/// - Clean exits invoke `on_success(path)` immediately.
-/// - Errors are coalesced over `debounce` and flushed via `on_batch`, even while
-///   other launched apps stay open indefinitely.
-#[cfg(not(windows))]
-async fn watch_late_openers<F, Fut>(
-    late: Vec<(usize, String, Option<PathBuf>, futures::channel::oneshot::Receiver<Result<(), String>>)>,
+/// Streams bounded-concurrency launches together with late opener outcomes:
+/// - Immediate and late errors coalesce over `debounce` and flush via `on_batch`
+///   without blocking on slow cloud downloads or long-lived apps.
+/// - Clean late exits invoke `on_success(path)` immediately.
+async fn run_open_batch<OpenFn, OpenFut, TimerFn, TimerFut, SuccessFn, BatchFn>(
+    paths: Vec<PathBuf>,
+    max_concurrent: usize,
     debounce: std::time::Duration,
-    make_timer: impl Fn(std::time::Duration) -> Fut,
-    mut on_success: impl FnMut(PathBuf),
-    mut on_batch: F,
+    open_one: OpenFn,
+    make_timer: TimerFn,
+    mut on_success: SuccessFn,
+    mut on_batch: BatchFn,
 ) where
-    F: FnMut(Vec<(String, String)>),
-    Fut: std::future::Future<Output = ()>,
+    OpenFn: Fn(PathBuf) -> OpenFut,
+    OpenFut: std::future::Future<Output = OpenOutcome>,
+    TimerFn: Fn(std::time::Duration) -> TimerFut,
+    TimerFut: std::future::Future<Output = ()>,
+    SuccessFn: FnMut(PathBuf),
+    BatchFn: FnMut(Vec<(String, String)>),
 {
     use futures::future::{Either, select};
     use futures::stream::{FuturesUnordered, StreamExt as _};
 
-    let mut pending: FuturesUnordered<_> = late
-        .into_iter()
-        .map(|(idx, name, recent, rx)| async move { (idx, name, recent, rx.await) })
-        .collect();
-    let mut batch: Vec<(usize, String, String)> = Vec::new();
-    let mut flush_timer: Option<std::pin::Pin<Box<Fut>>> = None;
+    #[cfg(windows)]
+    let _ = &mut on_success;
 
-    let flush = |batch: &mut Vec<(usize, String, String)>, on_batch: &mut F| {
+    let mut launches = std::pin::pin!(
+        futures::stream::iter(paths.into_iter().enumerate())
+            .map(|(idx, path)| {
+                let name = crate::fs::display_name(&path);
+                let fut = open_one(path);
+                async move { (idx, name, fut.await) }
+            })
+            .buffer_unordered(max_concurrent.max(1))
+    );
+    let mut launches_done = false;
+
+    #[cfg(not(windows))]
+    let mut late_pending: FuturesUnordered<_> = FuturesUnordered::new();
+
+    let mut batch: Vec<(usize, String, String)> = Vec::new();
+    let mut flush_timer: Option<std::pin::Pin<Box<TimerFut>>> = None;
+
+    let flush = |batch: &mut Vec<(usize, String, String)>, on_batch: &mut BatchFn| {
         if batch.is_empty() {
             return;
         }
@@ -167,40 +140,92 @@ async fn watch_late_openers<F, Fut>(
         on_batch(msgs);
     };
 
+    enum Event {
+        Launch(Option<(usize, String, OpenOutcome)>),
+        #[cfg(not(windows))]
+        Late(Option<(usize, String, Option<PathBuf>, Result<Result<(), String>, futures::channel::oneshot::Canceled>)>),
+        Timer,
+    }
+
     loop {
-        if pending.is_empty() {
+        #[cfg(not(windows))]
+        let has_late = !late_pending.is_empty();
+        #[cfg(windows)]
+        let has_late = false;
+
+        if launches_done && !has_late {
             flush(&mut batch, &mut on_batch);
             break;
         }
-        let next_item = if let Some(timer) = flush_timer.as_mut() {
-            match select(pending.next(), timer.as_mut()).await {
-                Either::Left((item, _)) => item,
-                Either::Right(((), _)) => {
-                    flush_timer = None;
-                    flush(&mut batch, &mut on_batch);
-                    continue;
+
+        let event = {
+            let next_work = async {
+                #[cfg(not(windows))]
+                {
+                    if !launches_done && has_late {
+                        match select(launches.next(), late_pending.next()).await {
+                            Either::Left((item, _)) => Event::Launch(item),
+                            Either::Right((item, _)) => Event::Late(item),
+                        }
+                    } else if !launches_done {
+                        Event::Launch(launches.next().await)
+                    } else {
+                        Event::Late(late_pending.next().await)
+                    }
                 }
+                #[cfg(windows)]
+                {
+                    Event::Launch(launches.next().await)
+                }
+            };
+            if let Some(timer) = flush_timer.as_mut() {
+                match select(std::pin::pin!(next_work), timer.as_mut()).await {
+                    Either::Left((ev, _)) => ev,
+                    Either::Right(((), _)) => Event::Timer,
+                }
+            } else {
+                next_work.await
             }
-        } else {
-            pending.next().await
         };
-        let Some((idx, name, recent, res)) = next_item else {
-            flush(&mut batch, &mut on_batch);
-            break;
-        };
-        match res {
-            Ok(Ok(())) => {
-                if let Some(p) = recent {
-                    on_success(p);
-                }
+
+        match event {
+            Event::Timer => {
+                flush_timer = None;
+                flush(&mut batch, &mut on_batch);
             }
-            Ok(Err(e)) => {
-                batch.push((idx, name, e));
-                if flush_timer.is_none() {
-                    flush_timer = Some(Box::pin(make_timer(debounce)));
-                }
+            Event::Launch(None) => {
+                launches_done = true;
             }
-            Err(_) => {}
+            Event::Launch(Some((idx, name, outcome))) => match outcome {
+                OpenOutcome::Done => {}
+                OpenOutcome::Failed(e) => {
+                    batch.push((idx, name, e));
+                    if flush_timer.is_none() {
+                        flush_timer = Some(Box::pin(make_timer(debounce)));
+                    }
+                }
+                #[cfg(not(windows))]
+                OpenOutcome::Running { rx, recent } => {
+                    late_pending.push(async move { (idx, name, recent, rx.await) });
+                }
+            },
+            #[cfg(not(windows))]
+            Event::Late(None) => {}
+            #[cfg(not(windows))]
+            Event::Late(Some((idx, name, recent, res))) => match res {
+                Ok(Ok(())) => {
+                    if let Some(p) = recent {
+                        on_success(p);
+                    }
+                }
+                Ok(Err(e)) => {
+                    batch.push((idx, name, e));
+                    if flush_timer.is_none() {
+                        flush_timer = Some(Box::pin(make_timer(debounce)));
+                    }
+                }
+                Err(_) => {}
+            },
         }
     }
 }
@@ -2830,21 +2855,26 @@ mod tests {
         }
 
         #[test]
-        fn late_errors_flush_without_waiting_for_long_lived_apps() {
+        fn streaming_open_batch_does_not_wait_for_slow_cloud_or_long_lived_apps() {
             use futures::channel::oneshot;
             use std::sync::{Arc, Mutex};
             use std::time::Duration;
 
-            let (tx_fail_a, rx_fail_a) = oneshot::channel();
-            let (tx_fail_b, rx_fail_b) = oneshot::channel();
-            let (tx_ok, rx_ok) = oneshot::channel();
+            let (tx_cloud, rx_cloud) = oneshot::channel::<()>();
+            let rx_cloud = Arc::new(Mutex::new(Some(rx_cloud)));
+            let (tx_late_fail, rx_late_fail) = oneshot::channel::<Result<(), String>>();
+            let rx_late_fail = Arc::new(Mutex::new(Some(rx_late_fail)));
+            let (tx_late_ok, rx_late_ok) = oneshot::channel::<Result<(), String>>();
+            let rx_late_ok = Arc::new(Mutex::new(Some(rx_late_ok)));
             let (tx_long_lived, rx_long_lived) = oneshot::channel::<Result<(), String>>();
+            let rx_long_lived = Arc::new(Mutex::new(Some(rx_long_lived)));
 
-            let late = vec![
-                (0, "bad1.txt".into(), Some(PathBuf::from("/tmp/bad1.txt")), rx_fail_a),
-                (1, "long.png".into(), Some(PathBuf::from("/tmp/long.png")), rx_long_lived),
-                (2, "ok.txt".into(), Some(PathBuf::from("/tmp/ok.txt")), rx_ok),
-                (3, "bad2.txt".into(), Some(PathBuf::from("/tmp/bad2.txt")), rx_fail_b),
+            let paths = vec![
+                PathBuf::from("/tmp/fast_fail.txt"),
+                PathBuf::from("/tmp/slow_cloud.bin"),
+                PathBuf::from("/tmp/long_app.png"),
+                PathBuf::from("/tmp/late_ok.txt"),
+                PathBuf::from("/tmp/late_fail.txt"),
             ];
 
             let (batch_tx, batch_rx) = std::sync::mpsc::channel();
@@ -2852,9 +2882,39 @@ mod tests {
             let added_bg = added.clone();
 
             let worker = std::thread::spawn(move || {
-                futures::executor::block_on(super::watch_late_openers(
-                    late,
-                    Duration::from_millis(60),
+                futures::executor::block_on(super::run_open_batch(
+                    paths,
+                    6,
+                    Duration::from_millis(80),
+                    move |p| {
+                        let rx_cloud = rx_cloud.clone();
+                        let rx_late_fail = rx_late_fail.clone();
+                        let rx_late_ok = rx_late_ok.clone();
+                        let rx_long_lived = rx_long_lived.clone();
+                        async move {
+                            match p.file_name().and_then(|s| s.to_str()) {
+                                Some("fast_fail.txt") => super::OpenOutcome::Failed("immediate".into()),
+                                Some("slow_cloud.bin") => {
+                                    let rx = rx_cloud.lock().unwrap().take().unwrap();
+                                    let _ = rx.await;
+                                    super::OpenOutcome::Done
+                                }
+                                Some("long_app.png") => super::OpenOutcome::Running {
+                                    rx: rx_long_lived.lock().unwrap().take().unwrap(),
+                                    recent: Some(p),
+                                },
+                                Some("late_ok.txt") => super::OpenOutcome::Running {
+                                    rx: rx_late_ok.lock().unwrap().take().unwrap(),
+                                    recent: Some(p),
+                                },
+                                Some("late_fail.txt") => super::OpenOutcome::Running {
+                                    rx: rx_late_fail.lock().unwrap().take().unwrap(),
+                                    recent: Some(p),
+                                },
+                                _ => super::OpenOutcome::Done,
+                            }
+                        }
+                    },
                     |d| async move {
                         let (t_tx, t_rx) = oneshot::channel();
                         std::thread::spawn(move || {
@@ -2870,25 +2930,32 @@ mod tests {
                 ));
             });
 
-            // Two errors and one success arrive while `tx_long_lived` stays open indefinitely.
-            tx_fail_b.send(Err("boom-2".into())).unwrap();
-            tx_ok.send(Ok(())).unwrap();
-            tx_fail_a.send(Err("boom-1".into())).unwrap();
+            // Deliver one late failure and one late success while BOTH `slow_cloud.bin` download
+            // and `long_app.png` remain unfinished.
+            tx_late_ok.send(Ok(())).unwrap();
+            tx_late_fail.send(Err("late-boom".into())).unwrap();
 
-            // Must coalesce both errors in original index order and deliver promptly,
-            // BEFORE `tx_long_lived` ever finishes.
+            // Both the immediate error and the late error must coalesce and arrive promptly,
+            // WITHOUT waiting for either the slow cloud download or the long-lived app.
             let batch = batch_rx
                 .recv_timeout(Duration::from_secs(2))
-                .expect("late errors must not block on long-lived app");
-            assert_eq!(batch, vec![("bad1.txt".into(), "boom-1".into()), ("bad2.txt".into(), "boom-2".into())]);
-            assert_eq!(*added.lock().unwrap(), vec![PathBuf::from("/tmp/ok.txt")]);
+                .expect("errors must stream without blocking on slow cloud download");
+            assert_eq!(
+                batch,
+                vec![
+                    ("fast_fail.txt".into(), "immediate".into()),
+                    ("late_fail.txt".into(), "late-boom".into()),
+                ]
+            );
+            assert_eq!(*added.lock().unwrap(), vec![PathBuf::from("/tmp/late_ok.txt")]);
 
-            // Now let the long-lived app finish cleanly.
+            // Now release both slow operations and confirm clean shutdown.
+            tx_cloud.send(()).unwrap();
             tx_long_lived.send(Ok(())).unwrap();
             worker.join().unwrap();
             assert_eq!(
                 *added.lock().unwrap(),
-                vec![PathBuf::from("/tmp/ok.txt"), PathBuf::from("/tmp/long.png")]
+                vec![PathBuf::from("/tmp/late_ok.txt"), PathBuf::from("/tmp/long_app.png")]
             );
         }
     }

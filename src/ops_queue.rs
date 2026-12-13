@@ -1333,7 +1333,7 @@ fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBu
     if job.op == FileOp::Move
         && let Some(parent) = to.parent()
     {
-        super::mv::sync_dir(parent).map_err(|e| step_error(e, tr("сохранение под своим именем"), parent))?;
+        super::mv::sync_parent_dir(parent).map_err(|e| step_error(e, tr("сохранение под своим именем"), parent))?;
     }
     Ok(())
 }

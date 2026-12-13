@@ -112,7 +112,13 @@ static WATCH_CMD_TX: Mutex<Option<std::sync::mpsc::Sender<WatchCmd>>> = Mutex::n
 fn handle_watch_cmd(watcher: &mut impl notify::Watcher, cmd: WatchCmd) {
     match cmd {
         WatchCmd::Unwatch(root, done) => {
-            let res = watcher.unwatch(&root).map_err(|e| WatchCmdErr::Watcher(e.to_string()));
+            let res = match watcher.unwatch(&root) {
+                Ok(()) => Ok(()),
+                // Drive was not watched (e.g. plugged in before startup or already detached):
+                // nothing to release, so safe removal must not be blocked.
+                Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound | notify::ErrorKind::PathNotFound) => Ok(()),
+                Err(e) => Err(WatchCmdErr::Watcher(e.to_string())),
+            };
             let _ = done.send(res);
         }
         WatchCmd::Watch(root, done) => {
@@ -1618,15 +1624,23 @@ mod watch_cmd_tests {
             }
         });
 
-        // Attach real OS watcher -> detach (USB eject) -> duplicate detach errors via real notify -> re-attach (USB reconnect).
+        // Unwatching a drive that was never watched (e.g. USB connected before startup) must return Ok
+        // so Windows safe removal is never blocked by WatchNotFound.
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)).is_ok());
+
+        // Attach real OS watcher -> detach (USB eject) -> idempotent repeat detach -> re-attach (USB reconnect).
         assert!(send_watch_cmd(&tx, |d| WatchCmd::Watch(dir.clone(), d), Duration::from_secs(2)).is_ok());
         assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)).is_ok());
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)).is_ok());
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Watch(dir.clone(), d), Duration::from_secs(2)).is_ok());
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)).is_ok());
+
+        // Real watcher errors (e.g. watching a nonexistent path) are still surfaced.
+        let missing = dir.join("does-not-exist");
         assert!(matches!(
-            send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)),
+            send_watch_cmd(&tx, |d| WatchCmd::Watch(missing, d), Duration::from_secs(2)),
             Err(WatchCmdErr::Watcher(_))
         ));
-        assert!(send_watch_cmd(&tx, |d| WatchCmd::Watch(dir.clone(), d), Duration::from_secs(2)).is_ok());
-        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(dir.clone(), d), Duration::from_secs(2)).is_ok());
         drop(tx);
         worker.join().unwrap();
 
