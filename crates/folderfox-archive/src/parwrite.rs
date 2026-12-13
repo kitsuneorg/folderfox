@@ -44,15 +44,20 @@ impl ParWriter {
         let sh = Arc::new(Shared::default());
         let (tx, rx) = sync_channel::<Job>(1024);
         let rx = Arc::new(Mutex::new(rx));
-        let threads = (0..n)
-            .map(|i| {
+        let threads: Vec<_> = (0..n)
+            .filter_map(|i| {
                 let (rx, sh) = (rx.clone(), sh.clone());
                 std::thread::Builder::new()
                     .name(format!("folderfox-unpack-{i}"))
                     .spawn(move || worker(&rx, &sh))
-                    .expect("unpack worker")
+                    .ok()
             })
             .collect();
+        if threads.is_empty() {
+            *sh.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some("не удалось запустить потоки распаковки".into());
+            sh.failed.store(true, Ordering::Relaxed);
+        }
         Self { tx: Some(tx), threads, sh }
     }
 
@@ -60,9 +65,9 @@ impl ParWriter {
         self.check()?;
         let len = data.len() as u64;
         {
-            let mut q = self.sh.queued.lock().unwrap();
+            let mut q = self.sh.queued.lock().unwrap_or_else(|e| e.into_inner());
             while *q > 0 && *q + len > BUDGET && !self.sh.failed.load(Ordering::Relaxed) {
-                q = self.sh.room.wait(q).unwrap();
+                q = self.sh.room.wait(q).unwrap_or_else(|e| e.into_inner());
             }
             *q += len;
         }
@@ -80,7 +85,7 @@ impl ParWriter {
                 .sh
                 .error
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .unwrap_or_else(|| "ошибка записи при распаковке".into()));
         }
@@ -114,7 +119,7 @@ impl Drop for ParWriter {
 
 fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
     loop {
-        let job = match rx.lock().unwrap().recv() {
+        let job = match rx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
             Ok(j) => j,
             Err(_) => return,
         };
@@ -123,10 +128,10 @@ fn worker(rx: &Mutex<Receiver<Job>>, sh: &Shared) {
             && !sh.failed.load(Ordering::Relaxed)
             && let Err(e) = write_file(&job.target, &job.data, job.mtime, &sh.dirs)
         {
-            *sh.error.lock().unwrap() = Some(e);
+            *sh.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
             sh.failed.store(true, Ordering::Relaxed);
         }
-        let mut q = sh.queued.lock().unwrap();
+        let mut q = sh.queued.lock().unwrap_or_else(|e| e.into_inner());
         *q = q.saturating_sub(n);
         sh.room.notify_all();
     }
@@ -139,10 +144,10 @@ fn write_file(
     dirs: &Mutex<HashSet<PathBuf>>,
 ) -> Result<(), String> {
     if let Some(parent) = target.parent() {
-        let need = !dirs.lock().unwrap().contains(parent);
+        let need = !dirs.lock().unwrap_or_else(|e| e.into_inner()).contains(parent);
         if need {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            dirs.lock().unwrap().insert(parent.to_path_buf());
+            dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(parent.to_path_buf());
         }
     }
     let mut f = std::fs::File::create(target).map_err(|e| e.to_string())?;

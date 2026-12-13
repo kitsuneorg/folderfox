@@ -1348,8 +1348,23 @@ impl Workspace {
                 cx.refresh_windows();
             }
             "photo" => {
-                let files = std::fs::read_dir(&pane.read(cx).path).into_iter().flatten().flatten().map(|e| e.path()).collect();
-                crate::convert_photo_ui::open(files, pane.downgrade(), window, cx);
+                let dir = pane.read(cx).path.clone();
+                let pane_weak = pane.downgrade();
+                window
+                    .spawn(cx, async move |cx| {
+                        let files: Vec<PathBuf> = cx
+                            .background_spawn(async move {
+                                std::fs::read_dir(&dir)
+                                    .into_iter()
+                                    .flatten()
+                                    .flatten()
+                                    .map(|e| e.path())
+                                    .collect()
+                            })
+                            .await;
+                        let _ = cx.update(|window, cx| crate::convert_photo_ui::open(files, pane_weak, window, cx));
+                    })
+                    .detach();
             }
             "downloads" => {
                 crate::download_list::show_samples(&pane.read(cx).path);
@@ -1840,11 +1855,9 @@ impl Workspace {
                     self.focus_active(window, cx);
                     return;
                 }
-                // 1. Address bar @alias resolution (`aliases.json`).
+                // 1. Address bar @alias resolution (`aliases.json`, cached in RAM).
                 if raw.starts_with('@') {
-                    let aliases: folderfox_core::aliases::AliasMap = crate::util::config_dir()
-                        .map(|d| crate::util::load_json_resilient(&d.join("aliases.json")))
-                        .unwrap_or_default();
+                    let aliases = cached_aliases();
                     if let Some(target) = aliases.resolve(&raw) {
                         self.address_editing = false;
                         self.navigate(target, window, cx);
@@ -4708,6 +4721,53 @@ fn start_path() -> PathBuf {
 }
 
 /// "~" and "~/..." to the home folder.
+struct AliasesCache {
+    map: folderfox_core::aliases::AliasMap,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    checked_at: std::time::Instant,
+}
+
+static ALIASES_CACHE: std::sync::Mutex<Option<AliasesCache>> = std::sync::Mutex::new(None);
+
+fn cached_aliases() -> folderfox_core::aliases::AliasMap {
+    let mut g = ALIASES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = crate::util::config_dir().map(|d| d.join("aliases.json"));
+    if let Some(c) = g.as_mut() {
+        if c.checked_at.elapsed() < std::time::Duration::from_secs(3) {
+            return c.map.clone();
+        }
+        c.checked_at = std::time::Instant::now();
+        let cur = file
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.modified().ok(), m.len()));
+        if cur == c.stamp {
+            return c.map.clone();
+        }
+        let map: folderfox_core::aliases::AliasMap = file
+            .as_deref()
+            .map(crate::util::load_json_resilient)
+            .unwrap_or_default();
+        c.map = map.clone();
+        c.stamp = cur;
+        return map;
+    }
+    let stamp = file
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| (m.modified().ok(), m.len()));
+    let map: folderfox_core::aliases::AliasMap = file
+        .as_deref()
+        .map(crate::util::load_json_resilient)
+        .unwrap_or_default();
+    *g = Some(AliasesCache {
+        map: map.clone(),
+        stamp,
+        checked_at: std::time::Instant::now(),
+    });
+    map
+}
+
 fn expand_home(text: &str) -> PathBuf {
     if let Some(home) = dirs::home_dir() {
         if text == "~" {

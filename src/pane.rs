@@ -428,6 +428,53 @@ struct GroupInfo {
     collapsed: bool,
 }
 
+struct LayoutsCache {
+    store: folderfox_core::layouts::LayoutStore,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    checked_at: Instant,
+}
+
+static LAYOUTS_CACHE: std::sync::Mutex<Option<LayoutsCache>> = std::sync::Mutex::new(None);
+
+fn cached_layouts() -> folderfox_core::layouts::LayoutStore {
+    let mut g = LAYOUTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = crate::util::config_dir().map(|d| d.join("layouts.json"));
+    if let Some(c) = g.as_mut() {
+        if c.checked_at.elapsed() < Duration::from_secs(3) {
+            return c.store.clone();
+        }
+        c.checked_at = Instant::now();
+        let cur = file
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.modified().ok(), m.len()));
+        if cur == c.stamp {
+            return c.store.clone();
+        }
+        let store: folderfox_core::layouts::LayoutStore = file
+            .as_deref()
+            .map(crate::util::load_json_resilient)
+            .unwrap_or_default();
+        c.store = store.clone();
+        c.stamp = cur;
+        return store;
+    }
+    let stamp = file
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| (m.modified().ok(), m.len()));
+    let store: folderfox_core::layouts::LayoutStore = file
+        .as_deref()
+        .map(crate::util::load_json_resilient)
+        .unwrap_or_default();
+    *g = Some(LayoutsCache {
+        store: store.clone(),
+        stamp,
+        checked_at: Instant::now(),
+    });
+    store
+}
+
 /// Every entry of the folder plus the visible, sorted row order.
 struct Listing {
     /// The folder as it is now (loads and watch events change it).
@@ -1956,10 +2003,8 @@ impl FilePane {
             self.last_row = None;
             self.prop_cache.clear();
             self.prop_pending.clear();
-            // Per-folder layout memory (e.g. Downloads auto-grouped by Date like Explorer).
-            let layouts: folderfox_core::layouts::LayoutStore = crate::util::config_dir()
-                .map(|d| crate::util::load_json_resilient(&d.join("layouts.json")))
-                .unwrap_or_default();
+            // Per-folder layout memory (cached in RAM, refreshed on mtime/size change).
+            let layouts = cached_layouts();
             let feed = layouts.auto_group_downloads && crate::cloud_vfs::is_photo_feed(&path);
             let layout = layouts.get(&path).unwrap_or_else(|| folderfox_core::layouts::FolderLayout {
                 group: feed.then(|| "date".into()),
@@ -2296,7 +2341,7 @@ impl FilePane {
             self.listing.view = Arc::new(Vec::new());
         }
         let entries = Arc::make_mut(&mut self.listing.entries);
-        entries.retain(|e| !names.contains(e.key_ref().as_ref()));
+        entries.retain(|e| !names.contains(&crate::util::name_key(e.key_ref().as_ref())));
         entries.extend(changed.into_iter().filter_map(|(_, e)| e));
         crate::preview::forget_stats(dir);
         self.refresh_git(cx);
@@ -4067,7 +4112,7 @@ impl FilePane {
         if paths.is_empty() {
             paths.push(self.path.clone());
         }
-        if !paths.iter().all(|p| on_disk(p) && std::fs::symlink_metadata(p).is_ok()) {
+        if !paths.iter().all(|p| on_disk(p)) {
             window.push_notification(tr("Свойства есть только у файлов на диске"), cx);
             return;
         }
@@ -5540,6 +5585,10 @@ impl FilePane {
                         })
                         .await;
                     let _ = this.update(cx, |pane, cx| {
+                        const MAX_PROP_CACHE: usize = 6_000;
+                        if pane.prop_cache.len().saturating_add(fetched.len()) > MAX_PROP_CACHE {
+                            pane.prop_cache.clear();
+                        }
                         for (p, vals) in fetched {
                             pane.prop_pending.remove(&p);
                             pane.prop_cache.insert(p, vals);
@@ -6570,5 +6619,49 @@ mod grid_cache_tests {
         });
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[::gpui::test]
+    fn audit7_watch(cx: &mut ::gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::General::default());
+            crate::motion::init(cx);
+            crate::place_names::init(cx);
+            crate::tags::init(cx);
+            crate::prop_chooser::init(cx);
+            icons::IconCache::init(cx);
+            crate::preview::ThumbCache::init(cx);
+        });
+        let d = std::env::temp_dir().join(format!("audit7-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let names = ["note.txt", "Report.DOCX", "Смета.xlsx"];
+        for n in names {
+            std::fs::write(d.join(n), "original").unwrap();
+        }
+        let win = cx.add_window(|w, c| FilePane::new(d.clone(), w, c));
+        cx.run_until_parked();
+        let result = win
+            .update(cx, |pane, _, c| {
+                assert_eq!(pane.listing.rows.len(), 3);
+                let mut observed = Vec::new();
+                for n in names {
+                    let p = d.join(n);
+                    std::fs::write(&p, "edited").unwrap();
+                    pane.patch_listing(&d, vec![(n.to_string(), fs::entry_of(&p))], c);
+                    let count = |pane: &FilePane| pane.listing.entries.iter().filter(|e| e.name == n).count();
+                    let changed = count(pane);
+                    std::fs::remove_file(&p).unwrap();
+                    pane.patch_listing(&d, vec![(n.to_string(), fs::entry_of(&p))], c);
+                    let deleted = count(pane);
+                    observed.push((changed, deleted));
+                }
+                observed
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(result, vec![(1, 0); 3]);
     }
 }

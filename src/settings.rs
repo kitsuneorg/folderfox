@@ -1044,7 +1044,7 @@ impl SettingsView {
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     set_general(next.clone(), cx);
                                     crate::icons::IconCache::global(cx).update(cx, |c, cx| {
-                                        c.clear_cache();
+                                        c.clear_cache(cx);
                                         cx.notify();
                                     });
                                     cx.refresh_windows();
@@ -1074,7 +1074,7 @@ impl SettingsView {
                     .on_click(cx.listener(|_, _, _, cx| {
                         crate::icon_theme::rescan();
                         crate::icons::IconCache::global(cx).update(cx, |c, cx| {
-                            c.clear_cache();
+                            c.clear_cache(cx);
                             cx.notify();
                         });
                         cx.notify();

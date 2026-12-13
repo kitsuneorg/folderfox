@@ -302,6 +302,13 @@ struct PackCache {
     dir: PathBuf,
     /// lowercase stem ("folder", "pdf", "file") -> decoded BGRA GPUI RenderImage
     images: HashMap<String, Option<Arc<RenderImage>>>,
+    loading: std::collections::HashSet<String>,
+}
+
+pub enum PackLookup {
+    Hit(Arc<RenderImage>),
+    Miss,
+    NeedsLoad,
 }
 
 /// Base directory for theme & icon packs (`<config>/FolderFox/themes/`).
@@ -368,40 +375,76 @@ fn set_active_folder(pack_name: &str) {
         name: pack_name.to_string(),
         dir,
         images: HashMap::new(),
+        loading: std::collections::HashSet::new(),
     });
 }
 
-/// Looks up an icon override for a folder or file extension from the active icon pack.
-pub fn lookup(is_dir: bool, ext: &str) -> Option<Arc<RenderImage>> {
-    let mut g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = g.as_mut()?;
-    let key = if is_dir {
+fn pack_stem(is_dir: bool, ext: &str) -> String {
+    if is_dir {
         "folder".to_string()
     } else if ext.is_empty() {
         "file".to_string()
     } else {
         ext.to_ascii_lowercase()
+    }
+}
+
+/// Non-blocking cache lookup for custom folder icon packs (safe to call from `render()`).
+pub fn lookup_nonblocking(is_dir: bool, ext: &str) -> PackLookup {
+    let mut g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(cache) = g.as_mut() else {
+        return PackLookup::Miss;
     };
+    let key = pack_stem(is_dir, ext);
     if let Some(img) = cache.images.get(&key) {
-        if img.is_some() {
-            return img.clone();
+        if let Some(img) = img {
+            return PackLookup::Hit(img.clone());
         }
     } else {
-        let loaded = load_icon_from_dir(&cache.dir, &key);
-        cache.images.insert(key.clone(), loaded.clone());
-        if loaded.is_some() {
-            return loaded;
+        if cache.loading.insert(key) {
+            return PackLookup::NeedsLoad;
         }
+        return PackLookup::Miss;
     }
     if !is_dir && key != "file" {
         if let Some(img) = cache.images.get("file") {
-            return img.clone();
+            return match img {
+                Some(img) => PackLookup::Hit(img.clone()),
+                None => PackLookup::Miss,
+            };
         }
-        let loaded = load_icon_from_dir(&cache.dir, "file");
-        cache.images.insert("file".into(), loaded.clone());
-        return loaded;
+        if cache.loading.insert("file".into()) {
+            return PackLookup::NeedsLoad;
+        }
     }
-    None
+    PackLookup::Miss
+}
+
+/// Decodes the custom pack icon for `(is_dir, ext)` off the UI thread and stores it in `ACTIVE_PACK`.
+pub fn load_custom_key(is_dir: bool, ext: &str) -> bool {
+    let key = pack_stem(is_dir, ext);
+    let (pack_name, dir) = {
+        let g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = g.as_ref() else { return false };
+        (c.name.clone(), c.dir.clone())
+    };
+    let loaded = load_icon_from_dir(&dir, &key);
+    let fallback = if loaded.is_none() && !is_dir && key != "file" {
+        Some(load_icon_from_dir(&dir, "file"))
+    } else {
+        None
+    };
+    let mut g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(cache) = g.as_mut().filter(|c| c.name == pack_name) else {
+        return false;
+    };
+    cache.loading.remove(&key);
+    cache.images.insert(key, loaded.clone());
+    if let Some(fb) = fallback {
+        cache.loading.remove("file");
+        cache.images.entry("file".into()).or_insert(fb);
+    }
+    loaded.is_some() || cache.images.get("file").is_some_and(Option::is_some)
 }
 
 fn load_icon_from_dir(dir: &Path, stem: &str) -> Option<Arc<RenderImage>> {

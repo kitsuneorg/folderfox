@@ -75,7 +75,7 @@ impl rarchive::Sink for Sink<'_> {
         let target = self.st.dest.join(&rel);
         if e.is_dir {
             std::fs::create_dir_all(&target)?;
-            let mut first = self.st.first_out.lock().unwrap();
+            let mut first = self.st.first_out.lock().unwrap_or_else(|e| e.into_inner());
             if first.is_none() {
                 *first = Some(target);
             }
@@ -87,7 +87,7 @@ impl rarchive::Sink for Sink<'_> {
         let (file, actual) = crate::create_new_unique(&target)?;
         self.st.obs.begin_file(&rel_str);
         {
-            let mut first = self.st.first_out.lock().unwrap();
+            let mut first = self.st.first_out.lock().unwrap_or_else(|e| e.into_inner());
             if first.is_none() {
                 *first = Some(if self.st.inner.is_empty() || rel.components().count() == 1 {
                     actual.clone()
@@ -135,7 +135,7 @@ impl Sink<'_> {
     /// file is removed when the sink is dropped.
     fn check_cancel(&self) -> io::Result<()> {
         if self.st.obs.cancelled() {
-            *self.st.error.lock().unwrap() = Some(crate::CANCELLED.to_string());
+            *self.st.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::CANCELLED.to_string());
             return Err(io::Error::other(crate::CANCELLED));
         }
         Ok(())
@@ -186,12 +186,12 @@ pub fn extract(
         written: std::sync::atomic::AtomicU64::new(0),
     };
     if let Err(e) = a.extract_parallel(rarchive::threads(), || Sink { st: &st, open: None }) {
-        if let Some(err) = st.error.lock().unwrap().take() {
+        if let Some(err) = st.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
             return Err(err);
         }
         return Err(map_err(e));
     }
-    let out = st.first_out.into_inner().unwrap();
+    let out = st.first_out.into_inner().unwrap_or_else(|e| e.into_inner());
     out.ok_or_else(|| format!("Запись не найдена в RAR: {inner}"))
 }
 

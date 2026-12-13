@@ -86,20 +86,43 @@ pub fn disable() -> Result<(), String> {
     Ok(())
 }
 
+/// Decides whether `heal_on_startup` should touch an existing registration.
+/// If another working installation owns a live DLL, a second/portable copy must leave it alone.
+fn should_refresh_owner(reg_dll: &Path, current_exe: &Path) -> bool {
+    if !reg_dll.is_file() {
+        return true; // broken/dangling registration
+    }
+    let owner_txt = reg_dll.with_file_name("folderfox-exe.txt");
+    let Ok(owner) = std::fs::read_to_string(&owner_txt) else {
+        return false; // live DLL with unknown owner: keep working registration intact
+    };
+    let owner_path = PathBuf::from(owner.trim());
+    if owner_path.as_os_str().is_empty() || !owner_path.is_file() {
+        return true; // previous owner installation is gone
+    }
+    owner_path.to_string_lossy().eq_ignore_ascii_case(&current_exe.to_string_lossy())
+}
+
 /// Self-heal on startup: if registered to a missing DLL, either re-register to
 /// this build's DLL or cleanly remove the dangling registration so other apps
-/// never crash on Open/Save!
+/// never crash on Open/Save. Never disrupts another working installation.
 pub fn heal_on_startup(folderfox_exe: &Path) {
-    let ours = |c: &str| {
-        registered_path(c).is_some_and(|p| p.to_ascii_lowercase().contains("folderfox_dialog.dll"))
-    };
-    let n_ours = [CLSID_OPEN, CLSID_SAVE].iter().filter(|c| ours(c)).count();
-    if n_ours == 0 {
+    let paths: Vec<String> = [CLSID_OPEN, CLSID_SAVE]
+        .iter()
+        .filter_map(|c| registered_path(c))
+        .filter(|p| p.to_ascii_lowercase().contains("folderfox_dialog.dll"))
+        .collect();
+    if paths.is_empty() {
         return; // feature disabled: never register from here
     }
-    if n_ours == 2 {
-        // Currently enabled: refresh to this build's DLL, or drop a broken registration.
-        if enable(folderfox_exe).is_err() {
+    if paths.len() == 2 {
+        let all_live = paths.iter().all(|p| Path::new(p).is_file());
+        let same_owner = paths.iter().all(|p| should_refresh_owner(Path::new(p), folderfox_exe));
+        if all_live && !same_owner {
+            return; // another working installation owns the registration: leave it intact
+        }
+        if enable(folderfox_exe).is_err() && !all_live {
+            // Only drop the registration if the existing DLL is genuinely missing/dangling.
             let _ = disable();
         }
     } else {

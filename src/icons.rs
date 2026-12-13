@@ -117,7 +117,11 @@ impl IconCache {
                     for (key, generation, image) in batch {
                         if generation == cache.pack_gen {
                             cache.pack_pending.remove(&key);
-                            cache.pack.insert(key, image);
+                            if let Some(Some(old)) = cache.pack.insert(key, image) {
+                                cx.drop_image(old, None);
+                            }
+                        } else if let Some(img) = image {
+                            cx.drop_image(img, None);
                         }
                     }
                     cx.notify();
@@ -144,10 +148,25 @@ impl IconCache {
                         if matches!(key, IconKey::Path(_)) {
                             cache.path_icons += 1;
                         }
-                        cache.map.insert(key, image);
+                        if let Some(Some(old)) = cache.map.insert(key, image) {
+                            cx.drop_image(old, None);
+                        }
                     }
                     if cache.path_icons > MAX_PATH_ICONS {
-                        cache.map.retain(|k, _| !matches!(k, IconKey::Path(_)));
+                        let mut dropped = Vec::new();
+                        cache.map.retain(|k, v| {
+                            if matches!(k, IconKey::Path(_)) {
+                                if let Some(img) = v.take() {
+                                    dropped.push(img);
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        for img in dropped {
+                            cx.drop_image(img, None);
+                        }
                         cache.path_icons = 0;
                     }
                     cx.notify();
@@ -173,7 +192,7 @@ impl IconCache {
 
     /// Like `get`, for an icon drawn `px` logical pixels wide (the size only
     /// matters for freedesktop themes, which have per-size files).
-    pub fn get_sized(&mut self, key: IconKey, px: f32, _: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    pub fn get_sized(&mut self, key: IconKey, px: f32, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         if crate::icon_theme::freedesktop_active() {
             match self.pack_get(&key, px) {
                 PackState::Loading => return None,
@@ -181,19 +200,29 @@ impl IconCache {
                 PackState::Missing => {}
             }
         }
-        // Custom user icon packs take priority for folders and extensions.
-        match &key {
-            IconKey::Folder => {
-                if let Some(img) = crate::icon_theme::lookup(true, "") {
-                    return Some(img);
+        // Custom user icon packs take priority for folders and extensions (decoded off the UI thread).
+        let custom_req = match &key {
+            IconKey::Folder => Some((true, String::new())),
+            IconKey::Ext(ext) => Some((false, ext.clone())),
+            IconKey::Path(_) => None,
+        };
+        if let Some((is_dir, ext)) = custom_req {
+            match crate::icon_theme::lookup_nonblocking(is_dir, &ext) {
+                crate::icon_theme::PackLookup::Hit(img) => return Some(img),
+                crate::icon_theme::PackLookup::Miss => {}
+                crate::icon_theme::PackLookup::NeedsLoad => {
+                    cx.spawn(async move |this, cx| {
+                        let loaded = cx
+                            .background_spawn(async move { crate::icon_theme::load_custom_key(is_dir, &ext) })
+                            .await;
+                        if loaded {
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        }
+                    })
+                    .detach();
+                    return None;
                 }
             }
-            IconKey::Ext(ext) => {
-                if let Some(img) = crate::icon_theme::lookup(false, ext) {
-                    return Some(img);
-                }
-            }
-            IconKey::Path(_) => {}
         }
         if let Some(icon) = self.map.get(&key) {
             return icon.clone();
@@ -234,10 +263,18 @@ impl IconCache {
         PackState::Missing
     }
 
-    pub fn clear_cache(&mut self) {
-        self.pack.clear();
+    pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        for (_, img) in self.pack.drain() {
+            if let Some(img) = img {
+                cx.drop_image(img, None);
+            }
+        }
         self.pack_pending.clear();
-        self.map.clear();
+        for (_, img) in self.map.drain() {
+            if let Some(img) = img {
+                cx.drop_image(img, None);
+            }
+        }
         self.pending.clear();
         self.path_icons = 0;
     }

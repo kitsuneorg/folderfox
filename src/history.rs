@@ -27,6 +27,64 @@ pub enum UndoEntry {
     /// redo puts it where the user put it, never in the hidden folder.
     MoveBack(Vec<(PathBuf, PathBuf, PathBuf)>),
     Copy(Vec<PathBuf>),
+    /// Manifest of files and newly created directories from a Copy job:
+    /// Undo only trashes files that are still unchanged and removes only empty dirs.
+    CopyManifest {
+        files: Vec<CopiedFile>,
+        dirs: Vec<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopiedFile {
+    pub path: PathBuf,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+    pub sha256: Option<[u8; 32]>,
+}
+
+impl CopiedFile {
+    pub fn from_disk(path: PathBuf, sha256: Option<[u8; 32]>) -> Self {
+        let meta = std::fs::symlink_metadata(&path).ok();
+        let len = meta.as_ref().map_or(0, |m| m.len());
+        let modified = meta.as_ref().and_then(|m| m.modified().ok());
+        Self { path, len, modified, sha256 }
+    }
+
+    pub fn unchanged_on_disk(&self) -> bool {
+        use sha2::Digest as _;
+        use std::io::Read as _;
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return self.sha256.is_none();
+        }
+        if !meta.is_file() || meta.len() != self.len {
+            return false;
+        }
+        if self.modified.is_some() && meta.modified().ok() != self.modified {
+            return false;
+        }
+        if let Some(expected) = self.sha256 {
+            let Ok(mut f) = std::fs::File::open(&self.path) else {
+                return false;
+            };
+            let mut hasher = sha2::Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => hasher.update(&buf[..n]),
+                    Err(_) => return false,
+                }
+            }
+            if hasher.finalize().as_slice() != expected.as_slice() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +305,49 @@ fn apply_inverse_with(
             crate::ops::trash_paths(&existing)?;
             let dirs = collect_dirs(existing.iter().cloned());
             Ok((None, UndoResult { message: trf("Копии отправлены в корзину ({})", &[&existing.len()]), affected_dirs: dirs }))
+        }
+        UndoEntry::CopyManifest { files, dirs } => {
+            let mut to_trash = Vec::new();
+            let mut kept_modified = 0usize;
+            for f in files {
+                if std::fs::symlink_metadata(&f.path).is_err() {
+                    continue;
+                }
+                if f.unchanged_on_disk() {
+                    to_trash.push(f.path.clone());
+                } else {
+                    kept_modified += 1;
+                }
+            }
+            if !to_trash.is_empty() {
+                crate::ops::trash_paths(&to_trash)?;
+            }
+            let mut removed_dirs = 0usize;
+            let mut kept_dirs = 0usize;
+            for d in dirs.iter().rev() {
+                if std::fs::symlink_metadata(d).is_err() {
+                    continue;
+                }
+                if std::fs::remove_dir(d).is_ok() {
+                    removed_dirs += 1;
+                } else {
+                    kept_dirs += 1;
+                }
+            }
+            let removed_total = to_trash.len() + removed_dirs;
+            let affected = collect_dirs(to_trash.iter().cloned().chain(dirs.iter().cloned()));
+            if removed_total == 0 && kept_modified == 0 && kept_dirs == 0 {
+                return Err(tr("Скопированные файлы не найдены").to_string());
+            }
+            let msg = if kept_modified > 0 || kept_dirs > 0 {
+                trf(
+                    "Копии отправлены в корзину ({}); изменённые или новые элементы сохранены",
+                    &[&removed_total],
+                )
+            } else {
+                trf("Копии отправлены в корзину ({})", &[&removed_total])
+            };
+            Ok((None, UndoResult { message: msg, affected_dirs: affected }))
         }
     }
 }

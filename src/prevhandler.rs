@@ -61,7 +61,7 @@ use std::path::PathBuf;
 
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CLSIDFromString, STGM_READ, STGM_SHARE_DENY_NONE,
+        CLSCTX_LOCAL_SERVER, CLSIDFromString, STGM_READ, STGM_SHARE_DENY_NONE,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::PropertiesSystem::{IInitializeWithFile, IInitializeWithStream};

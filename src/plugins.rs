@@ -129,8 +129,26 @@ fn data_dir(id: &str) -> Option<PathBuf> {
 
 static LIST: Mutex<Option<Arc<Vec<Installed>>>> = Mutex::new(None);
 
+/// Restores any `.old-<id>` plugin folder left behind by an interrupted or doubly-failed update.
+fn recover_old_plugins(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_prefix(".old-")) else { continue };
+        if id.is_empty() || id == "data" {
+            continue;
+        }
+        let home = root.join(id);
+        if !home.exists() {
+            let _ = std::fs::rename(entry.path(), &home);
+        }
+    }
+}
+
 fn scan() -> Vec<Installed> {
-    let Some(entries) = root().and_then(|r| std::fs::read_dir(r).ok()) else { return Vec::new() };
+    let Some(root_dir) = root() else { return Vec::new() };
+    recover_old_plugins(&root_dir);
+    let Ok(entries) = std::fs::read_dir(&root_dir) else { return Vec::new() };
     let mut out: Vec<Installed> = entries
         .flatten()
         .filter_map(|e| {
@@ -374,11 +392,17 @@ fn install_into(
     }
     let io = |e: std::io::Error| e.to_string();
     let (fresh, old) = (root.join(format!(".new-{}", manifest.id)), root.join(format!(".old-{}", manifest.id)));
-    for dir in [&fresh, &old] {
-        if dir.exists() {
-            std::fs::remove_dir_all(dir).map_err(io)?;
-        }
+    let home = root.join(&manifest.id);
+    if old.exists() && !home.exists() {
+        let _ = std::fs::rename(&old, &home);
     }
+    if fresh.exists() {
+        std::fs::remove_dir_all(&fresh).map_err(io)?;
+    }
+    if old.exists() && home.exists() {
+        std::fs::remove_dir_all(&old).map_err(io)?;
+    }
+    let mut keep_old_backup = false;
     let made = (|| {
         std::fs::create_dir_all(&fresh).map_err(io)?;
         std::fs::write(fresh.join(PACKAGE), zip).map_err(io)?;
@@ -394,18 +418,25 @@ fn install_into(
             }
         }
         stop(&manifest.id);
-        let home = root.join(&manifest.id);
-        if home.exists() {
+        let had_old = home.exists();
+        if had_old {
             std::fs::rename(&home, &old).map_err(io)?;
         }
         if let Err(e) = std::fs::rename(&fresh, &home) {
-            let _ = std::fs::rename(&old, &home);
+            if had_old
+                && let Err(rb_err) = std::fs::rename(&old, &home)
+            {
+                keep_old_backup = true;
+                return Err(format!("{e}; {rb_err}"));
+            }
             return Err(e.to_string());
         }
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&fresh);
-    let _ = std::fs::remove_dir_all(&old);
+    if !keep_old_backup && (made.is_ok() || home.exists()) {
+        let _ = std::fs::remove_dir_all(&old);
+    }
     made.map(|_| manifest.id.clone())
 }
 
@@ -970,5 +1001,18 @@ pub(crate) mod tests {
         assert!(lines.contains(&ToPlugin::Cancel { job: "1".into() }));
         assert!(lines.contains(&ToPlugin::Pause { job: "1".into(), on: true }));
         lock(&crate::ops::JOBS).retain(|j| j.id != job.id);
+    }
+
+    #[test]
+    fn recover_old_plugins_restores_backup_when_home_missing() {
+        let dir = std::env::temp_dir().join(format!("ff-plug-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old = dir.join(".old-demo");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("marker.txt"), b"v1").unwrap();
+        recover_old_plugins(&dir);
+        assert!(!old.exists(), ".old backup must be moved back into place");
+        assert_eq!(std::fs::read(dir.join("demo/marker.txt")).unwrap(), b"v1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

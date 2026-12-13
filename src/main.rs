@@ -334,7 +334,7 @@ fn main() {
                 if settings::General::get(cx).keep_in_tray {
                     // Trim caches & working set so background tray mode uses minimal RAM.
                     index::release_memory();
-                    icons::IconCache::global(cx).update(cx, |c, _| c.clear_cache());
+                    icons::IconCache::global(cx).update(cx, |c, cx| c.clear_cache(cx));
                     preview::ThumbCache::global(cx).update(cx, |c, cx| c.clear_all(cx));
                     folderfox_win::memory::trim_working_set();
                     return;
@@ -342,7 +342,7 @@ fn main() {
                 #[cfg(target_os = "linux")]
                 if settings::General::get(cx).keep_in_tray {
                     index::release_memory();
-                    icons::IconCache::global(cx).update(cx, |c, _| c.clear_cache());
+                    icons::IconCache::global(cx).update(cx, |c, cx| c.clear_cache(cx));
                     preview::ThumbCache::global(cx).update(cx, |c, cx| c.clear_all(cx));
                     linux_ext::trim_memory();
                     return;

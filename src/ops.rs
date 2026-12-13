@@ -266,16 +266,40 @@ async fn open_for_report(path: &Path) -> OpenOutcome {
     }
 }
 
+static OPEN_ARC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OPEN_ARC_CACHE: std::sync::Mutex<Option<std::collections::HashMap<(String, String), (PathBuf, u64, Option<std::time::SystemTime>)>>> =
+    std::sync::Mutex::new(None);
+
 /// Resolves archive members into a private temp folder, returning `(local_path, from_archive)`.
+/// Reuses an existing extracted file only when it is completely unmodified; otherwise extracts
+/// into a fresh unique directory so edits saved by an external editor are never erased.
 fn prepare_open_target(path: &Path) -> Result<(PathBuf, bool), String> {
     if let Some((arc, inner)) = crate::fs::archive::split(path).filter(|(_, i)| !i.is_empty()) {
-        let dir = open_temp_dir(&arc.to_string_lossy(), &inner);
-        let _ = std::fs::create_dir_all(&dir);
-        let leaf = inner.rsplit('/').next().unwrap_or(&inner);
-        if !leaf.is_empty() && !leaf.contains(['/', '\\']) && leaf != "." && leaf != ".." {
-            let _ = std::fs::remove_file(dir.join(leaf));
+        let key = (arc.to_string_lossy().into_owned(), inner.clone());
+        if let Some((cached, len, mtime)) = OPEN_ARC_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&key).cloned())
+            && let Ok(meta) = std::fs::symlink_metadata(&cached)
+            && meta.is_file()
+            && meta.len() == len
+            && meta.modified().ok() == mtime
+        {
+            return Ok((cached, true));
         }
+        let seq = OPEN_ARC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = open_temp_dir(&key.0, &key.1).join(format!("{}-{seq}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
         let out = crate::fs::archive::extract(&arc, &inner, &dir)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&out) {
+            let mut g = OPEN_ARC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let map = g.get_or_insert_with(std::collections::HashMap::new);
+            if map.len() > 256 {
+                map.clear();
+            }
+            map.insert(key, (out.clone(), meta.len(), meta.modified().ok()));
+        }
         return Ok((out, true));
     }
     Ok((path.to_path_buf(), false))
@@ -2724,7 +2748,8 @@ mod tests {
 
         // Skip: the user's a.txt and box/ are not the job's to undo.
         let job = job_with(FileOp::Copy, &sources, &dst, Conflict::Skip);
-        let Some(UndoEntry::Copy(mut got)) = run_job_undo(&job, &sources, &dst).unwrap() else { panic!() };
+        let Some(UndoEntry::CopyManifest { files, .. }) = run_job_undo(&job, &sources, &dst).unwrap() else { panic!() };
+        let mut got: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
         got.sort();
         assert_eq!(got, vec![dst.join("b.txt"), dst.join("box/in.txt")]);
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "mine");
@@ -2733,7 +2758,8 @@ mod tests {
         std::fs::remove_file(dst.join("b.txt")).unwrap();
         std::fs::remove_file(dst.join("box/in.txt")).unwrap();
         let job = job_with(FileOp::Copy, &sources[..1], &dst, Conflict::Rename);
-        let Some(UndoEntry::Copy(got)) = run_job_undo(&job, &sources[..1], &dst).unwrap() else { panic!() };
+        let Some(UndoEntry::CopyManifest { files, .. }) = run_job_undo(&job, &sources[..1], &dst).unwrap() else { panic!() };
+        let got: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
         assert_eq!(got, vec![dst.join("a (копия).txt")]);
 
         // Move with keep both: undo brings back the moved copy only; a
@@ -3011,6 +3037,82 @@ mod tests {
             assert!(r.is_err(), "late destination must fail with AlreadyExists instead of overwriting");
             assert_eq!(std::fs::read_to_string(&to).unwrap(), "other");
         });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn audit7_merge_undo() {
+        let d = tmp("audit7-merge");
+        let from = d.join("src/box");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(dst.join("box")).unwrap();
+        std::fs::write(from.join("a"), "A").unwrap();
+        std::fs::write(dst.join("box/b"), "B").unwrap();
+        let src = vec![from.clone()];
+        let j = job_with(FileOp::Move, &src, &dst, Conflict::Skip);
+        let mut done = queue::Done::default();
+        let u = queue::run_job_undo_into(&j, &src, &dst, &mut done).unwrap();
+        assert!(dst.join("box/a").exists());
+        assert!(dst.join("box/b").exists());
+        let entry = u.expect("successful merge Move must record Undo entry");
+        crate::history::record(entry);
+        let _ = crate::history::undo().expect("undo of merged Move must restore a");
+        assert_eq!(std::fs::read_to_string(from.join("a")).unwrap(), "A");
+        assert!(!dst.join("box/a").exists());
+        assert_eq!(std::fs::read_to_string(dst.join("box/b")).unwrap(), "B");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copy_manifest_undo_preserves_edited_and_added_files() {
+        let d = tmp("copy-manifest-undo");
+        let src = d.join("src/folder");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("untouched.txt"), b"same").unwrap();
+        std::fs::write(src.join("edited.txt"), b"orig").unwrap();
+
+        let sources = vec![src.clone()];
+        let j = job_with(FileOp::Copy, &sources, &dst, Conflict::Skip);
+        let entry = run_job_undo(&j, &sources, &dst).unwrap().expect("CopyManifest recorded");
+
+        std::fs::write(dst.join("folder/edited.txt"), b"user-edits!").unwrap();
+        std::fs::write(dst.join("folder/new_doc.txt"), b"brand-new").unwrap();
+
+        crate::history::record(entry);
+        let res = crate::history::undo().expect("undo must succeed while preserving user changes");
+        assert!(res.message.contains("сохранены") || res.message.contains("kept"), "{}", res.message);
+        assert!(!dst.join("folder/untouched.txt").exists(), "unmodified copy must be trashed");
+        assert_eq!(std::fs::read(dst.join("folder/edited.txt")).unwrap(), b"user-edits!");
+        assert_eq!(std::fs::read(dst.join("folder/new_doc.txt")).unwrap(), b"brand-new");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn archive_reopen_preserves_edits_in_first_working_copy() {
+        let d = tmp("arc-reopen");
+        let arc = d.join("sample.zip");
+        {
+            let f = std::fs::File::create(&arc).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file("note.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut z, b"archive-v1").unwrap();
+            z.finish().unwrap();
+        }
+        let virtual_path = arc.join("note.txt");
+        let (first, from_arc1) = super::prepare_open_target(&virtual_path).unwrap();
+        assert!(from_arc1);
+        assert_eq!(std::fs::read(&first).unwrap(), b"archive-v1");
+
+        std::fs::write(&first, b"user-saved-edit").unwrap();
+
+        let (second, from_arc2) = super::prepare_open_target(&virtual_path).unwrap();
+        assert!(from_arc2);
+        assert_ne!(first, second, "reopening after edit must use a new working copy");
+        assert_eq!(std::fs::read(&first).unwrap(), b"user-saved-edit", "previous edits must survive");
+        assert_eq!(std::fs::read(&second).unwrap(), b"archive-v1");
         let _ = std::fs::remove_dir_all(&d);
     }
 

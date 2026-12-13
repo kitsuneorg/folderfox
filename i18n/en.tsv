@@ -2273,3 +2273,5 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Слишком длинная строка ответа	HTTP status line too long
 Слишком длинный заголовок ответа	HTTP response header too long
 Слишком много заголовков ответа	Too many HTTP response headers
+Копии отправлены в корзину ({}); изменённые или новые элементы сохранены	Copies moved to Trash ({}); modified or new items were kept
+не удалось запустить потоки распаковки	could not spawn extraction worker threads
