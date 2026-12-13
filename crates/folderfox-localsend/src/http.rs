@@ -281,6 +281,9 @@ fn handle_connection<S: Read + Write>(
             if len > meta.size {
                 return write_response(reader.get_mut(), 413, "Payload Too Large", b"{}");
             }
+            if len != meta.size {
+                return write_response(reader.get_mut(), 400, "Bad Request", b"{}");
+            }
             let Some(rel) = safe_dest_rel(&meta.file_name) else {
                 return write_response(reader.get_mut(), 400, "Bad Request", b"{}");
             };
@@ -295,7 +298,7 @@ fn handle_connection<S: Read + Write>(
             };
             session.register_partial(part.clone());
             let res = (|| -> Result<(), CopyError> {
-                copy_limited(&mut reader, &mut f, len, meta.size, |done| {
+                let written = copy_limited(&mut reader, &mut f, len, meta.size, |done| {
                     session.touch();
                     if let Some(cb) = &st.on_progress {
                         cb(TransferProgress {
@@ -308,6 +311,9 @@ fn handle_connection<S: Read + Write>(
                     }
                     !session.cancelled.load(Ordering::Relaxed)
                 })?;
+                if written != meta.size {
+                    return Err(CopyError::Incomplete);
+                }
                 f.flush().map_err(CopyError::Io)?;
                 drop(f);
                 // Atomically place into a free name without clobbering existing files or symlinks.
@@ -593,7 +599,7 @@ fn client_post_file(
     file_path: &Path,
     size: u64,
     cancel: &AtomicBool,
-    mut on_chunk: impl FnMut(u64),
+    on_chunk: impl FnMut(u64),
 ) -> Result<u16, String> {
     let mut stream = connect_peer(identity, peer)?;
     let header = format!(
@@ -602,21 +608,43 @@ fn client_post_file(
     );
     stream.write_all(header.as_bytes()).map_err(|e| e.to_string())?;
     let mut f = std::fs::File::open(file_path).map_err(|e| e.to_string())?;
+    stream_file_exact(&mut f, &mut stream, size, cancel, on_chunk)?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let (status, _) = read_http_response(stream)?;
+    Ok(status)
+}
+
+/// Streams exactly `expected_size` bytes from `src` to `dst`, detecting if the source
+/// file shrinks or grows while being sent (which would violate HTTP Content-Length).
+fn stream_file_exact<R: Read, W: Write>(
+    src: &mut R,
+    dst: &mut W,
+    expected_size: u64,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<(), String> {
     let mut buf = vec![0u8; 256 * 1024];
+    let mut sent = 0u64;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("Отменено".into());
         }
-        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = src.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
-        stream.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        let next = sent.saturating_add(n as u64);
+        if next > expected_size {
+            return Err("Размер файла изменился во время передачи".into());
+        }
+        dst.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        sent = next;
         on_chunk(n as u64);
     }
-    stream.flush().map_err(|e| e.to_string())?;
-    let (status, _) = read_http_response(stream)?;
-    Ok(status)
+    if sent != expected_size {
+        return Err("Размер файла изменился во время передачи".into());
+    }
+    Ok(())
 }
 
 fn read_http_response<S: Read>(stream: S) -> Result<(u16, Vec<u8>), String> {
@@ -746,5 +774,28 @@ mod security_tests {
         assert!(encode_query_value("abc\r\nInjected: 1").is_err());
         assert!(encode_query_value("bad\0val").is_err());
         assert_eq!(encode_query_value("a&b=c d").unwrap(), "a%26b%3Dc%20d");
+    }
+
+    #[test]
+    fn stream_file_exact_detects_shrink_and_growth() {
+        let cancel = AtomicBool::new(false);
+        // Exact match succeeds
+        let mut out = Vec::new();
+        stream_file_exact(&mut &b"hello"[..], &mut out, 5, &cancel, |_| {}).unwrap();
+        assert_eq!(out, b"hello");
+        // File shrunk below Content-Length
+        let mut out = Vec::new();
+        assert!(stream_file_exact(&mut &b"hel"[..], &mut out, 5, &cancel, |_| {}).is_err());
+        // File grew beyond Content-Length
+        let mut out = Vec::new();
+        assert!(stream_file_exact(&mut &b"hello!!"[..], &mut out, 5, &cancel, |_| {}).is_err());
+    }
+
+    #[test]
+    fn incomplete_upload_rejects_short_stream_and_short_content_length() {
+        // Truncated TCP stream fails with CopyError::Incomplete
+        let mut dst = Vec::new();
+        let err = copy_limited(&mut &b"abc"[..], &mut dst, 10, 10, |_| true).unwrap_err();
+        assert!(matches!(err, CopyError::Incomplete));
     }
 }

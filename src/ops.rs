@@ -36,35 +36,46 @@ pub fn open_reporting(path: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpu
     open_all_reporting(vec![path], window, cx);
 }
 
+/// Cap concurrent bulk file-open launches so opening dozens of files never floods threads/processes.
+const MAX_CONCURRENT_OPENS: usize = 6;
+
 enum OpenOutcome {
     Done,
     Failed(String),
     #[cfg(not(windows))]
-    Running(futures::channel::oneshot::Receiver<Result<(), String>>),
+    Running {
+        rx: futures::channel::oneshot::Receiver<Result<(), String>>,
+        recent: Option<PathBuf>,
+    },
 }
 
-/// Resolve cloud items and open files off the window thread. Immediate launch
-/// errors are grouped into one notification in selection order; on Linux,
-/// long-lived `xdg-open` processes are still watched so late errors are reported
-/// without holding up the initial notification.
+/// Resolve cloud items and open files off the window thread with bounded
+/// concurrency. Immediate launch errors are grouped into one notification in
+/// selection order; on Linux, long-lived `xdg-open` processes are watched in a
+/// detached task that records Recent Files on clean exit and batches late errors.
 pub fn open_all_reporting(paths: Vec<PathBuf>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use futures::StreamExt as _;
     use gpui_kit::{AppContext as _, component::WindowExt as _};
     let total = paths.len();
     let task = cx.background_spawn(async move {
-        let results = futures::future::join_all(paths.into_iter().map(|path| async move {
-            let name = crate::fs::display_name(&path);
-            (name, open_for_report(&path).await)
-        }))
-        .await;
+        let mut results: Vec<(usize, String, OpenOutcome)> = futures::stream::iter(paths.into_iter().enumerate())
+            .map(|(idx, path)| async move {
+                let name = crate::fs::display_name(&path);
+                (idx, name, open_for_report(&path).await)
+            })
+            .buffer_unordered(MAX_CONCURRENT_OPENS)
+            .collect()
+            .await;
+        results.sort_by_key(|(idx, _, _)| *idx);
         let mut failed = Vec::new();
         #[cfg(not(windows))]
-        let mut late: Vec<(String, futures::channel::oneshot::Receiver<Result<(), String>>)> = Vec::new();
-        for (name, outcome) in results {
+        let mut late: Vec<(usize, String, Option<PathBuf>, futures::channel::oneshot::Receiver<Result<(), String>>)> = Vec::new();
+        for (idx, name, outcome) in results {
             match outcome {
                 OpenOutcome::Done => {}
                 OpenOutcome::Failed(e) => failed.push((name, e)),
                 #[cfg(not(windows))]
-                OpenOutcome::Running(rx) => late.push((name, rx)),
+                OpenOutcome::Running { rx, recent } => late.push((idx, name, recent, rx)),
             }
         }
         #[cfg(not(windows))]
@@ -86,14 +97,36 @@ pub fn open_all_reporting(paths: Vec<PathBuf>, window: &mut gpui_kit::Window, cx
                 let _ = cx.update(|window, cx| window.push_notification(msg, cx));
             }
             #[cfg(not(windows))]
-            for (name, rx) in late {
-                let cx = cx.clone();
-                let _ = cx.spawn(async move |cx| {
-                    if let Ok(Err(e)) = rx.await {
-                        let msg = crate::i18n::trf("Не удалось открыть {}: {}", &[&name, &crate::i18n::say(&e)]);
+            if !late.is_empty() {
+                // Watch all long-lived xdg-open processes in one detached task:
+                // add to Recent Files on clean exit and batch any late errors into one toast.
+                let batch_task = cx.background_executor().spawn(async move {
+                    let mut pending: futures::stream::FuturesUnordered<_> = late
+                        .into_iter()
+                        .map(|(idx, name, recent, rx)| async move { (idx, name, recent, rx.await) })
+                        .collect();
+                    let mut late_failed: Vec<(usize, String, String)> = Vec::new();
+                    while let Some((idx, name, recent, res)) = pending.next().await {
+                        match res {
+                            Ok(Ok(())) => {
+                                if let Some(p) = recent {
+                                    crate::recent_files::add(&p);
+                                }
+                            }
+                            Ok(Err(e)) => late_failed.push((idx, name, e)),
+                            Err(_) => {}
+                        }
+                    }
+                    late_failed.sort_by_key(|(idx, _, _)| *idx);
+                    late_failed.into_iter().map(|(_, n, e)| (n, e)).collect::<Vec<_>>()
+                });
+                cx.spawn(async move |cx| {
+                    let late_failed = batch_task.await;
+                    if let Some(msg) = open_failures_message(&late_failed, total) {
                         let _ = cx.update(|window, cx| window.push_notification(msg, cx));
                     }
-                });
+                })
+                .detach();
             }
         })
         .detach();
@@ -119,8 +152,6 @@ async fn open_for_report(path: &Path) -> OpenOutcome {
     }
     #[cfg(not(windows))]
     {
-        // xdg-open can stay alive for the lifetime of the app. Keep its
-        // wait out of the executor and launch the rest of the selection.
         let (tx, rx) = futures::channel::oneshot::channel();
         if let Err(e) = std::thread::Builder::new().spawn(move || {
             let _ = tx.send(open_with_late(&local));
@@ -134,8 +165,8 @@ async fn open_for_report(path: &Path) -> OpenOutcome {
     }
 }
 
-#[cfg(not(windows))]
-fn open_with_late(path: &Path) -> OpenOutcome {
+/// Resolves archive members into a private temp folder, returning `(local_path, from_archive)`.
+fn prepare_open_target(path: &Path) -> Result<(PathBuf, bool), String> {
     if let Some((arc, inner)) = crate::fs::archive::split(path).filter(|(_, i)| !i.is_empty()) {
         let dir = open_temp_dir(&arc.to_string_lossy(), &inner);
         let _ = std::fs::create_dir_all(&dir);
@@ -143,16 +174,29 @@ fn open_with_late(path: &Path) -> OpenOutcome {
         if !leaf.is_empty() && !leaf.contains(['/', '\\']) && leaf != "." && leaf != ".." {
             let _ = std::fs::remove_file(dir.join(leaf));
         }
-        return match crate::fs::archive::extract(&arc, &inner, &dir) {
-            Ok(out) => imp::open_wait_or_watch(&out),
-            Err(e) => OpenOutcome::Failed(e),
-        };
+        let out = crate::fs::archive::extract(&arc, &inner, &dir)?;
+        return Ok((out, true));
     }
-    let outcome = imp::open_wait_or_watch(path);
-    if !matches!(outcome, OpenOutcome::Failed(_)) {
-        crate::recent_files::add(path);
+    Ok((path.to_path_buf(), false))
+}
+
+#[cfg(not(windows))]
+fn open_with_late(path: &Path) -> OpenOutcome {
+    let (target, from_archive) = match prepare_open_target(path) {
+        Ok(v) => v,
+        Err(e) => return OpenOutcome::Failed(e),
+    };
+    let recent = (!from_archive).then(|| path.to_path_buf());
+    match imp::open_wait_or_watch(&target) {
+        OpenOutcome::Done => {
+            if let Some(p) = recent {
+                crate::recent_files::add(&p);
+            }
+            OpenOutcome::Done
+        }
+        OpenOutcome::Running { rx, .. } => OpenOutcome::Running { rx, recent },
+        OpenOutcome::Failed(e) => OpenOutcome::Failed(e),
     }
-    outcome
 }
 
 /// What the user is told about files that did not open out of `total`.
@@ -167,19 +211,11 @@ fn open_failures_message(failed: &[(String, String)], total: usize) -> Option<St
 }
 
 fn open_with(path: &Path, open: fn(&Path) -> Result<(), String>) -> Result<(), String> {
-    // A file inside an archive is extracted to a private temp folder first.
-    if let Some((arc, inner)) = crate::fs::archive::split(path).filter(|(_, i)| !i.is_empty()) {
-        let dir = open_temp_dir(&arc.to_string_lossy(), &inner);
-        let _ = std::fs::create_dir_all(&dir);
-        let leaf = inner.rsplit('/').next().unwrap_or(&inner);
-        if !leaf.is_empty() && !leaf.contains(['/', '\\']) && leaf != "." && leaf != ".." {
-            let _ = std::fs::remove_file(dir.join(leaf));
-        }
-        let out = crate::fs::archive::extract(&arc, &inner, &dir)?;
-        return open(&out);
+    let (target, from_archive) = prepare_open_target(path)?;
+    open(&target)?;
+    if !from_archive {
+        crate::recent_files::add(path);
     }
-    open(path)?;
-    crate::recent_files::add(path);
     Ok(())
 }
 
@@ -377,18 +413,22 @@ fn run_inner(
         start_job(op, sources, dest.clone(), tx);
         return rx;
     }
-    if op == FileOp::DeletePermanently
-        && let Some(bad) = sources.iter().find(|p| is_protected_delete_target(p))
-    {
-        let _ = tx.send(Err(crate::i18n::trf("Запрещено безвозвратное удаление системного каталога: {}", &[&bad.display()])));
-        return rx;
-    }
     // Plain deletes and trashing are jobs too (progress, pause, cancel); the
-    // shell path (phones) keeps the shell's own dialog.
+    // shell path (phones) keeps the shell's own dialog. Protected-path validation
+    // runs inside the background worker so mass deletes never stall the UI thread.
     if !shell && matches!(op, FileOp::Recycle | FileOp::DeletePermanently) {
         return queue::start_delete_job(op, sources);
     }
     std::thread::spawn(move || {
+        if op == FileOp::DeletePermanently
+            && let Some(bad) = sources.iter().find(|p| is_protected_delete_target(p))
+        {
+            let _ = tx.send(Err(crate::i18n::trf(
+                "Запрещено безвозвратное удаление системного каталога: {}",
+                &[&bad.display()],
+            )));
+            return;
+        }
         let result = if shell {
             imp::shell_op(op, &sources, dest.as_deref())
         } else {
@@ -1533,10 +1573,14 @@ mod imp {
     static CLIPBOARD: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
 
     pub(super) fn open_wait_or_watch(path: &Path) -> super::OpenOutcome {
+        open_cmd_or_watch("xdg-open", &[path.as_os_str()], std::time::Duration::from_millis(1500))
+    }
+
+    fn open_cmd_or_watch(program: &str, args: &[&std::ffi::OsStr], initial_wait: std::time::Duration) -> super::OpenOutcome {
         use std::process::Stdio;
         use std::time::{Duration, Instant};
-        let mut child = match Command::new("xdg-open")
-            .arg(path)
+        let mut child = match Command::new(program)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1545,9 +1589,7 @@ mod imp {
             Ok(c) => c,
             Err(e) => return super::OpenOutcome::Failed(e.to_string()),
         };
-        // Wait briefly for immediate launch failures so they batch cleanly, then
-        // hand long-lived xdg-open processes to a watcher that still reports late errors.
-        let deadline = Instant::now() + Duration::from_millis(1500);
+        let deadline = Instant::now() + initial_wait;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -1565,9 +1607,9 @@ mod imp {
                         };
                         let _ = tx.send(res);
                     });
-                    return super::OpenOutcome::Running(rx);
+                    return super::OpenOutcome::Running { rx, recent: None };
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                 Err(e) => return super::OpenOutcome::Failed(e.to_string()),
             }
         }
@@ -1590,6 +1632,25 @@ mod imp {
         assert!(opener_result(std::process::ExitStatus::from_raw(0)).is_ok());
         assert!(opener_result(std::process::ExitStatus::from_raw(3 << 8)).unwrap_err().contains('3'));
         assert!(opener_result(std::process::ExitStatus::from_raw(9)).is_err());
+    }
+
+    #[cfg(all(test, unix))]
+    #[test]
+    fn late_opener_failure_is_delivered() {
+        use std::ffi::OsStr;
+        let outcome = open_cmd_or_watch(
+            "/bin/sh",
+            &[OsStr::new("-c"), OsStr::new("sleep 0.25; exit 3")],
+            std::time::Duration::from_millis(40),
+        );
+        match outcome {
+            super::OpenOutcome::Running { rx, .. } => {
+                let res = futures::executor::block_on(rx).expect("watcher channel closed");
+                assert!(res.unwrap_err().contains('3'));
+            }
+            super::OpenOutcome::Done => panic!("expected Running, got Done"),
+            super::OpenOutcome::Failed(e) => panic!("expected Running, got immediate Failed: {e}"),
+        }
     }
 
     pub fn open(path: &Path) -> Result<(), String> {

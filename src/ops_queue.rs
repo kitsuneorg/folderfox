@@ -454,7 +454,17 @@ pub(super) fn start_delete_job(
         .and_then(|s| s.parent())
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    run_task_job(JobKind::Delete, op, dest, move |job| super::imp::delete_job(job, op, &sources))
+    run_task_job(JobKind::Delete, op, dest, move |job| {
+        if op == FileOp::DeletePermanently
+            && let Some(bad) = sources.iter().find(|p| super::is_protected_delete_target(p))
+        {
+            return Err(crate::i18n::trf(
+                "Запрещено безвозвратное удаление системного каталога: {}",
+                &[&bad.display()],
+            ));
+        }
+        super::imp::delete_job(job, op, &sources)
+    })
 }
 
 /// Deletes cloud items as a job: progress per item, cancel between items.

@@ -50,3 +50,6 @@ jobs:
       - name: Test
         timeout-minutes: 30
         run: cargo test --workspace --locked --no-fail-fast
+      # Verify release-mode compilation (catches #[cfg(not(debug_assertions))] issues on every PR).
+      - name: Release check
+        run: cargo check --workspace --release --locked

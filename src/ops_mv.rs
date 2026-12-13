@@ -461,18 +461,16 @@ pub fn move_item(_: &Job, _: &Path, _: &Path) -> Result<Moved, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
-
-    fn signal(pid: u32, sig: i32) {
-        // SAFETY: plain kill(2) on our own child process.
-        unsafe {
-            libc::kill(pid as i32, sig);
-        }
+fn signal(pid: u32, sig: i32) {
+    // SAFETY: plain kill(2) on our own child process.
+    unsafe {
+        libc::kill(pid as i32, sig);
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
     if job.cancel.load(Ordering::Relaxed) {
@@ -528,25 +526,113 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
             true
         }
     };
-    let cp_args: &[&str] = if preserve_all {
+    // On non-POSIX targets (FAT32/exFAT/NTFS/SMB), preserve timestamps first and
+    // fall back to plain `-r -P -T --` if the mount rejects `utimensat`.
+    let primary_args: &[&str] = if preserve_all {
         &["-a", "-T", "--"]
     } else {
-        &["-r", "-P", "-T", "--"]
+        &["-r", "-P", "--preserve=timestamps", "-T", "--"]
     };
+    let mut stage1 = run_cp(primary_args, src, &part, job, base, bytes);
+    if !preserve_all
+        && let Err(Some(ref msg)) = stage1
+        && !job.cancel.load(Ordering::Relaxed)
+        && (msg.contains("preserving times") || msg.contains("Operation not permitted"))
+    {
+        drop_part(&part);
+        job.done_bytes.store(base, Ordering::Relaxed);
+        stage1 = run_cp(&["-r", "-P", "-T", "--"], src, &part, job, base, bytes);
+    }
+    match stage1 {
+        Ok(()) => {}
+        Err(None) => {
+            undo_totals();
+            return Ok(Moved::NotDone);
+        }
+        Err(Some(msg)) => {
+            drop_part(&part);
+            undo_totals();
+            return Err(msg);
+        }
+    }
+    // Stage 2: flush copied data to durable storage and atomically expose `target`
+    // BEFORE Stage 3 ever touches the original source.
+    if let Err(e) = sync_copied_tree(&part) {
+        drop_part(&part);
+        undo_totals();
+        return Err(format!("{}: {e}", target.display()));
+    }
+    if let Err(e) = rename_noreplace(&part, target) {
+        drop_part(&part);
+        undo_totals();
+        return Err(format!("{}: {e}", target.display()));
+    }
+    if let Some(parent) = target.parent()
+        && let Err(e) = sync_dir(parent)
+    {
+        // Keep the original source intact if the target directory entry cannot be synced.
+        return Err(format!("{}: {e}", target.display()));
+    }
+    job.done_bytes.store(base + bytes, Ordering::Relaxed);
+    job.done_files.fetch_add(files, Ordering::Relaxed);
+    // Stage 3: a cancel now only stops the deleting; pause waits. Shown as
+    // its own stage, "checking the copy", with the bytes compared.
+    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("проверка копии и удаление источника…").to_string();
+    COMPARED.with(|c| c.set(0));
+    job.verified.store(0, Ordering::Relaxed);
+    job.verify_total.store(bytes, Ordering::Relaxed);
+    job.verifying.store(true, Ordering::Relaxed);
+    let result = remove_copied(src, target, &stamps, &|| {
+        job.verified.store(COMPARED.with(|c| c.get()), Ordering::Relaxed);
+        !job.proceed()
+    });
+    job.verifying.store(false, Ordering::Relaxed);
+    match result {
+        Ok(()) => Ok(Moved::Moved),
+        Err(c) => {
+            let name = crate::fs::display_name(target);
+            let why = if c.target_unreadable {
+                crate::i18n::trf("«{}» не читается после копирования: источник удаляется не дальше этого места", &[&name])
+            } else if c.stopped {
+                crate::i18n::trf("отменено: «{}» скопировано полностью, из источника удалена часть", &[&name])
+            } else {
+                crate::i18n::trf(
+                    "Скопировано в «{}», но в источнике осталось объектов: {} (изменены, новые или не удаляются)",
+                    &[&name, &c.left],
+                )
+            };
+            Ok(Moved::Partial { moved: c.moved, why })
+        }
+    }
+}
+
+/// Runs `cp <args> <src> <part>` with pause/cancel and progress tracking.
+/// Returns `Ok(())` on success, `Err(None)` if `cp` could not spawn, or `Err(Some(msg))` on failure.
+#[cfg(target_os = "linux")]
+fn run_cp(
+    cp_args: &[&str],
+    src: &Path,
+    part: &Path,
+    job: &Job,
+    base: u64,
+    bytes: u64,
+) -> Result<(), Option<String>> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
     let Ok(mut child) = Command::new("cp")
         .args(cp_args)
         .arg(src)
-        .arg(&part)
+        .arg(part)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
     else {
-        undo_totals();
-        return Ok(Moved::NotDone);
+        return Err(None);
     };
-    // Drained on its own thread: a full pipe would block cp.
     let stderr = child.stderr.take().map(|mut e| {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -581,12 +667,10 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
                 break Some(e.to_string());
             }
         }
-        // Progress by what is written so far, once a second (it is a walk).
         if !stopped && measured.elapsed() >= Duration::from_secs(1) {
             measured = Instant::now();
-            // Back to the loop at once on pause or cancel: it signals cp.
             let stop = || job.cancel.load(Ordering::Relaxed) || job.paused.load(Ordering::Relaxed);
-            let (now, all) = walk(&part, &stop);
+            let (now, all) = walk(part, &stop);
             if !all && stop() {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
@@ -596,50 +680,70 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
         std::thread::sleep(Duration::from_millis(150));
     };
     let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
-    // Stage 1 failed or was cancelled: the source is untouched.
     if let Some(p) = problem {
-        drop_part(&part);
-        undo_totals();
         let text = err.trim();
-        return Err(if p.starts_with("cp:") && !text.is_empty() { text.to_string() } else { p });
+        return Err(Some(if p.starts_with("cp:") && !text.is_empty() { text.to_string() } else { p }));
     }
-    // Stage 2.
-    if let Err(e) = rename_noreplace(&part, target) {
-        drop_part(&part);
-        undo_totals();
-        return Err(format!("{}: {e}", target.display()));
-    }
-    job.done_bytes.store(base + bytes, Ordering::Relaxed);
-    job.done_files.fetch_add(files, Ordering::Relaxed);
-    // Stage 3: a cancel now only stops the deleting; pause waits. Shown as
-    // its own stage, "checking the copy", with the bytes compared.
-    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("проверка копии и удаление источника…").to_string();
-    COMPARED.with(|c| c.set(0));
-    job.verified.store(0, Ordering::Relaxed);
-    job.verify_total.store(bytes, Ordering::Relaxed);
-    job.verifying.store(true, Ordering::Relaxed);
-    let result = remove_copied(src, target, &stamps, &|| {
-        job.verified.store(COMPARED.with(|c| c.get()), Ordering::Relaxed);
-        !job.proceed()
-    });
-    job.verifying.store(false, Ordering::Relaxed);
-    match result {
-        Ok(()) => Ok(Moved::Moved),
-        Err(c) => {
-            let name = crate::fs::display_name(target);
-            let why = if c.target_unreadable {
-                crate::i18n::trf("«{}» не читается после копирования: источник удаляется не дальше этого места", &[&name])
-            } else if c.stopped {
-                crate::i18n::trf("отменено: «{}» скопировано полностью, из источника удалена часть", &[&name])
-            } else {
-                crate::i18n::trf(
-                    "Скопировано в «{}», но в источнике осталось объектов: {} (изменены, новые или не удаляются)",
-                    &[&name, &c.left],
-                )
-            };
-            Ok(Moved::Partial { moved: c.moved, why })
+    Ok(())
+}
+
+/// Flushes a copied file or directory tree to durable storage without following symlinks.
+#[cfg(target_os = "linux")]
+fn sync_copied_tree(root: &Path) -> std::io::Result<()> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut dirs_to_sync = Vec::new();
+    while let Some(path) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            dirs_to_sync.push(path.clone());
+            for entry in std::fs::read_dir(&path)? {
+                stack.push(entry?.path());
+            }
+        } else if meta.is_file() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)?;
+            f.sync_all()?;
         }
     }
+    for dir in dirs_to_sync.into_iter().rev() {
+        sync_dir(&dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)?;
+    match f.sync_all() {
+        Ok(()) => Ok(()),
+        // Some virtual/network mounts (e.g. FUSE/SMB) return EINVAL/EOPNOTSUPP on dir fsync.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::EROFS)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Executes Stage 2 sync + rename followed by Stage 3 source removal; keeps source intact if sync fails.
+#[cfg(all(test, target_os = "linux"))]
+fn finish_move_with_sync(
+    src: &Path,
+    part: &Path,
+    target: &Path,
+    stamps: &std::collections::HashMap<PathBuf, Stamp>,
+    sync_fn: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if let Err(e) = sync_fn(part) {
+        drop_part(part);
+        return Err(e.to_string());
+    }
+    rename_noreplace(part, target).map_err(|e| e.to_string())?;
+    remove_copied(src, target, stamps, &|| false).map_err(|_| "partial".to_string())
 }
 
 /// rename(2) that fails instead of replacing an existing `to`.
@@ -855,6 +959,49 @@ mod tests {
         assert_eq!(std::fs::read(src.join("a")).unwrap(), b"A");
         assert_eq!(std::fs::read(dst.join("a")).unwrap(), b"A");
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn sync_failure_preserves_source_untouched() {
+        let d = tmp("sync-fail");
+        let src = d.join("orig.bin");
+        let part = d.join(".part");
+        let target = d.join("dst.bin");
+        std::fs::write(&src, b"precious").unwrap();
+        std::fs::write(&part, b"precious").unwrap();
+        let stamps = stamps(&src);
+        let err = finish_move_with_sync(&src, &part, &target, &stamps, |_| {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&src).unwrap(), b"precious", "source must survive sync failure");
+        assert!(!part.exists(), "staged part must be cleaned up");
+        assert!(!target.exists(), "target must not be exposed after sync failure");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sync_copied_tree_and_preserve_timestamps() {
+        let d = tmp("sync-mtime");
+        let src = d.join("photo.jpg");
+        let part = d.join("copy.jpg");
+        std::fs::write(&src, b"jpeg-bytes").unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
+        let status = std::process::Command::new("cp")
+            .args(["-r", "-P", "--preserve=timestamps", "-T", "--"])
+            .arg(&src)
+            .arg(&part)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        sync_copied_tree(&part).unwrap();
+        let got = std::fs::metadata(&part).unwrap().modified().unwrap();
+        assert_eq!(
+            got.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            1_700_000_000
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

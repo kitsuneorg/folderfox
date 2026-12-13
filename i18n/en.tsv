@@ -2265,3 +2265,4 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Буфер обмена пуст	Clipboard is empty
 В буфере нет файла, изображения или текста	Clipboard has no file, image or text
 Не удалось прочитать буфер обмена	Could not read clipboard
+Размер файла изменился во время передачи	File size changed during transfer

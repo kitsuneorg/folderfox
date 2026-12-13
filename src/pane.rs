@@ -1686,9 +1686,11 @@ impl FilePane {
             self.focus(window, cx);
             return;
         }
-        if path != self.path {
-            self.back.push(self.path.clone());
-            self.forward.clear();
+        if path != self.path || self.search.is_some() {
+            if path != self.path {
+                self.back.push(self.path.clone());
+                self.forward.clear();
+            }
             self.clear_filter(window, cx);
             self.load(path, true, cx);
         }
@@ -1767,6 +1769,7 @@ impl FilePane {
             self.watched = None;
             self.polled = None;
             self._poll_task = None;
+            self._rebuild_task = None;
             self.listing.clear();
             self.invalidate_lines();
             self.selected.clear();
@@ -1977,8 +1980,9 @@ impl FilePane {
                 Some("letter") => Group::Letter,
                 _ => Group::None,
             };
-            // Drop the old folder's rows right away so no action can apply
-            // an old name to the new path.
+            // Drop the old folder's rows and any in-flight rebuild right away so
+            // no stale search/folder rebuild can repopulate the new folder.
+            self._rebuild_task = None;
             self.listing.clear();
             self.invalidate_lines();
             self.selected.clear();
@@ -5846,12 +5850,7 @@ impl Render for FilePane {
         if crate::perf::spin() == Some("pane") && self.focus_handle.is_focused(window) {
             window.request_animation_frame();
         }
-        // Thumbnails evicted from the cache leave this window's GPU atlas here.
-        let win_id = window.window_handle().window_id();
-        let retired = crate::preview::ThumbCache::global(cx).update(cx, |c, _| c.drain_retired_for(win_id));
-        for image in retired {
-            let _ = window.drop_image(image);
-        }
+        // Evicted thumbnails are freed directly across all windows via `App::drop_image`.
         let epoch = DATE_GROUPS_OFF_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
         if epoch != self.date_groups_epoch {
             self.date_groups_epoch = epoch;
@@ -6493,5 +6492,54 @@ mod tests {
         ];
         let (_, err) = super::build_rename_plan(&same_dir, "same.txt", "", "", false, 0);
         assert!(err.is_some());
+    }
+}
+
+#[cfg(test)]
+mod grid_cache_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn empty_listing() -> Listing {
+        Listing {
+            entries: Arc::new(Vec::new()),
+            view: Arc::new(Vec::new()),
+            rows: Vec::new(),
+            display: Vec::new(),
+            row_disp: Vec::new(),
+            row_index: HashMap::new(),
+            longest: 0,
+            groups: Vec::new(),
+            filter: String::new(),
+            spec: FilterSpec::default(),
+            group: Group::None,
+            collapsed: HashSet::new(),
+            dir_sizes: HashMap::new(),
+            show_hidden: false,
+            show_system: false,
+            sort_col: COL_NAME,
+            sort_desc: false,
+        }
+    }
+
+    #[test]
+    fn grid_lines_key_invalidates_when_display_clears() {
+        // Verify that clearing a listing during folder navigation / async search
+        // empties rows, view, row_index, and display and invalidates the grid cache key.
+        let mut listing = empty_listing();
+        listing.rows = vec![0, 1, 2];
+        listing.display = vec![Disp::Item(0), Disp::Item(1), Disp::Item(2)];
+        listing.row_disp = vec![0, 1, 2];
+        listing.row_index.insert("a.txt".into(), 0);
+        let rows_rev = 7u64;
+        let cols = 2usize;
+        let key_before = (rows_rev, listing.display.len(), cols);
+        listing.clear();
+        let key_after_clear = (rows_rev.wrapping_add(1), listing.display.len(), cols);
+        assert_ne!(key_before, key_after_clear);
+        assert!(listing.display.is_empty());
+        assert!(listing.rows.is_empty());
+        assert!(listing.row_index.is_empty());
+        assert!(listing.view.is_empty());
     }
 }

@@ -65,21 +65,62 @@ fn protect_for_disk(id: &str, secret: &str) -> Result<String, String> {
     }
 }
 
-static LIGHT_PROFILES_CACHE: std::sync::Mutex<Option<CloudProfiles>> = std::sync::Mutex::new(None);
+struct LightCache {
+    profiles: CloudProfiles,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    checked_at: std::time::Instant,
+}
 
-fn invalidate_light_cache() {
+static LIGHT_PROFILES_CACHE: std::sync::Mutex<Option<LightCache>> = std::sync::Mutex::new(None);
+static LIGHT_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn file_stamp(path: &std::path::Path) -> Option<(Option<SystemTime>, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok(), m.len()))
+}
+
+pub fn invalidate_light_cache() {
     *LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// The accounts as stored, without decrypting any secret (cached in RAM;
-/// invalidated whenever `save_profiles` writes `clouds.json`).
+/// invalidated on `save_profiles` and refreshed off the UI thread when
+/// `clouds.json` is modified externally).
 pub fn load_profiles_light() -> CloudProfiles {
     let mut g = LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(cached) = g.as_ref() {
-        return cached.clone();
+    if let Some(cached) = g.as_mut() {
+        let out = cached.profiles.clone();
+        if cached.checked_at.elapsed() >= std::time::Duration::from_secs(5)
+            && !LIGHT_REFRESHING.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            cached.checked_at = std::time::Instant::now();
+            let prev_stamp = cached.stamp;
+            drop(g);
+            let _ = std::thread::Builder::new().name("clouds-cache-check".into()).spawn(move || {
+                if let Some(f) = profiles_file() {
+                    let cur_stamp = file_stamp(&f);
+                    if cur_stamp != prev_stamp {
+                        let reloaded: CloudProfiles = crate::util::load_json_resilient(&f);
+                        *LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(LightCache {
+                            profiles: reloaded,
+                            stamp: cur_stamp,
+                            checked_at: std::time::Instant::now(),
+                        });
+                    }
+                }
+                LIGHT_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+            });
+        }
+        return out;
     }
-    let loaded: CloudProfiles = profiles_file().map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
-    *g = Some(loaded.clone());
+    let file = profiles_file();
+    let stamp = file.as_deref().and_then(file_stamp);
+    let loaded: CloudProfiles = file.map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
+    *g = Some(LightCache {
+        profiles: loaded.clone(),
+        stamp,
+        checked_at: std::time::Instant::now(),
+    });
     loaded
 }
 

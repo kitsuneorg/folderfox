@@ -1818,20 +1818,21 @@ fn media_info(path: &Path) -> Info {
 }
 
 /// Thumbnails for the tile and icon views, keyed by path and mtime. Evicted
-/// images are handed to a pane's render to free them from the GPU atlas.
+/// images are freed across all windows immediately via GPUI `App::drop_image`.
 pub struct ThumbCache {
-    map: std::collections::HashMap<ThumbKey, Option<Arc<RenderImage>>>,
-    order: std::collections::VecDeque<ThumbKey>,
+    map: std::collections::HashMap<ThumbKey, (Option<Arc<RenderImage>>, u64)>,
+    /// Lazy-compacted LRU timestamps `(key, stamp)` for O(1) amortized hits.
+    order: std::collections::VecDeque<(ThumbKey, u64)>,
+    clock: u64,
+    /// Monotonic generation bumped by `clear_all()` so in-flight background
+    /// thumbnail tasks started earlier discard their results instead of refilling RAM.
+    generation: u64,
     /// Memory of the pictures in `map`.
     bytes: usize,
-    /// Asked for and not started; the last one goes first, as it is what the
-    /// user looks at.
-    queue: Vec<ThumbKey>,
+    /// LIFO waiting queue + O(1) membership set.
+    queue: std::collections::VecDeque<ThumbKey>,
+    queued: std::collections::HashSet<ThumbKey>,
     running: std::collections::HashSet<ThumbKey>,
-    /// Per-window pending GPU texture drops `(queue, total_bytes)`. Drained on
-    /// each window's render so single-window usage retains 0 bytes, no window
-    /// skips the first batch, and inactive windows stay bounded to 16 MiB.
-    retired: std::collections::HashMap<WindowId, (std::collections::VecDeque<Arc<RenderImage>>, usize)>,
     /// Files without a thumbnail, and when that was found out.
     failed: std::collections::HashMap<ThumbKey, std::time::Instant>,
 }
@@ -1856,16 +1857,22 @@ fn thumb_bytes(image: &Option<Arc<RenderImage>>) -> usize {
 }
 
 impl ThumbCache {
-    pub fn init(cx: &mut App) {
-        let cache = cx.new(|_| ThumbCache {
+    fn new_empty() -> Self {
+        Self {
             map: Default::default(),
             order: Default::default(),
+            clock: 0,
+            generation: 0,
             bytes: 0,
-            queue: Vec::new(),
+            queue: Default::default(),
+            queued: Default::default(),
             running: Default::default(),
-            retired: Default::default(),
             failed: Default::default(),
-        });
+        }
+    }
+
+    pub fn init(cx: &mut App) {
+        let cache = cx.new(|_| Self::new_empty());
         cx.set_global(GlobalThumbs(cache));
     }
 
@@ -1873,42 +1880,50 @@ impl ThumbCache {
         cx.global::<GlobalThumbs>().0.clone()
     }
 
-    fn retire(&mut self, image: Option<Arc<RenderImage>>) {
-        const MAX_RETIRED_PER_WINDOW_BYTES: usize = 16 << 20;
-        let Some(img) = image else { return };
-        let sz = img.as_bytes(0).map_or(0, <[u8]>::len);
-        for (q, bytes) in self.retired.values_mut() {
-            q.push_back(img.clone());
-            *bytes = bytes.saturating_add(sz);
-            while q.len() > 1 && *bytes > MAX_RETIRED_PER_WINDOW_BYTES {
-                if let Some(dropped) = q.pop_front() {
-                    let dsz = dropped.as_bytes(0).map_or(0, <[u8]>::len);
-                    *bytes = bytes.saturating_sub(dsz);
+    fn compact_order(&mut self) {
+        let map = &self.map;
+        self.order.retain(|(k, stamp)| map.get(k).is_some_and(|(_, s)| *s == *stamp));
+    }
+
+    /// Drops all cached thumbnail bitmaps and frees their GPU textures across all windows.
+    /// Bumps `generation` so any in-flight background decode discards its result cleanly.
+    pub fn clear_all(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        for (_, (image, _)) in self.map.drain() {
+            if let Some(img) = image {
+                cx.drop_image(img, None);
+            }
+        }
+        self.order.clear();
+        self.queue.clear();
+        self.queued.clear();
+        self.running.clear();
+        self.failed.clear();
+        self.bytes = 0;
+    }
+
+    fn enqueue(&mut self, key: ThumbKey) {
+        if self.queued.insert(key.clone()) {
+            self.queue.push_back(key);
+            while self.queue.len() > THUMB_WAIT {
+                if let Some(oldest) = self.queue.pop_front() {
+                    self.queued.remove(&oldest);
                 }
             }
         }
     }
 
-    /// Registers `win` (if new) and drains every thumbnail evicted since its last render.
-    pub fn drain_retired_for(&mut self, win: WindowId) -> Vec<Arc<RenderImage>> {
-        let entry = self.retired.entry(win).or_default();
-        entry.1 = 0;
-        entry.0.drain(..).collect()
-    }
-
-    /// Releases any queued retired thumbnails for a closed window.
-    pub fn forget_window(&mut self, win: WindowId) {
-        self.retired.remove(&win);
-    }
-
-    /// Drops all cached thumbnail bitmaps (used when entering idle tray mode).
-    pub fn clear_all(&mut self) {
-        self.map.clear();
-        self.order.clear();
-        self.queue.clear();
-        self.failed.clear();
-        self.retired.clear();
-        self.bytes = 0;
+    fn touch_hit(&mut self, key: &ThumbKey) -> Option<Option<Arc<RenderImage>>> {
+        let (img, stamp_slot) = self.map.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        *stamp_slot = stamp;
+        let out = img.clone();
+        self.order.push_back((key.clone(), stamp));
+        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(64) {
+            self.compact_order();
+        }
+        Some(out)
     }
 
     /// The thumbnail if loaded; otherwise starts loading it and returns None.
@@ -1919,25 +1934,15 @@ impl ThumbCache {
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
         let key = (path, modified);
-        if let Some(hit) = self.map.get(&key) {
-            if let Some(pos) = self.order.iter().rposition(|k| k == &key) {
-                self.order.remove(pos);
-                self.order.push_back(key.clone());
-            }
-            return hit.clone();
+        if let Some(hit) = self.touch_hit(&key) {
+            return hit;
         }
         // Else every frame would start the decoder again.
         if self.failed.get(&key).is_some_and(|t| t.elapsed() < THUMB_RETRY) {
             return None;
         }
         if !self.running.contains(&key) {
-            if let Some(pos) = self.queue.iter().rposition(|k| k == &key) {
-                self.queue.remove(pos);
-            }
-            self.queue.push(key);
-            if self.queue.len() > THUMB_WAIT {
-                self.queue.remove(0);
-            }
+            self.enqueue(key);
             self.start_next(cx);
         }
         None
@@ -1945,19 +1950,31 @@ impl ThumbCache {
 
     fn start_next(&mut self, cx: &mut Context<Self>) {
         while self.running.len() < THUMB_RUN
-            && let Some(key) = self.queue.pop()
+            && let Some(key) = self.queue.pop_back()
         {
+            self.queued.remove(&key);
             self.running.insert(key.clone());
+            let generation = self.generation;
             cx.spawn(async move |this, cx| {
                 let image = thumbnail_any(key.0.clone()).await;
                 let _ = this.update(cx, |c, cx| {
+                    if c.generation != generation {
+                        // Cache was cleared while this decode was in flight: drop GPU image and do not refill.
+                        if let Some(img) = image {
+                            cx.drop_image(img, None);
+                        }
+                        return;
+                    }
                     c.running.remove(&key);
                     c.start_next(cx);
                     // A failed cloud thumbnail is remembered (until evicted or
                     // the file changes), else every frame would retry it.
                     let failed_cloud = image.is_none() && crate::cloud_vfs::is_cloud(&key.0);
                     if image.is_some() || failed_cloud {
-                        c.keep(key, image);
+                        let evicted = c.keep_returning_evicted(key, image);
+                        for img in evicted {
+                            cx.drop_image(img, None);
+                        }
                         cx.notify();
                     } else {
                         if c.failed.len() >= THUMB_FAILED {
@@ -1971,23 +1988,39 @@ impl ThumbCache {
         }
     }
 
-    fn keep(&mut self, key: ThumbKey, image: Option<Arc<RenderImage>>) {
+    fn keep_returning_evicted(&mut self, key: ThumbKey, image: Option<Arc<RenderImage>>) -> Vec<Arc<RenderImage>> {
+        let mut evicted = Vec::new();
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
         self.bytes += thumb_bytes(&image);
-        if let Some(old) = self.map.insert(key.clone(), image) {
+        if let Some((old, _)) = self.map.insert(key.clone(), (image, stamp)) {
             self.bytes = self.bytes.saturating_sub(thumb_bytes(&old));
-            self.retire(old);
+            evicted.extend(old);
         }
-        if let Some(pos) = self.order.iter().position(|k| k == &key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key);
-        while self.order.len() > 1 && (self.order.len() > THUMB_CACHE || self.bytes > THUMB_MEMORY) {
-            let Some(old) = self.order.pop_front() else { break };
-            if let Some(image) = self.map.remove(&old) {
-                self.bytes = self.bytes.saturating_sub(thumb_bytes(&image));
-                self.retire(image);
+        self.order.push_back((key, stamp));
+        while self.map.len() > 1 && (self.map.len() > THUMB_CACHE || self.bytes > THUMB_MEMORY) {
+            let Some((old_key, old_stamp)) = self.order.pop_front() else { break };
+            if self.map.get(&old_key).is_some_and(|(_, s)| *s == old_stamp)
+                && let Some((img, _)) = self.map.remove(&old_key)
+            {
+                self.bytes = self.bytes.saturating_sub(thumb_bytes(&img));
+                evicted.extend(img);
             }
         }
+        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(64) {
+            self.compact_order();
+        }
+        evicted
+    }
+
+    #[cfg(test)]
+    fn finish_decoded_for_test(&mut self, generation: u64, key: ThumbKey, image: Option<Arc<RenderImage>>) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.running.remove(&key);
+        self.keep_returning_evicted(key, image);
+        true
     }
 }
 
@@ -3595,5 +3628,78 @@ mod tests {
         assert_eq!(column_name(26), "AA");
         assert_eq!(column_name(701), "ZZ");
         assert_eq!(column_name(702), "AAA");
+    }
+}
+
+#[cfg(test)]
+mod thumb_cache_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn clear_all_generation_discards_inflight_results_and_queue_is_deduped() {
+        let mut cache = ThumbCache::new_empty();
+        let k1 = (PathBuf::from("/tmp/a.png"), None);
+        let k2 = (PathBuf::from("/tmp/b.png"), None);
+        cache.enqueue(k1.clone());
+        cache.enqueue(k1.clone());
+        cache.enqueue(k2.clone());
+        assert_eq!(cache.queue.len(), 2);
+        let old_gen = cache.generation;
+        cache.running.insert(k1.clone());
+        // Simulate clear_all bumping generation while k1 is still decoding
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.running.clear();
+        assert!(!cache.finish_decoded_for_test(old_gen, k1.clone(), None));
+        assert!(cache.map.is_empty(), "stale decode must not refill cleared cache");
+        // Current generation decode succeeds and compacts order on repeated hits
+        let cur_gen = cache.generation;
+        assert!(cache.finish_decoded_for_test(cur_gen, k2.clone(), None));
+        for _ in 0..300 {
+            assert!(cache.touch_hit(&k2).is_some());
+        }
+        assert!(cache.order.len() <= 128, "order queue leaked: {}", cache.order.len());
+    }
+
+    struct ThumbHost {
+        image: Arc<RenderImage>,
+    }
+
+    impl Render for ThumbHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(img(self.image.clone()).size(px(16.)))
+        }
+    }
+
+    #[::gpui::test]
+    fn closing_one_of_two_windows_with_active_thumbnails_keeps_other_healthy(cx: &mut ::gpui::TestAppContext) {
+        let image = to_image((2, 2, vec![255; 16])).expect("valid 2x2 image");
+        let cache = cx.new(|_| ThumbCache::new_empty());
+        let k = (PathBuf::from("/tmp/multi-win.png"), None);
+        cache.update(cx, |c, _| {
+            assert!(c.keep_returning_evicted(k.clone(), Some(image.clone())).is_empty());
+        });
+
+        let img1 = image.clone();
+        let w1 = cx.add_window(|_, _| ThumbHost { image: img1 });
+        let img2 = image.clone();
+        let w2 = cx.add_window(|_, _| ThumbHost { image: img2 });
+        cx.run_until_parked();
+
+        // Close the first window while both windows have active thumbnails.
+        let _ = w1.update(cx, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+
+        // Clearing the cache drops GPU textures across all remaining windows via App::drop_image.
+        let gen_before = cache.read_with(cx, |c, _| c.generation);
+        cache.update(cx, |c, cx| c.clear_all(cx));
+        let _ = w2.update(cx, |_, window, _| window.refresh());
+        cx.run_until_parked();
+
+        cache.read_with(cx, |c, _| {
+            assert_eq!(c.generation, gen_before.wrapping_add(1));
+            assert!(c.map.is_empty());
+            assert_eq!(c.bytes, 0);
+        });
     }
 }

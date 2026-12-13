@@ -89,19 +89,66 @@ static CHANGES: std::sync::LazyLock<Mutex<Changes>> = std::sync::LazyLock::new(|
 /// Folders reported changed by the live watcher, refreshed in batches.
 static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum WatchCmdErr {
+    ChannelClosed,
+    TimedOut,
+    Disconnected,
+    Watcher(String),
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+enum WatchCmd {
+    Unwatch(PathBuf, std::sync::mpsc::Sender<Result<(), WatchCmdErr>>),
+    Watch(PathBuf, std::sync::mpsc::Sender<Result<(), WatchCmdErr>>),
+}
+
 #[cfg(windows)]
-static UNWATCH_TX: Mutex<Option<std::sync::mpsc::Sender<(PathBuf, std::sync::mpsc::Sender<()>)>>> = Mutex::new(None);
+static WATCH_CMD_TX: Mutex<Option<std::sync::mpsc::Sender<WatchCmd>>> = Mutex::new(None);
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn send_watch_cmd(
+    tx: &std::sync::mpsc::Sender<WatchCmd>,
+    build: impl FnOnce(std::sync::mpsc::Sender<Result<(), WatchCmdErr>>) -> WatchCmd,
+    timeout: Duration,
+) -> Result<(), WatchCmdErr> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    tx.send(build(done_tx)).map_err(|_| WatchCmdErr::ChannelClosed)?;
+    match done_rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(WatchCmdErr::TimedOut),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(WatchCmdErr::Disconnected),
+    }
+}
 
 /// Releases any live `ReadDirectoryChangesW` watch held on `drive` (e.g. on USB safe removal).
+/// Returns `true` when the watcher confirmed release (or was not running).
 #[cfg(windows)]
-pub fn unwatch_drive(drive: char) {
-    let tx = UNWATCH_TX.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(tx) = tx {
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let root = PathBuf::from(format!("{}:\\", drive.to_ascii_uppercase()));
-        if tx.send((root, done_tx)).is_ok() {
-            let _ = done_rx.recv_timeout(Duration::from_secs(1));
+pub fn unwatch_drive(drive: char) -> bool {
+    let Some(tx) = WATCH_CMD_TX.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return true;
+    };
+    let root = PathBuf::from(format!("{}:\\", drive.to_ascii_uppercase()));
+    match send_watch_cmd(&tx, |done| WatchCmd::Unwatch(root.clone(), done), Duration::from_millis(1500)) {
+        Ok(()) => true,
+        Err(e) => {
+            crate::debug_log!("index::unwatch_drive({drive}) failed: {e:?}");
+            false
         }
+    }
+}
+
+/// Re-attaches live `ReadDirectoryChangesW` watching on `drive` after USB reconnect or cancelled eject.
+#[cfg(windows)]
+pub fn watch_drive(drive: char) {
+    let Some(tx) = WATCH_CMD_TX.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    let root = PathBuf::from(format!("{}:\\", drive.to_ascii_uppercase()));
+    if let Err(e) = send_watch_cmd(&tx, |done| WatchCmd::Watch(root.clone(), done), Duration::from_millis(1500)) {
+        crate::debug_log!("index::watch_drive({drive}) failed: {e:?}");
     }
 }
 static WATCHED: AtomicU64 = AtomicU64::new(0);
@@ -286,9 +333,9 @@ pub fn start_live_watcher() {
         };
         add_watches(&mut watcher);
         #[cfg(windows)]
-        let unwatch_rx = {
-            let (utx, urx) = std::sync::mpsc::channel::<(PathBuf, std::sync::mpsc::Sender<()>)>();
-            *UNWATCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(utx);
+        let watch_cmd_rx = {
+            let (utx, urx) = std::sync::mpsc::channel::<WatchCmd>();
+            *WATCH_CMD_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(utx);
             urx
         };
         // What changed while FolderFox was closed.
@@ -302,10 +349,18 @@ pub fn start_live_watcher() {
         let (mut last_sizes, mut last_sizes_save) = (std::time::Instant::now(), std::time::Instant::now());
         loop {
             #[cfg(windows)]
-            while let Ok((root, done)) = unwatch_rx.try_recv() {
-                use notify::Watcher as _;
-                let _ = watcher.unwatch(&root);
-                let _ = done.send(());
+            while let Ok(cmd) = watch_cmd_rx.try_recv() {
+                use notify::{RecursiveMode, Watcher as _};
+                match cmd {
+                    WatchCmd::Unwatch(root, done) => {
+                        let res = watcher.unwatch(&root).map_err(|e| WatchCmdErr::Watcher(e.to_string()));
+                        let _ = done.send(res);
+                    }
+                    WatchCmd::Watch(root, done) => {
+                        let res = watcher.watch(&root, RecursiveMode::Recursive).map_err(|e| WatchCmdErr::Watcher(e.to_string()));
+                        let _ = done.send(res);
+                    }
+                }
             }
             match rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(Ok(ev)) => {
@@ -1536,5 +1591,45 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/g/old.dem")));
         assert!(!paths.contains(&PathBuf::from("/g/deleted.dem")));
         assert_eq!(paths.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod watch_cmd_tests {
+    use super::*;
+
+    #[test]
+    fn watch_cmd_unwatch_and_rewatch_roundtrip() {
+        let (tx, rx) = std::sync::mpsc::channel::<WatchCmd>();
+        let worker = std::thread::spawn(move || {
+            let mut watched = std::collections::HashSet::new();
+            watched.insert(PathBuf::from("E:\\"));
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    WatchCmd::Unwatch(p, done) => {
+                        let ok = if watched.remove(&p) { Ok(()) } else { Err(WatchCmdErr::Watcher("missing".into())) };
+                        let _ = done.send(ok);
+                    }
+                    WatchCmd::Watch(p, done) => {
+                        watched.insert(p);
+                        let _ = done.send(Ok(()));
+                    }
+                }
+            }
+        });
+        // Disconnect (unwatch) succeeds, duplicate unwatch reports error, reconnect (watch) succeeds.
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(PathBuf::from("E:\\"), d), Duration::from_secs(1)).is_ok());
+        assert!(matches!(
+            send_watch_cmd(&tx, |d| WatchCmd::Unwatch(PathBuf::from("E:\\"), d), Duration::from_secs(1)),
+            Err(WatchCmdErr::Watcher(_))
+        ));
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Watch(PathBuf::from("E:\\"), d), Duration::from_secs(1)).is_ok());
+        assert!(send_watch_cmd(&tx, |d| WatchCmd::Unwatch(PathBuf::from("E:\\"), d), Duration::from_secs(1)).is_ok());
+        drop(tx);
+        let _ = worker.join();
+        // Timeout handling when receiver never responds
+        let (tx2, _rx2) = std::sync::mpsc::channel::<WatchCmd>();
+        let err = send_watch_cmd(&tx2, |d| WatchCmd::Unwatch(PathBuf::from("E:\\"), d), Duration::from_millis(20)).unwrap_err();
+        assert_eq!(err, WatchCmdErr::TimedOut);
     }
 }

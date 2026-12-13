@@ -153,6 +153,7 @@ fn stage_in(dir: &Path, incoming: &Incoming) -> Result<(), String> {
 pub fn apply_staged() {
     if let Some(dir) = crate::util::config_dir() {
         apply_in(&dir, &chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
+        crate::cloud_ui::invalidate_light_cache();
     }
 }
 

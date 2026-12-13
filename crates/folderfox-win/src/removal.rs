@@ -27,6 +27,7 @@ use windows::core::{PCWSTR, w};
 use crate::wide::wide;
 
 type OnQueryRemove = Box<dyn Fn(char, mpsc::Sender<()>) + Send>;
+type OnArrival = Box<dyn Fn(char) + Send>;
 
 struct Reg {
     handle: isize,
@@ -42,6 +43,14 @@ struct State {
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static CALLBACK: OnceLock<Mutex<Option<OnQueryRemove>>> = OnceLock::new();
+static ARRIVAL_CALLBACK: OnceLock<Mutex<Option<OnArrival>>> = OnceLock::new();
+
+/// Registers a callback invoked whenever a non-system volume is newly attached
+/// or recovers after a cancelled removal query.
+pub fn set_on_arrival(on_arrival: impl Fn(char) + Send + 'static) {
+    let cb = ARRIVAL_CALLBACK.get_or_init(|| Mutex::new(None));
+    *cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_arrival));
+}
 
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| Mutex::new(State::default()))
@@ -132,6 +141,11 @@ fn sync_volumes(hwnd: HWND) {
         match register_drive(hwnd, l) {
             Ok(Some(r)) => {
                 st.regs.insert(l, r);
+                if let Some(cb) = ARRIVAL_CALLBACK.get()
+                    && let Some(f) = cb.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                {
+                    f(l);
+                }
             }
             Ok(None) => {}
             Err(()) => {
