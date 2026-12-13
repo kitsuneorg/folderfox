@@ -79,8 +79,10 @@ pub fn open_all_reporting(paths: Vec<PathBuf>, window: &mut gpui_kit::Window, cx
     .detach();
     window
         .spawn(cx, async move |cx| {
+            let mut failed_so_far = 0usize;
             while let Some(failed) = err_rx.next().await {
-                if let Some(msg) = open_failures_message(&failed, total) {
+                failed_so_far += failed.len();
+                if let Some(msg) = open_failures_message_with_count(&failed, failed_so_far, total) {
                     let _ = cx.update(|window, cx| window.push_notification(msg, cx));
                 }
             }
@@ -109,7 +111,9 @@ async fn run_open_batch<OpenFn, OpenFut, TimerFn, TimerFut, SuccessFn, BatchFn>(
     BatchFn: FnMut(Vec<(String, String)>),
 {
     use futures::future::{Either, select};
-    use futures::stream::{FuturesUnordered, StreamExt as _};
+    #[cfg(not(windows))]
+    use futures::stream::FuturesUnordered;
+    use futures::stream::StreamExt as _;
 
     #[cfg(windows)]
     let _ = &mut on_success;
@@ -241,25 +245,24 @@ async fn open_for_report(path: &Path) -> OpenOutcome {
     } else {
         path.to_path_buf()
     };
-    #[cfg(windows)]
-    {
-        match open_with(&local, imp::open_wait) {
+    // Run blocking OS shell/archive open off the async executor on every platform
+    // (bounded by MAX_CONCURRENT_OPENS in `run_open_batch`).
+    let (tx, rx) = futures::channel::oneshot::channel();
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
+        #[cfg(windows)]
+        let outcome = match open_with(&local, imp::open_wait) {
             Ok(()) => OpenOutcome::Done,
             Err(e) => OpenOutcome::Failed(e),
-        }
+        };
+        #[cfg(not(windows))]
+        let outcome = open_with_late(&local);
+        let _ = tx.send(outcome);
+    }) {
+        return OpenOutcome::Failed(e.to_string());
     }
-    #[cfg(not(windows))]
-    {
-        let (tx, rx) = futures::channel::oneshot::channel();
-        if let Err(e) = std::thread::Builder::new().spawn(move || {
-            let _ = tx.send(open_with_late(&local));
-        }) {
-            return OpenOutcome::Failed(e.to_string());
-        }
-        match rx.await {
-            Ok(outcome) => outcome,
-            Err(e) => OpenOutcome::Failed(e.to_string()),
-        }
+    match rx.await {
+        Ok(outcome) => outcome,
+        Err(e) => OpenOutcome::Failed(e.to_string()),
     }
 }
 
@@ -297,15 +300,21 @@ fn open_with_late(path: &Path) -> OpenOutcome {
     }
 }
 
-/// What the user is told about files that did not open out of `total`.
-fn open_failures_message(failed: &[(String, String)], total: usize) -> Option<String> {
+/// What the user is told about files that did not open out of `total`
+/// (with `failed_total` carrying the cumulative failure count across streamed batches).
+fn open_failures_message_with_count(failed: &[(String, String)], failed_total: usize, total: usize) -> Option<String> {
     use crate::i18n::{say, trf};
     let (name, e) = failed.first()?;
     Some(if total == 1 {
         trf("Не удалось открыть {}: {}", &[name, &say(e)])
     } else {
-        trf("Не открыто {} из {}. {}: {}", &[&failed.len(), &total, name, &say(e)])
+        trf("Не открыто {} из {}. {}: {}", &[&failed_total, &total, name, &say(e)])
     })
+}
+
+#[cfg(test)]
+fn open_failures_message(failed: &[(String, String)], total: usize) -> Option<String> {
+    open_failures_message_with_count(failed, failed.len(), total)
 }
 
 fn open_with(path: &Path, open: fn(&Path) -> Result<(), String>) -> Result<(), String> {
@@ -2949,14 +2958,24 @@ mod tests {
             );
             assert_eq!(*added.lock().unwrap(), vec![PathBuf::from("/tmp/late_ok.txt")]);
 
-            // Now release both slow operations and confirm clean shutdown.
+            // Verify cumulative failure count when a second batch of failures arrives later.
+            let mut failed_so_far = batch.len();
+            let first_msg = super::open_failures_message_with_count(&batch, failed_so_far, 10).unwrap();
+            assert!(first_msg.contains("2") && first_msg.contains("10"), "{first_msg}");
+
+            // Now release the cloud download and fail the long-lived app later -> second batch.
             tx_cloud.send(()).unwrap();
-            tx_long_lived.send(Ok(())).unwrap();
+            tx_long_lived.send(Err("late-2".into())).unwrap();
+            let batch2 = batch_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second failure batch must arrive");
+            assert_eq!(batch2, vec![("long_app.png".into(), "late-2".into())]);
+            failed_so_far += batch2.len();
+            let second_msg = super::open_failures_message_with_count(&batch2, failed_so_far, 10).unwrap();
+            assert!(second_msg.contains("3") && second_msg.contains("10"), "{second_msg}");
+
             worker.join().unwrap();
-            assert_eq!(
-                *added.lock().unwrap(),
-                vec![PathBuf::from("/tmp/late_ok.txt"), PathBuf::from("/tmp/long_app.png")]
-            );
+            assert_eq!(*added.lock().unwrap(), vec![PathBuf::from("/tmp/late_ok.txt")]);
         }
     }
 
