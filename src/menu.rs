@@ -846,7 +846,7 @@ mod tests {
                 ],
                 focus.clone(),
             );
-            let menu = PopupMenu::build(window, cx, |menu, _, _| menu.min_w(gpui::px(320.)).item(item));
+            let menu = PopupMenu::build(window, cx, |menu, _, _| menu.min_w(crate::ui::s(320.)).item(item));
             Host { focus, menu, ran: Vec::new() }
         });
         for button in ["menu-strip-0", "menu-strip-1", "menu-strip-2"] {

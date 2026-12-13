@@ -8,7 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::tokens::{DesignTokens, contrast_ratio};
+use super::tokens::{DesignTokens, RADIUS, SPACING, contrast_ratio};
 use crate::i18n::tr;
 use crate::themes;
 
@@ -19,7 +19,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
     window.open_centered(cx, move |dialog, _, _| {
         dialog
             .title(tr("Галерея компонентов FolderFox"))
-            .w(px(680.))
+            .w(crate::ui::s(680.))
             .child(view.clone())
     });
 }
@@ -58,12 +58,12 @@ impl Render for DesignGalleryModal {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
+                            .px(crate::ui::s(SPACING[1]))
+                            .py(crate::ui::s(SPACING[0]))
+                            .rounded(crate::ui::s(RADIUS[0]))
                             .border_1()
                             .border_color(border)
-                            .child(div().w(px(14.)).h(px(14.)).rounded_sm().bg(themes::color(rgb)))
+                            .child(div().w(crate::ui::s(14.)).h(crate::ui::s(14.)).rounded(crate::ui::s(RADIUS[0])).bg(themes::color(rgb)))
                             .child(div().text_xs().child(format!("{name} #{rgb:06X}")))
                             .children(ratio.map(|r| div().text_xs().text_color(muted).child(r)))
                     })),

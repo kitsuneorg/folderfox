@@ -1,7 +1,7 @@
 //! One folder view: a virtualized details list with multi-selection,
 //! navigation history, folder watcher and the file actions bound to it.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{ButtonA11y as _, CenteredDialog as _};
 use crate::i18n::{tr, trf};
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -1155,6 +1155,10 @@ pub struct FilePane {
     search: Option<String>,
     watched: Option<PathBuf>,
     dirty_watch: bool,
+    /// True while a large-directory watcher patch runs off the UI thread.
+    patch_busy: bool,
+    /// Watcher changes queued while an async large-directory patch is running.
+    pending_watch_patch: Vec<(String, Option<Entry>)>,
     _watcher: Option<notify::RecommendedWatcher>,
     _watch_task: Option<Task<()>>,
     /// The folder read again every WATCH_POLL when it is on a network share
@@ -1311,6 +1315,8 @@ impl FilePane {
             search: None,
             watched: None,
             dirty_watch: false,
+            patch_busy: false,
+            pending_watch_patch: Vec::new(),
             _watcher: None,
             _watch_task: None,
             polled: None,
@@ -1994,6 +2000,8 @@ impl FilePane {
         self.fresh = fresh;
         self.reveal = fresh;
         self.loading = true;
+        self.patch_busy = false;
+        self.pending_watch_patch.clear();
         if fresh {
             // Counting the folders of the place just left is wasted work.
             self._sizes_job = None;
@@ -2330,21 +2338,65 @@ impl FilePane {
             self.dirty_watch = true;
             return;
         }
-        let names: HashSet<String> = changed.iter().map(|(n, _)| crate::util::name_key(n)).collect();
+        if self.patch_busy {
+            self.pending_watch_patch.extend(changed);
+            return;
+        }
         let keep = self.cursor_entry().map(|e| e.key());
         let last_row = self.cursor;
-        // When after_rebuild runs synchronously (< ASYNC_REBUILD_MIN), drop `view`'s shared
-        // Arc before mutating so `Arc::make_mut` mutates in place instead of cloning all entries.
-        if self.listing.entries.len() < ASYNC_REBUILD_MIN
-            && Arc::ptr_eq(&self.listing.entries, &self.listing.view)
-        {
+        crate::preview::forget_stats(dir);
+        self.refresh_git(cx);
+
+        // For large folders, clone/patch entries AND rebuild rows off the UI thread
+        // so watcher bursts never block rendering with a 100k-entry Vec clone.
+        if self.listing.entries.len() >= ASYNC_REBUILD_MIN {
+            self.patch_busy = true;
+            self.rebuild_rev = self.rebuild_rev.wrapping_add(1);
+            let rev = self.rebuild_rev;
+            let mut input = self.listing.input();
+            let dir_owned = dir.to_path_buf();
+            self._rebuild_task = Some(cx.spawn(async move |this, cx| {
+                let (new_entries, out) = cx
+                    .background_spawn(async move {
+                        let patched = Arc::new(apply_watch_patch(&input.entries, changed));
+                        input.entries = patched.clone();
+                        let out = compute_rows(input);
+                        (patched, out)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.patch_busy = false;
+                    if this.rebuild_rev != rev || !crate::util::path_eq(&this.path, &dir_owned) || this.search.is_some() {
+                        this.pending_watch_patch.clear();
+                        return;
+                    }
+                    this.listing.entries = new_entries;
+                    this.listing.apply(out);
+                    this.finish_rebuild(keep, last_row, false, false, false, cx);
+                    if !this.sizes_busy
+                        && this.listing.entries.iter().any(|e| e.is_dir && !e.link && !this.listing.dir_sizes.contains_key(&e.key()))
+                    {
+                        this.compute_sizes(cx);
+                    }
+                    cx.emit(PaneEvent::Listed);
+                    if !this.pending_watch_patch.is_empty() {
+                        let queued = std::mem::take(&mut this.pending_watch_patch);
+                        this.patch_listing(&dir_owned, queued, cx);
+                    }
+                });
+            }));
+            return;
+        }
+
+        // Small folder: drop `view`'s shared Arc before mutating so `Arc::make_mut`
+        // updates in place without cloning.
+        if Arc::ptr_eq(&self.listing.entries, &self.listing.view) {
             self.listing.view = Arc::new(Vec::new());
         }
+        let names: HashSet<String> = changed.iter().map(|(n, _)| crate::util::name_key(n)).collect();
         let entries = Arc::make_mut(&mut self.listing.entries);
         entries.retain(|e| !names.contains(&crate::util::name_key(e.key_ref().as_ref())));
         entries.extend(changed.into_iter().filter_map(|(_, e)| e));
-        crate::preview::forget_stats(dir);
-        self.refresh_git(cx);
         self.after_rebuild(keep, last_row, false, false, false, cx);
         if !self.sizes_busy && self.listing.entries.iter().any(|e| e.is_dir && !e.link && !self.listing.dir_sizes.contains_key(&e.key())) {
             self.compute_sizes(cx);
@@ -2427,6 +2479,21 @@ impl FilePane {
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.update(cx, |input, cx| input.set_value("", window, cx));
         self.listing.filter.clear();
+    }
+
+    /// Clears both the text filter and structured filter spec and refreshes rows.
+    pub fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had = !self.listing.filter.is_empty()
+            || self.listing.spec.is_active()
+            || !self.filter.read(cx).value().is_empty();
+        self.clear_filter(window, cx);
+        self.listing.spec = Default::default();
+        self.filter_open = false;
+        if had {
+            self.set_filter(String::new(), cx);
+        }
+        cx.emit(PaneEvent::Changed);
+        cx.notify();
     }
 
     // ---- selection --------------------------------------------------------
@@ -3296,11 +3363,10 @@ impl FilePane {
             cx.notify();
             return;
         }
-        if self.selected.is_empty() && (!self.listing.filter.is_empty() || self.listing.spec.is_active()) {
-            self.clear_filter(window, cx);
-            self.listing.spec = Default::default();
-            self.set_filter(String::new(), cx);
-            cx.emit(PaneEvent::Changed);
+        // First Escape resets an active folder filter immediately (matching
+        // the status-bar hint "Esc — сбросить"), even when a row is selected.
+        if !self.listing.filter.is_empty() || self.listing.spec.is_active() {
+            self.reset_filter(window, cx);
             return;
         }
         if self.selected.is_empty() {
@@ -4875,7 +4941,7 @@ impl FilePane {
                                 .ghost()
                                 .xsmall()
                                 .icon(Lucide::FolderPlus)
-                                .tooltip(tr("Новая папка (Ctrl+Shift+N)"))
+                                .named_tooltip(tr("Новая папка (Ctrl+Shift+N)"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.on_new_folder(&NewFolder, window, cx);
                                 })),
@@ -4887,7 +4953,7 @@ impl FilePane {
                             .xsmall()
                             .icon(Lucide::EyeOff)
                             .selected(hidden_on)
-                            .tooltip(tr("Показывать скрытые файлы (Ctrl+H)"))
+                            .named_tooltip(tr("Показывать скрытые файлы (Ctrl+H)"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_hidden(cx);
                             })),
@@ -4899,7 +4965,7 @@ impl FilePane {
                             .xsmall()
                             .icon(Lucide::List)
                             .selected(!is_grid)
-                            .tooltip(tr("Таблица"))
+                            .named_tooltip(tr("Таблица"))
                             .on_click(cx.listener(|this, _, _, cx| this.show_table(cx))),
                     )
                     .child(
@@ -4908,7 +4974,7 @@ impl FilePane {
                             .xsmall()
                             .icon(Lucide::LayoutGrid)
                             .selected(is_grid)
-                            .tooltip(tr("Плитка"))
+                            .named_tooltip(tr("Плитка"))
                             .on_click(cx.listener(|this, _, _, cx| this.show_grid(cx))),
                     ),
             )
@@ -5340,7 +5406,6 @@ impl FilePane {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg)
@@ -5599,6 +5664,29 @@ impl FilePane {
                 .detach();
             }
         }
+        let general_cfg = cx.try_global::<crate::settings::General>().cloned();
+        let hover_cards = general_cfg.as_ref().is_none_or(|g| g.ui.hover_cards);
+        let show_ext = general_cfg.as_ref().is_none_or(|g| g.show_extensions);
+        let middle_cut = general_cfg.as_ref().is_none_or(|g| g.cut_names_in_middle);
+        let name_budget_chars = if middle_cut {
+            let col_px = name_w.unwrap_or_else(|| cols.width(COL_NAME)) * k;
+            ((col_px - crate::ui::sf(44.)).max(96.) / crate::ui::sf(7.4)).clamp(18., 96.) as usize
+        } else {
+            0
+        };
+        let visible_names: Vec<String> = if middle_cut {
+            range
+                .clone()
+                .filter_map(|d| match self.listing.display.get(d).copied()? {
+                    Disp::Item(r) => self.listing.entry(r).map(|e| e.shown(show_ext).to_string()),
+                    Disp::Header(_) => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let visible_refs: Vec<&str> = visible_names.iter().map(|s| s.as_str()).collect();
+
         range
             .filter_map(|d| {
                 let row = match *self.listing.display.get(d)? {
@@ -5628,8 +5716,15 @@ impl FilePane {
                     )
                 };
                 let cell = |c: usize| div().w(px(cols.width(c) * k)).flex_shrink_0().px_2().truncate();
-                // A long name may be cut in the middle: the whole of it on hover.
-                let long_name = (e.name.chars().count() > 32).then(|| SharedString::from(e.name.clone()));
+                // When HoverCard is enabled, it already renders the full wrapped name;
+                // only attach the single-line tooltip when HoverCard is turned off.
+                let long_name = (!hover_cards && e.name.chars().count() > 32).then(|| SharedString::from(e.name.clone()));
+                let shown_label = e.shown(show_ext);
+                let disambig = if middle_cut {
+                    disambiguate_middle_name(shown_label.as_ref(), &visible_refs, name_budget_chars)
+                } else {
+                    None
+                };
                 let el = h_flex()
                     .id(("row", row))
                     // For screen readers: an item named by the file, its
@@ -5671,7 +5766,7 @@ impl FilePane {
                                     .gap_2()
                                     .overflow_hidden()
                                     .child(icon)
-                                    .child(name_el(&e, show_targets, true, cx))
+                                    .child(name_el_with(&e, disambig.as_deref(), show_targets, true, cx))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _: &MouseDownEvent, _, _| this.press_on_name = true),
@@ -6380,21 +6475,119 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
     }
 }
 
+fn apply_watch_patch(base: &[Entry], changed: Vec<(String, Option<Entry>)>) -> Vec<Entry> {
+    let names: HashSet<String> = changed.iter().map(|(n, _)| crate::util::name_key(n)).collect();
+    let mut out = Vec::with_capacity(base.len() + changed.len());
+    for e in base {
+        if !names.contains(&crate::util::name_key(e.key_ref().as_ref())) {
+            out.push(e.clone());
+        }
+    }
+    out.extend(changed.into_iter().filter_map(|(_, e)| e));
+    out
+}
+
+/// Simulates symmetric middle truncation (`head…tail`) at `budget` Unicode chars.
+fn symmetric_middle_preview(s: &str, budget: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= budget || budget < 6 {
+        return s.to_string();
+    }
+    let keep = budget - 1;
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out = String::with_capacity(s.len());
+    for &c in &chars[..head] {
+        out.push(c);
+    }
+    out.push('…');
+    for &c in &chars[chars.len() - tail..] {
+        out.push(c);
+    }
+    out
+}
+
+/// When two visible long filenames share the same symmetric middle-truncated
+/// form (e.g. they differ right in the middle, like dates), returns a compact
+/// Unicode-safe label that preserves the differing segment + extension.
+fn disambiguate_middle_name(name: &str, visible: &[&str], budget: usize) -> Option<String> {
+    if budget < 12 {
+        return None;
+    }
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= budget {
+        return None;
+    }
+    let my_preview = symmetric_middle_preview(name, budget);
+    let mut first_diff: Option<usize> = None;
+    for &other in visible {
+        if other == name {
+            continue;
+        }
+        if symmetric_middle_preview(other, budget) != my_preview {
+            continue;
+        }
+        let diff_at = chars
+            .iter()
+            .zip(other.chars())
+            .position(|(a, b)| *a != b)
+            .unwrap_or_else(|| chars.len().min(other.chars().count()));
+        first_diff = Some(match first_diff {
+            Some(prev) => prev.min(diff_at),
+            None => diff_at,
+        });
+    }
+    let diff_at = first_diff?;
+
+    // Preserve extension/tail (up to 6 chars, e.g. ".txt" or ".docx") plus a short
+    // leading prefix and a window centered on `diff_at`.
+    let ext_len = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.chars().count() + 1)
+        .filter(|&n| n >= 2 && n <= 7 && n < chars.len() / 2)
+        .unwrap_or(4.min(chars.len() / 4));
+    let head_len = (budget / 4).clamp(4, 12);
+    let mid_budget = budget.saturating_sub(head_len + ext_len + 2).max(4);
+    let mid_start = diff_at.saturating_sub(mid_budget / 3).max(head_len);
+    let mid_end = (mid_start + mid_budget).min(chars.len().saturating_sub(ext_len));
+    if mid_end <= mid_start {
+        return None;
+    }
+    let mut out = String::with_capacity(name.len());
+    for &c in &chars[..head_len] {
+        out.push(c);
+    }
+    out.push('…');
+    for &c in &chars[mid_start..mid_end] {
+        out.push(c);
+    }
+    out.push('…');
+    for &c in &chars[chars.len() - ext_len..] {
+        out.push(c);
+    }
+    Some(out)
+}
+
 /// The name of an entry; symlinks get an arrow, optionally " → target", and
 /// broken ones the error colour.
 fn name_el(e: &Entry, show_target: bool, truncate_name: bool, cx: &App) -> Div {
+    name_el_with(e, None, show_target, truncate_name, cx)
+}
+
+fn name_el_with(e: &Entry, display_override: Option<&str>, show_target: bool, truncate_name: bool, cx: &App) -> Div {
     let theme = cx.theme();
     let (muted, danger) = (theme.muted_foreground, theme.danger);
     let general = cx.try_global::<crate::settings::General>();
     let shown = e.shown(general.is_none_or(|g| g.show_extensions));
-    let middle = general.is_none_or(|g| g.cut_names_in_middle);
+    let label_text = display_override.unwrap_or(shown.as_ref());
+    let middle = display_override.is_none() && general.is_none_or(|g| g.cut_names_in_middle);
     // min_w_0 lets the name shrink inside the flex row, so it ends in an
     // ellipsis instead of being clipped on both sides when centred. In the
     // middle, two files that differ at the end stay told apart.
     let name = div()
         .when(truncate_name && middle, |d| d.min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis_middle())
         .when(truncate_name && !middle, |d| d.min_w_0().truncate())
-        .child(shown.to_string());
+        .child(label_text.to_string());
     if !e.link {
         return h_flex().min_w_0().overflow_hidden().child(name);
     }
@@ -6414,6 +6607,51 @@ fn name_el(e: &Entry, show_target: bool, truncate_name: bool, cx: &App) -> Div {
 mod tests {
     use super::{Change, Pending, WATCH_PATCH_MAX, classify, git_status, glob_match};
     use std::collections::HashSet;
+
+    #[test]
+    fn disambiguate_middle_name_separates_similar_long_filenames() {
+        let a = "Договор на разработку 12 декабря 2026 года.txt";
+        let b = "Договор на разработку 18 декабря 2026 года.txt";
+        let visible = [a, b];
+        let da = super::disambiguate_middle_name(a, &visible, 28).expect("must disambiguate colliding name a");
+        let db = super::disambiguate_middle_name(b, &visible, 28).expect("must disambiguate colliding name b");
+        assert_ne!(da, db, "colliding long filenames must render differently");
+        assert!(da.contains("12") && db.contains("18"), "diff segment must stay visible: {da:?} vs {db:?}");
+        assert!(da.ends_with(".txt") && db.ends_with(".txt"));
+        // Non-colliding name returns None so native GPUI ellipsis handles it.
+        assert!(super::disambiguate_middle_name("Уникальный_файл_очень_длинного_названия_2026.pdf", &visible, 28).is_none());
+    }
+
+    #[test]
+    fn apply_watch_patch_adds_updates_and_removes_entries() {
+        let mk = |name: &str, size: u64| crate::fs::Entry {
+            name: name.into(),
+            name_lower: name.to_lowercase(),
+            is_dir: false,
+            link: false,
+            broken: false,
+            size,
+            modified: None,
+            hidden: false,
+            system: false,
+            ext: "txt".into(),
+            extra: None,
+        };
+        let base = vec![mk("keep.txt", 1), mk("update.txt", 2), mk("remove.txt", 3)];
+        let patched = super::apply_watch_patch(
+            &base,
+            vec![
+                ("update.txt".into(), Some(mk("update.txt", 99))),
+                ("remove.txt".into(), None),
+                ("added.txt".into(), Some(mk("added.txt", 7))),
+            ],
+        );
+        let map: std::collections::HashMap<_, _> = patched.into_iter().map(|e| (e.name, e.size)).collect();
+        assert_eq!(map.get("keep.txt"), Some(&1));
+        assert_eq!(map.get("update.txt"), Some(&99));
+        assert_eq!(map.get("added.txt"), Some(&7));
+        assert!(!map.contains_key("remove.txt"));
+    }
 
     #[test]
     fn pending_changes_stay_small_in_a_burst() {
@@ -6663,5 +6901,38 @@ mod grid_cache_tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(result, vec![(1, 0); 3]);
+    }
+
+    #[::gpui::test]
+    fn first_escape_clears_non_empty_filter_even_with_selection(cx: &mut ::gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::General::default());
+            crate::motion::init(cx);
+            crate::place_names::init(cx);
+            crate::tags::init(cx);
+            crate::prop_chooser::init(cx);
+            icons::IconCache::init(cx);
+            crate::preview::ThumbCache::init(cx);
+        });
+        let d = std::env::temp_dir().join(format!("folderfox-esc-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("alpha.txt"), "1").unwrap();
+        std::fs::write(d.join("beta.txt"), "2").unwrap();
+        let win = cx.add_window(|w, c| FilePane::new(d.clone(), w, c));
+        cx.run_until_parked();
+        let _ = win.update(cx, |pane, w, c| {
+            assert_eq!(pane.listing.rows.len(), 2);
+            pane.set_filter("alpha".into(), c);
+            assert_eq!(pane.listing.rows.len(), 1);
+            // Select the visible matching row, then press Escape once.
+            pane.selected.insert("alpha.txt".into());
+            pane.on_clear_selection(&ClearSelection, w, c);
+            assert!(pane.listing.filter.is_empty(), "first Escape must clear active filter");
+            assert_eq!(pane.listing.rows.len(), 2, "all rows must return immediately");
+        });
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

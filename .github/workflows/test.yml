@@ -39,16 +39,21 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
             libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
       # Separate steps, so the step that fails or hangs shows in the run.
       - name: Build tests
         run: cargo test --workspace --locked --no-run
-      # The preview tests use this worker; built here, their own build of
-      # it is a no-op.
+      # The preview tests reuse this prebuilt worker via FOLDERFOX_PREBUILT_WORKER=1.
       - name: Build preview worker
         run: cargo build -p folderfox-preview-worker --locked
       - name: Test
         timeout-minutes: 30
+        env:
+          FOLDERFOX_PREBUILT_WORKER: "1"
         run: cargo test --workspace --locked --no-fail-fast
       # Verify release-mode compilation (catches #[cfg(not(debug_assertions))] issues on every PR).
       - name: Release check

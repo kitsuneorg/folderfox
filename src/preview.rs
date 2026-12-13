@@ -609,6 +609,10 @@ impl Preview {
         })
     }
 
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     /// The search field of a big text file has the keyboard.
     pub fn typing(&self, window: &Window, cx: &App) -> bool {
         match &self.content {

@@ -923,8 +923,14 @@ mod tests {
 
     fn build_worker() -> PathBuf {
         {
-            // Always build: the binary next to the test exe may predate the test hooks,
-            // and with a separate cargo `build-dir` it may not be next to it at all.
+            // When CI already built the worker in a dedicated step, reuse it directly
+            // without spawning a nested `cargo build` that contends on the target lock.
+            if std::env::var_os("FOLDERFOX_PREBUILT_WORKER").is_some()
+                && let Some(exe) = trusted_worker_path().filter(|p| p.is_file())
+            {
+                return exe;
+            }
+            // Local dev runs: build so the binary next to the test exe cannot predate test hooks.
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
             let out = Command::new(cargo)
                 .args(["build", "-p", "folderfox-preview-worker", "--message-format=json"])

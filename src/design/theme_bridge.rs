@@ -22,6 +22,6 @@ pub fn apply_tokens(t: &mut Theme, tokens: &DesignTokens) {
     t.colors.info = themes::color(tokens.info);
     t.colors.ring = themes::color(tokens.focus_ring);
     t.colors.list_active = themes::color(tokens.selection);
-    t.colors.list_active_border = accent;
+    t.colors.list_active_border = themes::color(tokens.active_pane);
     t.colors.list_hover = themes::color(tokens.hover);
 }

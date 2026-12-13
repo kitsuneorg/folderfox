@@ -1,6 +1,7 @@
 //! Settings dialog (Ctrl+,): every command with its keys; click a key or "+"
 //! and press the new combination to rebind it.
 
+use crate::ui::ButtonA11y as _;
 use crate::i18n::{tr, trf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -2371,13 +2372,14 @@ impl SettingsView {
             list = list.child(div().pt_3().pb_1().text_xs().text_color(muted).child(tr(group)));
             for (n, (id, label, _, keys, custom)) in group_rows {
                 let (id, n) = (*id, n * 32);
-                let mut chips = h_flex().gap_1().flex_wrap().justify_end();
+                let mut chips = h_flex().gap_2().items_center().flex_wrap().justify_end();
                 for (i, key) in keys.iter().enumerate() {
                     let recording = capture == Some(Capture { id, index: Some(i) });
                     let text = if recording { tr("Нажмите…").to_string() } else { keymap::display(key) };
                     chips = chips.child(
                         h_flex()
-                            .gap_0p5()
+                            .gap_1()
+                            .items_center()
                             .child(chip(("key", n + i).into(), text, recording).on_click(cx.listener(
                                 move |this, _, _, cx| this.start_capture(id, Some(i), cx),
                             )))
@@ -2386,6 +2388,7 @@ impl SettingsView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Close)
+                                    .named_tooltip(tr("Удалить сочетание"))
                                     .on_click(cx.listener(move |this, _, _, cx| this.remove_key(id, i, cx))),
                             ),
                     );
@@ -2398,6 +2401,7 @@ impl SettingsView {
                         .ghost()
                         .xsmall()
                         .icon(IconName::Plus)
+                        .named_tooltip(tr("Добавить сочетание"))
                         .on_click(cx.listener(move |this, _, _, cx| this.start_capture(id, None, cx)))
                         .into_any_element()
                 });
@@ -2407,7 +2411,7 @@ impl SettingsView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Undo)
-                            .tooltip(tr("Вернуть по умолчанию"))
+                            .named_tooltip(tr("Вернуть по умолчанию"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 keymap::reset(id, cx);
                                 this.capture = None;

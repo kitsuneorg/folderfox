@@ -262,7 +262,11 @@ impl SettingsView {
             .child(self.switch(
                 "show-hidden",
                 "Показывать скрытые файлы (Ctrl+H)",
-                "Файлы с точкой в начале имени и с атрибутом «скрытый».",
+                if cfg!(windows) {
+                    "Файлы и папки с атрибутом Windows «Скрытый» (и с точкой в начале имени, если они скрыты)."
+                } else {
+                    "Файлы и папки, имя которых начинается с точки (например, .gitignore, .env)."
+                },
                 |g| &mut g.show_hidden,
                 cx,
             ))
@@ -419,11 +423,27 @@ impl SettingsView {
         ];
         let mut buttons = h_flex().gap_1().flex_wrap();
         for (i, (label, set)) in sets.iter().enumerate() {
+            let applied = apply_preset(&ui, set);
+            let (on, off) = ui_changes(&ui, &applied);
+            let tip = if on.is_empty() && off.is_empty() {
+                tr("Уже активен").to_string()
+            } else {
+                let fmt_names = |names: &[&'static str]| names.iter().map(|n| tr(n)).collect::<Vec<_>>().join(", ");
+                let mut parts = Vec::new();
+                if !on.is_empty() {
+                    parts.push(trf("Появится: {}", &[&fmt_names(&on)]));
+                }
+                if !off.is_empty() {
+                    parts.push(trf("Скроется: {}", &[&fmt_names(&off)]));
+                }
+                parts.join(" · ")
+            };
             buttons = buttons.child(
                 Button::new(("ui-preset", i))
                     .small()
                     .label(tr(label))
-                    .selected(apply_preset(&ui, set) == ui || self.preset_pick == Some(i))
+                    .tooltip(tip)
+                    .selected(applied == ui || self.preset_pick == Some(i))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.preset_pick = Some(i);
                         cx.notify();

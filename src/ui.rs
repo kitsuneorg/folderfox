@@ -50,6 +50,19 @@ pub fn dpi() -> f32 {
     f32::from_bits(DPI_BITS.load(std::sync::atomic::Ordering::Relaxed)).max(1.)
 }
 
+/// Sets both the visible tooltip and the screen-reader accessibility label
+/// from one localized string so icon-only buttons always have an accessible name.
+pub trait ButtonA11y {
+    fn named_tooltip(self, text: impl Into<SharedString>) -> Self;
+}
+
+impl ButtonA11y for gpui_kit::component::button::Button {
+    fn named_tooltip(self, text: impl Into<SharedString>) -> Self {
+        let s: SharedString = text.into();
+        self.accessibility_label(s.clone()).tooltip(s)
+    }
+}
+
 pub fn set_dpi(v: f32) {
     if v.is_finite() && v > 0. {
         DPI_BITS.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -156,7 +169,7 @@ pub fn slider(
         .child(
             div()
                 .w_full()
-                .h(px(4.))
+                .h(s(crate::design::tokens::SPACING[0]))
                 .rounded_full()
                 .bg(track)
                 .child(div().h_full().rounded_full().bg(fill).w(relative(frac))),

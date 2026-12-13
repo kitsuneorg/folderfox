@@ -2286,3 +2286,10 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Пропущено элементов с ошибками чтения: {}	Skipped unreadable items: {}
 Не удалось прочитать при проверке SHA-256: {}	Failed to read during SHA-256 check: {}
 Нет элементов для отображения	No items to display
+Следующая область	Next region
+Предыдущая область	Previous region
+Удалить сочетание	Remove shortcut
+Добавить сочетание	Add shortcut
+Уже активен	Already active
+Файлы и папки с атрибутом Windows «Скрытый» (и с точкой в начале имени, если они скрыты).	Files and folders with the Windows Hidden attribute.
+Файлы и папки, имя которых начинается с точки (например, .gitignore, .env).	Files and folders whose names start with a dot (e.g. .gitignore, .env).

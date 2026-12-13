@@ -174,7 +174,7 @@ impl Render for Ask {
                     .gap_3()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                     .when(!note.is_empty(), |d| {
-                        d.child(div().id("ask-note").max_h(px(150.)).overflow_y_scroll().text_sm().text_color(muted).child(note))
+                        d.child(div().id("ask-note").max_h(crate::ui::s(150.)).overflow_y_scroll().text_sm().text_color(muted).child(note))
                     })
                     .when(kind == Kind::Trust, |d| {
                         d.child(div().text_sm().child(tr("Сверьте отпечаток с тем, что указан на сайте сервера.")))

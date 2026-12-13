@@ -1,6 +1,6 @@
 //! Main window: tabs, toolbar with the address bar, sidebar and status bar.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{ButtonA11y as _, CenteredDialog as _};
 use crate::i18n::{tr, trf};
 use std::collections::HashMap;
 use std::path::Path;
@@ -41,6 +41,8 @@ gpui_kit::actions!(
         NextTab,
         PrevTab,
         FocusAddress,
+        FocusNextRegion,
+        FocusPrevRegion,
         FocusFilter,
         ToggleDual,
         SwitchSide,
@@ -299,6 +301,8 @@ pub struct Workspace {
     suggest: Vec<PathBuf>,
     suggest_ix: Option<usize>,
     _suggest_task: Option<Task<()>>,
+    /// Focus handle for keyboard region cycling (`Ctrl+F6` / `Ctrl+Shift+F6`).
+    sidebar_focus: FocusHandle,
     /// The sidebar shows the folder tree instead of quick access.
     sidebar_tree: bool,
     tree: FolderTree,
@@ -516,6 +520,7 @@ impl Workspace {
             active: 0,
             address,
             address_editing: false,
+            sidebar_focus: cx.focus_handle(),
             search,
             places: places(),
             drives: fs::drives()
@@ -2131,6 +2136,91 @@ impl Workspace {
         cx.notify();
     }
 
+    fn on_focus_next_region(&mut self, _: &FocusNextRegion, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_focus_region(true, window, cx);
+    }
+
+    fn on_focus_prev_region(&mut self, _: &FocusPrevRegion, window: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_focus_region(false, window, cx);
+    }
+
+    /// Cycles keyboard focus predictably across visible UI regions (`Ctrl+F6` / `Ctrl+Shift+F6`):
+    /// Sidebar -> Left Pane -> Right Pane (if dual) -> Preview (if open) -> Address bar.
+    fn cycle_focus_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Region {
+            Sidebar,
+            LeftPane,
+            RightPane,
+            Preview,
+            Address,
+        }
+        let ui = crate::settings::General::get(cx).ui;
+        let width = f32::from(window.viewport_size().width) / crate::ui::scale();
+        let tab = &self.tabs[self.active];
+        let lists = if tab.right.is_some() { 2. } else { 1. };
+        let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
+        let sidebar_on = ui.show_sidebar && !self.focus_mode;
+        let preview_right = self.preview.is_some() && !self.preview_bottom;
+        let preview_w = if preview_right { self.preview_w + SPLITTER_W } else { 0. };
+        let narrow = width < 720. || (sidebar_on && width - (self.sidebar_w + SPLITTER_W) - preview_w < need);
+        let effective_rail = self.rail_collapsed || narrow;
+
+        let mut regions = Vec::with_capacity(5);
+        if sidebar_on && !effective_rail {
+            regions.push(Region::Sidebar);
+        }
+        regions.push(Region::LeftPane);
+        if tab.right.is_some() {
+            regions.push(Region::RightPane);
+        }
+        if self.preview.is_some() && !self.focus_mode {
+            regions.push(Region::Preview);
+        }
+        regions.push(Region::Address);
+
+        let cur_ix = regions.iter().position(|r| match r {
+            Region::Sidebar => self.sidebar_focus.is_focused(window),
+            Region::LeftPane => tab.left.read(cx).focus_handle().is_focused(window),
+            Region::RightPane => tab.right.as_ref().is_some_and(|p| p.read(cx).focus_handle().is_focused(window)),
+            Region::Preview => self.preview.as_ref().is_some_and(|p| p.read(cx).focus_handle().is_focused(window)),
+            Region::Address => self.address_editing && self.address.focus_handle(cx).is_focused(window),
+        });
+        let Some(next_ix) = cycle_region_index(cur_ix, regions.len(), forward) else {
+            return;
+        };
+        let target = regions[next_ix];
+        if target != Region::Address && self.address_editing {
+            self.address_editing = false;
+            self.clear_suggestions();
+        }
+        match target {
+            Region::Sidebar => self.sidebar_focus.focus(window, cx),
+            Region::LeftPane => {
+                self.tabs[self.active].right_active = false;
+                self.focus_active(window, cx);
+                self.update_preview(cx);
+                self.force_sync_address(window, cx);
+            }
+            Region::RightPane => {
+                self.tabs[self.active].right_active = true;
+                self.focus_active(window, cx);
+                self.update_preview(cx);
+                self.force_sync_address(window, cx);
+            }
+            Region::Preview => {
+                if let Some(preview) = self.preview.clone() {
+                    preview.read(cx).focus_handle().focus(window, cx);
+                }
+            }
+            Region::Address => {
+                self.on_focus_address(&FocusAddress, window, cx);
+                return;
+            }
+        }
+        cx.notify();
+    }
+
     /// Dev builds only: regenerates the test sandbox and opens it.
     fn on_create_test_data(&mut self, _: &CreateTestData, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(feature = "dev")]
@@ -2480,6 +2570,8 @@ impl Workspace {
                     .child(
                         h_flex()
                             .id(("close-tab", ix))
+                            .role(Role::Button)
+                            .aria_label(tr("Закрыть вкладку"))
                             .when(!active, |d| d.opacity(0.).group_hover("tab", |s| s.opacity(1.)))
                             .size(crate::ui::s(18.))
                             .flex_shrink_0()
@@ -2489,6 +2581,7 @@ impl Workspace {
                             .cursor_pointer()
                             .text_color(muted)
                             .hover(move |s| s.bg(hover_bg).text_color(fg))
+                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("Закрыть вкладку")).build(window, cx))
                             .child(Icon::new(IconName::Close).size_3())
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2514,6 +2607,8 @@ impl Workspace {
         row.child(
             h_flex()
                 .id("new-tab")
+                .role(Role::Button)
+                .aria_label(tr("Новая вкладка"))
                 .occlude()
                 .size(crate::ui::s(24.))
                 .flex_shrink_0()
@@ -2526,6 +2621,7 @@ impl Workspace {
                 .cursor_pointer()
                 .text_color(muted)
                 .hover(move |s| s.bg(hover_bg).text_color(fg))
+                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("Новая вкладка")).build(window, cx))
                 .child(Icon::new(IconName::Plus).size_3p5())
                 .on_mouse_down(
                     MouseButton::Left,
@@ -2539,7 +2635,7 @@ impl Workspace {
         )
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, viewport_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
         prof_scope!("toolbar render");
         let _part = crate::perf::part("toolbar");
         let pane_ref = self.pane().read(cx);
@@ -2572,7 +2668,7 @@ impl Workspace {
                 .ghost()
                 .small()
                 .icon(icon)
-                .tooltip(tip)
+                .named_tooltip(tip)
                 .disabled(!enabled)
                 .on_click(move |_, window, cx| pane.update(cx, |pane, cx| f(pane, window, cx)))
         };
@@ -2601,7 +2697,14 @@ impl Workspace {
                             .when(!self.suggest.is_empty(), |d| d.child(self.render_suggestions(cx)))
                     })
                     .when(!self.address_editing, |d| {
-                        let crumbs = breadcrumbs(&path);
+                        let max_crumbs = if viewport_w < 780. {
+                            3
+                        } else if viewport_w < 1050. {
+                            4
+                        } else {
+                            6
+                        };
+                        let crumbs = compact_crumbs(&breadcrumbs(&path), max_crumbs);
                         let last_ix = crumbs.len().saturating_sub(1);
                         // No "/" after a root crumb that already ends with a separator ("/ / home").
                         let sep_after: Vec<bool> =
@@ -2635,7 +2738,7 @@ impl Workspace {
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(IconName::Close)
-                                                .tooltip(tr("Выйти из поиска"))
+                                                .named_tooltip(tr("Выйти из поиска"))
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     this.search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -2652,25 +2755,31 @@ impl Workspace {
                                         seg_path.clone(),
                                     );
                                     let drop_bg = accent;
+                                    let is_last = i == last_ix;
                                     h_flex()
                                         .gap_0p5()
                                         .items_center()
+                                        .min_w_0()
+                                        .when(is_last, |c| c.flex_shrink_0().max_w(crate::ui::s(240.)))
+                                        .when(!is_last, |c| c.flex_shrink(1.).max_w(crate::ui::s(160.)))
                                         .when(i > 0 && sep_after[i - 1], |c| {
-                                            c.child(div().px_0p5().text_xs().text_color(muted.opacity(0.6)).child("/"))
+                                            c.child(div().px_0p5().flex_shrink_0().text_xs().text_color(muted.opacity(0.6)).child("/"))
                                         })
                                         .child(
                                             div()
                                                 .id(("crumb", i))
+                                                .min_w_0()
+                                                .truncate()
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_md()
                                                 .text_xs()
-                                                .font_weight(if i == last_ix {
+                                                .font_weight(if is_last {
                                                     FontWeight::MEDIUM
                                                 } else {
                                                     FontWeight::NORMAL
                                                 })
-                                                .text_color(if i == last_ix { fg } else { muted })
+                                                .text_color(if is_last { fg } else { muted })
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(accent).text_color(fg))
                                                 .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
@@ -2733,7 +2842,7 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(Lucide::Command)
-                    .tooltip(trf("Палитра команд  {}", &[&keymap::shortcut("OpenPalette", cx)]))
+                    .named_tooltip(trf("Палитра команд  {}", &[&keymap::shortcut("OpenPalette", cx)]))
                     .on_click(cx.listener(|_, _, window, cx| {
                         window.dispatch_action(Box::new(OpenPalette), cx);
                     })),
@@ -2744,7 +2853,7 @@ impl Workspace {
                     .small()
                     .icon(Lucide::ListFilter)
                     .selected(filter_visible)
-                    .tooltip(trf("Фильтр  {}", &[&keymap::shortcut("FocusFilter", cx)]))
+                    .named_tooltip(trf("Фильтр  {}", &[&keymap::shortcut("FocusFilter", cx)]))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let pane = this.pane().clone();
                         let (open, empty) = {
@@ -2776,8 +2885,10 @@ impl Workspace {
                         .m(px(-3.))
                         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                             if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-                                // The filter stays as typed.
+                                // First Escape resets the active filter immediately and focuses the list.
                                 cx.stop_propagation();
+                                let pane = this.pane().clone();
+                                pane.update(cx, |p, cx| p.reset_filter(window, cx));
                                 this.leave_input(window, cx);
                             }
                         }))
@@ -2795,7 +2906,7 @@ impl Workspace {
                     .small()
                     .icon(Lucide::Search)
                     .selected(search_visible)
-                    .tooltip(search_hint(cx))
+                    .named_tooltip(search_hint(cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.search_open && this.search.read(cx).value().is_empty() {
                             this.search_open = false;
@@ -2843,7 +2954,7 @@ impl Workspace {
                     .small()
                     .icon(Lucide::Columns2)
                     .selected(dual)
-                    .tooltip(trf("Две панели  {}", &[&keymap::shortcut("ToggleDual", cx)]))
+                    .named_tooltip(trf("Две панели  {}", &[&keymap::shortcut("ToggleDual", cx)]))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_toggle_dual(&ToggleDual, window, cx)
                     })),
@@ -2854,7 +2965,7 @@ impl Workspace {
                         .ghost()
                         .small()
                         .icon(Lucide::ArrowLeftRight)
-                        .tooltip(trf("Сравнить панели  {}", &[&keymap::shortcut("ComparePanes", cx)]))
+                        .named_tooltip(trf("Сравнить панели  {}", &[&keymap::shortcut("ComparePanes", cx)]))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.on_compare(&ComparePanes, window, cx)
                         })),
@@ -2865,7 +2976,7 @@ impl Workspace {
                         .small()
                         .icon(IconName::GalleryVerticalEnd)
                         .selected(self.per_pane)
-                        .tooltip(if self.per_pane {
+                        .named_tooltip(if self.per_pane {
                             tr("Вкладки у каждой панели — сделать общими")
                         } else {
                             tr("Общие вкладки — сделать у каждой панели свои")
@@ -2882,7 +2993,7 @@ impl Workspace {
                     .small()
                     .icon(Lucide::Eye)
                     .selected(previewing)
-                    .tooltip(trf("Предпросмотр  {}", &[&keymap::shortcut("TogglePreview", cx)]))
+                    .named_tooltip(trf("Предпросмотр  {}", &[&keymap::shortcut("TogglePreview", cx)]))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_toggle_preview(&TogglePreview, window, cx)
                     })),
@@ -2893,7 +3004,7 @@ impl Workspace {
                         .ghost()
                         .small()
                         .icon(if self.preview_bottom { IconName::PanelBottom } else { IconName::PanelRight })
-                        .tooltip(if self.preview_bottom {
+                        .named_tooltip(if self.preview_bottom {
                             tr("Предпросмотр снизу — переставить вправо")
                         } else {
                             tr("Предпросмотр справа — переставить вниз")
@@ -2911,7 +3022,7 @@ impl Workspace {
                     .small()
                     .icon(Lucide::SlidersHorizontal)
                     .selected(self.show_filters || self.pane().read(cx).filter_spec().is_active())
-                    .tooltip(trf("Фильтры и группы  {}  (в поле фильтра: *.jpg; *.png или /regex/)", &[&keymap::shortcut("ToggleFilters", cx)]))
+                    .named_tooltip(trf("Фильтры и группы  {}  (в поле фильтра: *.jpg; *.png или /regex/)", &[&keymap::shortcut("ToggleFilters", cx)]))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_filters = !this.show_filters;
                         cx.notify();
@@ -3354,8 +3465,11 @@ impl Workspace {
                 .ghost()
                 .xsmall()
                 .icon(IconName::Plus)
+                .named_tooltip(tr("Новая вкладка"))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.tabs[0].right_active = side == 1;
+                    if let Some(tab) = this.tabs.first_mut() {
+                        tab.right_active = side == 1;
+                    }
                     this.on_new_tab(&NewTab, window, cx)
                 })),
         )
@@ -3666,6 +3780,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_focus_address))
+            .on_action(cx.listener(Self::on_focus_next_region))
+            .on_action(cx.listener(Self::on_focus_prev_region))
             .on_action(cx.listener(Self::on_focus_filter))
             .on_action(cx.listener(Self::on_toggle_dual))
             .on_action(cx.listener(Self::on_switch_side))
@@ -3861,7 +3977,7 @@ impl Render for Workspace {
                     self.peek_over = [false; 2];
                     self._peek_task = None;
                 }
-                root.child(self.render_toolbar(cx))
+                root.child(self.render_toolbar(width, cx))
                     .when(ui.command_bar && !focus && !crate::disk_usage::is_page(&self.pane().read(cx).path) && !crate::downloads_ui::is_page(&self.pane().read(cx).path), |d| d.child(self.render_command_bar(window, cx)))
                     .when(self.show_filters && !focus, |d| d.child(self.render_filter_bar(cx)))
                     .child(
@@ -3953,7 +4069,7 @@ impl Render for Workspace {
                                                         .ghost()
                                                         .small()
                                                         .icon(Lucide::GitBranch)
-                                                        .tooltip(trf("Git-репозиторий  {}", &[&keymap::shortcut("OpenGitPanel", cx)]))
+                                                        .named_tooltip(trf("Git-репозиторий  {}", &[&keymap::shortcut("OpenGitPanel", cx)]))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_git(&OpenGitPanel, window, cx);
                                                         })),
@@ -3965,7 +4081,7 @@ impl Render for Workspace {
                                                         .ghost()
                                                         .small()
                                                         .icon(Lucide::Download)
-                                                        .tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
+                                                        .named_tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_downloads(&OpenDownloads, window, cx);
                                                         })),
@@ -3977,7 +4093,7 @@ impl Render for Workspace {
                                                         .ghost()
                                                         .small()
                                                         .icon(Lucide::ChartPie)
-                                                        .tooltip(trf("Анализ диска  {}", &[&keymap::shortcut("OpenDiskUsage", cx)]))
+                                                        .named_tooltip(trf("Анализ диска  {}", &[&keymap::shortcut("OpenDiskUsage", cx)]))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_disk_usage(&OpenDiskUsage, window, cx);
                                                         })),
@@ -3989,7 +4105,7 @@ impl Render for Workspace {
                                                         .ghost()
                                                         .small()
                                                         .icon(Lucide::Cloud)
-                                                        .tooltip(tr("Облака и FTP"))
+                                                        .named_tooltip(tr("Облака и FTP"))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_clouds(&OpenCloudManager, window, cx);
                                                         })),
@@ -4001,7 +4117,7 @@ impl Render for Workspace {
                                                         .ghost()
                                                         .small()
                                                         .icon(Lucide::Send)
-                                                        .tooltip(tr("LocalSend (LAN)"))
+                                                        .named_tooltip(tr("LocalSend (LAN)"))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_localsend(&OpenLocalSend, window, cx);
                                                         })),
@@ -4013,7 +4129,7 @@ impl Render for Workspace {
                                                     .ghost()
                                                     .small()
                                                     .icon(Icon::new(IconName::Settings))
-                                                    .tooltip(tr("Настройки"))
+                                                    .named_tooltip(tr("Настройки"))
                                                     .on_click(cx.listener(|_, _, window, cx| {
                                                         window.dispatch_action(Box::new(OpenSettings), cx);
                                                     })),
@@ -4122,7 +4238,7 @@ impl Render for Workspace {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Settings)
-                                        .tooltip(trf("Настройки  {}", &[&keymap::shortcut("OpenSettings", cx)]))
+                                        .named_tooltip(trf("Настройки  {}", &[&keymap::shortcut("OpenSettings", cx)]))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.on_open_settings(&OpenSettings, window, cx)
                                         })),
@@ -4960,6 +5076,28 @@ mod scale_window_tests {
         assert_eq!(diff.left_marks.get("clash"), Some(&Mark::Differs));
         assert_eq!(diff.right_marks.get("clash"), Some(&Mark::Differs));
     }
+
+    #[test]
+    fn region_cycle_and_compact_crumbs_behave_predictably() {
+        assert_eq!(cycle_region_index(None, 4, true), Some(0));
+        assert_eq!(cycle_region_index(None, 4, false), Some(3));
+        assert_eq!(cycle_region_index(Some(3), 4, true), Some(0));
+        assert_eq!(cycle_region_index(Some(0), 4, false), Some(3));
+        assert_eq!(cycle_region_index(None, 0, true), None);
+
+        let crumbs: Vec<(String, PathBuf)> = ["/", "home", "dev", "work", "folderfox", "src"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (s.to_string(), PathBuf::from(format!("/p{i}"))))
+            .collect();
+        let compact = compact_crumbs(&crumbs, 4);
+        assert_eq!(compact.len(), 4);
+        assert_eq!(compact[0].0, "/");
+        assert_eq!(compact[1].0, "…");
+        assert_eq!(compact[1].1, PathBuf::from("/p3"));
+        assert_eq!(compact[2].0, "folderfox");
+        assert_eq!(compact[3].0, "src");
+    }
 }
 
 struct CompareEntry {
@@ -5050,6 +5188,46 @@ fn compare_pane_entries(left: &[CompareEntry], right: &[CompareEntry]) -> Compar
         only_right,
         differing_pairs: differing_keys.len(),
     }
+}
+
+/// Computes the next focus region index for `Ctrl+F6` / `Ctrl+Shift+F6`.
+fn cycle_region_index(current: Option<usize>, len: usize, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match current {
+        None => {
+            if forward {
+                0
+            } else {
+                len - 1
+            }
+        }
+        Some(i) => {
+            if forward {
+                (i + 1) % len
+            } else {
+                (i + len - 1) % len
+            }
+        }
+    })
+}
+
+/// Collapses intermediate ancestor crumbs into `"…"` on narrow windows while
+/// keeping root + parent + current folder visible.
+fn compact_crumbs(crumbs: &[(String, PathBuf)], max_visible: usize) -> Vec<(String, PathBuf)> {
+    if crumbs.len() <= max_visible || max_visible < 3 {
+        return crumbs.to_vec();
+    }
+    let tail_len = max_visible - 2; // reserve 1 for root + 1 for "…"
+    let tail_start = crumbs.len() - tail_len;
+    let mut out = Vec::with_capacity(max_visible);
+    out.push(crumbs[0].clone());
+    // Clicking "…" navigates to the immediate hidden parent above the visible tail.
+    let collapsed_target = crumbs[tail_start - 1].1.clone();
+    out.push(("…".to_string(), collapsed_target));
+    out.extend_from_slice(&crumbs[tail_start..]);
+    out
 }
 
 /// The title-bar colour behind browser-style tabs: a step darker than the

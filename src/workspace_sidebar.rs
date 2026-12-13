@@ -115,7 +115,7 @@ impl Workspace {
                         .ghost()
                         .xsmall()
                         .icon(IconName::ArrowUp)
-                        .tooltip(tr("Извлечь"))
+                        .named_tooltip(tr("Извлечь"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.eject_removable(target.clone(), window, cx);
@@ -698,6 +698,9 @@ impl Workspace {
                 .child(
                     div()
                         .id("sidebar-places")
+                        .role(Role::Tab)
+                        .aria_label(tr("Места"))
+                        .aria_selected(!tree_mode)
                         .h_full()
                         .px_1()
                         .min_w_0()
@@ -725,6 +728,9 @@ impl Workspace {
                 .child(
                     div()
                         .id("sidebar-tree")
+                        .role(Role::Tab)
+                        .aria_label(tr("Дерево"))
+                        .aria_selected(tree_mode)
                         .h_full()
                         .px_1()
                         .min_w_0()
@@ -1095,7 +1101,7 @@ impl Workspace {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Close)
-                                .tooltip(tr("Отключить"))
+                                .named_tooltip(tr("Отключить"))
                                 .on_click(cx.listener(move |_, _, window, cx| {
                                     cx.stop_propagation();
                                     crate::cloud_ui::remove_asking(id_del.clone(), &name_del, window, cx);
@@ -1319,6 +1325,7 @@ impl Workspace {
             .border_r_1()
             .border_color(border)
             .text_sm()
+            .when(!compact, |d| d.track_focus(&self.sidebar_focus))
             .child(switch)
             .child(div().id("sidebar").flex_1().min_h_0().overflow_y_scroll().child(list))
             .children(tools_dock)

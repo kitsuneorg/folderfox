@@ -57,6 +57,8 @@ pub fn actions() -> Vec<ActionDef> {
         def!("GoForward", "Вперёд", "Навигация", PANE, ["alt-right"], GoForward),
         def!("Refresh", "Обновить", "Навигация", PANE, ["ctrl-r"], Refresh),
         def!("FocusAddress", "Адресная строка", "Навигация", WS, ["ctrl-l", "alt-d"], FocusAddress),
+        def!("FocusNextRegion", "Следующая область", "Навигация", WS, ["ctrl-f6"], FocusNextRegion),
+        def!("FocusPrevRegion", "Предыдущая область", "Навигация", WS, ["ctrl-shift-f6"], FocusPrevRegion),
         def!("TypePath", "Ввести путь (с /)", "Навигация", PANE, ["/"], TypePath),
         def!("CopyOrRefresh", "Копировать в другую панель (в одной панели: обновить)", "Файлы", PANE, ["f5"], CopyOrRefresh),
         def!("MoveToOther", "Переместить в другую панель", "Файлы", PANE, ["f6"], MoveToOther),

@@ -195,10 +195,12 @@ impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let raw_query = self.input.read(cx).value().trim().to_string();
         let path_jump = Self::looks_like_path(&raw_query).then_some(raw_query);
-        // Only the list scrolls: it gets what the window has left after the
-        // dialog's margins, title, field, path row and hints (design px).
+        // Only the list scrolls: snap height to an exact multiple of row height
+        // so partial clipped rows never peek at the bottom edge on compact windows.
+        const PALETTE_ROW_H: f32 = 28.;
         let chrome = 270. + if path_jump.is_some() { 36. } else { 0. };
-        let list_h = (f32::from(window.viewport_size().height) / crate::ui::scale() - chrome).clamp(96., 380.);
+        let raw_h = (f32::from(window.viewport_size().height) / crate::ui::scale() - chrome).clamp(PALETTE_ROW_H * 3., 380.);
+        let list_h = ((raw_h / PALETTE_ROW_H).floor() * PALETTE_ROW_H).max(PALETTE_ROW_H * 3.);
         let matches = self.matches(cx);
         self.selected = self.selected.min(matches.len().saturating_sub(1));
         let theme = cx.theme();
@@ -247,8 +249,9 @@ impl Render for Palette {
                         let it = &self.items[ix];
                         h_flex()
                             .id(("palette-row", row))
+                            .h(crate::ui::s(PALETTE_ROW_H))
+                            .items_center()
                             .px_2()
-                            .py_1()
                             .gap_3()
                             .rounded_md()
                             .cursor_pointer()
