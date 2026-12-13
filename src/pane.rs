@@ -1058,15 +1058,13 @@ pub struct FilePane {
     /// Some sizes are still being counted.
     sizes_busy: bool,
     _sizes_job: Option<(StopOnDrop, Task<()>)>,
-    /// Grid views: lines of cells, cells per line, line of each row (cached by rows_rev + cols).
+    /// Grid views: lines of cells, cells per line, line of each row (cached by rows_rev + display len + cols).
     lines: Arc<[Line]>,
-    lines_key: (u64, usize),
+    lines_key: (u64, usize, usize),
     cols: usize,
     row_line: Vec<usize>,
     /// Cached drag-selection paths; invalidated by `refresh_sel_stats()`.
     sel_paths_cache: Option<Arc<[PathBuf]>>,
-    /// Per-pane cursor into `ThumbCache`'s GPU-disposal epoch ring (multi-window safe).
-    thumb_drop_epoch: u64,
     /// A plain click on an already selected row of a multi-selection: the
     /// selection collapses to that row on release, unless a drag started.
     pending_collapse: Option<usize>,
@@ -1241,11 +1239,10 @@ impl FilePane {
             sizes_busy: false,
             _sizes_job: None,
             lines: Arc::from([]),
-            lines_key: (u64::MAX, 0),
+            lines_key: (u64::MAX, 0, 0),
             cols: 1,
             row_line: Vec::new(),
             sel_paths_cache: None,
-            thumb_drop_epoch: 0,
             pending_collapse: None,
             focus_handle: cx.focus_handle(),
             ctx_menu: None,
@@ -1771,7 +1768,9 @@ impl FilePane {
             self.polled = None;
             self._poll_task = None;
             self.listing.clear();
+            self.invalidate_lines();
             self.selected.clear();
+            self.refresh_sel_stats();
             self.cursor = None;
             self.anchor = None;
             self.run_search(query, true, cx);
@@ -1981,6 +1980,7 @@ impl FilePane {
             // Drop the old folder's rows right away so no action can apply
             // an old name to the new path.
             self.listing.clear();
+            self.invalidate_lines();
             self.selected.clear();
             self.refresh_sel_stats();
             self.cursor = None;
@@ -5656,11 +5656,19 @@ impl FilePane {
             .collect()
     }
 
+    /// Invalidates the cached grid line layout immediately (e.g. when clearing rows on navigation).
+    fn invalidate_lines(&mut self) {
+        self.rows_rev = self.rows_rev.wrapping_add(1);
+        self.lines = Arc::from([]);
+        self.lines_key = (u64::MAX, 0, 0);
+        self.row_line.clear();
+    }
+
     /// Splits the display into grid lines of `cols` cells; headers get a line
-    /// of their own. Cached by `(rows_rev, cols)` so repaints never rebuild O(N).
+    /// of their own. Cached by `(rows_rev, display.len(), cols)` so repaints never rebuild O(N).
     fn build_lines(&mut self, cols: usize) {
         let cols = cols.max(1);
-        let key = (self.rows_rev, cols);
+        let key = (self.rows_rev, self.listing.display.len(), cols);
         if self.lines_key == key {
             return;
         }
@@ -5839,9 +5847,8 @@ impl Render for FilePane {
             window.request_animation_frame();
         }
         // Thumbnails evicted from the cache leave this window's GPU atlas here.
-        let mut cursor = self.thumb_drop_epoch;
-        let retired = crate::preview::ThumbCache::global(cx).update(cx, |c, _| c.take_retired_since(&mut cursor));
-        self.thumb_drop_epoch = cursor;
+        let win_id = window.window_handle().window_id();
+        let retired = crate::preview::ThumbCache::global(cx).update(cx, |c, _| c.drain_retired_for(win_id));
         for image in retired {
             let _ = window.drop_image(image);
         }

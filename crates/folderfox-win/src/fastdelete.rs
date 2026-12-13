@@ -25,7 +25,8 @@ fn is_protected_root(path: &Path) -> bool {
         return true;
     }
     let s = resolved.to_string_lossy();
-    let norm = s.strip_prefix(r"\?\").unwrap_or(&s).trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let norm = stripped.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     if norm.len() <= 2 && norm.ends_with(':') {
         return true;
     }

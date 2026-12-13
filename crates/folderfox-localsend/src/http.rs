@@ -288,21 +288,13 @@ fn handle_connection<S: Read + Write>(
             if let Some(p) = base_target.parent() {
                 let _ = std::fs::create_dir_all(p);
             }
-            let pid = std::process::id();
-            let part = loop {
-                let seq = st.seq.fetch_add(1, Ordering::Relaxed);
-                let cand = base_target.with_file_name(format!(".ffx-ls-{pid}-{seq}.part"));
-                if std::fs::symlink_metadata(&cand).is_err() {
-                    break cand;
-                }
+            // Atomically claim a brand-new .part file before registering it or entering
+            // cleanup so a name collision can never delete someone else's file.
+            let Ok((part, mut f)) = create_unique_part(&base_target, &st.seq) else {
+                return write_response(reader.get_mut(), 500, "Internal Server Error", b"");
             };
             session.register_partial(part.clone());
             let res = (|| -> Result<(), CopyError> {
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&part)
-                    .map_err(CopyError::Io)?;
                 copy_limited(&mut reader, &mut f, len, meta.size, |done| {
                     session.touch();
                     if let Some(cb) = &st.on_progress {
@@ -459,6 +451,20 @@ pub fn send_files(
         }
     }
     Ok(())
+}
+
+fn create_unique_part(base_target: &Path, seq_gen: &AtomicU64) -> io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = seq_gen.fetch_add(1, Ordering::Relaxed);
+        let cand = base_target.with_file_name(format!(".ffx-ls-{pid}-{seq}.part"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(file) => return Ok((cand, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "failed to allocate unique part file"))
 }
 
 fn encode_query_value(v: &str) -> Result<String, String> {
@@ -711,4 +717,34 @@ fn unique_target(wanted: &Path) -> PathBuf {
         }
     }
     wanted.to_path_buf()
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn create_unique_part_never_overwrites_or_removes_existing_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ff-ls-part-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let occupied = dir.join(format!(".ffx-ls-{pid}-1.part"));
+        std::fs::write(&occupied, b"foreign").unwrap();
+        let seq = AtomicU64::new(1);
+        let (created, _f) = create_unique_part(&dir.join("target.bin"), &seq).unwrap();
+        assert_ne!(created, occupied);
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_query_value_blocks_crlf_and_encodes_delimiters() {
+        assert!(encode_query_value("abc\r\nInjected: 1").is_err());
+        assert!(encode_query_value("bad\0val").is_err());
+        assert_eq!(encode_query_value("a&b=c d").unwrap(), "a%26b%3Dc%20d");
+    }
 }

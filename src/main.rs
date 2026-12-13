@@ -325,7 +325,8 @@ fn main() {
             .detach();
         }
 
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(|cx, win_id| {
+            preview::ThumbCache::global(cx).update(cx, |c, _| c.forget_window(win_id));
             if workspace::no_windows(cx) {
                 #[cfg(windows)]
                 if settings::General::get(cx).keep_in_tray {

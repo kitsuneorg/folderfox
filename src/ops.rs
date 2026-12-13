@@ -36,52 +36,123 @@ pub fn open_reporting(path: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpu
     open_all_reporting(vec![path], window, cx);
 }
 
-/// Resolve cloud items and open files off the window thread. Report errors
-/// in selection order, even when downloads finish out of order.
+enum OpenOutcome {
+    Done,
+    Failed(String),
+    #[cfg(not(windows))]
+    Running(futures::channel::oneshot::Receiver<Result<(), String>>),
+}
+
+/// Resolve cloud items and open files off the window thread. Immediate launch
+/// errors are grouped into one notification in selection order; on Linux,
+/// long-lived `xdg-open` processes are still watched so late errors are reported
+/// without holding up the initial notification.
 pub fn open_all_reporting(paths: Vec<PathBuf>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     use gpui_kit::{AppContext as _, component::WindowExt as _};
     let total = paths.len();
     let task = cx.background_spawn(async move {
         let results = futures::future::join_all(paths.into_iter().map(|path| async move {
-            open_for_report(&path).await.err().map(|e| (crate::fs::display_name(&path), e))
-        })).await;
-        results.into_iter().flatten().collect::<Vec<_>>()
+            let name = crate::fs::display_name(&path);
+            (name, open_for_report(&path).await)
+        }))
+        .await;
+        let mut failed = Vec::new();
+        #[cfg(not(windows))]
+        let mut late: Vec<(String, futures::channel::oneshot::Receiver<Result<(), String>>)> = Vec::new();
+        for (name, outcome) in results {
+            match outcome {
+                OpenOutcome::Done => {}
+                OpenOutcome::Failed(e) => failed.push((name, e)),
+                #[cfg(not(windows))]
+                OpenOutcome::Running(rx) => late.push((name, rx)),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            (failed, late)
+        }
+        #[cfg(windows)]
+        {
+            failed
+        }
     });
     window
         .spawn(cx, async move |cx| {
+            #[cfg(not(windows))]
+            let (failed, late) = task.await;
+            #[cfg(windows)]
             let failed = task.await;
             if let Some(msg) = open_failures_message(&failed, total) {
                 let _ = cx.update(|window, cx| window.push_notification(msg, cx));
+            }
+            #[cfg(not(windows))]
+            for (name, rx) in late {
+                let cx = cx.clone();
+                let _ = cx.spawn(async move |cx| {
+                    if let Ok(Err(e)) = rx.await {
+                        let msg = crate::i18n::trf("Не удалось открыть {}: {}", &[&name, &crate::i18n::say(&e)]);
+                        let _ = cx.update(|window, cx| window.push_notification(msg, cx));
+                    }
+                });
             }
         })
         .detach();
 }
 
-async fn open_for_report(path: &Path) -> Result<(), String> {
+async fn open_for_report(path: &Path) -> OpenOutcome {
     let local = if crate::cloud_vfs::is_cloud(path) {
         match cloud_fetch_job(path.to_path_buf()).await {
             Ok(Ok(local)) => local,
-            Ok(Err(e)) if e == tr("отменено") => return Ok(()),
-            Ok(Err(e)) => return Err(e),
-            Err(e) => return Err(e.to_string()),
+            Ok(Err(e)) if e == tr("отменено") => return OpenOutcome::Done,
+            Ok(Err(e)) => return OpenOutcome::Failed(e),
+            Err(e) => return OpenOutcome::Failed(e.to_string()),
         }
     } else {
         path.to_path_buf()
     };
     #[cfg(windows)]
     {
-        open_with(&local, imp::open_wait)
+        match open_with(&local, imp::open_wait) {
+            Ok(()) => OpenOutcome::Done,
+            Err(e) => OpenOutcome::Failed(e),
+        }
     }
     #[cfg(not(windows))]
     {
         // xdg-open can stay alive for the lifetime of the app. Keep its
         // wait out of the executor and launch the rest of the selection.
         let (tx, rx) = futures::channel::oneshot::channel();
-        std::thread::Builder::new().spawn(move || {
-            let _ = tx.send(open_with(&local, imp::open_wait));
-        }).map_err(|e| e.to_string())?;
-        rx.await.map_err(|e| e.to_string())?
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(open_with_late(&local));
+        }) {
+            return OpenOutcome::Failed(e.to_string());
+        }
+        match rx.await {
+            Ok(outcome) => outcome,
+            Err(e) => OpenOutcome::Failed(e.to_string()),
+        }
     }
+}
+
+#[cfg(not(windows))]
+fn open_with_late(path: &Path) -> OpenOutcome {
+    if let Some((arc, inner)) = crate::fs::archive::split(path).filter(|(_, i)| !i.is_empty()) {
+        let dir = open_temp_dir(&arc.to_string_lossy(), &inner);
+        let _ = std::fs::create_dir_all(&dir);
+        let leaf = inner.rsplit('/').next().unwrap_or(&inner);
+        if !leaf.is_empty() && !leaf.contains(['/', '\\']) && leaf != "." && leaf != ".." {
+            let _ = std::fs::remove_file(dir.join(leaf));
+        }
+        return match crate::fs::archive::extract(&arc, &inner, &dir) {
+            Ok(out) => imp::open_wait_or_watch(&out),
+            Err(e) => OpenOutcome::Failed(e),
+        };
+    }
+    let outcome = imp::open_wait_or_watch(path);
+    if !matches!(outcome, OpenOutcome::Failed(_)) {
+        crate::recent_files::add(path);
+    }
+    outcome
 }
 
 /// What the user is told about files that did not open out of `total`.
@@ -347,15 +418,9 @@ pub(crate) fn is_protected_delete_target(path: &Path) -> bool {
     #[cfg(windows)]
     {
         let s = resolved.to_string_lossy();
-        let norm = s.strip_prefix(r"\?\").unwrap_or(&s).trim_end_matches(['\\', '/']).to_ascii_lowercase();
-        if norm.len() <= 2 && norm.ends_with(':') {
+        let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        if is_protected_windows_path(&s, &sys_drive) {
             return true;
-        }
-        let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_lowercase();
-        for sub in ["\\windows", "\\program files", "\\program files (x86)", "\\users", "\\programdata"] {
-            if norm == format!("{sys_drive}{sub}") {
-                return true;
-            }
         }
     }
     #[cfg(not(windows))]
@@ -369,6 +434,25 @@ pub(crate) fn is_protected_delete_target(path: &Path) -> bool {
             if PROTECTED.contains(&trimmed) {
                 return true;
             }
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_protected_windows_path(raw: &str, sys_drive: &str) -> bool {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let norm = stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if norm.len() <= 2 && norm.ends_with(':') {
+        return true;
+    }
+    let drive = sys_drive.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    for sub in ["\\windows", "\\program files", "\\program files (x86)", "\\users", "\\programdata"] {
+        if norm == format!("{drive}{sub}") {
+            return true;
         }
     }
     false
@@ -1448,31 +1532,43 @@ mod imp {
 
     static CLIPBOARD: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
 
-    pub fn open_wait(path: &Path) -> Result<(), String> {
+    pub(super) fn open_wait_or_watch(path: &Path) -> super::OpenOutcome {
         use std::process::Stdio;
         use std::time::{Duration, Instant};
-        let mut child = Command::new("xdg-open")
+        let mut child = match Command::new("xdg-open")
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| e.to_string())?;
-        // xdg-open often stays alive until the launched app exits. Wait briefly
-        // for immediate launch failures (missing handler / bad file), then reap
-        // long-lived openers on a background thread without blocking notifications.
+        {
+            Ok(c) => c,
+            Err(e) => return super::OpenOutcome::Failed(e.to_string()),
+        };
+        // Wait briefly for immediate launch failures so they batch cleanly, then
+        // hand long-lived xdg-open processes to a watcher that still reports late errors.
         let deadline = Instant::now() + Duration::from_millis(1500);
         loop {
             match child.try_wait() {
-                Ok(Some(status)) => return opener_result(status),
+                Ok(Some(status)) => {
+                    return match opener_result(status) {
+                        Ok(()) => super::OpenOutcome::Done,
+                        Err(e) => super::OpenOutcome::Failed(e),
+                    };
+                }
                 Ok(None) if Instant::now() >= deadline => {
+                    let (tx, rx) = futures::channel::oneshot::channel();
                     let _ = std::thread::Builder::new().name("xdg-open-reap".into()).spawn(move || {
-                        let _ = child.wait();
+                        let res = match child.wait() {
+                            Ok(status) => opener_result(status),
+                            Err(e) => Err(e.to_string()),
+                        };
+                        let _ = tx.send(res);
                     });
-                    return Ok(());
+                    return super::OpenOutcome::Running(rx);
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(40)),
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return super::OpenOutcome::Failed(e.to_string()),
             }
         }
     }
@@ -2204,6 +2300,12 @@ mod tests {
 
     #[test]
     fn protected_delete_rejects_system_roots() {
+        assert!(is_protected_windows_path(r"\\?\C:\", "C:"));
+        assert!(is_protected_windows_path(r"\\?\C:\Windows", "C:"));
+        assert!(is_protected_windows_path(r"\\?\C:\Windows\", "C:"));
+        assert!(is_protected_windows_path(r"\\?\C:\Program Files", "C:"));
+        assert!(is_protected_windows_path(r"C:\Users", "C:"));
+        assert!(!is_protected_windows_path(r"\\?\C:\Users\dev\work", "C:"));
         #[cfg(not(windows))]
         {
             assert!(is_protected_delete_target(Path::new("/")));

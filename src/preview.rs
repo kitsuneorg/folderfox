@@ -1828,8 +1828,10 @@ pub struct ThumbCache {
     /// user looks at.
     queue: Vec<ThumbKey>,
     running: std::collections::HashSet<ThumbKey>,
-    retired: std::collections::VecDeque<(u64, Arc<RenderImage>)>,
-    retired_epoch: u64,
+    /// Per-window pending GPU texture drops `(queue, total_bytes)`. Drained on
+    /// each window's render so single-window usage retains 0 bytes, no window
+    /// skips the first batch, and inactive windows stay bounded to 16 MiB.
+    retired: std::collections::HashMap<WindowId, (std::collections::VecDeque<Arc<RenderImage>>, usize)>,
     /// Files without a thumbnail, and when that was found out.
     failed: std::collections::HashMap<ThumbKey, std::time::Instant>,
 }
@@ -1861,8 +1863,7 @@ impl ThumbCache {
             bytes: 0,
             queue: Vec::new(),
             running: Default::default(),
-            retired: std::collections::VecDeque::new(),
-            retired_epoch: 0,
+            retired: Default::default(),
             failed: Default::default(),
         });
         cx.set_global(GlobalThumbs(cache));
@@ -1873,33 +1874,31 @@ impl ThumbCache {
     }
 
     fn retire(&mut self, image: Option<Arc<RenderImage>>) {
-        if let Some(img) = image {
-            self.retired_epoch = self.retired_epoch.wrapping_add(1);
-            self.retired.push_back((self.retired_epoch, img));
-            while self.retired.len() > 512 {
-                self.retired.pop_front();
+        const MAX_RETIRED_PER_WINDOW_BYTES: usize = 16 << 20;
+        let Some(img) = image else { return };
+        let sz = img.as_bytes(0).map_or(0, <[u8]>::len);
+        for (q, bytes) in self.retired.values_mut() {
+            q.push_back(img.clone());
+            *bytes = bytes.saturating_add(sz);
+            while q.len() > 1 && *bytes > MAX_RETIRED_PER_WINDOW_BYTES {
+                if let Some(dropped) = q.pop_front() {
+                    let dsz = dropped.as_bytes(0).map_or(0, <[u8]>::len);
+                    *bytes = bytes.saturating_sub(dsz);
+                }
             }
         }
     }
 
-    /// Returns retired thumbnails added since `*cursor` and advances `*cursor`.
-    /// Every open window maintains its own cursor so no window leaks GPU atlas entries.
-    pub fn take_retired_since(&mut self, cursor: &mut u64) -> Vec<Arc<RenderImage>> {
-        if *cursor == 0 {
-            *cursor = self.retired_epoch;
-            return Vec::new();
-        }
-        if *cursor == self.retired_epoch {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (ep, img) in &self.retired {
-            if *ep > *cursor {
-                out.push(img.clone());
-            }
-        }
-        *cursor = self.retired_epoch;
-        out
+    /// Registers `win` (if new) and drains every thumbnail evicted since its last render.
+    pub fn drain_retired_for(&mut self, win: WindowId) -> Vec<Arc<RenderImage>> {
+        let entry = self.retired.entry(win).or_default();
+        entry.1 = 0;
+        entry.0.drain(..).collect()
+    }
+
+    /// Releases any queued retired thumbnails for a closed window.
+    pub fn forget_window(&mut self, win: WindowId) {
+        self.retired.remove(&win);
     }
 
     /// Drops all cached thumbnail bitmaps (used when entering idle tray mode).
