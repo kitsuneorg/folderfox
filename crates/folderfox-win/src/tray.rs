@@ -13,10 +13,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
 };
+
+static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 use windows::core::{HSTRING, PCWSTR, w};
 
 const WM_TRAY: u32 = WM_APP + 42;
@@ -82,22 +84,11 @@ pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static) {
         };
         *hwnd_cell.lock().unwrap_or_else(|e| e.into_inner()) = hwnd.0 as isize;
 
-        let icon = LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::dangling::<u16>()))
-            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-            .unwrap_or_default();
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_TRAY,
-            hIcon: icon,
-            ..Default::default()
-        };
-        let tip = "FolderFox";
-        for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
-            *dst = src;
-        }
+        TASKBAR_CREATED_MSG.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let nid = build_tray_nid(hwnd, hinst);
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
         let mut msg = MSG::default();
@@ -131,7 +122,39 @@ fn emit(ev: TrayEvent) {
     }
 }
 
+unsafe fn build_tray_nid(hwnd: HWND, hinst: windows::Win32::Foundation::HMODULE) -> NOTIFYICONDATAW {
+    // build.rs embeds the app icon at resource ID 1 (`MAKEINTRESOURCEW(1)`).
+    let icon = unsafe {
+        LoadIconW(Some(hinst.into()), PCWSTR(1usize as *const u16))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
+    };
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip = "FolderFox";
+    for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *dst = src;
+    }
+    nid
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let tb_msg = TASKBAR_CREATED_MSG.load(std::sync::atomic::Ordering::Relaxed);
+    if tb_msg != 0 && msg == tb_msg {
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let nid = build_tray_nid(hwnd, hinst);
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+        return LRESULT(0);
+    }
     if msg == WM_TRAY_STOP {
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
@@ -160,6 +183,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     hwnd,
                     None,
                 );
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
                 let _ = DestroyMenu(menu);
                 if cmd.0 as u32 == CMD_OPEN {
                     emit(TrayEvent::OpenWindow);

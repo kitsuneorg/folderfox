@@ -874,13 +874,13 @@ fn classify(dir: &Path, res: notify::Result<notify::Event>) -> Vec<Change> {
     }
     let mut out = Vec::new();
     for p in &ev.paths {
-        if p == dir {
+        if crate::util::path_eq(p, dir) {
             // The folder itself: its attributes changed (nothing to show), or
             // it was removed / moved away (the read reports the error).
             if matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))) {
                 out.push(Change::Rescan);
             }
-        } else if p.parent() == Some(dir)
+        } else if p.parent().is_some_and(|par| crate::util::path_eq(par, dir))
             && let Some(name) = p.file_name()
         {
             match name.to_str() {
@@ -1058,10 +1058,15 @@ pub struct FilePane {
     /// Some sizes are still being counted.
     sizes_busy: bool,
     _sizes_job: Option<(StopOnDrop, Task<()>)>,
-    /// Grid views: lines of cells, cells per line, line of each row.
-    lines: Vec<Line>,
+    /// Grid views: lines of cells, cells per line, line of each row (cached by rows_rev + cols).
+    lines: Arc<[Line]>,
+    lines_key: (u64, usize),
     cols: usize,
     row_line: Vec<usize>,
+    /// Cached drag-selection paths; invalidated by `refresh_sel_stats()`.
+    sel_paths_cache: Option<Arc<[PathBuf]>>,
+    /// Per-pane cursor into `ThumbCache`'s GPU-disposal epoch ring (multi-window safe).
+    thumb_drop_epoch: u64,
     /// A plain click on an already selected row of a multi-selection: the
     /// selection collapses to that row on release, unless a drag started.
     pending_collapse: Option<usize>,
@@ -1235,9 +1240,12 @@ impl FilePane {
             sizes_local: false,
             sizes_busy: false,
             _sizes_job: None,
-            lines: Vec::new(),
+            lines: Arc::from([]),
+            lines_key: (u64::MAX, 0),
             cols: 1,
             row_line: Vec::new(),
+            sel_paths_cache: None,
+            thumb_drop_epoch: 0,
             pending_collapse: None,
             focus_handle: cx.focus_handle(),
             ctx_menu: None,
@@ -1629,6 +1637,7 @@ impl FilePane {
             }
         }
         self.sel_stats = (count, bytes, first);
+        self.sel_paths_cache = None;
     }
 
     pub fn summary(&self) -> String {
@@ -1641,6 +1650,9 @@ impl FilePane {
             return err.clone();
         }
         let l = &self.listing;
+        if self.loading && l.rows.is_empty() {
+            return tr("Загрузка…").to_string();
+        }
         let label = if self.search.is_some() { tr("Найдено") } else { tr("Элементов") };
         let mut s = format!("{label}: {}", l.rows.len());
         if l.rows.len() != l.entries.len() {
@@ -2272,8 +2284,15 @@ impl FilePane {
         let names: HashSet<String> = changed.iter().map(|(n, _)| crate::util::name_key(n)).collect();
         let keep = self.cursor_entry().map(|e| e.key());
         let last_row = self.cursor;
+        // When after_rebuild runs synchronously (< ASYNC_REBUILD_MIN), drop `view`'s shared
+        // Arc before mutating so `Arc::make_mut` mutates in place instead of cloning all entries.
+        if self.listing.entries.len() < ASYNC_REBUILD_MIN
+            && Arc::ptr_eq(&self.listing.entries, &self.listing.view)
+        {
+            self.listing.view = Arc::new(Vec::new());
+        }
         let entries = Arc::make_mut(&mut self.listing.entries);
-        entries.retain(|e| !names.contains(&crate::util::name_key(&e.name)));
+        entries.retain(|e| !names.contains(e.key_ref().as_ref()));
         entries.extend(changed.into_iter().filter_map(|(_, e)| e));
         crate::preview::forget_stats(dir);
         self.refresh_git(cx);
@@ -2296,13 +2315,28 @@ impl FilePane {
     /// line) or when the setting is off.
     fn render_empty_hint(&self, empty: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let hints = cx.try_global::<crate::settings::General>().is_none_or(|g| g.empty_hints);
-        if !empty || !hints || self.loading || self.error.is_some() || self.in_timeline() {
+        if !empty || !hints || self.error.is_some() || self.in_timeline() {
             return None;
         }
+        if self.loading {
+            let muted = cx.theme().muted_foreground;
+            return Some(
+                div()
+                    .absolute()
+                    .top(crate::ui::s(48.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(div().text_sm().text_color(muted).child(tr("Загрузка…")))
+                    .into_any_element(),
+            );
+        }
         let entries = &self.listing.entries;
-        let (text, button): (&str, Option<(&str, fn(&mut Self, &mut Window, &mut Context<Self>))>) = if !self.listing.filter.is_empty() {
+        let (text, button): (&str, Option<(&str, fn(&mut Self, &mut Window, &mut Context<Self>))>) = if !self.listing.filter.is_empty() || self.listing.spec.is_active() {
             (tr("Нет совпадений с фильтром"), Some((tr("Сбросить фильтр"), |this, window, cx| {
                 this.clear_filter(window, cx);
+                this.listing.spec = Default::default();
                 this.set_filter(String::new(), cx);
             })))
         } else if self.search.is_some() {
@@ -2367,6 +2401,17 @@ impl FilePane {
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         self.selected_entries().iter().map(|e| self.entry_path(e)).collect()
+    }
+
+    /// Cached `Arc<[PathBuf]>` for per-frame drag handlers — avoids O(K log K)
+    /// sorting and K heap allocations on every repaint when thousands of items are selected.
+    pub(super) fn selected_paths_arc(&mut self) -> Arc<[PathBuf]> {
+        if let Some(cached) = &self.sel_paths_cache {
+            return cached.clone();
+        }
+        let arc: Arc<[PathBuf]> = Arc::from(self.selected_paths());
+        self.sel_paths_cache = Some(arc.clone());
+        arc
     }
 
     /// Moves the cursor to `row`. With `extend`, selects the range from the
@@ -3068,10 +3113,16 @@ impl FilePane {
             // Several: open the files with their apps, skip folders.
             let files: Vec<PathBuf> =
                 selected.iter().filter(|e| !e.is_dir).map(|e| self.entry_path(e)).collect();
-            if crate::picker::active() && !files.iter().any(|f| crate::cloud_vfs::is_cloud(f))
-                && crate::picker::try_activate(files.clone(), window, cx)
-            {
-                return;
+            if crate::picker::active() {
+                if files.iter().any(|f| crate::cloud_vfs::is_cloud(f)) {
+                    for f in files {
+                        self.fetch_cloud(f, false, window, cx);
+                    }
+                    return;
+                }
+                if crate::picker::try_activate(files.clone(), window, cx) {
+                    return;
+                }
             }
             ops::open_all_reporting(files, window, cx);
         }
@@ -3190,10 +3241,22 @@ impl FilePane {
         }
         // Nothing selected: Escape drops the folder's filter, so it can be
         // reset without the mouse (the status bar says so).
-        if self.selected.is_empty() && !self.listing.filter.is_empty() {
+        if !self.typeahead.is_empty() {
+            self.typeahead.clear();
+            self.typeahead_miss = false;
+            cx.notify();
+            return;
+        }
+        if self.selected.is_empty() && (!self.listing.filter.is_empty() || self.listing.spec.is_active()) {
             self.clear_filter(window, cx);
+            self.listing.spec = Default::default();
             self.set_filter(String::new(), cx);
             cx.emit(PaneEvent::Changed);
+            return;
+        }
+        if self.selected.is_empty() {
+            // Let enclosing containers (e.g. File Chooser `--pick`) handle Escape.
+            cx.propagate();
             return;
         }
         self.selected.clear();
@@ -3375,11 +3438,10 @@ impl FilePane {
 
     fn on_quick_look(&mut self, _: &QuickLook, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_hover_card(cx);
-        // Prefer the entry currently under the mouse pointer; fall back to keyboard selection.
+        // Prefer the active keyboard cursor; fall back to hovered row when no cursor is set.
         let target = self
-            .hovered_row
-            .and_then(|r| self.listing.entry(r).map(|e| (self.entry_path(e), e.clone())))
-            .or_else(|| self.cursor_item());
+            .cursor_item()
+            .or_else(|| self.hovered_row.and_then(|r| self.listing.entry(r).map(|e| (self.entry_path(e), e.clone()))));
         let Some((path, entry)) = target else {
             return;
         };
@@ -4609,19 +4671,17 @@ impl FilePane {
             cx.stop_propagation();
             return;
         }
-        let hit = if same_char_repeat {
-            let start = self.cursor.map(|c| (c + 1) % count).unwrap_or(0);
-            (0..count)
-                .map(|off| (start + off) % count)
-                .find(|&r| l.view[l.rows[r]].starts_with(&low))
-                .or_else(|| {
-                    let prefix = self.typeahead.as_str();
-                    l.rows.iter().position(|&i| l.view[i].starts_with(prefix))
-                })
-        } else {
-            let prefix = self.typeahead.as_str();
-            l.rows.iter().position(|&i| l.view[i].starts_with(prefix))
-        };
+        let prefix = self.typeahead.as_str();
+        let hit = l.rows.iter().position(|&i| l.view[i].starts_with(prefix)).or_else(|| {
+            if same_char_repeat {
+                let start = self.cursor.map(|c| (c + 1) % count).unwrap_or(0);
+                (0..count)
+                    .map(|off| (start + off) % count)
+                    .find(|&r| l.view[l.rows[r]].starts_with(&low))
+            } else {
+                None
+            }
+        });
         self.typeahead_miss = hit.is_none();
         if let Some(r) = hit {
             self.set_cursor(r, false, cx);
@@ -5366,7 +5426,7 @@ impl FilePane {
         let only_names = self.special == Some(ViewMode::Columns);
         let name_w = if only_names { None } else { self.name_col_w(&cols, shown, cx) };
         let order = if only_names { Vec::new() } else { cols.order().to_vec() };
-        let selection: Arc<[PathBuf]> = Arc::from(self.selected_paths());
+        let selection = self.selected_paths_arc();
         let show_targets = crate::settings::General::get(cx).show_link_targets;
 
         if level.kind != ViewKind::Details {
@@ -5597,29 +5657,37 @@ impl FilePane {
     }
 
     /// Splits the display into grid lines of `cols` cells; headers get a line
-    /// of their own.
+    /// of their own. Cached by `(rows_rev, cols)` so repaints never rebuild O(N).
     fn build_lines(&mut self, cols: usize) {
-        self.cols = cols.max(1);
-        self.lines.clear();
-        self.row_line.clear();
+        let cols = cols.max(1);
+        let key = (self.rows_rev, cols);
+        if self.lines_key == key {
+            return;
+        }
+        self.cols = cols;
+        self.lines_key = key;
         let display = &self.listing.display;
+        let mut lines = Vec::with_capacity(display.len() / cols + 1);
+        self.row_line.clear();
+        self.row_line.reserve(self.listing.rows.len());
         let mut i = 0;
         while i < display.len() {
             match display[i] {
                 Disp::Header(g) => {
-                    self.lines.push(Line::Header(g));
+                    lines.push(Line::Header(g));
                     i += 1;
                 }
                 Disp::Item(_) => {
                     let start = i;
                     while i < display.len() && i - start < self.cols && matches!(display[i], Disp::Item(_)) {
-                        self.row_line.push(self.lines.len());
+                        self.row_line.push(lines.len());
                         i += 1;
                     }
-                    self.lines.push(Line::Items(start, i));
+                    lines.push(Line::Items(start, i));
                 }
             }
         }
+        self.lines = Arc::from(lines);
     }
 
     /// The line to scroll to for a row, in the current view.
@@ -5770,8 +5838,10 @@ impl Render for FilePane {
         if crate::perf::spin() == Some("pane") && self.focus_handle.is_focused(window) {
             window.request_animation_frame();
         }
-        // Thumbnails evicted from the cache leave the GPU atlas here.
-        let retired = crate::preview::ThumbCache::global(cx).update(cx, |c, _| c.take_retired());
+        // Thumbnails evicted from the cache leave this window's GPU atlas here.
+        let mut cursor = self.thumb_drop_epoch;
+        let retired = crate::preview::ThumbCache::global(cx).update(cx, |c, _| c.take_retired_since(&mut cursor));
+        self.thumb_drop_epoch = cursor;
         for image in retired {
             let _ = window.drop_image(image);
         }

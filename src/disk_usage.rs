@@ -230,6 +230,7 @@ pub struct DiskView {
     selected: Vec<usize>,
     hover: Option<usize>,
     picture: Option<Picture>,
+    retired_pictures: Vec<Arc<RenderImage>>,
     facts: Facts,
     wish: Option<Wish>,
     _draw: Option<Task<()>>,
@@ -270,6 +271,7 @@ impl DiskView {
             selected: Vec::new(),
             hover: None,
             picture: None,
+            retired_pictures: Vec::new(),
             facts: Facts::default(),
             wish: None,
             _draw: None,
@@ -358,7 +360,9 @@ impl DiskView {
         self.tree = None;
         self.at = 0;
         self.failed = false;
-        self.picture = None;
+        if let Some(old) = self.picture.take() {
+            self.retired_pictures.push(old.image);
+        }
         self.wish = None;
         self.hints.clear();
         self.duplicates = None;
@@ -806,6 +810,9 @@ impl DiskView {
     }
 
     fn render_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self.retired_pictures.drain(..) {
+            let _ = window.drop_image(image);
+        }
         let input = self.filter_input(window, cx);
         let border = cx.theme().border;
         let ready = self.tree.is_some();

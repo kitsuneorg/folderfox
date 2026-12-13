@@ -3,7 +3,7 @@
 
 use crate::ui::CenteredDialog as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,6 +20,7 @@ pub struct ThemeStudioModal {
     text_in: Entity<InputState>,
     accent_in: Entity<InputState>,
     status: String,
+    _subs: Vec<Subscription>,
 }
 
 pub fn open(window: &mut Window, cx: &mut App) {
@@ -42,14 +43,22 @@ impl ThemeStudioModal {
                 st
             })
         };
-        Self {
-            name_in: mk("Carbon Custom".into(), window, cx),
-            canvas_in: mk(format!("#{:06X}", c.canvas), window, cx),
-            surface_in: mk(format!("#{:06X}", c.surface), window, cx),
-            text_in: mk(format!("#{:06X}", c.text), window, cx),
-            accent_in: mk(format!("#{:06X}", c.accent), window, cx),
-            status: String::new(),
-        }
+        let name_in = mk("Carbon Custom".into(), window, cx);
+        let canvas_in = mk(format!("#{:06X}", c.canvas), window, cx);
+        let surface_in = mk(format!("#{:06X}", c.surface), window, cx);
+        let text_in = mk(format!("#{:06X}", c.text), window, cx);
+        let accent_in = mk(format!("#{:06X}", c.accent), window, cx);
+        let _subs = [&name_in, &canvas_in, &surface_in, &text_in, &accent_in]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe(input, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+        Self { name_in, canvas_in, surface_in, text_in, accent_in, status: String::new(), _subs }
     }
 
     fn build_file(&self, cx: &App) -> ThemeFileV1 {

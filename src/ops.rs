@@ -306,6 +306,12 @@ fn run_inner(
         start_job(op, sources, dest.clone(), tx);
         return rx;
     }
+    if op == FileOp::DeletePermanently
+        && let Some(bad) = sources.iter().find(|p| is_protected_delete_target(p))
+    {
+        let _ = tx.send(Err(crate::i18n::trf("Запрещено безвозвратное удаление системного каталога: {}", &[&bad.display()])));
+        return rx;
+    }
     // Plain deletes and trashing are jobs too (progress, pause, cancel); the
     // shell path (phones) keeps the shell's own dialog.
     if !shell && matches!(op, FileOp::Recycle | FileOp::DeletePermanently) {
@@ -323,6 +329,49 @@ fn run_inner(
         let _ = tx.send(result);
     });
     rx
+}
+
+/// Rejects filesystem roots, critical OS directories and the user's home root
+/// from irreversible recursive deletion (`Shift+Del`).
+pub(crate) fn is_protected_delete_target(path: &Path) -> bool {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if resolved.parent().is_none() {
+        return true;
+    }
+    if let Some(home) = dirs::home_dir() {
+        let home_c = std::fs::canonicalize(&home).unwrap_or(home);
+        if crate::util::path_eq(&resolved, &home_c) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        let norm = s.strip_prefix(r"\?\").unwrap_or(&s).trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if norm.len() <= 2 && norm.ends_with(':') {
+            return true;
+        }
+        let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_lowercase();
+        for sub in ["\\windows", "\\program files", "\\program files (x86)", "\\users", "\\programdata"] {
+            if norm == format!("{sys_drive}{sub}") {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        const PROTECTED: &[&str] = &[
+            "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
+            "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
+        ];
+        if let Some(s) = resolved.to_str() {
+            let trimmed = if s.len() > 1 { s.trim_end_matches('/') } else { s };
+            if PROTECTED.contains(&trimmed) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Moves `paths` to the system Trash / Recycle Bin synchronously.
@@ -1400,8 +1449,32 @@ mod imp {
     static CLIPBOARD: Mutex<Option<(Vec<PathBuf>, bool)>> = Mutex::new(None);
 
     pub fn open_wait(path: &Path) -> Result<(), String> {
-        let status = Command::new("xdg-open").arg(path).status().map_err(|e| e.to_string())?;
-        opener_result(status)
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+        let mut child = Command::new("xdg-open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        // xdg-open often stays alive until the launched app exits. Wait briefly
+        // for immediate launch failures (missing handler / bad file), then reap
+        // long-lived openers on a background thread without blocking notifications.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return opener_result(status),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = std::thread::Builder::new().name("xdg-open-reap".into()).spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return Ok(());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
     }
 
     fn opener_result(status: std::process::ExitStatus) -> Result<(), String> {
@@ -1990,7 +2063,28 @@ mod imp {
             }
             Err(e) => return Err(e),
         };
-        if meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid && meta.mode() & 0o077 == 0 {
+        let non_posix = {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                std::ffi::CString::new(dir.as_os_str().as_bytes()).ok().is_some_and(|cs| {
+                    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::statfs(cs.as_ptr(), &mut st) } != 0 {
+                        return false;
+                    }
+                    // FAT32 (MSDOS), exFAT, NTFS/NTFS3, FUSE (ntfs-3g/exfat-fuse), SMB2/CIFS.
+                    matches!(
+                        st.f_type as u64,
+                        0x4d44 | 0x2011_bab0 | 0x5346_544e | 0x7366_746e | 0x6573_5546 | 0xfe53_4d42 | 0xff53_4d42
+                    )
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid && (meta.mode() & 0o077 == 0 || non_posix) {
             Ok(())
         } else {
             Err(std::io::Error::other(format!("unsafe trash dir {}", dir.display())))
@@ -2107,6 +2201,17 @@ mod imp {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn protected_delete_rejects_system_roots() {
+        #[cfg(not(windows))]
+        {
+            assert!(is_protected_delete_target(Path::new("/")));
+            assert!(is_protected_delete_target(Path::new("/etc")));
+            assert!(is_protected_delete_target(Path::new("/usr")));
+            assert!(!is_protected_delete_target(Path::new("/tmp/some-user-folder")));
+        }
+    }
 
     #[test]
     fn open_failures_make_one_message() {

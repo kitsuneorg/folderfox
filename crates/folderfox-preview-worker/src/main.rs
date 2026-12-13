@@ -120,7 +120,19 @@ fn inspect_model3d(request_id: u64, generation: u64, path: &std::path::Path) -> 
             (mesh.vertices.len() as u64, tris, mn, mx)
         }
         "obj" => {
-            let Ok((models, _)) = tobj::load_obj(path, &tobj::LoadOptions { triangulate: true, ..Default::default() }) else {
+            let Ok(file) = std::fs::File::open(path) else {
+                return (
+                    Response::Error { request_id, generation, code: ErrorCode::NotFound, message: "cannot open OBJ".into() },
+                    Vec::new(),
+                );
+            };
+            use std::io::Read as _;
+            let mut reader = io::BufReader::new(file.take(MAX_INPUT_FILE_BYTES));
+            let Ok((models, _)) = tobj::load_obj_buf(
+                &mut reader,
+                &tobj::LoadOptions { triangulate: true, ..Default::default() },
+                |_| Ok((Vec::new(), Default::default())),
+            ) else {
                 return (
                     Response::Error { request_id, generation, code: ErrorCode::Corrupt, message: "invalid OBJ".into() },
                     Vec::new(),
@@ -207,7 +219,7 @@ fn render_raster(
         );
     }
 
-    let reader = match image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
+    let mut reader = match image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
         Ok(r) => r,
         Err(e) => {
             return (
@@ -216,6 +228,11 @@ fn render_raster(
             );
         }
     };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
     let img = match reader.decode() {
         Ok(i) => i,
         Err(e) => {

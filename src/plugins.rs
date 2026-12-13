@@ -522,7 +522,8 @@ pub fn apply(g: &crate::settings::General) {
             let id = p.manifest.id.as_str();
             if !prefs.active(id) {
                 stop(id);
-            } else if !tell(id, ToPlugin::Settings { settings: filled(&p.manifest.settings, prefs.values.get(id)) })
+            } else if !p.revoked()
+                && !tell(id, ToPlugin::Settings { settings: filled(&p.manifest.settings, prefs.values.get(id)) })
                 && data_dir(id).is_some_and(|d| d.join(RESUME_FILE).is_file())
             {
                 let _ = start(p);
@@ -598,6 +599,9 @@ fn own_program() -> PathBuf {
 }
 
 fn start(plugin: &Installed) -> Result<(), String> {
+    if plugin.revoked() {
+        return Err(tr("Эта версия плагина отозвана; обновите плагин").into());
+    }
     let mut sessions = lock(&SESSIONS);
     if sessions.contains_key(&plugin.manifest.id) {
         return Ok(());

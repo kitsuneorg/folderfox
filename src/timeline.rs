@@ -630,7 +630,7 @@ impl FilePane {
         // A little more than the window shows, so scrolling meets ready pictures.
         let (from, to) = (top - height * 0.3, top + height * 1.3);
         let focused = self.focus_handle.is_focused(window);
-        let selection: Arc<[PathBuf]> = Arc::from(self.selected_paths());
+        let selection = self.selected_paths_arc();
 
         let mut learned = false;
         let mut cells: Vec<AnyElement> = Vec::new();

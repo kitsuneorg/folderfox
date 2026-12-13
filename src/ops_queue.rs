@@ -1275,7 +1275,6 @@ fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBu
         if let Some(t) = modified {
             let _ = output.set_modified(t);
         }
-        output.sync_all().map_err(write)?;
         drop(output);
         if let Some(m) = &meta {
             let _ = std::fs::set_permissions(&part, m.permissions());

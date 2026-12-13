@@ -341,7 +341,7 @@ pub fn picture(path: &Path) -> Result<(image::DynamicImage, Info), String> {
 
     for (o, l) in cands.into_iter().take(MAX_CANDIDATES) {
         let bytes = &data[o..o + l];
-        let Ok(mut img) = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg) else { continue };
+        let Ok(mut img) = crate::viewers::util::decode_jpeg_bytes(bytes) else { continue };
         // Camera info from the preview's own EXIF when the container is not TIFF.
         if meta.make.is_empty() && meta.model.is_empty() {
             if let Some(m) = jpeg_exif(bytes).map(tiff_meta) {

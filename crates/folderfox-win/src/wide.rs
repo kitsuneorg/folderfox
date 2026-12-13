@@ -31,7 +31,7 @@ pub fn long_path(path: &Path) -> Vec<u16> {
         return wide(out);
     }
     let bytes = norm.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
         let mut out = String::with_capacity(norm.len() + 4);
         out.push_str(r"\\?\");
         out.push_str(&norm);

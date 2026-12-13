@@ -172,6 +172,30 @@ fn walk(path: &Path, stop: &dyn Fn() -> bool) -> ((u64, u64, u64), bool) {
 fn drop_part(part: &Path) {
     match std::fs::symlink_metadata(part) {
         Ok(m) if m.is_dir() => {
+            // Make read-only copied directories writable so cleanup never leaves orphaned trees.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mut stack = vec![part.to_path_buf()];
+                while let Some(d) = stack.pop() {
+                    if let Ok(dm) = std::fs::symlink_metadata(&d)
+                        && dm.is_dir()
+                        && !dm.file_type().is_symlink()
+                    {
+                        let mode = dm.permissions().mode();
+                        if mode & 0o700 != 0o700 {
+                            let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode | 0o700));
+                        }
+                        if let Ok(rd) = std::fs::read_dir(&d) {
+                            for e in rd.flatten() {
+                                if e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                                    stack.push(e.path());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let _ = std::fs::remove_dir_all(part);
         }
         Ok(_) => {
@@ -482,9 +506,35 @@ pub fn move_item(job: &Job, src: &Path, target: &Path) -> Result<Moved, String> 
         job.done_bytes.store(base, Ordering::Relaxed);
     };
     *job.current.lock().unwrap_or_else(|e| e.into_inner()) = crate::fs::display_name(src);
-    // -a: keep everything; -T: the part is the new name, not a folder to copy into.
+    // Non-POSIX targets (FAT32/exFAT/NTFS/SMB) reject chown/chmod/xattr preservation in `cp -a`.
+    let preserve_all = {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let dst_dir = target.parent().unwrap_or(target);
+            std::ffi::CString::new(dst_dir.as_os_str().as_bytes()).ok().is_none_or(|cs| {
+                let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+                if unsafe { libc::statfs(cs.as_ptr(), &mut st) } != 0 {
+                    return true;
+                }
+                !matches!(
+                    st.f_type as u64,
+                    0x4d44 | 0x2011_bab0 | 0x5346_544e | 0x7366_746e | 0x6573_5546 | 0xfe53_4d42 | 0xff53_4d42
+                )
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    };
+    let cp_args: &[&str] = if preserve_all {
+        &["-a", "-T", "--"]
+    } else {
+        &["-r", "-P", "-T", "--"]
+    };
     let Ok(mut child) = Command::new("cp")
-        .args(["-a", "-T", "--"])
+        .args(cp_args)
         .arg(src)
         .arg(&part)
         .env("LC_ALL", "C")

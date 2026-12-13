@@ -6,7 +6,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+const MAX_ACTIVE_CONNS: usize = 32;
+const MAX_REQ_LINE_BYTES: u64 = 8192;
+const MAX_COLLECT_DEPTH: usize = 64;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,6 +91,7 @@ pub fn start_server(
         pin_guard: PinGuard::default(),
         seq: AtomicU64::new(1),
     });
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     let handle = std::thread::Builder::new()
         .name("folderfox-localsend-http".into())
@@ -92,17 +104,30 @@ pub fn start_server(
                 }
                 match listener.accept() {
                     Ok((stream, addr)) => {
+                        if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE_CONNS {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            drop(stream);
+                            continue;
+                        }
+                        let guard = ConnGuard(active_conns.clone());
                         let st = state.clone();
                         let tls_cfg = identity.server_config.clone();
-                        std::thread::spawn(move || {
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                            if let Ok(conn) = ServerConnection::new(tls_cfg) {
-                                let tls = StreamOwned::new(conn, stream);
-                                let _ = handle_connection(tls, addr, &st);
-                            }
-                        });
+                        if std::thread::Builder::new()
+                            .name("localsend-conn".into())
+                            .spawn(move || {
+                                let _guard = guard;
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                                if let Ok(conn) = ServerConnection::new(tls_cfg) {
+                                    let tls = StreamOwned::new(conn, stream);
+                                    let _ = handle_connection(tls, addr, &st);
+                                }
+                            })
+                            .is_err()
+                        {
+                            // guard dropped automatically on spawn error
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50));
@@ -123,8 +148,11 @@ fn handle_connection<S: Read + Write>(
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line)? == 0 {
+    if reader.by_ref().take(MAX_REQ_LINE_BYTES).read_line(&mut req_line)? == 0 {
         return Ok(());
+    }
+    if req_line.len() as u64 >= MAX_REQ_LINE_BYTES && !req_line.ends_with('\n') {
+        return write_response(reader.get_mut(), 414, "URI Too Long", b"");
     }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -256,17 +284,25 @@ fn handle_connection<S: Read + Write>(
             let Some(rel) = safe_dest_rel(&meta.file_name) else {
                 return write_response(reader.get_mut(), 400, "Bad Request", b"{}");
             };
-            let target = unique_target(&session.dest_dir.join(&rel));
-            if let Some(p) = target.parent() {
+            let base_target = session.dest_dir.join(&rel);
+            if let Some(p) = base_target.parent() {
                 let _ = std::fs::create_dir_all(p);
             }
-            let part = target.with_file_name(format!(
-                ".{}.localsend-part",
-                target.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-            ));
+            let pid = std::process::id();
+            let part = loop {
+                let seq = st.seq.fetch_add(1, Ordering::Relaxed);
+                let cand = base_target.with_file_name(format!(".ffx-ls-{pid}-{seq}.part"));
+                if std::fs::symlink_metadata(&cand).is_err() {
+                    break cand;
+                }
+            };
             session.register_partial(part.clone());
             let res = (|| -> Result<(), CopyError> {
-                let mut f = std::fs::File::create(&part).map_err(CopyError::Io)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part)
+                    .map_err(CopyError::Io)?;
                 copy_limited(&mut reader, &mut f, len, meta.size, |done| {
                     session.touch();
                     if let Some(cb) = &st.on_progress {
@@ -282,7 +318,16 @@ fn handle_connection<S: Read + Write>(
                 })?;
                 f.flush().map_err(CopyError::Io)?;
                 drop(f);
-                std::fs::rename(&part, &target).map_err(CopyError::Io)
+                // Atomically place into a free name without clobbering existing files or symlinks.
+                for _ in 0..64 {
+                    let target = unique_target(&base_target);
+                    match folderfox_core::fsmove::rename_no_replace(&part, &target) {
+                        Ok(()) => return Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(CopyError::Io(e)),
+                    }
+                }
+                Err(CopyError::Io(io::Error::new(io::ErrorKind::AlreadyExists, "target name exhausted")))
             })();
             match res {
                 Ok(()) => {
@@ -360,7 +405,7 @@ pub fn send_files(
     })
     .map_err(|e| e.to_string())?;
     let prep_path = match pin.filter(|p| !p.is_empty()) {
-        Some(p) => format!("/api/localsend/v2/prepare-upload?pin={p}"),
+        Some(p) => format!("/api/localsend/v2/prepare-upload?pin={}", encode_query_value(p)?),
         None => "/api/localsend/v2/prepare-upload".into(),
     };
 
@@ -380,11 +425,12 @@ pub fn send_files(
     let mut sent_bytes = 0u64;
     let total_files = prep.files.len();
     for (done_files, (fid, token)) in prep.files.into_iter().enumerate() {
+        let sid_q = encode_query_value(&prep.session_id)?;
         if cancel.load(Ordering::Relaxed) {
             let _ = client_post_bytes(
                 identity,
                 peer,
-                &format!("/api/localsend/v2/cancel?sessionId={}", prep.session_id),
+                &format!("/api/localsend/v2/cancel?sessionId={sid_q}"),
                 "application/json",
                 b"",
             );
@@ -394,8 +440,9 @@ pub fn send_files(
             continue;
         };
         let upload_path = format!(
-            "/api/localsend/v2/upload?sessionId={}&fileId={}&token={}",
-            prep.session_id, fid, token
+            "/api/localsend/v2/upload?sessionId={sid_q}&fileId={}&token={}",
+            encode_query_value(&fid)?,
+            encode_query_value(&token)?
         );
         let status = client_post_file(identity, peer, &upload_path, path, *size, cancel, |chunk| {
             sent_bytes += chunk;
@@ -414,12 +461,43 @@ pub fn send_files(
     Ok(())
 }
 
+fn encode_query_value(v: &str) -> Result<String, String> {
+    if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Некорректные управляющие символы в запросе".into());
+    }
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    Ok(out)
+}
+
 fn collect_files(
     path: &Path,
     base: &Path,
     out: &mut Vec<(PathBuf, String, u64)>,
 ) -> Result<(), String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    collect_files_depth(path, base, 0, out)
+}
+
+fn collect_files_depth(
+    path: &Path,
+    base: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, String, u64)>,
+) -> Result<(), String> {
+    if depth > MAX_COLLECT_DEPTH {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
     if meta.is_file() {
         let rel = path
             .strip_prefix(base)
@@ -429,7 +507,7 @@ fn collect_files(
         out.push((path.to_path_buf(), rel, meta.len()));
     } else if meta.is_dir() {
         for e in std::fs::read_dir(path).map_err(|e| e.to_string())?.flatten() {
-            collect_files(&e.path(), base, out)?;
+            collect_files_depth(&e.path(), base, depth + 1, out)?;
         }
     }
     Ok(())

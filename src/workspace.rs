@@ -128,7 +128,7 @@ fn visible_split(saved: f32, width: f32) -> f32 {
 
 fn visible_bottom_height(saved: f32, body: f32, per_pane: bool) -> f32 {
     let reserve = LISTS_MIN_H + if per_pane { 30. } else { 0. };
-    if body > 0. { saved.min(body - reserve - SPLITTER_W) } else { saved }
+    if body > 0. { saved.min((body - reserve - SPLITTER_W).max(0.)) } else { saved }
 }
 
 struct Place {
@@ -3948,7 +3948,7 @@ impl Render for Workspace {
                                                         .small()
                                                         .selected(shelf_n > 0)
                                                         .icon(Lucide::Layers)
-                                                        .tooltip(tr("Полка (Ctrl+Shift+S)"))
+                                                        .tooltip(trf("Полка  {}", &[&keymap::shortcut("OpenShelf", cx)]))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_shelf(&OpenShelf, window, cx);
                                                         })),
@@ -3960,7 +3960,7 @@ impl Render for Workspace {
                                                         .ghost()
                                                         .small()
                                                         .icon(Lucide::GitBranch)
-                                                        .tooltip(tr("Git-репозиторий (Ctrl+Shift+G)"))
+                                                        .tooltip(trf("Git-репозиторий  {}", &[&keymap::shortcut("OpenGitPanel", cx)]))
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.on_open_git(&OpenGitPanel, window, cx);
                                                         })),

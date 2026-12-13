@@ -8,12 +8,34 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use std::os::windows::fs::MetadataExt as _;
+
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, GetFileAttributesW, SetFileAttributesW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+    SetFileAttributesW,
 };
 use windows::core::PCWSTR;
 
 use crate::wide::long_path;
+
+fn is_protected_root(path: &Path) -> bool {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if resolved.parent().is_none() {
+        return true;
+    }
+    let s = resolved.to_string_lossy();
+    let norm = s.strip_prefix(r"\?\").unwrap_or(&s).trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    if norm.len() <= 2 && norm.ends_with(':') {
+        return true;
+    }
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_lowercase();
+    norm == format!("{sys_drive}\\windows")
+        || norm == format!("{sys_drive}\\program files")
+        || norm == format!("{sys_drive}\\program files (x86)")
+        || norm == format!("{sys_drive}\\users")
+        || norm == format!("{sys_drive}\\programdata")
+}
 
 #[derive(Default, Debug)]
 pub struct DeleteOutcome {
@@ -37,15 +59,20 @@ pub fn delete_many_with(
 ) -> DeleteOutcome {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
+    let mut pre_failed: Vec<(PathBuf, String)> = Vec::new();
     for root in roots {
-        collect(root, &mut files, &mut dirs, stop);
+        if is_protected_root(root) {
+            pre_failed.push((root.clone(), "protected system directory".into()));
+            continue;
+        }
+        collect(root, &mut files, &mut dirs, &mut pre_failed, stop);
     }
     if let Some(t) = total {
         t.store((files.len() + dirs.len()) as u64, Ordering::Relaxed);
     }
 
     let removed = AtomicUsize::new(0);
-    let failed: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let failed: Mutex<Vec<(PathBuf, String)>> = Mutex::new(pre_failed);
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
@@ -101,31 +128,52 @@ pub fn delete_many_with(
     }
 }
 
-fn collect(path: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>, stop: &dyn Fn() -> bool) {
-    if stop() {
-        return;
-    }
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    // Reparse point (symlink/junction): remove the link itself, never recurse.
-    if meta.file_type().is_symlink() {
-        if meta.is_dir() {
-            dirs.push(path.to_path_buf());
-        } else {
-            files.push(path.to_path_buf());
+fn collect(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+    failed: &mut Vec<(PathBuf, String)>,
+    stop: &dyn Fn() -> bool,
+) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        if stop() {
+            return;
         }
-        return;
-    }
-    if meta.is_dir() {
-        dirs.push(path.to_path_buf());
-        if let Ok(rd) = std::fs::read_dir(path) {
-            for e in rd.flatten() {
-                collect(&e.path(), files, dirs, stop);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                failed.push((path, e.to_string()));
+                continue;
             }
+        };
+        let attrs = meta.file_attributes();
+        let is_reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || meta.file_type().is_symlink();
+        let is_dir_attr = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+        // Reparse point (symlink, NTFS junction, mount point): remove only the link itself, never recurse.
+        // Note: on Windows std's `meta.is_dir()` returns false for directory symlinks/junctions,
+        // so we inspect FILE_ATTRIBUTE_DIRECTORY directly so junctions are removed via `remove_dir`.
+        if is_reparse {
+            if is_dir_attr {
+                dirs.push(path);
+            } else {
+                files.push(path);
+            }
+            continue;
         }
-    } else {
-        files.push(path.to_path_buf());
+        if is_dir_attr {
+            dirs.push(path.clone());
+            match std::fs::read_dir(&path) {
+                Ok(rd) => {
+                    for e in rd.flatten() {
+                        stack.push(e.path());
+                    }
+                }
+                Err(e) => failed.push((path, e.to_string())),
+            }
+        } else {
+            files.push(path);
+        }
     }
 }
 
@@ -133,7 +181,9 @@ fn clear_readonly(path: &Path) {
     let w = long_path(path);
     let attrs = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
     if attrs != u32::MAX && attrs & FILE_ATTRIBUTE_READONLY.0 != 0 {
-        let _ = unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_ATTRIBUTE_NORMAL) };
+        let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+        let next = if cleared == 0 { FILE_ATTRIBUTE_NORMAL } else { FILE_FLAGS_AND_ATTRIBUTES(cleared) };
+        let _ = unsafe { SetFileAttributesW(PCWSTR(w.as_ptr()), next) };
     }
 }
 

@@ -44,6 +44,7 @@ struct ExtractState<'a> {
     first_out: Mutex<Option<PathBuf>>,
     error: Mutex<Option<String>>,
     obs: &'a dyn Observer,
+    written: std::sync::atomic::AtomicU64,
 }
 
 struct Sink<'a> {
@@ -101,7 +102,12 @@ impl rarchive::Sink for Sink<'_> {
     }
 
     fn data(&mut self, b: &[u8]) -> io::Result<()> {
+        const MAX_RAR_EXTRACT_BYTES: u64 = 50u64 * 1024 * 1024 * 1024;
         self.check_cancel()?;
+        let prev = self.st.written.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if prev.saturating_add(b.len() as u64) > MAX_RAR_EXTRACT_BYTES {
+            return Err(io::Error::other("archive extraction byte limit exceeded"));
+        }
         if let Some((w, _, _)) = &mut self.open {
             w.write_all(b)?;
             self.st.obs.bytes(b.len() as u64);
@@ -177,6 +183,7 @@ pub fn extract(
         first_out: Mutex::new(None),
         error: Mutex::new(None),
         obs,
+        written: std::sync::atomic::AtomicU64::new(0),
     };
     if let Err(e) = a.extract_parallel(rarchive::threads(), || Sink { st: &st, open: None }) {
         if let Some(err) = st.error.lock().unwrap().take() {

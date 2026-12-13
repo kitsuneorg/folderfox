@@ -92,6 +92,9 @@ pub fn resolve(uri: &Path, login: Option<&Login>) -> Result<PathBuf, MountError>
     if cfg!(target_os = "linux") && crate::sshfs::available()
         && let Some(mut t) = uri.to_str().and_then(crate::sshfs::parse) {
             if let Some(l) = login.filter(|l| !l.user.is_empty()) {
+                if !crate::sshfs::valid_user(&l.user) {
+                    return Err(MountError::Failed(tr("Некорректное имя пользователя").into()));
+                }
                 t.user = Some(l.user.clone());
             }
             let password = login.map(|l| l.password.as_str()).filter(|p| !p.is_empty());

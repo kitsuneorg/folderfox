@@ -133,20 +133,42 @@ pub(super) struct RenameOutcome {
 /// when an item of the batch took the old one (a half-done swap).
 pub(super) fn run_batch_rename(todo: &[(PathBuf, String)]) -> RenameOutcome {
     use folderfox_core::fsmove::rename_no_replace;
+    use std::collections::HashSet;
     let mut out = RenameOutcome::default();
-    let mut temps: Vec<(PathBuf, &PathBuf, &String)> = Vec::new();
-    for (i, (path, new)) in todo.iter().enumerate() {
-        let tmp = path.with_file_name(format!(".folderfox-rename-{i}-{}", std::process::id()));
-        if let Err(e) = rename_no_replace(path, &tmp) {
-            out.error = Some(format!("{}: {e}", path.display()));
-            for (tmp, orig, _) in temps {
-                if rename_no_replace(&tmp, orig).is_err() {
-                    out.done.push((orig.clone(), tmp.clone()));
-                    out.kept_as.push(tmp);
-                }
+    let mut reserved: HashSet<String> = HashSet::with_capacity(todo.len() * 2);
+    for (path, new) in todo {
+        reserved.insert(crate::util::path_key(path));
+        reserved.insert(crate::util::path_key(&path.with_file_name(new)));
+    }
+    let pid = std::process::id();
+    let mut seq = 0u64;
+    let mut temps: Vec<(PathBuf, &PathBuf, &String)> = Vec::with_capacity(todo.len());
+    for (path, new) in todo {
+        let staged = loop {
+            let tmp = path.with_file_name(format!(".folderfox-rename-{pid}-{seq}"));
+            seq += 1;
+            if reserved.contains(&crate::util::path_key(&tmp)) {
+                continue;
             }
-            return out;
-        }
+            match rename_no_replace(path, &tmp) {
+                Ok(()) => break Ok(tmp),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => break Err(e),
+            }
+        };
+        let tmp = match staged {
+            Ok(t) => t,
+            Err(e) => {
+                out.error = Some(format!("{}: {e}", path.display()));
+                for (tmp, orig, _) in temps {
+                    if rename_no_replace(&tmp, orig).is_err() {
+                        out.done.push((orig.clone(), tmp.clone()));
+                        out.kept_as.push(tmp);
+                    }
+                }
+                return out;
+            }
+        };
         temps.push((tmp, path, new));
     }
     for (tmp, orig, new) in temps {
@@ -631,6 +653,19 @@ mod batch_rename_tests {
         assert!(tags.has_tag(&d.join("b"), "red"));
         assert!(tags.has_tag(&out.kept_as[0], "blue"));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn occupied_staging_temp_name_does_not_abort_batch() {
+        let d = scratch("occupied-tmp");
+        let pid = std::process::id();
+        std::fs::write(d.join(format!(".folderfox-rename-{pid}-0")), "keep").unwrap();
+        std::fs::write(d.join("a"), "A").unwrap();
+        let out = run_batch_rename(&[(d.join("a"), "b".into())]);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(read(&d.join("b")), "A");
+        assert_eq!(read(&d.join(format!(".folderfox-rename-{pid}-0"))), "keep");
         let _ = std::fs::remove_dir_all(&d);
     }
 

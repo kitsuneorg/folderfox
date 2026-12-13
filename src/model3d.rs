@@ -84,8 +84,11 @@ fn load_stl(path: &Path) -> Result<Vec<[V3; 3]>, String> {
 }
 
 fn load_obj(path: &Path) -> Result<Vec<[V3; 3]>, String> {
+    let data = crate::util::read_limited(path, MAX_MODEL_BYTES)?;
     let opts = tobj::LoadOptions { triangulate: true, single_index: true, ..Default::default() };
-    let (models, _) = tobj::load_obj(path, &opts).map_err(|e| e.to_string())?;
+    let mut cur = std::io::Cursor::new(data);
+    let (models, _) = tobj::load_obj_buf(&mut cur, &opts, |_| Ok((Vec::new(), Default::default())))
+        .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for m in models {
         let p = &m.mesh.positions;
@@ -295,11 +298,23 @@ fn load_3mf(path: &Path) -> Result<Vec<[V3; 3]>, String> {
 }
 
 fn load_gltf(path: &Path) -> Result<Vec<[V3; 3]>, String> {
-    let (doc, buffers, _) = gltf::import(path).map_err(|e| e.to_string())?;
+    const MAX_DEPTH: usize = 64;
+    const MAX_NODES: usize = 65_536;
+    let gltf::Gltf { document: doc, blob } = gltf::Gltf::open(path).map_err(|e| e.to_string())?;
+    let buffers = gltf::import_buffers(&doc, path.parent(), blob).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or(tr("нет сцены"))?;
-    let mut stack: Vec<(gltf::Node, [[f32; 4]; 4])> = scene.nodes().map(|n| (n, IDENTITY)).collect();
-    while let Some((node, parent)) = stack.pop() {
+    let mut stack: Vec<(gltf::Node, [[f32; 4]; 4], usize, Vec<usize>)> =
+        scene.nodes().map(|n| (n, IDENTITY, 0, Vec::new())).collect();
+    let mut visited_nodes = 0usize;
+    while let Some((node, parent, depth, ancestors)) = stack.pop() {
+        if depth > MAX_DEPTH || ancestors.contains(&node.index()) {
+            continue;
+        }
+        visited_nodes += 1;
+        if visited_nodes > MAX_NODES {
+            return Err(tr("слишком сложная сцена glTF").into());
+        }
         let world = mat_mul(parent, node.transform().matrix());
         if let Some(mesh) = node.mesh() {
             for prim in mesh.primitives() {
@@ -317,14 +332,28 @@ fn load_gltf(path: &Path) -> Result<Vec<[V3; 3]>, String> {
                                 (pos.get(f[0] as usize), pos.get(f[1] as usize), pos.get(f[2] as usize))
                             {
                                 out.push([*a, *b, *c]);
+                                if out.len() > MAX_TRIS {
+                                    return Ok(out);
+                                }
                             }
                         }
                     }
-                    None => out.extend(pos.as_chunks::<3>().0.iter().map(|f| [f[0], f[1], f[2]])),
+                    None => {
+                        for f in pos.as_chunks::<3>().0 {
+                            out.push([f[0], f[1], f[2]]);
+                            if out.len() > MAX_TRIS {
+                                return Ok(out);
+                            }
+                        }
+                    }
                 }
             }
         }
-        stack.extend(node.children().map(|c| (c, world)));
+        let mut next_anc = ancestors;
+        next_anc.push(node.index());
+        for c in node.children() {
+            stack.push((c, world, depth + 1, next_anc.clone()));
+        }
     }
     Ok(out)
 }

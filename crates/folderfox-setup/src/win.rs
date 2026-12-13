@@ -105,12 +105,35 @@ fn quote_arg(a: &str) -> String {
     if !a.is_empty() && !a.contains([' ', '\t', '"']) {
         return a.to_string();
     }
-    // A trailing backslash would escape the closing quote.
-    let mut s = a.replace('"', "\\\"");
-    if s.ends_with('\\') {
-        s.push('\\');
+    // Exact Windows CommandLineToArgvW quoting: double N backslashes before `"`
+    // (+ 1 to escape `"`) and double trailing N backslashes before closing `"`.
+    let mut out = String::with_capacity(a.len() + 2);
+    out.push('"');
+    let mut bs = 0usize;
+    for ch in a.chars() {
+        match ch {
+            '\\' => bs += 1,
+            '"' => {
+                for _ in 0..(bs * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                bs = 0;
+            }
+            _ => {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                bs = 0;
+                out.push(ch);
+            }
+        }
     }
-    format!("\"{s}\"")
+    for _ in 0..(bs * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// Runs this exe elevated (UAC prompt) with `args`, waits and returns its exit code.

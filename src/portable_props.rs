@@ -53,7 +53,13 @@ pub fn parse_trashinfo(text: &str, trash_root: &Path) -> Option<TrashInfo> {
         }
     }
     let decoded = percent_decode(raw_path?);
+    if decoded.is_empty() || decoded.contains('\0') {
+        return None;
+    }
     let path = PathBuf::from(&decoded);
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
     let original_path = if path.is_absolute() {
         path
     } else {

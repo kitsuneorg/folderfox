@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use folderfox_core::propcols::{MAX_PROPERTY_COLUMNS, PropColumn};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -50,13 +50,15 @@ pub fn active_columns(cx: &App) -> Vec<PropColumn> {
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| PropChooserModal::new(window, cx));
     window.open_centered(cx, move |dialog, _, _| {
-        dialog.title(tr("Колонки свойств Windows")).w(crate::ui::s(540.)).child(view.clone())
+        let title = if cfg!(windows) { tr("Колонки свойств Windows") } else { tr("Колонки свойств") };
+        dialog.title(title).w(crate::ui::s(540.)).child(view.clone())
     });
 }
 
 struct PropChooserModal {
     filter: Entity<InputState>,
     catalog: Arc<Mutex<Vec<(String, String)>>>,
+    _sub: Subscription,
 }
 
 impl PropChooserModal {
@@ -97,7 +99,12 @@ impl PropChooserModal {
             })
             .detach();
         }
-        Self { filter, catalog }
+        let _sub = cx.subscribe(&filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        Self { filter, catalog, _sub }
     }
 }
 

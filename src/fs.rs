@@ -980,7 +980,9 @@ mod imp {
         let modified = super::filetime_to_system(ft);
         let mut entry = Entry::new(name, is_dir, hidden, if is_dir { 0 } else { size }, modified);
         entry.system = attrs & ATTR_HIDDEN != 0 && attrs & ATTR_SYSTEM != 0;
-        entry.link = attrs & 0x400 != 0; // FILE_ATTRIBUTE_REPARSE_POINT
+        // Only mark actual symlinks (0xA000000C) and junctions/mount points (0xA0000003) as links,
+        // avoiding OneDrive Files On-Demand placeholders and AppExecLinks.
+        entry.link = attrs & 0x400 != 0 && matches!(d.dwReserved0, 0xA000_000C | 0xA000_0003);
         Some(entry)
     }
 

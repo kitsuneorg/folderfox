@@ -45,8 +45,7 @@ pub fn parse(uri: &str) -> Option<Target> {
             None => (hostport.to_string(), None),
         }
     };
-    let ok = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control());
-    if !ok(&host) || user.as_deref().is_some_and(|u| !ok(u)) {
+    if !valid_host(&host) || user.as_deref().is_some_and(|u| !valid_user(u)) {
         return None;
     }
     let path = decode(path)?;
@@ -58,6 +57,26 @@ pub fn parse(uri: &str) -> Option<Target> {
     }
     let path = if path.is_empty() { "/".to_string() } else { path };
     Some(Target { user, host, port, path })
+}
+
+/// Strict validation for sshfs user names: no leading `-` (option injection),
+/// no path/delimiter characters (`:`, `/`, `\`, `@`), no `.`/`..`, no whitespace/control chars.
+pub fn valid_user(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s != "."
+        && s != ".."
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '/' | '\\' | '@' | '\0'))
+}
+
+/// Strict validation for sshfs host names (plain DNS/IPv4/IPv6): no leading `-`,
+/// no `.`/`..`, no path separators, no whitespace/control chars.
+pub fn valid_host(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s != "."
+        && s != ".."
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '\0'))
 }
 
 /// Percent-decoding; `None` for broken escapes or non-UTF-8 results.
@@ -155,8 +174,18 @@ pub fn mount(t: &Target, password: Option<&str>) -> Result<PathBuf, crate::gvfs:
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    if !valid_host(&t.host) || t.user.as_deref().is_some_and(|u| !valid_user(u)) {
+        return Err(MountError::Failed(tr("Некорректное имя сервера или пользователя").into()));
+    }
     let base = base().ok_or_else(|| MountError::Failed(tr("нет XDG_RUNTIME_DIR").into()))?;
-    let mp = base.join(label(t));
+    let lbl = label(t);
+    if lbl.is_empty() || lbl == "." || lbl == ".." || lbl.contains('/') || lbl.contains('\\') {
+        return Err(MountError::Failed(tr("Некорректное имя точки монтирования").into()));
+    }
+    let mp = base.join(&lbl);
+    if mp.parent() != Some(base.as_path()) {
+        return Err(MountError::Failed(tr("Некорректное имя точки монтирования").into()));
+    }
     let inside = |mp: &Path| mp.join(t.path.trim_start_matches('/'));
     if mounted(&mp) {
         return Ok(inside(&mp));
@@ -251,7 +280,23 @@ pub fn unmount(target: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Target, args, label, parse};
+    use super::{Target, args, label, parse, valid_host, valid_user};
+
+    #[test]
+    fn rejects_option_injection_and_dotdot_hosts() {
+        assert!(parse("sftp://../").is_none());
+        assert!(parse("sftp://./").is_none());
+        assert!(parse("sftp://-oProxyCommand=id@host/").is_none());
+        assert!(parse("sftp://user:bad@host/").is_none());
+        assert!(!valid_user("-oProxyCommand=id"));
+        assert!(!valid_user(".."));
+        assert!(!valid_user("a:b"));
+        assert!(!valid_host(".."));
+        assert!(!valid_host("-host"));
+        assert!(valid_user("alice"));
+        assert!(valid_host("example.com"));
+        assert!(valid_host("2001:db8::1"));
+    }
     use std::path::Path;
 
     #[test]

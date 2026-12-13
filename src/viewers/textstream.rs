@@ -22,8 +22,7 @@ const CACHE_BLOCKS: usize = 64;
 const CACHE_BYTES: usize = 24 << 20;
 /// Bytes read per indexing step.
 const CHUNK: usize = 4 << 20;
-/// Largest block fetched on the caller's thread; bigger ones load in the background.
-const SYNC_SPAN: u64 = 64 << 10;
+// All block reads run off the UI thread so slow/hung network mounts never stall rendering.
 /// Most bytes scanned to decode one block.
 const BLOCK_READ_CAP: u64 = 256 << 20;
 /// Bytes of a line kept before decoding (a line is cut for display anyway).
@@ -368,10 +367,7 @@ impl TextStream {
         if let Some(b) = g.cache.get(k, want) {
             return b.get(i % BLOCK_LINES).cloned();
         }
-        if to - from <= SYNC_SPAN {
-            drop(g);
-            return load_block(&self.path, &self.inner, k).get(i % BLOCK_LINES).cloned();
-        }
+        let _ = (from, to); // Always load off the UI thread so NFS/SMB never stalls rendering.
         let key = (g.epoch, k);
         if g.loading.len() < MAX_LOADERS && g.loading.insert(key) {
             let (path, inner) = (self.path.clone(), self.inner.clone());
@@ -772,10 +768,10 @@ mod tests {
             x ^= x >> 7;
             x ^= x << 17;
             let i = (x % want.len() as u64) as usize;
-            assert_eq!(s.line(i).as_deref(), Some(want[i].as_str()), "{name} line {i}");
+            assert_eq!(line_wait(&s, i).as_deref(), Some(want[i].as_str()), "{name} line {i}");
         }
         if let Some(last) = want.len().checked_sub(1) {
-            assert_eq!(s.line(last).as_deref(), Some(want[last].as_str()));
+            assert_eq!(line_wait(&s, last).as_deref(), Some(want[last].as_str()));
         }
     }
 
@@ -794,10 +790,10 @@ mod tests {
         assert_eq!(stream(&t).lines(), 0);
         let t = Tmp::new("nl", b"\n");
         let s = stream(&t);
-        assert_eq!((s.lines(), s.line(0).as_deref()), (1, Some("")));
+        assert_eq!((s.lines(), line_wait(&s, 0).as_deref()), (1, Some("")));
         let t = Tmp::new("bom", b"\xEF\xBB\xBFab\ncd");
         let s = stream(&t);
-        assert_eq!((s.lines(), s.line(0).as_deref(), s.line(1).as_deref()), (2, Some("ab"), Some("cd")));
+        assert_eq!((s.lines(), line_wait(&s, 0).as_deref(), line_wait(&s, 1).as_deref()), (2, Some("ab"), Some("cd")));
     }
 
     #[test]
@@ -867,7 +863,17 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(s.lines(), 302);
-        assert_eq!(s.line(301).as_deref(), Some("lines"));
+        assert_eq!(line_wait(&s, 301).as_deref(), Some("lines"));
+    }
+
+    fn line_wait(s: &TextStream, i: usize) -> Option<String> {
+        for _ in 0..500 {
+            if let Some(line) = s.line(i) {
+                return Some(line);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        None
     }
 
     fn wait_done(s: &TextStream) {
@@ -884,7 +890,7 @@ mod tests {
     fn append_continues_the_index() {
         let t = Tmp::new("append", b"a\nb");
         let s = stream(&t);
-        assert_eq!((s.lines(), s.line(1).as_deref()), (2, Some("b")));
+        assert_eq!((s.lines(), line_wait(&s, 1).as_deref()), (2, Some("b")));
         assert_eq!(s.restarts(), 1);
         std::fs::OpenOptions::new().append(true).open(&t.0).unwrap().write_all(b"c\nd\n").unwrap();
         assert!(s.refresh());
@@ -914,7 +920,7 @@ mod tests {
         let want = naive(&all);
         assert_eq!((s.restarts(), s.lines()), (1, want.len()));
         for i in [0, BLOCK_LINES, BLOCK_LINES * 2 + 5, want.len() - 1] {
-            assert_eq!(s.line(i).as_deref(), Some(want[i].as_str()));
+            assert_eq!(line_wait(&s, i).as_deref(), Some(want[i].as_str()));
         }
     }
 

@@ -351,9 +351,9 @@ use std::path::PathBuf;
         use windows::Win32::System::Com::CoCreateInstance;
         let failed = |e: windows::core::Error| trf("Обработчик предпросмотра не запустился: {}", &[&e.message()]);
         unsafe {
-            // Most handlers run out of process (prevhost.exe); some only in-process.
+            // Only host out-of-process COM preview handlers (prevhost.exe) so third-party
+            // parsers never execute in-process inside folderfox.exe.
             let handler: IPreviewHandler = CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER)
-                .or_else(|_| CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER))
                 .map_err(failed)?;
             let wide: Vec<u16> = crate::winutil::to_wide(path.as_os_str());
             let mode = STGM_READ.0 | STGM_SHARE_DENY_NONE.0;

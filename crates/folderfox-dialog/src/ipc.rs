@@ -22,7 +22,8 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
@@ -79,7 +80,7 @@ pub fn ask_folderfox(req: DialogRequest) -> Option<DialogResponse> {
             PCWSTR(wide_pipe.as_ptr()),
             // FIRST_PIPE_INSTANCE: fail instead of joining a pipe someone else pre-created.
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             64 * 1024,
             64 * 1024,
@@ -100,6 +101,7 @@ pub fn ask_folderfox(req: DialogRequest) -> Option<DialogResponse> {
             return None;
         }
     };
+    let expected_pid = child.id();
 
     let raw_handle = handle.0 as isize;
     let (tx, rx) = mpsc::channel::<Option<DialogResponse>>();
@@ -119,6 +121,15 @@ pub fn ask_folderfox(req: DialogRequest) -> Option<DialogResponse> {
                 let _ = tx.send(None);
                 return;
             }
+        }
+        let mut client_pid = 0u32;
+        if unsafe { GetNamedPipeClientProcessId(h, &mut client_pid) }.is_err() || client_pid != expected_pid {
+            unsafe {
+                let _ = DisconnectNamedPipe(h);
+                let _ = CloseHandle(h);
+            }
+            let _ = tx.send(None);
+            return;
         }
         connected_t.store(true, Ordering::SeqCst);
         let mut pipe = unsafe { File::from_raw_handle(h.0 as _) };

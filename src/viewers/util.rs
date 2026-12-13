@@ -41,6 +41,15 @@ fn image_limits() -> image::Limits {
     limits
 }
 
+/// Decodes an embedded JPEG buffer with `image_limits()` and the global `DECODE_BUDGET`.
+pub(crate) fn decode_jpeg_bytes(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+    reader.limits(image_limits());
+    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let _reserved = reserve_for(&decoder);
+    image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())
+}
+
 /// Decodes an image file with size/memory limits and applies EXIF orientation.
 /// Returns `(image, optional_orientation_note)`.
 pub fn decode_image_path(path: &Path) -> Result<(image::DynamicImage, Option<String>), String> {

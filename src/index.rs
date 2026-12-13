@@ -89,6 +89,21 @@ static CHANGES: std::sync::LazyLock<Mutex<Changes>> = std::sync::LazyLock::new(|
 /// Folders reported changed by the live watcher, refreshed in batches.
 static PENDING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static WATCHER_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static UNWATCH_TX: Mutex<Option<std::sync::mpsc::Sender<(PathBuf, std::sync::mpsc::Sender<()>)>>> = Mutex::new(None);
+
+/// Releases any live `ReadDirectoryChangesW` watch held on `drive` (e.g. on USB safe removal).
+#[cfg(windows)]
+pub fn unwatch_drive(drive: char) {
+    let tx = UNWATCH_TX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(tx) = tx {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root = PathBuf::from(format!("{}:\\", drive.to_ascii_uppercase()));
+        if tx.send((root, done_tx)).is_ok() {
+            let _ = done_rx.recv_timeout(Duration::from_secs(1));
+        }
+    }
+}
 static WATCHED: AtomicU64 = AtomicU64::new(0);
 /// Linux: the inotify watch limit was reached (some folders are not watched live).
 static WATCH_LIMIT: AtomicBool = AtomicBool::new(false);
@@ -270,6 +285,12 @@ pub fn start_live_watcher() {
             return;
         };
         add_watches(&mut watcher);
+        #[cfg(windows)]
+        let unwatch_rx = {
+            let (utx, urx) = std::sync::mpsc::channel::<(PathBuf, std::sync::mpsc::Sender<()>)>();
+            *UNWATCH_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(utx);
+            urx
+        };
         // What changed while FolderFox was closed.
         catch_up_offline();
         let mut last_batch = std::time::Instant::now();
@@ -280,6 +301,12 @@ pub fn start_live_watcher() {
         let mut grown: HashSet<PathBuf> = HashSet::new();
         let (mut last_sizes, mut last_sizes_save) = (std::time::Instant::now(), std::time::Instant::now());
         loop {
+            #[cfg(windows)]
+            while let Ok((root, done)) = unwatch_rx.try_recv() {
+                use notify::Watcher as _;
+                let _ = watcher.unwatch(&root);
+                let _ = done.send(());
+            }
             match rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(Ok(ev)) => {
                     if !matches!(ev.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_)) | EventKind::Any) {
@@ -299,7 +326,9 @@ pub fn start_live_watcher() {
                     }
                     for path in ev.paths {
                         #[cfg(target_os = "linux")]
-                        if matches!(ev.kind, EventKind::Create(_)) && path.is_dir() {
+                        if matches!(ev.kind, EventKind::Create(_))
+                            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                        {
                             watch_tree(&mut watcher, &path);
                         }
                         if let Some(parent) = path.parent() {

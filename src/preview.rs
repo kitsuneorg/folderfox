@@ -1828,7 +1828,8 @@ pub struct ThumbCache {
     /// user looks at.
     queue: Vec<ThumbKey>,
     running: std::collections::HashSet<ThumbKey>,
-    retired: Vec<Arc<RenderImage>>,
+    retired: std::collections::VecDeque<(u64, Arc<RenderImage>)>,
+    retired_epoch: u64,
     /// Files without a thumbnail, and when that was found out.
     failed: std::collections::HashMap<ThumbKey, std::time::Instant>,
 }
@@ -1860,7 +1861,8 @@ impl ThumbCache {
             bytes: 0,
             queue: Vec::new(),
             running: Default::default(),
-            retired: Vec::new(),
+            retired: std::collections::VecDeque::new(),
+            retired_epoch: 0,
             failed: Default::default(),
         });
         cx.set_global(GlobalThumbs(cache));
@@ -1870,8 +1872,44 @@ impl ThumbCache {
         cx.global::<GlobalThumbs>().0.clone()
     }
 
-    pub fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
-        std::mem::take(&mut self.retired)
+    fn retire(&mut self, image: Option<Arc<RenderImage>>) {
+        if let Some(img) = image {
+            self.retired_epoch = self.retired_epoch.wrapping_add(1);
+            self.retired.push_back((self.retired_epoch, img));
+            while self.retired.len() > 512 {
+                self.retired.pop_front();
+            }
+        }
+    }
+
+    /// Returns retired thumbnails added since `*cursor` and advances `*cursor`.
+    /// Every open window maintains its own cursor so no window leaks GPU atlas entries.
+    pub fn take_retired_since(&mut self, cursor: &mut u64) -> Vec<Arc<RenderImage>> {
+        if *cursor == 0 {
+            *cursor = self.retired_epoch;
+            return Vec::new();
+        }
+        if *cursor == self.retired_epoch {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (ep, img) in &self.retired {
+            if *ep > *cursor {
+                out.push(img.clone());
+            }
+        }
+        *cursor = self.retired_epoch;
+        out
+    }
+
+    /// Drops all cached thumbnail bitmaps (used when entering idle tray mode).
+    pub fn clear_all(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.queue.clear();
+        self.failed.clear();
+        self.retired.clear();
+        self.bytes = 0;
     }
 
     /// The thumbnail if loaded; otherwise starts loading it and returns None.
@@ -1938,7 +1976,7 @@ impl ThumbCache {
         self.bytes += thumb_bytes(&image);
         if let Some(old) = self.map.insert(key.clone(), image) {
             self.bytes = self.bytes.saturating_sub(thumb_bytes(&old));
-            self.retired.extend(old);
+            self.retire(old);
         }
         if let Some(pos) = self.order.iter().position(|k| k == &key) {
             self.order.remove(pos);
@@ -1948,7 +1986,7 @@ impl ThumbCache {
             let Some(old) = self.order.pop_front() else { break };
             if let Some(image) = self.map.remove(&old) {
                 self.bytes = self.bytes.saturating_sub(thumb_bytes(&image));
-                self.retired.extend(image);
+                self.retire(image);
             }
         }
     }

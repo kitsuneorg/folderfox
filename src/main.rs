@@ -233,8 +233,9 @@ fn main() {
         if let Ok(exe) = std::env::current_exe() {
             std::thread::spawn(move || folderfox_win::dialog_reg::heal_on_startup(&exe));
         }
-        folderfox_win::removal::start(|_drive, done| {
-            // Release any cached index buffers and acknowledge safe USB removal immediately.
+        folderfox_win::removal::start(|drive, done| {
+            // Release live directory watches on the ejected drive and trim cached buffers.
+            index::unwatch_drive(drive);
             index::release_memory();
             let _ = done.send(());
         });
@@ -331,6 +332,7 @@ fn main() {
                     // Trim caches & working set so background tray mode uses minimal RAM.
                     index::release_memory();
                     icons::IconCache::global(cx).update(cx, |c, _| c.clear_cache());
+                    preview::ThumbCache::global(cx).update(cx, |c, _| c.clear_all());
                     folderfox_win::memory::trim_working_set();
                     return;
                 }
@@ -338,6 +340,7 @@ fn main() {
                 if settings::General::get(cx).keep_in_tray {
                     index::release_memory();
                     icons::IconCache::global(cx).update(cx, |c, _| c.clear_cache());
+                    preview::ThumbCache::global(cx).update(cx, |c, _| c.clear_all());
                     linux_ext::trim_memory();
                     return;
                 }

@@ -65,9 +65,22 @@ fn protect_for_disk(id: &str, secret: &str) -> Result<String, String> {
     }
 }
 
-/// The accounts as stored, without decrypting any secret (cheap, no keychain).
+static LIGHT_PROFILES_CACHE: std::sync::Mutex<Option<CloudProfiles>> = std::sync::Mutex::new(None);
+
+fn invalidate_light_cache() {
+    *LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The accounts as stored, without decrypting any secret (cached in RAM;
+/// invalidated whenever `save_profiles` writes `clouds.json`).
 pub fn load_profiles_light() -> CloudProfiles {
-    profiles_file().map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default()
+    let mut g = LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = g.as_ref() {
+        return cached.clone();
+    }
+    let loaded: CloudProfiles = profiles_file().map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
+    *g = Some(loaded.clone());
+    loaded
 }
 
 /// Profiles whose stored secret could not be read from the keychain (their
@@ -163,6 +176,7 @@ fn save_profiles(p: &CloudProfiles) -> Result<Vec<String>, String> {
         Some(f) => crate::util::write_json_atomic(&f, &to_save, true).map_err(|e| e.to_string()),
         None => Err(tr("нет папки настроек").to_string()),
     };
+    invalidate_light_cache();
     crate::cloud_vfs::invalidate_accounts();
     written.map(|()| unsaved)
 }

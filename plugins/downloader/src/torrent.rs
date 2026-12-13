@@ -42,10 +42,39 @@ pub fn forget(what: &str) {
 
 /// 32 random hexadecimal digits.
 pub fn random() -> String {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        let mut bytes = [0u8; 16];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            let mut out = String::with_capacity(32);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{b:02x}");
+            }
+            return out;
+        }
+    }
+    use sha2::Digest as _;
     use std::hash::{BuildHasher as _, Hasher as _};
-    // The keys of a `RandomState` come from the system's random numbers.
-    let half = || std::collections::hash_map::RandomState::new().build_hasher().finish();
-    format!("{:016x}{:016x}", half(), half())
+    let mut h = sha2::Sha256::new();
+    for _ in 0..4 {
+        h.update(std::collections::hash_map::RandomState::new().build_hasher().finish().to_le_bytes());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    h.update(now.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let digest = h.finalize();
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 impl Link {

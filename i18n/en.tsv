@@ -2255,3 +2255,13 @@ Git в строке состояния	Git in the status bar
 остались временные имена:	temporary names are left:
 Не открыто {} из {}. {}: {}	Not opened: {} of {}. {}: {}
 xdg-open завершился с кодом {}	xdg-open exited with code {}
+Некорректное имя пользователя	Invalid user name
+Запрещено безвозвратное удаление системного каталога: {}	Permanent deletion of a system directory is forbidden: {}
+Некорректное имя сервера или пользователя	Invalid server or user name
+Некорректное имя точки монтирования	Invalid mount point name
+Эта версия плагина отозвана; обновите плагин	This plugin version has been revoked; please update the plugin
+слишком сложная сцена glTF	glTF scene is too complex
+Некорректные управляющие символы в запросе	Invalid control characters in request
+Буфер обмена пуст	Clipboard is empty
+В буфере нет файла, изображения или текста	Clipboard has no file, image or text
+Не удалось прочитать буфер обмена	Could not read clipboard

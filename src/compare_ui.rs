@@ -72,7 +72,8 @@ fn scan_dir(dir: &Path, hashes: Option<&HashMap<String, [u8; 32]>>) -> Vec<FileF
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
-        let content_hash = hashes.and_then(|m| m.get(&name).copied());
+        let hash_key = if cfg!(windows) { crate::util::name_key(&name) } else { name.clone() };
+        let content_hash = hashes.and_then(|m| m.get(&hash_key).copied());
         out.push(FileFingerprint {
             rel_path: name,
             size: meta.len(),
@@ -116,11 +117,12 @@ fn compare_hashed(left: &Path, right: &Path, names: &[String], w: &Work) -> Vec<
     w.total.store(total, Ordering::Relaxed);
     let (mut lh, mut rh) = (HashMap::new(), HashMap::new());
     for n in names {
+        let key = if cfg!(windows) { crate::util::name_key(n) } else { n.clone() };
         if let Some(h) = sha256_file(&left.join(n), &w.cancel, &w.done) {
-            lh.insert(n.clone(), h);
+            lh.insert(key.clone(), h);
         }
         if let Some(h) = sha256_file(&right.join(n), &w.cancel, &w.done) {
-            rh.insert(n.clone(), h);
+            rh.insert(key, h);
         }
         if w.cancel.load(Ordering::Relaxed) {
             return Vec::new();

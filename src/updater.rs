@@ -722,6 +722,7 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     }
     let api_url = build_api_url(mirror);
     let agent = ureq::Agent::config_builder()
+        .https_only(true)
         .timeout_global(Some(Duration::from_secs(15)))
         .build()
         .new_agent();

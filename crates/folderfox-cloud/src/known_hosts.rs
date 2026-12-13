@@ -31,15 +31,30 @@ pub fn host_pattern(host: &str, port: u16) -> String {
     if port == 22 { host } else { format!("[{host}]:{port}") }
 }
 
-/// Shell-style match of `pat` (`*`, `?`) against `text`, case-insensitive.
+/// Linear-time shell-style match of `pat` (`*`, `?`) against `text`, case-insensitive.
 fn glob(pat: &[u8], text: &[u8]) -> bool {
-    match (pat.first(), text.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => glob(&pat[1..], text) || (!text.is_empty() && glob(pat, &text[1..])),
-        (Some(b'?'), Some(_)) => glob(&pat[1..], &text[1..]),
-        (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => glob(&pat[1..], &text[1..]),
-        _ => false,
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut backtrack) = (None::<usize>, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi].eq_ignore_ascii_case(&text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            backtrack = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            backtrack += 1;
+            ti = backtrack;
+        } else {
+            return false;
+        }
     }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 fn hashed_match(entry: &str, name: &str) -> bool {
@@ -154,9 +169,22 @@ pub fn record_line(host: &str, port: u16, key_type: &str, key_b64: &str) -> Stri
     format!("{} {key_type} {key_b64}\n", host_pattern(host, port))
 }
 
+fn valid_host_token(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with(['@', '!'])
+        && !host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '*' | '?' | '[' | ']' | '|'))
+}
+
+fn valid_field_token(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Appends a trusted key to `path` (created with its folder if needed).
 pub fn append(path: &Path, host: &str, port: u16, key_type: &str, key_b64: &str) -> std::io::Result<()> {
     use std::io::Write as _;
+    if !valid_host_token(host) || !valid_field_token(key_type) || !valid_field_token(key_b64) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid known_hosts entry"));
+    }
     if let Some(dir) = path.parent()
         && !dir.exists() {
             std::fs::create_dir_all(dir)?;
@@ -188,6 +216,20 @@ mod tests {
 
     const K1: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const K2: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+    #[test]
+    fn rejects_injected_hosts_and_handles_glob_linearly() {
+        let tmp = std::env::temp_dir().join(format!("ff-kh-sec-{}", std::process::id()));
+        assert!(append(&tmp, "evil.com\n@cert-authority *", 22, "ssh-ed25519", K1).is_err());
+        assert!(append(&tmp, "@cert-authority", 22, "ssh-ed25519", K1).is_err());
+        assert!(append(&tmp, "*.evil.com", 22, "ssh-ed25519", K1).is_err());
+        assert!(append(&tmp, "a,b", 22, "ssh-ed25519", K1).is_err());
+        // Pathological multi-star pattern completes instantaneously in linear time.
+        let pat = b"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        let text = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(!glob(pat, text));
+        let _ = std::fs::remove_file(&tmp);
+    }
 
     #[test]
     fn plain_port_and_wildcards() {

@@ -59,7 +59,10 @@ impl<V> ByteLruCache<V> {
         if let Some(e) = self.map.get_mut(key) {
             e.stamp = stamp;
             self.order.push_back((key.clone(), stamp));
-            return Some(&e.value);
+            if self.order.len() > self.map.len().saturating_mul(2).saturating_add(64) {
+                self.compact_order();
+            }
+            return self.map.get(key).map(|e| &e.value);
         }
         None
     }
@@ -85,6 +88,11 @@ impl<V> ByteLruCache<V> {
         self.map.clear();
         self.order.clear();
         self.used_bytes = 0;
+    }
+
+    fn compact_order(&mut self) {
+        let map = &self.map;
+        self.order.retain(|(k, stamp)| map.get(k).is_some_and(|e| e.stamp == *stamp));
     }
 
     fn evict_over_budget(&mut self) {
@@ -113,6 +121,17 @@ mod tests {
             target_px: 128,
             decoder_version: ver,
         }
+    }
+
+    #[test]
+    fn repeated_hits_compact_order_queue() {
+        let mut cache = ByteLruCache::new(1024);
+        let k = key("a.png", 1, 1);
+        cache.insert(k.clone(), 42usize, 64);
+        for _ in 0..500 {
+            assert_eq!(cache.get(&k), Some(&42));
+        }
+        assert!(cache.order.len() <= 128, "order queue leaked: {}", cache.order.len());
     }
 
     #[test]

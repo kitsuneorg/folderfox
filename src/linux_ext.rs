@@ -58,8 +58,17 @@ pub fn trash_roots() -> Vec<PathBuf> {
             continue;
         }
         let top = PathBuf::from(top.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\"));
-        for root in [top.join(".Trash").join(uid.to_string()), top.join(format!(".Trash-{uid}"))] {
-            let ours = std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir() && m.uid() == uid);
+        let shared_parent = top.join(".Trash");
+        let shared_ok = std::fs::symlink_metadata(&shared_parent)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.mode() & 0o1000 != 0);
+        let mut cands = Vec::with_capacity(2);
+        if shared_ok {
+            cands.push(shared_parent.join(uid.to_string()));
+        }
+        cands.push(top.join(format!(".Trash-{uid}")));
+        for root in cands {
+            let ours = std::fs::symlink_metadata(&root)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() == uid);
             if ours && !roots.contains(&root) {
                 roots.push(root);
             }
@@ -426,6 +435,9 @@ pub fn fast_delete_progress(
     for root in roots {
         if stop() {
             return Err("Отменено".into());
+        }
+        if crate::ops::is_protected_delete_target(root) {
+            return Err(format!("Запрещено безвозвратное удаление системного каталога: {}", root.display()));
         }
         let Ok(meta) = std::fs::symlink_metadata(root) else {
             continue;
