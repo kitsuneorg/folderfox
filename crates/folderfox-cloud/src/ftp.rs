@@ -272,7 +272,7 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let (mut out, guard) = crate::ExclusivePart::create(dest)?;
     let mut failure: Option<String> = None;
     let res = on_conn!(&mut ftp, f => {
         f.retr(&remote, |reader| {
@@ -290,6 +290,7 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
         (_, Some(e)) => Err(e),
         (Err(e), None) => Err(format!("FTP RETR error: {e}")),
         (Ok(()), None) => {
+            guard.keep();
             release(p, ftp);
             Ok(())
         }
@@ -415,6 +416,16 @@ pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), Stri
         })()
     });
     res.map_err(|e| format!("FTP delete error: {e}"))?;
+    release(p, ftp);
+    Ok(())
+}
+
+/// Removes an empty folder via a single non-recursive `RMD`.
+pub fn delete_empty_dir(p: &CloudProfile, rel_path: &str) -> Result<(), String> {
+    let mut ftp = acquire(p)?;
+    let remote = remote_full(p, rel_path);
+    let res = on_conn!(&mut ftp, f => f.rmdir(&remote));
+    res.map_err(|e| format!("FTP rmdir error: {e}"))?;
     release(p, ftp);
     Ok(())
 }

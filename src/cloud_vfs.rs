@@ -355,18 +355,19 @@ pub fn describe_err(e: &str) -> String {
 
 // ---------------------------------------------------------------- changes
 
-static DIRTY: AtomicBool = AtomicBool::new(false);
+static DIRTY_REV: AtomicU64 = AtomicU64::new(0);
 
 /// Something on a cloud changed: panes showing clouds should reload.
 pub fn mark_dirty() {
     LISTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *FRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    DIRTY.store(true, Ordering::Relaxed);
+    DIRTY_REV.fetch_add(1, Ordering::Release);
 }
 
-/// True once after `mark_dirty`.
-pub fn take_dirty() -> bool {
-    DIRTY.swap(false, Ordering::Relaxed)
+/// Monotonic revision bumped by [`mark_dirty`]. Each window tracks its own
+/// seen revision so multiple windows all reload independently.
+pub fn dirty_revision() -> u64 {
+    DIRTY_REV.load(Ordering::Acquire)
 }
 
 // ---------------------------------------------------------------- listing
@@ -591,34 +592,78 @@ fn part_name() -> String {
     format!(".folderfox-cloud-{}-{}.part", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Downloads `entry` to `dest` through a temporary file next to it. The
-/// file is renamed into place only once its size matches the server's.
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let dir = std::fs::File::open(parent).map_err(|e| e.to_string())?;
+            if let Err(e) = dir.sync_all() {
+                // Virtual / FUSE / network filesystems may not support fsync on directories.
+                let ignore = matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::EROFS | libc::EBADF));
+                if !ignore {
+                    return Err(e.to_string());
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Downloads `entry` to `dest` through an exclusively created temporary file
+/// next to it. When `durable` is true (used by Move), verifies exact size,
+/// fsyncs the file before publication and the parent directory after.
 fn download_to(
     prof: &CloudProfile,
     entry: &RemoteEntry,
     dest: &Path,
     overwrite: bool,
+    durable: bool,
     progress: &dyn Progress,
-) -> Result<u64, String> {
+) -> Result<(u64, LocalFileStamp), String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let part = dest.with_file_name(part_name());
-    let result = folderfox_cloud::download_with(prof, entry, &part, progress).and_then(|()| {
+    // `download_with` creates `part` with `create_new` and cleans it up on error
+    // only if it actually created it, so we never delete a pre-existing file.
+    folderfox_cloud::download_with(prof, entry, &part, progress)?;
+    let result = (|| {
         let got = std::fs::metadata(&part).map(|m| m.len()).map_err(|e| e.to_string())?;
-        if !size_matches(got, entry.size) {
+        if durable {
+            if got != entry.size {
+                return Err(trf("получено {} байт из {}", &[&got, &entry.size]));
+            }
+        } else if !size_matches(got, entry.size) {
             return Err(trf("получено {} байт из {}", &[&got, &entry.size]));
         }
-        if let (Some(t), Ok(f)) = (entry.modified_unix.filter(|&t| t > 0), std::fs::OpenOptions::new().write(true).open(&part)) {
-            let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(t as u64));
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
+            if let Some(t) = entry.modified_unix.filter(|&t| t > 0) {
+                let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(t as u64));
+            }
+            if durable {
+                f.sync_all().map_err(|e| e.to_string())?;
+            }
+        } else if durable {
+            return Err(tr("не удалось открыть временный файл для синхронизации").into());
         }
+        let part_stamp = local_file_stamp(&part).map_err(|e| e.to_string())?;
         if overwrite {
             std::fs::rename(&part, dest).map_err(|e| e.to_string())?;
+            crate::history::invalidate_replaced(std::slice::from_ref(&dest.to_path_buf()));
         } else {
             folderfox_core::fsmove::rename_no_replace(&part, dest).map_err(|e| e.to_string())?;
         }
-        Ok(got)
-    });
+        let dest_stamp = local_file_stamp(dest).ok();
+        if durable {
+            sync_parent_dir(dest)?;
+            if !dest_stamp.as_ref().is_some_and(|post| part_stamp.same_published_file(post)) {
+                return Err(tr("файл изменился сразу после сохранения").into());
+            }
+        }
+        Ok((got, dest_stamp.unwrap_or(part_stamp)))
+    })();
     if result.is_err() {
         let _ = std::fs::remove_file(&part);
     }
@@ -640,6 +685,23 @@ struct LocalFileStamp {
     ctime: (i64, i64),
     #[cfg(windows)]
     written: u64,
+}
+
+impl LocalFileStamp {
+    fn same_published_file(&self, after_rename: &Self) -> bool {
+        if self.len != after_rename.len || self.modified != after_rename.modified {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.ino != after_rename.ino {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.written != after_rename.written {
+            return false;
+        }
+        true
+    }
 }
 
 fn local_file_stamp(path: &Path) -> std::io::Result<LocalFileStamp> {
@@ -689,7 +751,7 @@ pub fn run_fetch(job: &Job, path: &Path) -> Result<PathBuf, String> {
         return Ok(dest);
     }
     prune_cache_once();
-    download_to(&prof, &entry, &dest, true, &JobProgress(job)).map_err(|e| describe_err(&e))?;
+    download_to(&prof, &entry, &dest, true, false, &JobProgress(job)).map_err(|e| describe_err(&e))?;
     job.done_files.fetch_add(1, Ordering::Relaxed);
     Ok(dest)
 }
@@ -812,7 +874,7 @@ pub fn thumbnail_source(path: &Path) -> Option<PathBuf> {
         return None;
     }
     prune_cache_once();
-    download_to(&prof, &entry, &dest, true, &folderfox_cloud::NoProgress).ok()?;
+    download_to(&prof, &entry, &dest, true, false, &folderfox_cloud::NoProgress).ok()?;
     Some(dest)
 }
 
@@ -1129,6 +1191,12 @@ struct Ctx<'a> {
     skipped: bool,
     /// What the user must be told at the end (renamed, skipped, left).
     notes: Vec<String>,
+    /// Local directories planned during `plan_local` (pre-order, pruned in reverse).
+    planned_local_dirs: Vec<PathBuf>,
+    /// Remote directories planned during `plan_remote` (pre-order, pruned in reverse).
+    planned_remote_dirs: Vec<(String, RemoteEntry)>,
+    /// Reported once when a backend cannot safely prune empty folders (WebDAV/Cloudreve).
+    dav_prune_noted: bool,
 }
 
 impl Ctx<'_> {
@@ -1182,13 +1250,28 @@ impl Ctx<'_> {
     }
 
     fn plan_local(&mut self, path: &Path, dest: &Place, steps: &mut Vec<Step>) -> Result<(), String> {
+        if !self.job.proceed() {
+            return Err(tr("отменено").into());
+        }
         let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if meta.file_type().is_symlink() {
+            if self.notes.len() < 50 {
+                self.notes.push(trf("{} (ссылка пропущена)", &[&raw.escape_debug().to_string()]));
+            }
+            self.skipped = true;
             return Ok(());
         }
-        let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if !meta.is_dir() && !meta.is_file() {
+            if self.notes.len() < 50 {
+                self.notes.push(trf("{} (спецфайл пропущен)", &[&raw.escape_debug().to_string()]));
+            }
+            self.skipped = true;
+            return Ok(());
+        }
         let Some(name) = self.dest_name(&raw, dest) else { return Ok(()) };
         if meta.is_dir() {
+            self.planned_local_dirs.push(path.to_path_buf());
             steps.push(Step::Dir { to: dest.clone(), name: name.clone() });
             let sub = dest.child(&name);
             for item in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
@@ -1207,6 +1290,7 @@ impl Ctx<'_> {
         }
         let Some(name) = self.dest_name(&entry.name, dest) else { return Ok(()) };
         if entry.is_dir {
+            self.planned_remote_dirs.push((acc.to_string(), entry.clone()));
             steps.push(Step::Dir { to: dest.clone(), name: name.clone() });
             let sub = dest.child(&name);
             let prof = self.prof(acc)?;
@@ -1316,6 +1400,7 @@ impl Ctx<'_> {
         let progress = JobProgress(job);
         let mut verify: Option<(String, String, Option<u64>)> = None;
         let mut local_before: Option<LocalFileStamp> = None;
+        let mut published_local: Option<(PathBuf, LocalFileStamp)> = None;
         match (from, to) {
             (Src::Local(p), Place::Remote { acc, rel }) => {
                 let prof = self.prof(acc)?;
@@ -1327,16 +1412,16 @@ impl Ctx<'_> {
             }
             (Src::Remote { acc, entry }, Place::Local(dir)) => {
                 let prof = self.prof(acc)?;
-                let got = download_to(&prof, entry, &dir.join(&target), overwrite, &progress).map_err(fail)?;
-                // On Move from remote to local, require exact size match (never delete remote when provider hid size).
-                if self.moving && got != entry.size {
-                    return Err(trf("«{}»: получено {} байт вместо {}, исходник сохранён", &[&name, &got, &entry.size]));
+                let dest_path = dir.join(&target);
+                let (_got, stamp) = download_to(&prof, entry, &dest_path, overwrite, self.moving, &progress).map_err(fail)?;
+                if self.moving {
+                    published_local = Some((dest_path, stamp));
                 }
             }
             (Src::Remote { acc, entry }, Place::Remote { acc: dacc, rel }) => {
                 let (sprof, dprof) = (self.prof(acc)?, self.prof(dacc)?);
                 let tmp = cache_root().join(".tmp").join(part_name());
-                let res = download_to(&sprof, entry, &tmp, true, &progress).and_then(|got| {
+                let res = download_to(&sprof, entry, &tmp, true, false, &progress).and_then(|(got, _)| {
                     folderfox_cloud::put_to(&dprof, &tmp, rel, dest_id(&dprof, rel).as_deref(), &target, overwrite, &progress)?;
                     Ok(got)
                 });
@@ -1357,6 +1442,9 @@ impl Ctx<'_> {
         }
         job.done_files.fetch_add(1, Ordering::Relaxed);
         if self.moving {
+            if !job.proceed() {
+                return Err(tr("отменено").into());
+            }
             match from {
                 Src::Local(p) => {
                     let unchanged = local_before
@@ -1371,6 +1459,11 @@ impl Ctx<'_> {
                     std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
                 }
                 Src::Remote { acc, entry } => {
+                    if let Some((dest_p, expected)) = &published_local
+                        && local_file_stamp(dest_p).ok().as_ref() != Some(expected)
+                    {
+                        return Err(trf("«{}» изменился после сохранения: исходник в облаке сохранён", &[&name]));
+                    }
                     let prof = self.prof(acc)?;
                     folderfox_cloud::delete(&prof, entry).map_err(fail)?;
                 }
@@ -1426,38 +1519,35 @@ impl Ctx<'_> {
         })
     }
 
-    /// Removes a cloud folder emptied by a move, bottom-up and only where a
-    /// fresh listing shows nothing left. Returns whether it was removed.
-    fn prune_remote(&mut self, acc: &str, entry: &RemoteEntry) -> Result<bool, String> {
-        let prof = self.prof(acc)?;
-        // An Immich album is a collection, not a folder to tidy away.
-        if prof.kind == CloudKind::Immich {
-            return Ok(false);
-        }
-        let children = folderfox_cloud::list_complete(&prof, &entry.rel_path).map_err(|e| describe_err(&e))?;
-        for child in children.into_iter().filter(|c| c.is_dir) {
-            self.prune_remote(acc, &child)?;
-        }
-        let left = folderfox_cloud::list_complete(&prof, &entry.rel_path).map_err(|e| describe_err(&e))?;
-        if left.is_empty() {
-            folderfox_cloud::delete(&prof, entry).map_err(|e| describe_err(&e))?;
-            Ok(true)
-        } else {
-            self.notes.push(trf("Папка «{}» не пуста и оставлена", &[&entry.name]));
-            Ok(false)
-        }
-    }
-}
-
-fn remove_empty_tree(dir: &Path) {
-    if let Ok(items) = std::fs::read_dir(dir) {
-        for item in items.flatten() {
-            if item.file_type().is_ok_and(|t| t.is_dir()) {
-                remove_empty_tree(&item.path());
+    /// Removes planned cloud folders emptied by a move, bottom-up, using ONLY
+    /// non-recursive empty-dir deletion (`delete_empty_dir`). Backends whose
+    /// DELETE is recursive (WebDAV/Nextcloud/Cloudreve) are never pruned.
+    fn prune_remote_planned(&mut self) -> Result<(), String> {
+        let dirs = std::mem::take(&mut self.planned_remote_dirs);
+        for (acc, entry) in dirs.into_iter().rev() {
+            if !self.job.proceed() {
+                return Err(tr("отменено").into());
+            }
+            let prof = self.prof(&acc)?;
+            if prof.kind == CloudKind::Immich {
+                continue;
+            }
+            if !folderfox_cloud::can_prune_empty_dir(prof.kind) {
+                if !self.dav_prune_noted {
+                    self.dav_prune_noted = true;
+                    self.notes.push(
+                        tr("Пустые папки на сервере оставлены (WebDAV не поддерживает безопасное удаление только пустой папки)")
+                            .into(),
+                    );
+                }
+                continue;
+            }
+            if folderfox_cloud::delete_empty_dir(&prof, &entry).is_err() && self.notes.len() < 50 {
+                self.notes.push(trf("Папка «{}» не пуста и оставлена", &[&entry.name]));
             }
         }
+        Ok(())
     }
-    let _ = std::fs::remove_dir(dir);
 }
 
 /// Copies or moves between local folders and clouds as the job's work.
@@ -1468,11 +1558,20 @@ pub fn run_transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), S
 }
 
 fn transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
-    let mut ctx = Ctx { job, moving: job.op == FileOp::Move, profiles: None, names: HashMap::new(), skipped: false, notes: Vec::new() };
+    let mut ctx = Ctx {
+        job,
+        moving: job.op == FileOp::Move,
+        profiles: None,
+        names: HashMap::new(),
+        skipped: false,
+        notes: Vec::new(),
+        planned_local_dirs: Vec::new(),
+        planned_remote_dirs: Vec::new(),
+        dav_prune_noted: false,
+    };
     let to = Place::of(dest);
     // Plan: every folder to make and file to move, with the total size.
     let mut steps = Vec::new();
-    let mut roots: Vec<(Src, bool)> = Vec::new();
     // Inside one account a move is done by the server (rename), not by
     // downloading and uploading; what it cannot do goes the slow way below.
     let mut moved = 0u64;
@@ -1496,16 +1595,12 @@ fn transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
         }
         match Place::of(s) {
             Place::Local(path) => {
-                let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
                 ctx.plan_local(&path, &to, &mut steps)?;
-                roots.push((Src::Local(path), is_dir));
             }
             Place::Remote { acc, rel } => {
                 let prof = ctx.prof(&acc)?;
                 let entry = resolve_entry(&prof, &rel).map_err(|e| describe_err(&e))?;
-                let is_dir = entry.is_dir;
-                ctx.plan_remote(&acc, entry.clone(), &to, &mut steps)?;
-                roots.push((Src::Remote { acc, entry }, is_dir));
+                ctx.plan_remote(&acc, entry, &to, &mut steps)?;
             }
         }
     }
@@ -1529,21 +1624,17 @@ fn transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
             Step::File { from, to, name, .. } => ctx.do_file(from, to, name)?,
         }
     }
-    // A move also removes the emptied source folders: local ones only when
-    // empty; cloud ones bottom-up, only where a fresh listing is empty (never
-    // a recursive delete: it would take what the listings missed).
+    // A move also removes ONLY the planned source folders that are now empty,
+    // deepest-first, without re-walking (so newly added subdirs are untouched)
+    // and never calling recursive DELETE on cloud backends.
     if ctx.moving && !ctx.skipped {
-        for (src, is_dir) in &roots {
-            if !is_dir {
-                continue;
+        for dir in ctx.planned_local_dirs.iter().rev() {
+            if !job.proceed() {
+                return Err(tr("отменено").into());
             }
-            match src {
-                Src::Local(p) => remove_empty_tree(p),
-                Src::Remote { acc, entry } => {
-                    ctx.prune_remote(acc, entry)?;
-                }
-            }
+            let _ = std::fs::remove_dir(dir);
         }
+        ctx.prune_remote_planned()?;
     }
     if ctx.notes.is_empty() {
         Ok(())

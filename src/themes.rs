@@ -28,7 +28,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { key: "carbon", name: "Карбон", dark: true, colors: crate::design::tokens::DesignTokens::CARBON.legacy_six() },
     Preset { key: "slate", name: "Сланцевая", dark: true, colors: [0x16181d, 0x1e2128, 0xe6e9ef, 0x8e95a5, 0x2c313c, 0x282d37] },
     Preset { key: "graphite", name: "Графит", dark: true, colors: [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x9ea1a6, 0x393b40, 0x35373b] },
-    Preset { key: "midnight", name: "Полночь", dark: true, colors: [0x0f172a, 0x162033, 0xe2e8f0, 0x94a3b8, 0x25324a, 0x1e2a44] },
+    Preset { key: "midnight", name: "Полночь", dark: true, colors: [0x101622, 0x172030, 0xe4e9f2, 0x93a1b7, 0x263248, 0x1e293d] },
     Preset { key: "oled", name: "Чёрная", dark: true, colors: [0x000000, 0x0a0a0a, 0xe5e5e5, 0x8a8a8a, 0x1f1f1f, 0x1a1a1a] },
     Preset { key: "forest", name: "Лес", dark: true, colors: [0x15201b, 0x1b2a23, 0xdce8e0, 0x8aa396, 0x2a3d33, 0x24362d] },
     Preset { key: "coffee", name: "Кофе", dark: true, colors: [0x211b17, 0x2b231e, 0xece3da, 0xa3958a, 0x3d322b, 0x372d26] },

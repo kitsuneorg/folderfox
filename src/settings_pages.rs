@@ -200,7 +200,6 @@ impl SettingsView {
 
     pub(super) fn render_general_section(&mut self, cx: &mut Context<Self>) -> Div {
         let general = General::get(cx);
-        let muted = cx.theme().muted_foreground;
 
         let mut languages = Vec::new();
         for (code, name) in
@@ -208,6 +207,7 @@ impl SettingsView {
         {
             languages.push((name.into(), general.language == code, General { language: code, ..general.clone() }));
         }
+        let muted = cx.theme().muted_foreground;
         let lang_body = v_flex()
             .gap_2()
             .child(self.choice("language", "Язык интерфейса", "", languages, cx))
@@ -216,7 +216,7 @@ impl SettingsView {
                     .gap_2()
                     .child(Button::new("i18n-template").small().label(tr("Экспорт шаблона перевода")).on_click(
                         cx.listener(|this, _, _, cx| {
-                            this.look_note = Some(
+                            this.i18n_note = Some(
                                 match crate::i18n::export_template() {
                                     Ok(p) => trf("Сохранено: {}", &[&p.display()]),
                                     Err(e) => trf("Не удалось сохранить: {}", &[&crate::i18n::say(&e)]),
@@ -229,7 +229,8 @@ impl SettingsView {
                     .child(Button::new("i18n-folder").small().ghost().label(tr("Открыть папку языков")).on_click(
                         cx.listener(|this, _, window, cx| this.open_folder(crate::i18n::dir(), window, cx)),
                     )),
-            );
+            )
+            .when_some(self.i18n_note.clone(), |d, n| d.child(div().text_xs().text_color(muted).child(n)));
 
         let layouts_path = crate::util::config_dir().map(|d| d.join("layouts.json"));
         let date_groups_on = layouts_path

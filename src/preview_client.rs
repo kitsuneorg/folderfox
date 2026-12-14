@@ -149,7 +149,7 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn arm(child: Arc<Mutex<Child>>, timeout: Duration) -> Self {
+    fn arm(child: Arc<Mutex<Child>>, timeout: Duration) -> Result<Self, String> {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let fired = Arc::new(AtomicBool::new(false));
         let (d, f) = (done.clone(), fired.clone());
@@ -168,8 +168,8 @@ impl Watchdog {
                     }
                 }
             })
-            .ok();
-        Self { done, fired, handle }
+            .map_err(|e| format!("preview watchdog spawn failed: {e}"))?;
+        Ok(Self { done, fired, handle: Some(handle) })
     }
 
     /// Stops the watchdog; returns `true` when it already killed the child.
@@ -333,7 +333,7 @@ impl PreviewWorkerClient {
             capabilities: Vec::new(),
         };
         // From here on `Drop` kills the child on any early return.
-        let dog = Watchdog::arm(client.child.clone(), HANDSHAKE_TIMEOUT);
+        let dog = Watchdog::arm(client.child.clone(), HANDSHAKE_TIMEOUT)?;
         let hello = client.handshake();
         if dog.disarm() {
             return Err("preview worker handshake timed out".to_string());
@@ -688,7 +688,10 @@ impl Slot {
         let Some(client) = guard.as_mut() else {
             return Err(PreviewError::Spawn("preview worker unavailable".into()));
         };
-        let dog = Watchdog::arm(client.child.clone(), timeout);
+        let dog = match Watchdog::arm(client.child.clone(), timeout) {
+            Ok(d) => d,
+            Err(e) => return Err(PreviewError::Spawn(e)),
+        };
         let result = f(client);
         let fired = dog.disarm();
         if fired {
@@ -729,7 +732,9 @@ impl Slot {
         let Some(client) = guard.as_mut() else {
             return;
         };
-        let dog = Watchdog::arm(client.child.clone(), LIGHT_TIMEOUT);
+        let Ok(dog) = Watchdog::arm(client.child.clone(), LIGHT_TIMEOUT) else {
+            return;
+        };
         let res = client.ok_call(req);
         let fired = dog.disarm();
         if fired || matches!(res, Err(CallError::Transport(_))) {
@@ -874,8 +879,18 @@ pub fn decode_av1(obu: &[u8]) -> Result<Vec<u8>, String> {
     #[cfg(windows)]
     let _job = WinJob::attach(&child);
     let pipes = (child.stdin.take(), child.stdout.take());
+    struct Reap(Arc<Mutex<Child>>);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Ok(mut c) = self.0.lock() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
     let child = Arc::new(Mutex::new(child));
-    let dog = Watchdog::arm(child.clone(), HEAVY_TIMEOUT);
+    let _reap = Reap(child.clone());
+    let dog = Watchdog::arm(child.clone(), HEAVY_TIMEOUT)?;
     let mut out = Vec::new();
     if let (Some(mut stdin), Some(stdout)) = pipes {
         // It reads everything before it writes; closing the pipe is the end.
@@ -885,9 +900,6 @@ pub fn decode_av1(obu: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     dog.disarm();
-    let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = child.kill();
-    let _ = child.wait();
     Ok(out)
 }
 
@@ -999,11 +1011,11 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         };
         assert!(!status.success());
-        assert!(dog.disarm());
+        assert!(dog.unwrap().disarm());
 
         // Disarming before the deadline must not kill anything.
         let alive = Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().expect("spawn sleep")));
-        let dog = Watchdog::arm(alive.clone(), Duration::from_secs(60));
+        let dog = Watchdog::arm(alive.clone(), Duration::from_secs(60)).unwrap();
         assert!(!dog.disarm());
         let mut c = alive.lock().unwrap();
         assert!(c.try_wait().expect("try_wait").is_none());

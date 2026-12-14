@@ -27,7 +27,7 @@ use crate::disk_tree::{self, Changed, Filter, Hint, Kind, Progress, Tree};
 use crate::fs;
 use crate::i18n::{tr, trf};
 use crate::pane::{self, FilePane};
-use crate::ui::{s, sf};
+use crate::ui::{ButtonA11y as _, s, sf};
 
 /// The page with all drives; a folder follows for its analysis.
 pub const URI: &str = "disk:///";
@@ -242,6 +242,10 @@ pub struct DiskView {
     undo: Option<(Vec<PathBuf>, SystemTime, u64, Task<()>)>,
     drives: Vec<fs::DriveInfo>,
     spots: Vec<Spot>,
+    dup_set: Arc<HashSet<usize>>,
+    children_rows: Arc<Vec<usize>>,
+    filter_gen: u64,
+    _filter_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -281,6 +285,10 @@ impl DiskView {
             undo: None,
             drives: Vec::new(),
             spots: Vec::new(),
+            dup_set: Arc::default(),
+            children_rows: Arc::default(),
+            filter_gen: 0,
+            _filter_task: None,
             _subs: Vec::new(),
         };
         view.show(path, cx);
@@ -303,11 +311,13 @@ impl DiskView {
         match known {
             Some((at, tree)) if tree.path(at) == dir && tree.node(at).is_dir() => {
                 self.at = at;
+                self.children_rows = Arc::new(tree.children(at).collect());
                 self.scroll.scroll_to_item(0, ScrollStrategy::Top);
             }
             // Inside the known tree, but newer than it.
             Some((at, tree)) => {
                 self.at = at;
+                self.children_rows = Arc::new(tree.children(at).collect());
                 self.start(tree.root.clone(), Some((tree.clone(), Changed::Under(tree.path(at)))), cx);
             }
             None => self.open(dir, cx),
@@ -359,6 +369,10 @@ impl DiskView {
     fn forget_tree(&mut self) {
         self.tree = None;
         self.at = 0;
+        self.children_rows = Arc::default();
+        self.dup_set = Arc::default();
+        self.filter_gen = self.filter_gen.wrapping_add(1);
+        self._filter_task = None;
         self.failed = false;
         if let Some(old) = self.picture.take() {
             self.retired_pictures.push(old.image);
@@ -433,8 +447,18 @@ impl DiskView {
         self.hover = None;
         self.cursor = None;
         self.duplicates = None;
+        self.dup_set = Arc::default();
         self.hashing = None;
+        // Synchronously drop stale node indices from the old tree before render
+        // can index into the new (possibly smaller) tree.
+        self._filter_task = None;
+        self.filter_gen = self.filter_gen.wrapping_add(1);
+        self.found = None;
+        if matches!(self.lit, Lit::Nodes(_)) {
+            self.lit = Lit::All;
+        }
         self.hints = disk_tree::hints(&tree, disk_tree::now());
+        self.children_rows = Arc::new(tree.children(self.at).collect());
         self.tree = Some(tree);
         match self.hint {
             Some(h) if h != Hint::Duplicates => self.pick_hint(h, cx),
@@ -485,8 +509,11 @@ impl DiskView {
     // ------------------------------------------------------------ what is found
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_gen = self.filter_gen.wrapping_add(1);
+        let rev = self.filter_gen;
         let Some(tree) = self.tree.clone() else { return };
         if self.query.is_empty() {
+            self._filter_task = None;
             self.clear_found();
             cx.notify();
             return;
@@ -494,10 +521,20 @@ impl DiskView {
         if self.query.duplicates && self.duplicates.is_none() {
             self.find_duplicates(cx);
         }
-        let same: HashSet<usize> = self.duplicates.iter().flatten().flatten().copied().collect();
+        let query = self.query.clone();
+        let same = self.dup_set.clone();
         self.hint = None;
-        self.set_found(self.query.find(&tree, &same, disk_tree::now()));
-        cx.notify();
+        let now = disk_tree::now();
+        self._filter_task = Some(cx.spawn(async move |this, cx| {
+            let ids = cx.background_spawn(async move { query.find(&tree, &same, now) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.filter_gen != rev {
+                    return;
+                }
+                v.set_found(ids);
+                cx.notify();
+            });
+        }));
     }
 
     fn set_found(&mut self, ids: Vec<usize>) {
@@ -531,6 +568,7 @@ impl DiskView {
                 .background_spawn(async move { disk_tree::duplicates(&tree, DUPLICATES_FROM, &shared.stop) })
                 .await;
             let _ = this.update(cx, |v, cx| {
+                v.dup_set = Arc::new(groups.iter().flatten().copied().collect());
                 v.duplicates = Some(groups);
                 v.hashing = None;
                 if v.hint == Some(Hint::Duplicates) {
@@ -544,12 +582,11 @@ impl DiskView {
         self.hashing = Some(Scan { progress, _task: task });
     }
 
-    /// The rows of the list: what was found, or the folder.
+    /// The rows of the list: what was found, or the cached children of `self.at`.
     fn rows(&self) -> Arc<Vec<usize>> {
-        match (&self.found, &self.tree) {
-            (Some(f), _) => f.clone(),
-            (None, Some(t)) => Arc::new(t.children(self.at).collect()),
-            _ => Arc::default(),
+        match &self.found {
+            Some(f) => f.clone(),
+            None => self.children_rows.clone(),
         }
     }
 
@@ -817,7 +854,7 @@ impl DiskView {
         let border = cx.theme().border;
         let ready = self.tree.is_some();
         let choice = |id: &'static str, icon: Lucide, tip: &'static str, on: bool| {
-            Button::new(id).ghost().small().icon(icon).tooltip(tip).selected(on).disabled(!ready)
+            Button::new(id).ghost().small().icon(icon).named_tooltip(tip).selected(on).disabled(!ready)
         };
         h_flex()
             .h(s(36.))
@@ -954,16 +991,26 @@ impl DiskView {
                             }),
                     );
                 }
+                let now = disk_tree::now();
                 let roomy = |b: &&treemap::Block| b.x1 - b.x0 > sf(84.) * scale && b.y1 - b.y0 > sf(30.) * scale;
                 for b in map.blocks.iter().filter(roomy).take(160) {
                     let n = tree.node(b.id);
                     let name = if n.is_small() { trf("Мелкие файлы: {}", &[&n.files]) } else { tree.name(b.id).to_string() };
+                    let block_rgb = match self.tint {
+                        Tint::Kind => kind_look(n.kind()).1,
+                        Tint::Age => AGES[age_of(n.newest, now)].2,
+                    };
+                    let label_fg = if crate::design::tokens::relative_luminance(block_rgb) > 0.22 {
+                        Hsla::from(rgb(0x141211))
+                    } else {
+                        white().opacity(0.95)
+                    };
                     boxed = boxed.child(
                         layer(b.x0 / scale, b.y0 / scale, (b.x1 - b.x0) / scale, sf(20.))
                             .px_1()
                             .pt_0p5()
                             .text_xs()
-                            .text_color(white().opacity(0.92))
+                            .text_color(label_fg)
                             .truncate()
                             .child(name),
                     );
@@ -999,6 +1046,7 @@ impl DiskView {
         let Some(tree) = self.tree.clone() else { return Vec::new() };
         let theme = cx.theme();
         let (muted, hover_bg, active_bg, track) = (theme.muted_foreground, theme.list_hover, theme.list_active, theme.border);
+        let mono = theme.mono_font_family.clone();
         let (rows, now) = (self.rows(), disk_tree::now());
         let whole = match &self.found {
             Some(_) => rows.first().map_or(1, |r| tree.node(*r).size),
@@ -1025,7 +1073,7 @@ impl DiskView {
                 v_flex()
                     .id(("du-row", id))
                     .w_full()
-                    .h(s(34.))
+                    .h(s(36.))
                     .px_2()
                     .justify_center()
                     .gap_1()
@@ -1051,10 +1099,11 @@ impl DiskView {
                             .gap_1p5()
                             .items_center()
                             .text_sm()
+                            .child(div().size(s(8.)).flex_shrink_0().rounded_full().bg(rgb(color)))
                             .child(
                                 Icon::new(if n.is_dir() { Lucide::Folder } else { Lucide::File })
                                     .size(s(14.))
-                                    .text_color(rgb(color)),
+                                    .text_color(muted),
                             )
                             .child(div().min_w_0().truncate().child(name))
                             .child(
@@ -1066,15 +1115,22 @@ impl DiskView {
                                     .text_color(muted)
                                     .children(place.filter(|p| !p.is_empty())),
                             )
-                            .child(div().flex_shrink_0().text_xs().text_color(muted).child(fs::format_size(n.size))),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(fs::format_size(n.size)),
+                            ),
                     )
                     .child(
                         div()
-                            .h(s(3.))
+                            .h(s(4.))
                             .w_full()
-                            .rounded_full()
+                            .rounded_sm()
                             .bg(track)
-                            .child(div().h_full().rounded_full().w(relative(share.max(0.004))).bg(rgb(color))),
+                            .child(div().h_full().rounded_sm().w(relative(share.max(0.004))).bg(rgb(color))),
                     )
                     .into_any_element(),
             );
@@ -1085,6 +1141,7 @@ impl DiskView {
     fn render_legend(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, hover_bg, active_bg) = (theme.muted_foreground, theme.list_hover, theme.list_active);
+        let mono = theme.mono_font_family.clone();
         let items: Vec<(&'static str, u32, u64, Lit)> = match self.tint {
             Tint::Kind => self.facts.kinds.iter().map(|(k, n)| (kind_look(*k).0, kind_look(*k).1, *n, Lit::Kind(*k))).collect(),
             Tint::Age => {
@@ -1100,6 +1157,7 @@ impl DiskView {
                 .px_2()
                 .gap_2()
                 .items_center()
+                .cursor_pointer()
                 .text_xs()
                 .when(on, |d| d.bg(active_bg))
                 .when(!on, |d| d.hover(|d| d.bg(hover_bg)))
@@ -1111,9 +1169,9 @@ impl DiskView {
                     };
                     cx.notify();
                 }))
-                .child(div().size(s(9.)).flex_shrink_0().rounded_sm().bg(rgb(color)))
+                .child(div().size(s(8.)).flex_shrink_0().rounded_sm().bg(rgb(color)))
                 .child(div().flex_1().min_w_0().truncate().child(tr(name)))
-                .child(div().text_color(muted).child(fs::format_size(size)))
+                .child(div().font_family(mono.clone()).text_color(muted).child(fs::format_size(size)))
         }))
     }
 
@@ -1138,6 +1196,7 @@ impl DiskView {
                 .px_2()
                 .gap_2()
                 .items_center()
+                .cursor_pointer()
                 .text_xs()
                 .when(on, |d| d.bg(active_bg))
                 .when(!on, |d| d.hover(|d| d.bg(hover_bg)))
@@ -1205,12 +1264,52 @@ impl DiskView {
             )
     }
 
-    /// The line under the picture: the selection with its buttons, the undo
-    /// offer, or what is under the mouse.
-    fn render_foot(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Passive summary text for the Workspace status bar so `disk:///` does not
+    /// render a duplicate status bar underneath `render_foot`.
+    pub fn status_text(&self) -> String {
+        let about = |id: usize| {
+            let tree = self.tree.as_ref()?;
+            let n = tree.node(id);
+            let changed = (n.newest > 0)
+                .then(|| fs::format_time(Some(std::time::UNIX_EPOCH + Duration::from_secs(n.newest as u64))));
+            let files = (n.is_dir() || n.is_small()).then(|| trf("файлов: {}", &[&n.files]));
+            let denied = (n.flags & disk_tree::DENIED != 0).then(|| tr("нет доступа").to_string());
+            let whole = tree.node(self.at).size;
+            let share = (id != self.at && whole > 0)
+                .then(|| trf("{}% от «{}»", &[&format!("{:.1}", n.size as f64 * 100. / whole as f64), &tree.name(self.at)]));
+            let parts = [Some(tree.path(id).display().to_string()), Some(fs::format_size(n.size)), share, files, changed, denied];
+            Some(parts.into_iter().flatten().collect::<Vec<_>>().join("  ·  "))
+        };
+        let (paths, size) = self.chosen();
+        let over = self.hover.filter(|h| !self.selected.contains(h)).and_then(about);
+        if paths.is_empty() {
+            over.or_else(|| self.selected.first().and_then(|id| about(*id)))
+                .or_else(|| about(self.at))
+                .unwrap_or_default()
+        } else {
+            over.unwrap_or_else(|| match paths.len() {
+                1 => about(*self.selected.last().unwrap_or(&self.at)).unwrap_or_default(),
+                n => trf("Выбрано: {}, {}", &[&n, &fs::format_size(size)]),
+            })
+        }
+    }
+
+    /// Contextual action strip under the picture: hidden in idle/hover state
+    /// (passive status lives in the Workspace status bar), shown only for Undo
+    /// or active selection actions.
+    fn render_foot(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (border, muted) = (theme.border, theme.muted_foreground);
-        let foot = h_flex().h(s(34.)).flex_shrink_0().px_2().gap_2().items_center().border_t_1().border_color(border).text_xs();
+        let border = theme.border;
+        let foot = h_flex()
+            .h(s(32.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_2()
+            .items_center()
+            .border_t_1()
+            .border_color(border)
+            .bg(theme.secondary.opacity(0.45))
+            .text_xs();
         let text = |t: String| div().flex_1().min_w_0().truncate().child(t);
         if let Some((gone, _, size, _)) = &self.undo {
             let offer = h_flex().size_full().gap_2().items_center();
@@ -1229,32 +1328,13 @@ impl DiskView {
                     },
                 )),
             );
-            return foot.child(crate::motion::fade("du-undo-in", offer));
+            return foot.child(crate::motion::fade("du-undo-in", offer)).into_any_element();
         }
-        let about = |id: usize| {
-            let tree = self.tree.as_ref()?;
-            let n = tree.node(id);
-            let changed = (n.newest > 0)
-                .then(|| fs::format_time(Some(std::time::UNIX_EPOCH + Duration::from_secs(n.newest as u64))));
-            let files = (n.is_dir() || n.is_small()).then(|| trf("файлов: {}", &[&n.files]));
-            let denied = (n.flags & disk_tree::DENIED != 0).then(|| tr("нет доступа").to_string());
-            // Its share of what the map shows, for a block too small to say.
-            let whole = tree.node(self.at).size;
-            let share = (id != self.at && whole > 0)
-                .then(|| trf("{}% от «{}»", &[&format!("{:.1}", n.size as f64 * 100. / whole as f64), &tree.name(self.at)]));
-            let parts = [Some(tree.path(id).display().to_string()), Some(fs::format_size(n.size)), share, files, changed, denied];
-            Some(parts.into_iter().flatten().collect::<Vec<_>>().join("  ·  "))
-        };
-        let (paths, size) = self.chosen();
-        let over = self.hover.filter(|h| !self.selected.contains(h)).and_then(about);
+        let (paths, _) = self.chosen();
         if paths.is_empty() {
-            let line = over.or_else(|| self.selected.first().and_then(|id| about(*id))).or_else(|| about(self.at));
-            return foot.text_color(muted).child(text(line.unwrap_or_default()));
+            return div().into_any_element();
         }
-        let line = over.unwrap_or_else(|| match paths.len() {
-            1 => about(*self.selected.last().unwrap_or(&self.at)).unwrap_or_default(),
-            n => trf("Выбрано: {}, {}", &[&n, &fs::format_size(size)]),
-        });
+        let line = self.status_text();
         foot.child(text(line))
             .when(self.selected.len() == 1, |d| {
                 d.child(Button::new("du-show").small().ghost().label(tr("Показать в папке")).on_click(cx.listener(
@@ -1272,6 +1352,7 @@ impl DiskView {
                     .label(tr("В корзину"))
                     .on_click(cx.listener(|this, _, window, cx| this.delete(false, window, cx))),
             )
+            .into_any_element()
     }
 
     /// The first page: drives, WSL and disk images of virtual machines.
@@ -1288,6 +1369,7 @@ impl DiskView {
                 .gap_3()
                 .items_center()
                 .rounded_md()
+                .cursor_pointer()
                 .hover(|d| d.bg(hover_bg))
                 .child(Icon::new(icon).size(s(18.)).text_color(muted))
                 .child(div().flex_1().min_w_0().truncate().child(name))

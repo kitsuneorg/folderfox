@@ -183,10 +183,87 @@ fn xml_text(xml: &str, tag: &str) -> Option<String> {
     Some(quick_xml::escape::unescape(text).map_or_else(|_| text.to_string(), |t| t.into_owned()))
 }
 
-fn body_text(r: &mut Response) -> String {
+const MAX_XML_BODY: u64 = 16 << 20;
+
+fn body_text(r: &mut Response) -> Result<String, String> {
     let mut out = Vec::new();
-    let _ = r.body_mut().as_reader().take(16 << 20).read_to_end(&mut out);
-    String::from_utf8_lossy(&out).into_owned()
+    r.body_mut()
+        .as_reader()
+        .take(MAX_XML_BODY + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| format!("S3: {e}"))?;
+    if out.len() as u64 > MAX_XML_BODY {
+        return Err("S3: response too large".into());
+    }
+    String::from_utf8(out).map_err(|e| format!("S3: invalid UTF-8: {e}"))
+}
+
+/// Validates a 200 OK XML response that may carry an in-body `<Error>` or be
+/// truncated mid-stream (CopyObject, CompleteMultipartUpload).
+fn verify_xml_result(xml: &str, expected_root: &str) -> Result<(), String> {
+    let mut reader = Reader::from_str(xml);
+    let mut stack: Vec<String> = Vec::new();
+    let mut root_count = 0usize;
+    let mut saw_root = false;
+    let mut saw_confirm = false;
+    let mut text = String::new();
+    loop {
+        match reader.read_event().map_err(|e| format!("S3: {e}"))? {
+            Event::Start(e) => {
+                let name = e.local_name().as_ref().to_string();
+                if stack.is_empty() {
+                    root_count += 1;
+                    if root_count > 1 {
+                        return Err("S3: unexpected extra XML root".into());
+                    }
+                    if name == "Error" {
+                        return Err(failure(200, xml));
+                    }
+                    if name != expected_root {
+                        return Err(format!("S3: unexpected XML root <{name}>"));
+                    }
+                    saw_root = true;
+                }
+                stack.push(name);
+                text.clear();
+            }
+            Event::Empty(e) => {
+                let name = e.local_name().as_ref().to_string();
+                if stack.is_empty() {
+                    if name == "Error" {
+                        return Err(failure(200, xml));
+                    }
+                    return Err(format!("S3: empty XML root <{name}/>"));
+                }
+            }
+            Event::Text(t) => text.push_str(&t.xml10_content()),
+            Event::GeneralRef(r) => text.push_str(&crate::webdav::xml_ref(&r)),
+            Event::CData(t) => text.push_str(&t),
+            Event::End(e) => {
+                let end = e.local_name().as_ref().to_string();
+                let Some(open) = stack.pop() else {
+                    return Err("S3: mismatched XML end tag".into());
+                };
+                if open != end {
+                    return Err("S3: mismatched XML end tag".into());
+                }
+                if stack.len() == 1
+                    && matches!(open.as_str(), "ETag" | "LastModified" | "Key")
+                    && !text.trim().is_empty()
+                {
+                    saw_confirm = true;
+                }
+                text.clear();
+            }
+            Event::Eof => {
+                if !stack.is_empty() || !saw_root || !saw_confirm {
+                    return Err("S3: incomplete XML response".into());
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
 }
 
 fn failure(status: u16, text: &str) -> String {
@@ -269,7 +346,7 @@ fn call(
             return Ok(resp);
         }
         let named = resp.headers().get("x-amz-bucket-region").and_then(|v| v.to_str().ok()).map(str::to_string);
-        let text = body_text(&mut resp);
+        let text = body_text(&mut resp).unwrap_or_default();
         let other = named.or_else(|| xml_text(&text, "Region")).filter(|r| {
             *r != region && !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         });
@@ -295,8 +372,8 @@ fn call_text(
     body: Body,
 ) -> Result<String, String> {
     let mut resp = call(p, method, at, query, extra, body)?;
-    let text = body_text(&mut resp);
-    if text.contains("<Error>") { Err(failure(resp.status().as_u16(), &text)) } else { Ok(text) }
+    let text = body_text(&mut resp)?;
+    if text.contains("<Error") { Err(failure(resp.status().as_u16(), &text)) } else { Ok(text) }
 }
 
 // ---------------------------------------------------------------- listings
@@ -305,7 +382,9 @@ fn call_text(
 struct Object {
     key: String,
     size: u64,
+    size_parsed: bool,
     modified: Option<i64>,
+    etag: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -337,8 +416,19 @@ fn parse_page(xml: &str, encoded: bool) -> Result<Page, String> {
                 let parent = path.last().map_or("", String::as_str);
                 match (parent, tag.as_str()) {
                     ("Contents", "Key") => object.key = name(&text),
-                    ("Contents", "Size") => object.size = text.trim().parse().unwrap_or(0),
+                    ("Contents", "Size") => {
+                        if let Ok(n) = text.trim().parse::<u64>() {
+                            object.size = n;
+                            object.size_parsed = true;
+                        }
+                    }
                     ("Contents", "LastModified") => object.modified = parse_rfc3339(&text),
+                    ("Contents", "ETag") => {
+                        let t = text.trim();
+                        if !t.is_empty() {
+                            object.etag = Some(t.to_string());
+                        }
+                    }
                     (_, "Contents") => page.objects.push(std::mem::take(&mut object)),
                     ("CommonPrefixes", "Prefix") => page.prefixes.push(name(&text)),
                     ("Bucket", "Name") => page.prefixes.push(text.clone()),
@@ -347,7 +437,12 @@ fn parse_page(xml: &str, encoded: bool) -> Result<Page, String> {
                 }
                 text.clear();
             }
-            Event::Eof => return Ok(page),
+            Event::Eof => {
+                if !path.is_empty() {
+                    return Err("S3: truncated XML".into());
+                }
+                return Ok(page);
+            }
             _ => {}
         }
     }
@@ -469,11 +564,14 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
     }
     let mut resp = call(p, "GET", (&bucket, &key), &[], &[], Body::Empty)?;
     let len: Option<u64> = resp.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
-    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let (mut out, guard) = crate::ExclusivePart::create(dest)?;
     let got = copy_with(&mut resp.body_mut().as_reader(), &mut out, progress)?;
     match len {
         Some(l) if l != got => Err(format!("S3: получено {got} из {l} байт")),
-        _ => Ok(()),
+        _ => {
+            guard.keep();
+            Ok(())
+        }
     }
 }
 
@@ -534,7 +632,8 @@ pub fn put(
             done += &format!("<Part><PartNumber>{number}</PartNumber><ETag>{tag}</ETag></Part>");
         }
         done += "</CompleteMultipartUpload>";
-        call_text(p, "POST", (&bucket, &key), &[("uploadId", &id)], &[], Body::Text(&done)).map(|_| ())
+        let xml = call_text(p, "POST", (&bucket, &key), &[("uploadId", &id)], &[], Body::Text(&done))?;
+        verify_xml_result(&xml, "CompleteMultipartUploadResult")
     };
     let result = upload();
     if result.is_err() {
@@ -602,6 +701,30 @@ pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), Stri
     Ok(())
 }
 
+/// Deletes ONLY a confirmed empty folder marker (`key/` with size 0), never
+/// walking or deleting any child objects under the prefix.
+pub fn delete_empty_dir(p: &CloudProfile, rel_path: &str) -> Result<(), String> {
+    let (bucket, key) = locate(&server(p)?, rel_path);
+    if key.is_empty() {
+        return Err(UNSUPPORTED.into());
+    }
+    let marker = format!("{key}/");
+    let objs = keys_under(p, &bucket, &key)?;
+    let mut has_marker = false;
+    for o in &objs {
+        if o.key == marker && o.size_parsed && o.size == 0 {
+            has_marker = true;
+        } else {
+            return Err("S3: папка не пуста".into());
+        }
+    }
+    if has_marker {
+        remove_key(p, &bucket, &marker)?;
+    }
+    keep_parent(p, &bucket, &key);
+    Ok(())
+}
+
 pub fn rename(p: &CloudProfile, rel_path: &str, new_name: &str) -> Result<(), String> {
     move_to(p, rel_path, crate::split_rel(rel_path).0, new_name)
 }
@@ -635,14 +758,23 @@ pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str)
         return Err(UNSUPPORTED.into());
     }
     let new_key = |o: &Object| format!("{to}{}", &o.key[from.len()..]);
+    let created: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let copied = for_all(&items, |o| {
         let source = format!("/{}/{}", pct_encode(&from_bucket), encode_key(&o.key));
-        let extra = [("x-amz-copy-source", source)];
-        call_text(p, "PUT", (&bucket, &new_key(o)), &[], &extra, Body::Empty).map(|_| ())
+        let mut extra = vec![("x-amz-copy-source", source)];
+        if let Some(etag) = &o.etag {
+            extra.push(("x-amz-copy-source-if-match", etag.clone()));
+        }
+        let dst = new_key(o);
+        let xml = call_text(p, "PUT", (&bucket, &dst), &[], &extra, Body::Empty)?;
+        verify_xml_result(&xml, "CopyObjectResult")?;
+        created.lock().unwrap_or_else(|e| e.into_inner()).push(dst);
+        Ok(())
     });
     if let Err(e) = copied {
-        // The target did not exist before: what is there is a half copy.
-        let _ = for_all(&items, |o| remove_key(p, &bucket, &new_key(o)));
+        // Roll back only keys we actually created (never unstarted keys).
+        let made = created.into_inner().unwrap_or_else(|e| e.into_inner());
+        let _ = for_all(&made, |k| remove_key(p, &bucket, k));
         return Err(e);
     }
     for_all(&items, |o| remove_key(p, &from_bucket, &o.key))?;
@@ -714,7 +846,7 @@ mod tests {
             <Contents><Key>a/%D1%84+1.txt</Key><LastModified>1970-01-02T00:00:00.000Z</LastModified><Size>5</Size></Contents>\
             <CommonPrefixes><Prefix>a/b/</Prefix></CommonPrefixes></ListBucketResult>";
         let page = parse_page(xml, true).unwrap();
-        assert_eq!(page.objects, [Object { key: "a/ф 1.txt".into(), size: 5, modified: Some(86400) }]);
+        assert_eq!(page.objects, [Object { key: "a/ф 1.txt".into(), size: 5, size_parsed: true, modified: Some(86400), etag: None }]);
         assert_eq!((page.prefixes, page.next), (vec!["a/b/".to_string()], Some("t&1".to_string())));
         let xml = "<ListAllMyBucketsResult><Buckets><Bucket><Name>one</Name></Bucket></Buckets></ListAllMyBucketsResult>";
         assert_eq!(parse_page(xml, false).unwrap().prefixes, ["one"]);
@@ -773,7 +905,7 @@ mod tests {
                     let parts: Vec<String> = s.keys().filter(|k| k.starts_with('\0')).cloned().collect();
                     let whole = parts.iter().flat_map(|k| s.remove(k).unwrap()).collect();
                     s.insert(key, whole);
-                    (200, b"<C/>".to_vec())
+                    (200, b"<CompleteMultipartUploadResult><ETag>\"e\"</ETag></CompleteMultipartUploadResult>".to_vec())
                 }
                 "PUT" if q("partNumber").is_some() => {
                     s.insert(format!("\0{:0>5}", q("partNumber").unwrap()), body);
@@ -786,8 +918,11 @@ mod tests {
                     if data == b"refuse" {
                         return error(200, "InternalError");
                     }
+                    if data == b"truncate" {
+                        return (200, b"<CopyObjectResult><ETag>\"e\"".to_vec());
+                    }
                     s.insert(key, data);
-                    (200, b"<C/>".to_vec())
+                    (200, b"<CopyObjectResult><ETag>\"e\"</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>".to_vec())
                 }
                 "PUT" => {
                     s.insert(key, body);
@@ -915,6 +1050,58 @@ mod tests {
         assert!(list(&p, "").unwrap().is_empty());
         let wrong = CloudProfile { secret: "wrong".into(), ..p.clone() };
         assert!(list(&wrong, "").unwrap_err().contains("403"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copy_object_rejects_truncated_xml_and_keeps_source() {
+        let url = fake();
+        let p = account(&url, "test");
+        let dir = std::env::temp_dir().join(format!("folderfox-s3-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t");
+        std::fs::write(&f, b"truncate").unwrap();
+        put(&p, &f, "", "orig.txt", false, &NoProgress).unwrap();
+        assert!(move_to(&p, "orig.txt", "", "dest.txt").is_err());
+        // Source must still exist because CopyObject XML was incomplete.
+        let names: Vec<String> = list(&p, "").unwrap().into_iter().map(|e| e.name).collect();
+        assert!(names.contains(&"orig.txt".to_string()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn delete_empty_dir_never_deletes_non_empty_prefix() {
+        let url = fake();
+        let p = account(&url, "test");
+        let dir = std::env::temp_dir().join(format!("folderfox-s3-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x");
+        std::fs::write(&f, b"data").unwrap();
+        mkdir(&p, "", "box").unwrap();
+        put(&p, &f, "box", "keep.txt", false, &NoProgress).unwrap();
+        // Must refuse while an object lives under the prefix.
+        assert!(delete_empty_dir(&p, "box").is_err());
+        assert_eq!(list(&p, "box").unwrap().len(), 1);
+        // Once the file is gone, only the empty marker is removed.
+        delete(&p, "box/keep.txt", false).unwrap();
+        delete_empty_dir(&p, "box").unwrap();
+        assert!(list(&p, "box").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn download_refuses_existing_file_without_deleting_it() {
+        let url = fake();
+        let p = account(&url, "test");
+        let dir = std::env::temp_dir().join(format!("folderfox-s3-excl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src");
+        let existing = dir.join("taken");
+        std::fs::write(&src, b"remote").unwrap();
+        std::fs::write(&existing, b"keep-me").unwrap();
+        put(&p, &src, "", "r.txt", false, &NoProgress).unwrap();
+        assert!(download(&p, "r.txt", &existing, &NoProgress).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

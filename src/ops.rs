@@ -365,10 +365,12 @@ pub fn run(
         crate::debug_log!("op start: {desc}");
     }
     let count = sources.len();
-    let touched = Touched::of(op, &sources, dest.as_deref());
-    let inner = run_inner(op, sources, dest);
+    let win = crate::ui::active_window();
     let (tx, rx) = futures::channel::oneshot::channel();
+    // Move routing (archive/FS checks) and Touched deduplication off the GPUI thread.
     std::thread::spawn(move || {
+        let touched = Touched::of(op, &sources, dest.as_deref());
+        let inner = queue::with_window(win, || run_inner(op, sources, dest));
         let result = futures::executor::block_on(inner);
         // Also after an error or a cancel: part of the work may be done.
         note_touched(touched.clone());
@@ -399,8 +401,9 @@ impl Touched {
     fn of(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Self {
         let mut t = Touched::default();
         if op != FileOp::Copy {
+            let mut seen = std::collections::HashSet::with_capacity(sources.len().min(64));
             for p in sources.iter().filter_map(|s| s.parent()) {
-                if !t.dirs.iter().any(|d| d == p) {
+                if seen.insert(p) {
                     t.dirs.push(p.to_path_buf());
                 }
             }
@@ -1156,15 +1159,22 @@ pub fn move_across(from: &Path, to: &Path) -> Result<(), Across> {
             let _ = std::fs::remove_dir(&stage);
             return Err(e);
         }
-        // Same file system now: a rename, unless the name was taken meanwhile.
+        // Same file system now: atomic no-replace rename so a file created
+        // concurrently at `to` is never overwritten.
         #[cfg(test)]
-        let taken = std::fs::symlink_metadata(to).is_ok() || FAIL_FINAL_RENAME.with(|f| f.get());
+        let forced_fail = FAIL_FINAL_RENAME.with(|f| f.get());
         #[cfg(not(test))]
-        let taken = std::fs::symlink_metadata(to).is_ok();
-        let renamed = if taken {
+        let forced_fail = false;
+        let renamed = if forced_fail {
             Err(crate::i18n::trf("Уже существует: {}", &[&crate::fs::display_name(to)]))
         } else {
-            std::fs::rename(&staged, to).map_err(|e| format!("{}: {e}", to.display()))
+            folderfox_core::fsmove::rename_no_replace(&staged, to).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    crate::i18n::trf("Уже существует: {}", &[&crate::fs::display_name(to)])
+                } else {
+                    format!("{}: {e}", to.display())
+                }
+            })
         };
         if let Err(message) = renamed {
             return Err(Across { message, now_at: Some(staged) });
@@ -1177,7 +1187,8 @@ pub fn move_across(from: &Path, to: &Path) -> Result<(), Across> {
     // Nothing may ask: no one sees this job.
     *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Skip);
     let moved = queue::run_job_undo_into(&job, &sources, dir, &mut Default::default());
-    let gone = std::fs::symlink_metadata(from).is_err();
+    // Only NotFound proves the source actually moved away (PermissionDenied etc. do not).
+    let gone = matches!(std::fs::symlink_metadata(from), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     let now_at = (gone && std::fs::symlink_metadata(to).is_ok()).then(|| to.to_path_buf());
     match moved {
         Err(message) => Err(Across { message, now_at }),
@@ -1928,6 +1939,10 @@ mod imp {
         if !set("WAYLAND_DISPLAY") && !set("DISPLAY") {
             return false;
         }
+        let request = crate::clipboard_serve::encode_request(paths, cut, crate::clipboard_serve::offer_uri_list());
+        if request.len() > crate::clipboard_serve::MAX_REQUEST_BYTES {
+            return false;
+        }
         let Ok(exe) = std::env::current_exe() else { return false };
         let Ok(mut child) = Command::new(exe)
             .arg("--clipboard-serve")
@@ -1939,16 +1954,21 @@ mod imp {
         else {
             return false;
         };
-        let request = crate::clipboard_serve::encode_request(paths, cut, crate::clipboard_serve::offer_uri_list());
+        let (w_tx, w_rx) = std::sync::mpsc::sync_channel(1);
         if let Some(mut stdin) = child.stdin.take() {
             std::thread::spawn(move || {
-                let _ = stdin.write_all(&request);
+                let ok = stdin.write_all(&request).is_ok() && stdin.flush().is_ok();
+                let _ = w_tx.send(ok);
             });
+        } else {
+            let _ = w_tx.send(false);
         }
-        let ok = child
+        let ack = child
             .stdout
             .take()
             .is_some_and(|out| crate::clipboard_serve::wait_ack(out, Duration::from_secs(3)));
+        let wrote = w_rx.recv_timeout(Duration::from_millis(200)).unwrap_or(false);
+        let ok = ack && wrote;
         if !ok {
             let _ = child.kill();
         }
@@ -3054,6 +3074,65 @@ mod tests {
     }
 
     #[test]
+    fn audit9_merge_replace_undo_must_not_report_full_success_for_empty_source() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmp("audit9-replace");
+        let from = d.join("src/box");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(dst.join("box")).unwrap();
+        std::fs::write(from.join("a"), "NEW").unwrap();
+        std::fs::write(dst.join("box/a"), "OLD").unwrap();
+        let sources = vec![from.clone()];
+        let job = job_with(FileOp::Move, &sources, &dst, Conflict::Replace);
+        let entry = run_job_undo(&job, &sources, &dst).unwrap().unwrap();
+        let earlier = d.join("earlier");
+        std::fs::create_dir(&earlier).unwrap();
+        crate::history::record(crate::history::UndoEntry::NewFolder(earlier.clone()));
+        crate::history::record(entry);
+        assert!(crate::history::undo().is_err());
+        assert!(!from.exists() && earlier.is_dir());
+        assert_eq!(std::fs::read_to_string(dst.join("box/a")).unwrap(), "NEW");
+        crate::history::undo().unwrap();
+        assert!(!earlier.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn audit9_mixed_merge_undo_redo() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmp("audit9-mixed");
+        let from = d.join("src/box");
+        let dst = d.join("dst");
+        std::fs::create_dir_all(from.join("empty")).unwrap();
+        std::fs::create_dir_all(dst.join("box")).unwrap();
+        std::fs::write(from.join("a"), "NEW").unwrap();
+        std::fs::write(from.join("b"), "B").unwrap();
+        std::fs::write(dst.join("box/a"), "OLD").unwrap();
+        let other = d.join("src/other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(dst.join("other")).unwrap();
+        std::fs::write(other.join("c"), "C").unwrap();
+        std::fs::write(dst.join("other/c"), "OLD").unwrap();
+        let sources = vec![from.clone(), other.clone()];
+        let job = job_with(FileOp::Move, &sources, &dst, Conflict::Replace);
+        let entry = run_job_undo(&job, &sources, &dst).unwrap().unwrap();
+        assert!(matches!(entry, crate::history::UndoEntry::Partial { replacements: 2, .. }));
+        crate::history::record(entry);
+        let msg = crate::history::undo().unwrap().message;
+        assert!(!other.exists());
+        assert_eq!(std::fs::read_to_string(dst.join("other/c")).unwrap(), "C");
+        assert!(msg.contains("частично") || msg.contains("Partially"), "{msg}");
+        assert_eq!(std::fs::read_to_string(from.join("b")).unwrap(), "B");
+        assert!(from.join("empty").is_dir() && !from.join("a").exists());
+        assert_eq!(std::fs::read_to_string(dst.join("box/a")).unwrap(), "NEW");
+        crate::history::redo().unwrap();
+        assert!(!from.exists() && dst.join("box/empty").is_dir());
+        assert_eq!(std::fs::read_to_string(dst.join("box/b")).unwrap(), "B");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn audit8_partial_copy_manifest() {
         use crate::history::UndoEntry;
         let d = tmp("audit8-partial");
@@ -3075,6 +3154,7 @@ mod tests {
 
     #[test]
     fn audit8_empty_merge_undo() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
         let d = tmp("audit8-empty");
         let from = d.join("src/box");
         let dst = d.join("dst");
@@ -3108,6 +3188,7 @@ mod tests {
 
     #[test]
     fn audit7_merge_undo() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
         let d = tmp("audit7-merge");
         let from = d.join("src/box");
         let dst = d.join("dst");
@@ -3132,6 +3213,7 @@ mod tests {
 
     #[test]
     fn copy_manifest_undo_preserves_edited_and_added_files() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
         let d = tmp("copy-manifest-undo");
         let src = d.join("src/folder");
         let dst = d.join("dst");

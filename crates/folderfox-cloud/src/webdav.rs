@@ -262,8 +262,9 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let (mut out, guard) = crate::ExclusivePart::create(dest)?;
     copy_with(&mut resp.body_mut().as_reader(), &mut out, progress)?;
+    guard.keep();
     Ok(())
 }
 

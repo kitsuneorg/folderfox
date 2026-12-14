@@ -36,6 +36,7 @@ gpui_kit::actions!(
     folderfox,
     [
         NewTab,
+        OpenInNewTab,
         CloseTab,
         ReopenTab,
         NextTab,
@@ -45,6 +46,9 @@ gpui_kit::actions!(
         FocusPrevRegion,
         FocusFilter,
         ToggleDual,
+        SwapPanes,
+        SyncOtherPane,
+        OpenInOtherPane,
         SwitchSide,
         CopyOrRefresh,
         MoveToOther,
@@ -55,13 +59,9 @@ gpui_kit::actions!(
         ToggleFilters,
         ToggleFocusMode,
         ToggleRail,
-        OpenThemeStudio,
         OpenQuickCompare,
         OpenSmartCollections,
         OpenCustomActions,
-        ModeCanvasFirst,
-        ModePrecision,
-        ModeGallery,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -233,6 +233,7 @@ pub struct Workspace {
     active: usize,
     address: Entity<InputState>,
     address_editing: bool,
+    addr_submit_gen: u64,
     /// Whole-disk search through Everything.
     search: Entity<InputState>,
     places: Vec<Place>,
@@ -520,6 +521,7 @@ impl Workspace {
             active: 0,
             address,
             address_editing: false,
+            addr_submit_gen: 0,
             sidebar_focus: cx.focus_handle(),
             search,
             places: places(),
@@ -1059,7 +1061,7 @@ impl Workspace {
         self.tell_disk_views(done.iter().flat_map(|t| t.folders()).collect(), cx);
         for p in self.all_panes() {
             let cur = p.read(cx).path.clone();
-            // Clouds have their own signal (`cloud_vfs::take_dirty`).
+            // Clouds have their own monotonic revision (`cloud_vfs::dirty_revision`).
             // The Recycle Bin has no watcher: any operation may have filled it.
             let bin = crate::trash::is_trash(&cur);
             if !crate::cloud_vfs::is_cloud(&cur) && (bin || done.iter().any(|t| t.affects(&cur))) {
@@ -1559,15 +1561,45 @@ impl Workspace {
     fn open_tab_menu(&mut self, ix: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let ws = cx.weak_entity();
         let several = self.tabs.len() > 1;
+        let has_right = !self.per_pane && ix + 1 < self.tabs.len();
+        let can_close_others = !self.per_pane && several;
+        let has_closed = !self.closed_tabs.is_empty();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let (to_window, close) = (ws.clone(), ws.clone());
-            menu.min_w(crate::ui::s(200.))
+            let (dup, to_window, close, close_others, close_right, reopen) =
+                (ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone());
+            menu.min_w(crate::ui::s(220.))
+                .item(PopupMenuItem::new(tr("Дублировать вкладку")).on_click(move |_, window, cx| {
+                    let _ = dup.update(cx, |this, cx| this.duplicate_tab(ix, window, cx));
+                }))
                 .item(PopupMenuItem::new(tr("В новом окне")).on_click(move |_, window, cx| {
                     let _ = to_window.update(cx, |this, cx| this.move_tab_to_new_window(ix, window, cx));
                 }))
+                .separator()
                 .item(PopupMenuItem::new(tr("Закрыть вкладку")).disabled(!several).on_click(move |_, window, cx| {
                     let _ = close.update(cx, |this, cx| this.close_tab(ix, window, cx));
                 }))
+                .item(
+                    PopupMenuItem::new(tr("Закрыть другие вкладки"))
+                        .disabled(!can_close_others)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_others.update(cx, |this, cx| this.close_other_tabs(ix, window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("Закрыть вкладки справа"))
+                        .disabled(!has_right)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_right.update(cx, |this, cx| this.close_tabs_right(ix, window, cx));
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(tr("Вернуть закрытую вкладку"))
+                        .disabled(!has_closed)
+                        .on_click(move |_, window, cx| {
+                            let _ = reopen.update(cx, |this, cx| this.on_reopen_tab(&ReopenTab, window, cx));
+                        }),
+                )
         });
         let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
             this.tab_menu = None;
@@ -1576,6 +1608,221 @@ impl Workspace {
         });
         menu.focus_handle(cx).focus(window, cx);
         self.tab_menu = Some(TabMenu { menu, pos: at, _sub: sub });
+        cx.notify();
+    }
+
+    fn open_side_tab_menu(&mut self, side: usize, ix: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = cx.weak_entity();
+        let len = self.side_tabs[side].len();
+        let several = len > 1;
+        let has_right = ix + 1 < len;
+        let has_closed = !self.closed_tabs.is_empty();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let (dup, close, close_others, close_right, reopen) =
+                (ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone());
+            menu.min_w(crate::ui::s(220.))
+                .item(PopupMenuItem::new(tr("Дублировать вкладку")).on_click(move |_, window, cx| {
+                    let _ = dup.update(cx, |this, cx| {
+                        if let Some(p) = this.side_tabs[side].get(ix) {
+                            let path = p.read(cx).path.clone();
+                            let pane = this.new_pane(path, window, cx);
+                            this.side_tabs[side].push(pane);
+                            this.side_active[side] = this.side_tabs[side].len() - 1;
+                            this.sync_sides();
+                            this.activate(0, window, cx);
+                        }
+                    });
+                }))
+                .separator()
+                .item(PopupMenuItem::new(tr("Закрыть вкладку")).disabled(!several).on_click(move |_, window, cx| {
+                    let _ = close.update(cx, |this, cx| this.close_side_tab(side, ix, window, cx));
+                }))
+                .item(
+                    PopupMenuItem::new(tr("Закрыть другие вкладки"))
+                        .disabled(!several)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_others.update(cx, |this, cx| {
+                                if this.side_tabs[side].len() <= 1 || ix >= this.side_tabs[side].len() {
+                                    return;
+                                }
+                                for i in (0..this.side_tabs[side].len()).rev() {
+                                    if i != ix {
+                                        let removed = this.side_tabs[side].remove(i);
+                                        this.push_closed_tab(TabSpec {
+                                            left: removed.read(cx).path.clone(),
+                                            right: None,
+                                            right_active: false,
+                                            select: None,
+                                        });
+                                    }
+                                }
+                                this.side_active[side] = 0;
+                                this.forget_closed_panes();
+                                this.sync_sides();
+                                this.activate(0, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("Закрыть вкладки справа"))
+                        .disabled(!has_right)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_right.update(cx, |this, cx| {
+                                while this.side_tabs[side].len() > ix + 1 {
+                                    let removed = this.side_tabs[side].pop().unwrap();
+                                    this.push_closed_tab(TabSpec {
+                                        left: removed.read(cx).path.clone(),
+                                        right: None,
+                                        right_active: false,
+                                        select: None,
+                                    });
+                                }
+                                this.side_active[side] = this.side_active[side].min(this.side_tabs[side].len().saturating_sub(1));
+                                this.forget_closed_panes();
+                                this.sync_sides();
+                                this.activate(0, window, cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(tr("Вернуть закрытую вкладку"))
+                        .disabled(!has_closed)
+                        .on_click(move |_, window, cx| {
+                            let _ = reopen.update(cx, |this, cx| this.on_reopen_tab(&ReopenTab, window, cx));
+                        }),
+                )
+        });
+        let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.tab_menu = None;
+            this.focus_active(window, cx);
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.tab_menu = Some(TabMenu { menu, pos: at, _sub: sub });
+        cx.notify();
+    }
+
+    fn duplicate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        let spec = TabSpec {
+            left: tab.left.read(cx).path.clone(),
+            right: tab.right.as_ref().map(|r| r.read(cx).path.clone()),
+            right_active: tab.right_active,
+            select: None,
+        };
+        if self.per_pane {
+            let path = if spec.right_active { spec.right.unwrap_or(spec.left) } else { spec.left };
+            self.add_tab(path, window, cx);
+        } else {
+            self.open_spec(spec, window, cx);
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.per_pane || self.tabs.len() <= 1 || keep >= self.tabs.len() {
+            return;
+        }
+        for i in (0..self.tabs.len()).rev() {
+            if i != keep {
+                let removed = self.tabs.remove(i);
+                let spec = TabSpec {
+                    left: removed.left.read(cx).path.clone(),
+                    right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
+                    right_active: removed.right_active,
+                    select: None,
+                };
+                self.push_closed_tab(spec);
+            }
+        }
+        self.forget_closed_panes();
+        self.activate(0, window, cx);
+    }
+
+    fn close_tabs_right(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.per_pane || ix + 1 >= self.tabs.len() {
+            return;
+        }
+        while self.tabs.len() > ix + 1 {
+            let removed = self.tabs.pop().unwrap();
+            let spec = TabSpec {
+                left: removed.left.read(cx).path.clone(),
+                right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
+                right_active: removed.right_active,
+                select: None,
+            };
+            self.push_closed_tab(spec);
+        }
+        self.forget_closed_panes();
+        let next = self.active.min(self.tabs.len().saturating_sub(1));
+        self.activate(next, window, cx);
+    }
+
+    fn on_open_in_new_tab(&mut self, _: &OpenInNewTab, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane().clone();
+        let mut dirs: Vec<PathBuf> = {
+            let p = pane.read(cx);
+            p.selected_entries().into_iter().filter(|e| e.is_dir).map(|e| p.entry_path(e)).collect()
+        };
+        if dirs.is_empty() {
+            dirs.push(pane.read(cx).path.clone());
+        }
+        dirs.truncate(12);
+        for dir in dirs {
+            self.add_tab(dir, window, cx);
+        }
+    }
+
+    fn on_swap_panes(&mut self, _: &SwapPanes, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs[self.active].right.is_none() {
+            return;
+        }
+        if self.per_pane {
+            self.side_tabs.swap(0, 1);
+            self.side_active.swap(0, 1);
+            self.sync_sides();
+        } else {
+            let tab = &mut self.tabs[self.active];
+            if let Some(right) = tab.right.as_mut() {
+                std::mem::swap(&mut tab.left, right);
+            }
+        }
+        self.focus_active(window, cx);
+        self.force_sync_address(window, cx);
+        self.update_preview(cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn on_sync_other_pane(&mut self, _: &SyncOtherPane, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.pane().read(cx).path.clone();
+        if self.tabs[self.active].right.is_none() {
+            self.on_toggle_dual(&ToggleDual, window, cx);
+        }
+        let tab = &self.tabs[self.active];
+        let Some(other) = (if tab.right_active { Some(tab.left.clone()) } else { tab.right.clone() }) else { return };
+        other.update(cx, |p, cx| p.navigate(path, window, cx));
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn on_open_in_other_pane(&mut self, _: &OpenInOtherPane, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane().clone();
+        let target = {
+            let p = pane.read(cx);
+            p.selected_entries()
+                .into_iter()
+                .find(|e| e.is_dir)
+                .map(|e| p.entry_path(e))
+                .unwrap_or_else(|| p.path.clone())
+        };
+        if self.tabs[self.active].right.is_none() {
+            self.on_toggle_dual(&ToggleDual, window, cx);
+        }
+        let tab = &self.tabs[self.active];
+        let Some(other) = (if tab.right_active { Some(tab.left.clone()) } else { tab.right.clone() }) else { return };
+        other.update(cx, |p, cx| p.navigate(target, window, cx));
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -1867,54 +2114,101 @@ impl Workspace {
                     self.navigate(path, window, cx);
                     return;
                 }
-                // 3. Built-in address-bar commands (`cmd`, `wt`, `powershell`, `code .`, `git ...`).
-                let cwd = self.pane().read(cx).path.clone();
-                let cwd = fs::local_folder(&cwd).unwrap_or(cwd);
-                if let Some(cmd) = folderfox_core::addrcmd::parse_if_command(&raw, &cwd, |p| p.exists()) {
-                    self.address_editing = false;
-                    let mut proc = std::process::Command::new(&cmd.program);
-                    proc.args(&cmd.args);
-                    if cwd.is_dir() {
-                        proc.current_dir(&cwd);
-                    }
-                    match proc.spawn() {
-                        Ok(mut child) => {
-                            std::thread::spawn(move || {
-                                let _ = child.wait();
-                            });
-                            window.push_notification(trf("Запущено: {}", &[&raw]), cx);
-                        }
-                        Err(e) => {
-                            window.push_notification(trf("Не удалось выполнить «{}»: {}", &[&raw, &crate::i18n::say(&e)]), cx);
-                        }
-                    }
-                    self.force_sync_address(window, cx);
-                    self.focus_active(window, cx);
-                    return;
-                }
+                // 3. Virtual URIs resolve immediately without filesystem I/O.
                 let path = expand_home(&raw);
-                if path.is_dir() || crate::gvfs::is_uri(&path) || crate::cloud_vfs::is_cloud(&path) {
+                if crate::gvfs::is_uri(&path) || crate::cloud_vfs::is_cloud(&path) {
                     self.address_editing = false;
                     self.navigate(path, window, cx);
-                } else if path.is_file() {
-                    self.address_editing = false;
-                    // In the file picker a typed file is the answer, not
-                    // something to open.
-                    if crate::picker::try_activate(vec![path.clone()], window, cx) {
-                        return;
-                    }
-                    ops::open_reporting(path.clone(), window, cx);
-                    let pane = self.pane().clone();
-                    pane.update(cx, |pane, cx| pane.focus(window, cx));
-                } else if let Some(first) = first {
-                    // A name typed in part: the first folder it completes to.
-                    self.address_editing = false;
-                    self.navigate(first, window, cx);
-                } else {
-                    window.push_notification(trf("Путь не найден: {}", &[&raw]), cx);
+                    return;
                 }
+                // 4. Local/UNC paths and address-bar commands resolve off the GPUI thread
+                // so slow network shares never freeze the UI.
+                let target_pane = self.pane().entity_id();
+                let cwd_raw = self.pane().read(cx).path.clone();
+                self.addr_submit_gen = self.addr_submit_gen.wrapping_add(1);
+                let rev = self.addr_submit_gen;
+                let raw_owned = raw.clone();
+                let first_owned = first.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    enum AddrTarget {
+                        Command(folderfox_core::addrcmd::ParsedCommand, PathBuf, bool),
+                        Dir(PathBuf),
+                        File(PathBuf),
+                        First(PathBuf),
+                        Missing,
+                    }
+                    let raw_bg = raw_owned.clone();
+                    let path_bg = path.clone();
+                    let resolved = cx
+                        .background_spawn(async move {
+                            let cwd = fs::local_folder(&cwd_raw).unwrap_or(cwd_raw);
+                            if let Some(cmd) = folderfox_core::addrcmd::parse_if_command(&raw_bg, &cwd, |p| p.exists()) {
+                                let ok = cwd.is_dir();
+                                return AddrTarget::Command(cmd, cwd, ok);
+                            }
+                            if path_bg.is_dir() {
+                                AddrTarget::Dir(path_bg)
+                            } else if path_bg.is_file() {
+                                AddrTarget::File(path_bg)
+                            } else if let Some(first) = first_owned {
+                                AddrTarget::First(first)
+                            } else {
+                                AddrTarget::Missing
+                            }
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |ws, window, cx| {
+                        if ws.addr_submit_gen != rev || ws.pane().entity_id() != target_pane {
+                            return;
+                        }
+                        match resolved {
+                            AddrTarget::Command(cmd, cwd, cwd_ok) => {
+                                ws.address_editing = false;
+                                let mut proc = std::process::Command::new(&cmd.program);
+                                proc.args(&cmd.args);
+                                if cwd_ok {
+                                    proc.current_dir(&cwd);
+                                }
+                                match proc.spawn() {
+                                    Ok(mut child) => {
+                                        std::thread::spawn(move || {
+                                            let _ = child.wait();
+                                        });
+                                        window.push_notification(trf("Запущено: {}", &[&raw_owned]), cx);
+                                    }
+                                    Err(e) => {
+                                        window.push_notification(
+                                            trf("Не удалось выполнить «{}»: {}", &[&raw_owned, &crate::i18n::say(&e)]),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                ws.force_sync_address(window, cx);
+                                ws.focus_active(window, cx);
+                            }
+                            AddrTarget::Dir(p) | AddrTarget::First(p) => {
+                                ws.address_editing = false;
+                                ws.navigate(p, window, cx);
+                            }
+                            AddrTarget::File(p) => {
+                                ws.address_editing = false;
+                                if crate::picker::try_activate(vec![p.clone()], window, cx) {
+                                    return;
+                                }
+                                ops::open_reporting(p, window, cx);
+                                let pane = ws.pane().clone();
+                                pane.update(cx, |pane, cx| pane.focus(window, cx));
+                            }
+                            AddrTarget::Missing => {
+                                window.push_notification(trf("Путь не найден: {}", &[&raw_owned]), cx);
+                            }
+                        }
+                    });
+                })
+                .detach();
             }
             InputEvent::Change => {
+                self.addr_submit_gen = self.addr_submit_gen.wrapping_add(1);
                 if input.focus_handle(cx).is_focused(window) {
                     let text = input.read(cx).value().to_string();
                     self.update_suggestions(text, cx);
@@ -1922,6 +2216,7 @@ impl Workspace {
             }
             // Leaving the field without Enter restores the real path.
             InputEvent::Blur => {
+                self.addr_submit_gen = self.addr_submit_gen.wrapping_add(1);
                 self.address_editing = false;
                 self.clear_suggestions();
                 self.force_sync_address(window, cx);
@@ -2391,7 +2686,7 @@ impl Workspace {
             .child(self.render_sidebar(cx))
             .with_animation(
                 "sidebar-peek-grow",
-                Animation::new(std::time::Duration::from_millis(200)).with_easing(ease_out_quint()),
+                Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease),
                 move |d, t| d.w(strip + (full - strip) * t),
             )
             .into_any_element()
@@ -2463,13 +2758,13 @@ impl Workspace {
                     .max_w(crate::ui::s(220.))
                     .map(|d| {
                         if pills {
-                            d.h(px(26.))
+                            d.h(crate::ui::s(28.))
                                 .rounded_lg()
                                 .border_1()
                                 .border_color(if active { border } else { transparent_black() })
                                 .bg(if active { raised } else { transparent_black() })
                         } else {
-                            d.h(px(32.))
+                            d.h(crate::ui::s(32.))
                                 .relative()
                                 .rounded_t_lg()
                                 .bg(if active { sheet.unwrap_or(toolbar_bg) } else { transparent_black() })
@@ -2612,9 +2907,9 @@ impl Workspace {
                 .occlude()
                 .size(crate::ui::s(24.))
                 .flex_shrink_0()
-                // Browser tabs (32 px) sit on the bottom edge: centre the
+                // Browser tabs (32 px scaled) sit on the bottom edge: centre the
                 // button on them, not on the bottom of the row.
-                .when(!pills, |d| d.mb((px(32.) - crate::ui::s(24.)) / 2.))
+                .when(!pills, |d| d.mb(crate::ui::s(4.)))
                 .items_center()
                 .justify_center()
                 .rounded_md()
@@ -2673,7 +2968,7 @@ impl Workspace {
                 .on_click(move |_, window, cx| pane.update(cx, |pane, cx| f(pane, window, cx)))
         };
         h_flex()
-            .h(crate::ui::s(38.))
+            .h(crate::ui::s(36.))
             .gap_1()
             .px_2()
             .bg(bar_bg)
@@ -2706,9 +3001,15 @@ impl Workspace {
                         };
                         let crumbs = compact_crumbs(&breadcrumbs(&path), max_crumbs);
                         let last_ix = crumbs.len().saturating_sub(1);
-                        // No "/" after a root crumb that already ends with a separator ("/ / home").
-                        let sep_after: Vec<bool> =
-                            crumbs.iter().map(|(l, _)| !l.ends_with(['/', '\\'])).collect();
+                        // No "/" after a root crumb that already ends with a separator or
+                        // directly before a "/" root crumb ("Disk analysis / / home").
+                        let sep_after: Vec<bool> = crumbs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (l, _))| {
+                                !l.ends_with(['/', '\\']) && crumbs.get(i + 1).is_none_or(|(next, _)| next != "/")
+                            })
+                            .collect();
                         let is_search = search_title.is_some();
                         d.child(
                             h_flex()
@@ -2852,7 +3153,7 @@ impl Workspace {
                     .ghost()
                     .small()
                     .icon(Lucide::ListFilter)
-                    .selected(filter_visible)
+                    .selected(filter_visible || self.pane().read(cx).filter_spec().is_active())
                     .named_tooltip(trf("Фильтр  {}", &[&keymap::shortcut("FocusFilter", cx)]))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let pane = this.pane().clone();
@@ -2895,8 +3196,8 @@ impl Workspace {
                         .child(Input::new(&filter).small().cleanable(true))
                         .with_animation(
                             "tb-filter-in",
-                            Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()),
-                            |d, t| d.w(crate::ui::s(150.) * t).min_w(crate::ui::s(70.) * t),
+                            Animation::new(crate::motion::FAST).with_easing(crate::motion::ease),
+                            |d, t| d.opacity(t),
                         ),
                 )
             })
@@ -2938,8 +3239,8 @@ impl Workspace {
                         .child(Input::new(&self.search).small().cleanable(true))
                         .with_animation(
                             "tb-search-in",
-                            Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()),
-                            |d, t| d.w(crate::ui::s(190.) * t).min_w(crate::ui::s(80.) * t),
+                            Animation::new(crate::motion::FAST).with_easing(crate::motion::ease),
+                            |d, t| d.opacity(t),
                         ),
                 )
             })
@@ -3257,7 +3558,8 @@ impl Workspace {
         self._jobs_task = Some(cx.spawn_in(window, async move |this, cx| {
             let mut seen = u64::MAX;
             ops::touched_since(&mut seen);
-            let mut jobs_before = (false, 0);
+            let mut jobs_before = (false, 0, 0u64);
+            let mut cloud_rev = crate::cloud_vfs::dirty_revision();
             let mut sizes = (crate::folder_sizes::revision(), std::time::Instant::now());
             #[cfg(windows)]
             let mut on_taskbar = None;
@@ -3269,8 +3571,8 @@ impl Workspace {
                 }
                 let Ok(center) = this.read_with(cx, |_, cx| crate::settings::General::get(cx).ui.ops_button) else { break };
                 let jobs = commands::tidy_jobs(center);
-                // A last redraw when the last operation ends or is forgotten.
-                let busy = jobs.0 || jobs != jobs_before || (!center && jobs.1 > 0);
+                // Redraw while an operation is running or whenever the job list/state changed.
+                let busy = jobs.0 || jobs != jobs_before;
                 jobs_before = jobs;
                 // Something on a cloud changed (a transfer ended, a delete...):
                 // clouds have no folder watcher, so reload their panes.
@@ -3280,8 +3582,12 @@ impl Workspace {
                 {
                     break;
                 }
-                if crate::cloud_vfs::take_dirty() && this.update(cx, |ws, cx| ws.reload_cloud_panes(cx)).is_err() {
-                    break;
+                let cur_cloud = crate::cloud_vfs::dirty_revision();
+                if cur_cloud != cloud_rev {
+                    cloud_rev = cur_cloud;
+                    if this.update(cx, |ws, cx| ws.reload_cloud_panes(cx)).is_err() {
+                        break;
+                    }
                 }
                 let done = ops::touched_since(&mut seen);
                 if !done.is_empty() && this.update(cx, |ws, cx| ws.reload_touched_panes(&done, cx)).is_err() {
@@ -3430,6 +3736,14 @@ impl Workspace {
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.close_side_tab(side, ix, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.open_side_tab_menu(side, ix, ev.position, window, cx);
                         }),
                     )
                     .child(
@@ -3709,7 +4023,7 @@ impl Render for Workspace {
         };
         let summary = {
             let _p = crate::perf::part("ws:summary");
-            let mut text = self.pane().read(cx).summary();
+            let mut text = self.pane().read(cx).summary(cx);
             // With two panes F5 copies, not refreshes: say where to.
             let tab = &self.tabs[self.active];
             if let Some(other) = tab.inactive()
@@ -3774,6 +4088,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_new_window))
             .on_action(cx.listener(Self::on_move_tab))
+            .on_action(cx.listener(Self::on_open_in_new_tab))
+            .on_action(cx.listener(Self::on_swap_panes))
+            .on_action(cx.listener(Self::on_sync_other_pane))
+            .on_action(cx.listener(Self::on_open_in_other_pane))
             .on_action(cx.listener(Self::on_type_path))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_reopen_tab))
@@ -3823,9 +4141,6 @@ impl Render for Workspace {
                 this.schedule_save(cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|_, _: &OpenThemeStudio, window, cx| {
-                crate::theme_studio::open(window, cx);
-            }))
             .on_action(cx.listener(|this, _: &OpenQuickCompare, window, cx| {
                 let t = &this.tabs[this.active];
                 let left = t.left.read(cx).path.clone();
@@ -3837,34 +4152,22 @@ impl Render for Workspace {
                 crate::compare_ui::open(left, right, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSmartCollections, window, cx| {
-                let dir = this.pane().read(cx).path.clone();
-                crate::collections_ui::open(dir, window, cx);
+                #[cfg(feature = "dev")]
+                {
+                    let dir = this.pane().read(cx).path.clone();
+                    crate::collections_ui::open(dir, window, cx);
+                }
+                #[cfg(not(feature = "dev"))]
+                let _ = (this, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenCustomActions, window, cx| {
-                let sel = this.pane().read(cx).selected_paths().into_iter().next();
-                crate::custom_actions_ui::open(sel, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ModeCanvasFirst, _, cx| {
-                this.focus_mode = false;
-                this.rail_collapsed = true;
-                this.preview = None;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ModePrecision, window, cx| {
-                this.focus_mode = false;
-                this.rail_collapsed = false;
-                if this.tabs[this.active].right.is_none() {
-                    this.on_toggle_dual(&ToggleDual, window, cx);
+                #[cfg(feature = "dev")]
+                {
+                    let sel = this.pane().read(cx).selected_paths().into_iter().next();
+                    crate::custom_actions_ui::open(sel, window, cx);
                 }
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ModeGallery, window, cx| {
-                this.focus_mode = false;
-                this.rail_collapsed = true;
-                if this.preview.is_none() {
-                    this.on_toggle_preview(&TogglePreview, window, cx);
-                }
-                cx.notify();
+                #[cfg(not(feature = "dev"))]
+                let _ = (this, window, cx);
             }))
             .on_action(cx.listener(|_, _: &OpenDesignGallery, window, cx| {
                 #[cfg(feature = "dev")]
@@ -3936,7 +4239,7 @@ impl Render for Workspace {
                 let browser = crate::settings::General::get(cx).ui.tab_style != "pills";
                 let bar = if browser && !self.per_pane {
                     // Taller than the stock 34 px so the sheet has air above it.
-                    bar.h(px(40.)).bg(crate::glass::title(chrome_bg(cx.theme().background), cx)).border_b_0()
+                    bar.h(crate::ui::s(40.)).bg(crate::glass::title(chrome_bg(cx.theme().background), cx)).border_b_0()
                 } else {
                     bar
                 };
@@ -4013,7 +4316,10 @@ impl Render for Workspace {
                                                     .ghost()
                                                     .small()
                                                     .icon(Icon::new(IconName::PanelLeftOpen))
-                                                    .named_tooltip(tr("Развернуть панель (Alt+Shift+R)"))
+                                                    .named_tooltip(trf(
+                                                        "Развернуть панель  {}",
+                                                        &[&keymap::shortcut("ToggleRail", cx)],
+                                                    ))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.rail_collapsed = false;
                                                         this.schedule_save(cx);
@@ -4043,8 +4349,8 @@ impl Render for Workspace {
                                                 Button::new("rail-search")
                                                     .ghost()
                                                     .small()
-                                                    .icon(Lucide::Terminal)
-                                                    .named_tooltip(tr("Палитра команд (Ctrl+K)"))
+                                                    .icon(Lucide::Command)
+                                                    .named_tooltip(trf("Палитра команд ({})", &[&keymap::shortcut("OpenPalette", cx)]))
                                                     .on_click(cx.listener(|_, _, window, cx| {
                                                         window.dispatch_action(Box::new(OpenPalette), cx);
                                                     })),
@@ -4186,42 +4492,8 @@ impl Render for Workspace {
                             }),
                     )
                     .children(jobs)
-                    .when(crate::shelf::count(cx) > 0 || (!ui.ops_button && crate::ops::has_active_jobs()), |root| {
-                        let shelf_n = crate::shelf::count(cx);
-                        let ops_active = !ui.ops_button && crate::ops::has_active_jobs();
-                        root.child(
-                            h_flex()
-                                .id("shelf-dock-bar")
-                                .px_3()
-                                .py_1()
-                                .bg(status_bg)
-                                .border_t_1()
-                                .border_color(border)
-                                .text_xs()
-                                .items_center()
-                                .gap_3()
-                                .when(shelf_n > 0, |row| {
-                                    row.child(
-                                        Button::new("shelf-dock-open")
-                                            .ghost()
-                                            .xsmall()
-                                            .label(trf("Полка: {} ссылок", &[&shelf_n]))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_open_shelf(&OpenShelf, window, cx);
-                                            })),
-                                    )
-                                })
-                                .when(ops_active, |row| {
-                                    row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(tr("Выполняются файловые операции…")),
-                                    )
-                                }),
-                        )
-                    })
                     .when(ui.show_status_bar && !focus, |root| {
+                        let shelf_n = crate::shelf::count(cx);
                         root.child(
                             h_flex()
                                 .px_2()
@@ -4244,6 +4516,18 @@ impl Render for Workspace {
                                         })),
                                 )
                                 .child(div().flex_1().min_w_0().truncate().child(summary))
+                                .when(ui.feat_shelf && shelf_n > 0, |d| {
+                                    d.child(
+                                        Button::new("status-shelf-chip")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Lucide::Layers)
+                                            .label(trf("Полка: {}", &[&shelf_n]))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_open_shelf(&OpenShelf, window, cx);
+                                            })),
+                                    )
+                                })
                                 .children(self.render_downloads(cx))
                                 .children(crate::updater_ui::badge())
                                 .when_some(
@@ -4264,7 +4548,7 @@ impl Render for Workspace {
                                                 .border_color(border)
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(hover))
-                                                .child(Icon::new(Lucide::GitBranch).size_3().text_color(rgb(0xf0883e)))
+                                                .child(Icon::new(Lucide::GitBranch).size_3().text_color(cx.theme().warning))
                                                 .child(branch)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     let dir = this.pane().read(cx).path.clone();

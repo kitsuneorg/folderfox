@@ -190,7 +190,7 @@ fn restore_one(item: &Item) -> Result<(), String> {
     #[cfg(all(not(windows), not(target_os = "linux")))]
     {
         let _ = item;
-        Err(tr("Корзина пуста.").to_string())
+        Err(tr("Корзина пуста").to_string())
     }
 }
 

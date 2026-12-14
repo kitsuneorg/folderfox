@@ -115,9 +115,6 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "ToggleFocusMode",
     "ToggleRail",
     "TogglePreview",
-    "ModeCanvasFirst",
-    "ModePrecision",
-    "ModeGallery",
     "FocusFilter",
     "FocusSearch",
 ];

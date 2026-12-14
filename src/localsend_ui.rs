@@ -246,7 +246,7 @@ impl LocalSendModal {
                     *st_prog.lock().unwrap_or_else(|e| e.into_inner()) = format!("{} — {pct}%", p.file_name);
                 });
                 *status.lock().unwrap_or_else(|e| e.into_inner()) = match res {
-                    Ok(()) => trf("Отправлено на {}!", &[&peer.info.alias]),
+                    Ok(()) => trf("Отправлено на {}", &[&peer.info.alias]),
                     Err(e) => e,
                 };
             })

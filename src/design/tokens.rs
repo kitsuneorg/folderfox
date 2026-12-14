@@ -1,28 +1,4 @@
-//! Semantic design tokens for FolderFox Carbon and theme presets (`FEN-020.2`).
-
-/// Spacing scale in logical px.
-#[allow(dead_code)]
-pub const SPACING: [f32; 6] = [4.0, 8.0, 12.0, 16.0, 24.0, 32.0];
-
-/// Corner radii in logical px: `[row, control, popup]`.
-#[allow(dead_code)]
-pub const RADIUS: [f32; 3] = [4.0, 6.0, 10.0];
-
-/// Row heights in logical px: `[compact, default, comfortable]`.
-#[allow(dead_code)]
-pub const ROW_HEIGHT: [f32; 3] = [28.0, 34.0, 42.0];
-
-/// Typography sizes in logical px: `[meta, body, subtitle, folder_title]`.
-#[allow(dead_code)]
-pub const TYPOGRAPHY: [f32; 4] = [12.0, 13.0, 15.0, 22.0];
-
-/// Motion durations in milliseconds (disabled when `reduced_motion` is active).
-#[allow(dead_code)]
-pub const MOTION_HOVER_MS: u64 = 90;
-#[allow(dead_code)]
-pub const MOTION_POPUP_MS: u64 = 140;
-#[allow(dead_code)]
-pub const MOTION_LENS_MS: u64 = 180;
+//! Semantic color tokens for FolderFox Carbon and theme presets.
 
 /// Complete semantic color palette (RGB hex values `0xRRGGBB`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,31 +33,31 @@ pub struct DesignTokens {
 }
 
 impl DesignTokens {
-    /// FolderFox Carbon — canonical dark default for new profiles.
+    /// FolderFox Carbon — warm graphite dark default with terracotta fox accent.
     pub const CARBON: Self = Self {
         dark: true,
-        canvas: 0x111111,
-        surface: 0x1C1C1C,
-        raised: 0x252525,
-        border: 0x303030,
-        text: 0xE7E7E7,
-        muted: 0xA1A1AA,
-        accent: 0x829DE0,
-        on_accent: 0x111111,
-        selection: 0x2B3548,
-        inactive_selection: 0x292B30,
-        hover: 0x222222,
-        pressed: 0x303030,
-        focus_ring: 0x829DE0,
-        active_pane: 0x829DE0,
-        drop_target: 0x829DE0,
+        canvas: 0x121110,
+        surface: 0x1C1A18,
+        raised: 0x252220,
+        border: 0x322E2B,
+        text: 0xECEAE6,
+        muted: 0xA39E99,
+        accent: 0xE5714A,
+        on_accent: 0x121110,
+        selection: 0x38251E,
+        inactive_selection: 0x2A2725,
+        hover: 0x23201E,
+        pressed: 0x322E2B,
+        focus_ring: 0xE5714A,
+        active_pane: 0xE5714A,
+        drop_target: 0xE5714A,
         danger: 0xF08B8B,
         success: 0x86B89B,
         warning: 0xDDB77C,
         info: 0x95B9E8,
-        cut_text: 0xA1A1AA,
-        disabled_text: 0x85858D,
-        scrollbar_thumb: 0x57575D,
+        cut_text: 0xA39E99,
+        disabled_text: 0x87827D,
+        scrollbar_thumb: 0x5A5550,
     };
 
     /// Six legacy base colors `[bg, panel, fg, muted, border, hover]` compatible with `src/themes.rs`.

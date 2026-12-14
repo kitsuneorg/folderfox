@@ -4,6 +4,10 @@ The plugin is released apart from FolderFox, by the tag `plugin-downloader-v<ver
 The section of a version becomes its release notes.
 Earlier versions came with FolderFox, see its CHANGELOG.
 
+## [Unreleased]
+
+- **Replacing a download link restarts cleanly** instead of reusing partial bytes from the previous URL, preventing file corruption when two different files share the same length and ETag/Last-Modified.
+
 ## [0.4.3] - 2026-12-12
 
 - **The button over a video takes that video only.** In a feed it sends the link of the video's own card; on a page that is not one video and has no such link it sends what plays, not the page, which yt-dlp read as a list of all its videos.

@@ -964,7 +964,8 @@ impl FilePane {
 
         let bubble = self.timeline.scrub_at.and_then(|at| {
             let y = at / height * total;
-            let (_, day) = days.iter().take_while(|(head, _)| *head <= y).last().or(days.first())?;
+            let idx = days.partition_point(|(head, _)| *head <= y);
+            let (_, day) = days.get(idx.saturating_sub(1)).or(days.first())?;
             let text = capital(&date_text(*day, "mmmm yyyy"));
             Some(
                 div()

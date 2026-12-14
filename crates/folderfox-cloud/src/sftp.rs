@@ -514,7 +514,7 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let (mut out, guard) = crate::ExclusivePart::create(dest)?;
     let res = run(p, |s| async move {
         let mut f = s.open(remote.as_str()).await.map_err(|e| err("RETR", e))?;
         let mut buf = vec![0u8; CHUNK];
@@ -530,9 +530,8 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
             progress.bytes(n as u64);
         }
     });
-    if res.is_err() {
-        // Never leave a truncated file behind.
-        let _ = std::fs::remove_file(dest);
+    if res.is_ok() {
+        guard.keep();
     }
     res
 }
@@ -677,6 +676,17 @@ pub fn delete(p: &CloudProfile, rel_path: &str, is_dir: bool) -> Result<(), Stri
             s.remove_dir(d.as_str()).await.map_err(|e| err("DELETE", e))?;
         }
         Ok(())
+    })
+}
+
+/// Removes an empty directory via a single non-recursive `rmdir` (refuses symlinks).
+pub fn delete_empty_dir(p: &CloudProfile, rel_path: &str) -> Result<(), String> {
+    let root = remote_path(p, rel_path);
+    run(p, |s| async move {
+        if s.symlink_metadata(root.as_str()).await.is_ok_and(|m| m.is_symlink()) {
+            return Err("SFTP RMDIR: symlink".into());
+        }
+        s.remove_dir(root.as_str()).await.map_err(|e| err("RMDIR", e))
     })
 }
 

@@ -64,6 +64,9 @@ type PackLoaded = (PackKey, u64, Option<Arc<RenderImage>>);
 
 const PACK_BUCKETS: [u32; 9] = [16, 24, 32, 48, 64, 96, 128, 192, 256];
 
+const MAX_PACK_ICONS: usize = 8192;
+const MAX_PACK_PENDING: usize = 512;
+
 fn pack_bucket(px: f32) -> u32 {
     PACK_BUCKETS.into_iter().find(|b| px <= *b as f32).unwrap_or(256)
 }
@@ -78,7 +81,8 @@ pub struct IconCache {
     /// Icons of the active freedesktop theme (see `icon_theme`); `None` = not found.
     pack: HashMap<PackKey, Option<Arc<RenderImage>>>,
     pack_pending: HashSet<PackKey>,
-    pack_tx: Option<std::sync::mpsc::Sender<(PackKey, u64)>>,
+    pack_tx: Option<std::sync::mpsc::SyncSender<(PackKey, u64)>>,
+    pack_theme_gen: u64,
     pack_gen: u64,
 }
 
@@ -102,7 +106,8 @@ impl IconCache {
             pack: HashMap::new(),
             pack_pending: HashSet::new(),
             pack_tx: spawn_pack_loader(pack_done_tx),
-            pack_gen: crate::icon_theme::generation(),
+            pack_theme_gen: crate::icon_theme::generation(),
+            pack_gen: 1,
         });
 
         let weak = cache.downgrade();
@@ -121,6 +126,17 @@ impl IconCache {
                                 cx.drop_image(old, None);
                             }
                         } else if let Some(img) = image {
+                            cx.drop_image(img, None);
+                        }
+                    }
+                    if cache.pack.len() > MAX_PACK_ICONS {
+                        let mut dropped = Vec::new();
+                        for (_, img) in cache.pack.drain() {
+                            if let Some(img) = img {
+                                dropped.push(img);
+                            }
+                        }
+                        for img in dropped {
                             cx.drop_image(img, None);
                         }
                     }
@@ -241,9 +257,10 @@ impl IconCache {
     }
 
     fn pack_get(&mut self, key: &IconKey, px: f32, cx: &mut Context<Self>) -> PackState {
-        let generation = crate::icon_theme::generation();
-        if generation != self.pack_gen {
-            self.pack_gen = generation;
+        let theme_gen = crate::icon_theme::generation();
+        if theme_gen != self.pack_theme_gen {
+            self.pack_theme_gen = theme_gen;
+            self.pack_gen = self.pack_gen.wrapping_add(1);
             for (_, img) in self.pack.drain() {
                 if let Some(img) = img {
                     cx.drop_image(img, None);
@@ -262,7 +279,10 @@ impl IconCache {
             if self.pack_pending.contains(&pk) {
                 return PackState::Loading;
             }
-            if tx.send((pk.clone(), generation)).is_ok() {
+            if self.pack_pending.len() >= MAX_PACK_PENDING {
+                return PackState::Loading;
+            }
+            if tx.try_send((pk.clone(), self.pack_gen)).is_ok() {
                 self.pack_pending.insert(pk);
                 return PackState::Loading;
             }
@@ -271,6 +291,7 @@ impl IconCache {
     }
 
     pub fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        self.pack_gen = self.pack_gen.wrapping_add(1);
         for (_, img) in self.pack.drain() {
             if let Some(img) = img {
                 cx.drop_image(img, None);
@@ -296,8 +317,8 @@ enum PackState {
 /// Background thread that finds and rasterises freedesktop theme icons.
 fn spawn_pack_loader(
     done: futures::channel::mpsc::UnboundedSender<PackLoaded>,
-) -> Option<std::sync::mpsc::Sender<(PackKey, u64)>> {
-    let (tx, rx) = std::sync::mpsc::channel::<(PackKey, u64)>();
+) -> Option<std::sync::mpsc::SyncSender<(PackKey, u64)>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(PackKey, u64)>(MAX_PACK_PENDING * 2);
     std::thread::Builder::new()
         .name("folderfox-icon-theme".into())
         .spawn(move || {

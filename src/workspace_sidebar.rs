@@ -1,6 +1,24 @@
 //! Workspace home dashboard, sidebar, folder tree, and filter bar renderers.
 
 use super::*;
+use gpui_kit::component::menu::DropdownMenu as _;
+
+/// Hostname for the Home screen header (cached once; falls back to "Этот компьютер").
+fn home_title() -> SharedString {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let host = HOST.get_or_init(|| {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    match host {
+        Some(h) => SharedString::from(h.clone()),
+        None => SharedString::from(tr("Этот компьютер")),
+    }
+}
 
 impl Workspace {
     pub(super) fn render_home(&self, pane: &Entity<FilePane>, cx: &mut Context<Self>) -> AnyElement {
@@ -17,7 +35,7 @@ impl Workspace {
             theme.primary,
             theme.danger,
             theme.accent,
-            theme.sidebar,
+            crate::glass::panel(cx),
         );
         let ui = crate::settings::General::get(cx).ui;
         let section_hdr = |title: &'static str| {
@@ -98,9 +116,10 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .w(crate::ui::s(175.))
+                            .w(crate::ui::s(176.))
                             .flex_shrink_0()
                             .text_right()
+                            .font_family(theme.mono_font_family.clone())
                             .text_xs()
                             .text_color(muted)
                             .child(format!("{} / {}", fs::format_size(free), fs::format_size(total))),
@@ -302,8 +321,14 @@ impl Workspace {
                     .child(
                         v_flex()
                             .gap_0p5()
-                            .child(div().text_size(crate::ui::s(22.)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(tr("Рабочее пространство")))
-                            .child(div().text_xs().text_color(muted).child(format!("FolderFox · {}", trf("{} шт.", &[&total_drives])))),
+                            .child(
+                                div()
+                                    .text_size(crate::ui::s(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(fg)
+                                    .child(home_title()),
+                            )
+                            .child(div().text_xs().text_color(muted).child(trf("Дисков: {}", &[&total_drives]))),
                     )
                     .child(
                         h_flex()
@@ -323,7 +348,7 @@ impl Workspace {
                                     .text_color(muted)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(accent).text_color(fg))
-                                    .child(Icon::new(Lucide::Search).size_3p5().text_color(primary))
+                                    .child(Icon::new(Lucide::Search).size_3p5().text_color(muted))
                                     .child(search_hint(cx))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.on_focus_search(&FocusSearch, window, cx);
@@ -344,8 +369,9 @@ impl Workspace {
                                     .text_color(muted)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(accent).text_color(fg))
-                                    .child(Icon::new(Lucide::Terminal).size_3p5())
-                                    .child(tr("Палитра команд (Ctrl+K)"))
+                                    .child(Icon::new(Lucide::Command).size_3p5())
+                                    .child(tr("Палитра команд"))
+                                    .child(crate::ui::kbd(keymap::shortcut("OpenPalette", cx), cx))
                                     .on_click(cx.listener(|_, _, window, cx| {
                                         window.dispatch_action(Box::new(OpenPalette), cx);
                                     })),
@@ -542,7 +568,6 @@ impl Workspace {
         let (accent, muted, drop_bg, fg) = (theme.accent, theme.muted_foreground, theme.drag_border, theme.foreground);
         let entity = cx.entity();
         let current = current.to_path_buf();
-        let level = crate::pane::ui_scale(cx);
         uniform_list("folder-tree", rows.len(), move |range, _, cx| {
             range
                 .map(|i| {
@@ -555,8 +580,8 @@ impl Workspace {
                     let open = row.open;
                     h_flex()
                         .id(("tree-row", i))
-                        .h(px(24. * level))
-                        .pl(px(4. + row.depth as f32 * 14. * level))
+                        .h(crate::ui::s(24.))
+                        .pl(crate::ui::s(4. + row.depth as f32 * 14.))
                         .pr_1()
                         .gap_1()
                         .rounded_sm()
@@ -633,6 +658,7 @@ impl Workspace {
         let current = self.pane().read(cx).path.clone();
         let hover_mode = crate::settings::General::get(cx).ui.sidebar_hover;
         let theme = cx.theme();
+        let mono = theme.mono_font_family.clone();
         let (accent, muted, border, primary, danger, drop_bg, sidebar_bg) = (
             theme.accent,
             theme.muted_foreground,
@@ -646,7 +672,7 @@ impl Workspace {
         let heading = |text: &'static str| {
             div()
                 .px_2()
-                .pt_3()
+                .pt_5()
                 .pb_1()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -687,7 +713,7 @@ impl Workspace {
         let fg = theme.foreground;
         let switch: AnyElement = {
             h_flex()
-                .h(crate::ui::s(34.))
+                .h(crate::ui::s(32.))
                 .px_2()
                 .gap_2()
                 .items_center()
@@ -777,61 +803,35 @@ impl Workspace {
                 .into_any_element()
         };
 
-        // Compact tool dock at the bottom of the sidebar; hidden features get no icon.
+        // Compact single-row tool dock at the bottom of the sidebar (fits 170 px):
+        // 4 primary tools + "Инструменты" overflow menu + Recycle Bin on the right.
         let dock_shelf_n = crate::shelf::count(cx);
+        let dl_offered = crate::downloads_ui::offered(cx);
+        let any_overflow_tool = true;
         let any_dock_tool = ui_dock.feat_git
             || ui_dock.feat_disk_usage
             || ui_dock.feat_shelf
-            || ui_dock.feat_organizer
-            || ui_dock.feat_clouds
-            || ui_dock.feat_localsend
-            || ui_dock.feat_dupes
-            || ui_dock.feat_speedtest
             || ui_dock.feat_terminal
-            || ui_dock.feat_recycle;
+            || ui_dock.feat_recycle
+            || any_overflow_tool;
         let tools_dock = (ui_dock.show_sidebar_tools && any_dock_tool && !compact).then(|| {
-            // The tools wrap; the Recycle Bin stays pinned at the right end of
-            // the first row, apart from them.
+            let ws_menu = cx.entity().downgrade();
+            let ui_m = ui_dock.clone();
             let tools = h_flex()
                 .flex_1()
                 .min_w_0()
-                // Tight spacing: nine icons fit one row at the default 210 px width.
                 .gap_0p5()
-                .flex_wrap()
                 .items_center()
                 .when(ui_dock.feat_shelf, |d| {
                     d.child(
                         Button::new("sb-dock-shelf")
                             .ghost()
-                            .xsmall().selected(dock_shelf_n > 0)
+                            .xsmall()
+                            .selected(dock_shelf_n > 0)
                             .icon(Lucide::Layers)
                             .named_tooltip(trf("Полка  {}", &[&keymap::shortcut("OpenShelf", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_open_shelf(&OpenShelf, window, cx);
-                            })),
-                    )
-                })
-                .when(ui_dock.feat_git, |d| {
-                    d.child(
-                        Button::new("sb-dock-git")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::GitBranch)
-                            .named_tooltip(trf("Git-репозиторий  {}", &[&keymap::shortcut("OpenGitPanel", cx)]))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_git(&OpenGitPanel, window, cx);
-                            })),
-                    )
-                })
-                .when(crate::downloads_ui::offered(cx), |d| {
-                    d.child(
-                        Button::new("sb-dock-downloads")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Download)
-                            .named_tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_downloads(&OpenDownloads, window, cx);
                             })),
                     )
                 })
@@ -847,63 +847,15 @@ impl Workspace {
                             })),
                     )
                 })
-                .when(ui_dock.feat_organizer, |d| {
+                .when(ui_dock.feat_git, |d| {
                     d.child(
-                        Button::new("sb-dock-organizer")
+                        Button::new("sb-dock-git")
                             .ghost()
                             .xsmall()
-                            .icon(Lucide::WandSparkles)
-                            .named_tooltip(trf("Автоорганизатор  {}", &[&keymap::shortcut("OpenOrganizer", cx)]))
+                            .icon(Lucide::GitBranch)
+                            .named_tooltip(trf("Git-репозиторий  {}", &[&keymap::shortcut("OpenGitPanel", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_organizer(&OpenOrganizer, window, cx);
-                            })),
-                    )
-                })
-                .when(ui_dock.feat_clouds, |d| {
-                    d.child(
-                        Button::new("sb-dock-clouds")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Cloud)
-                            .named_tooltip(tr("Облака и FTP"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_clouds(&OpenCloudManager, window, cx);
-                            })),
-                    )
-                })
-                .when(ui_dock.feat_localsend, |d| {
-                    d.child(
-                        Button::new("sb-dock-localsend")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Send)
-                            .named_tooltip(tr("LocalSend (LAN)"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_localsend(&OpenLocalSend, window, cx);
-                            })),
-                    )
-                })
-                .when(ui_dock.feat_dupes, |d| {
-                    d.child(
-                        Button::new("sb-dock-dupes")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Files)
-                            .named_tooltip(tr("Найти дубликаты…"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_find_duplicates(&FindDuplicates, window, cx);
-                            })),
-                    )
-                })
-                .when(ui_dock.feat_speedtest, |d| {
-                    d.child(
-                        Button::new("sb-dock-speedtest")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Gauge)
-                            .named_tooltip(tr("Тест скорости диска/сети…"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let _ = this; crate::speedtest::open(window, cx);
+                                this.on_open_git(&OpenGitPanel, window, cx);
                             })),
                     )
                 })
@@ -918,15 +870,101 @@ impl Workspace {
                                 this.on_open_terminal(&OpenTerminal, window, cx);
                             })),
                     )
+                })
+                .when(any_overflow_tool, |d| {
+                    d.child(
+                        Button::new("sb-dock-tools")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Wrench)
+                            .named_tooltip(tr("Инструменты"))
+                            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
+                                menu = menu.min_w(crate::ui::s(230.));
+                                if dl_offered {
+                                    let ws = ws_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tr("Загрузки"))
+                                            .icon(Lucide::Download)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws.update(cx, |this, cx| this.on_open_downloads(&OpenDownloads, window, cx));
+                                            }),
+                                    );
+                                }
+                                if ui_m.feat_clouds {
+                                    let ws = ws_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tr("Облака и FTP"))
+                                            .icon(Lucide::Cloud)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws.update(cx, |this, cx| this.on_open_clouds(&OpenCloudManager, window, cx));
+                                            }),
+                                    );
+                                }
+                                if ui_m.feat_organizer {
+                                    let ws = ws_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tr("Автоорганизатор"))
+                                            .icon(Lucide::SlidersHorizontal)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws.update(cx, |this, cx| this.on_open_organizer(&OpenOrganizer, window, cx));
+                                            }),
+                                    );
+                                }
+                                if ui_m.feat_dupes {
+                                    let ws = ws_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tr("Найти дубликаты…"))
+                                            .icon(Lucide::Files)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws.update(cx, |this, cx| this.on_find_duplicates(&FindDuplicates, window, cx));
+                                            }),
+                                    );
+                                }
+                                {
+                                    let ws = ws_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tr("Быстрое сравнение папок"))
+                                            .icon(Lucide::Columns2)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws.update(cx, |this, cx| {
+                                                    let t = &this.tabs[this.active];
+                                                    let left = t.left.read(cx).path.clone();
+                                                    let right = t.right.as_ref().map(|r| r.read(cx).path.clone()).unwrap_or_else(|| left.clone());
+                                                    crate::compare_ui::open(left, right, window, cx);
+                                                });
+                                            }),
+                                    );
+                                }
+                                if ui_m.feat_localsend {
+                                    let ws = ws_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tr("LocalSend (LAN)"))
+                                            .icon(Lucide::Send)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws.update(cx, |this, cx| this.on_open_localsend(&OpenLocalSend, window, cx));
+                                            }),
+                                    );
+                                }
+                                if ui_m.feat_speedtest {
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tr("Тест скорости диска/сети…"))
+                                            .icon(Lucide::Gauge)
+                                            .on_click(move |_, window, cx| {
+                                                crate::speedtest::open(window, cx);
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
                 });
             h_flex()
                 .id("sidebar-tools-dock")
-                .min_h(crate::ui::s(34.))
+                .h(crate::ui::s(32.))
                 .px_1()
-                .py_1()
-                .gap_1()
+                .gap_0p5()
                 .flex_shrink_0()
-                .items_start()
+                .items_center()
                 .border_t_1()
                 .border_color(border)
                 .child(tools)
@@ -936,7 +974,7 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Trash)
-                            .named_tooltip(tr("Корзина"))
+                            .named_tooltip(trf("Корзина  {}", &[&keymap::shortcut("OpenRecycleBin", cx)]))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.navigate(PathBuf::from(crate::trash::URI), window, cx);
                             })),
@@ -1024,8 +1062,10 @@ impl Workspace {
             let shown = crate::place_names::display_or(&pin, def_name.clone(), cx);
             let (alias_p, alias_def) = (pin.clone(), def_name);
             let (alias_p_btn, alias_def_btn) = (alias_p.clone(), alias_def.clone());
+            let pin_group: SharedString = format!("pin-row-{i}").into();
             list = list.child(
                 item(("pin", i).into(), pin, cx)
+                    .group(pin_group.clone())
                     .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                         cx.stop_propagation();
                         crate::place_names::open_rename_dialog(alias_p.clone(), alias_def.clone(), window, cx);
@@ -1035,33 +1075,39 @@ impl Workspace {
                             .gap_1()
                             .items_center()
                             .child(icon)
-                            .child(div().flex_1().truncate().child(shown))
+                            .child(div().flex_1().min_w_0().truncate().child(shown))
                             .child(
-                                Button::new(("rename-pin", i))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Lucide::Pencil)
-                                    .named_tooltip(tr("Псевдоним отображения"))
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        crate::place_names::open_rename_dialog(
-                                            alias_p_btn.clone(),
-                                            alias_def_btn.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                Button::new(("unpin", i))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .named_tooltip(tr("Открепить"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.unpin(&target, cx);
-                                    })),
+                                h_flex()
+                                    .hidden()
+                                    .group_hover(pin_group, |s| s.flex())
+                                    .items_center()
+                                    .child(
+                                        Button::new(("rename-pin", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Lucide::Pencil)
+                                            .named_tooltip(tr("Псевдоним отображения"))
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                crate::place_names::open_rename_dialog(
+                                                    alias_p_btn.clone(),
+                                                    alias_def_btn.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(("unpin", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .named_tooltip(tr("Открепить"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.unpin(&target, cx);
+                                            })),
+                                    ),
                             ),
                     ),
             );
@@ -1088,7 +1134,7 @@ impl Workspace {
                             let root = crate::cloud_vfs::root_of(&id_open);
                             this.pane().update(cx, |p, cx| p.navigate(root, window, cx));
                         }))
-                        .child(Icon::new(Lucide::Cloud).size_4().text_color(rgb(0x39c5cf)))
+                        .child(Icon::new(Lucide::Cloud).size_4().text_color(muted))
                         .child(
                             div()
                                 .flex_1()
@@ -1251,7 +1297,16 @@ impl Workspace {
                             .items_center()
                             .child(icon)
                             .child(div().flex_1().min_w_0().truncate().child(shown_title))
-                            .when_some(free_compact, |d, f| d.child(div().text_size(crate::ui::s(11.)).text_color(muted).flex_shrink_0().child(f)))
+                            .when_some(free_compact, |d, f| {
+                                d.child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .flex_shrink_0()
+                                        .child(f),
+                                )
+                            })
                             .children(eject)
                             .children(unplug),
                     );
@@ -1327,7 +1382,7 @@ impl Workspace {
             .text_sm()
             .when(!compact, |d| d.track_focus(&self.sidebar_focus))
             .child(switch)
-            .child(div().id("sidebar").flex_1().min_h_0().overflow_y_scroll().child(list))
+            .child(div().id("sidebar").flex_1().min_h_0().overflow_y_scroll().child(list.pb_2()))
             .children(tools_dock)
             .into_any_element()
     }

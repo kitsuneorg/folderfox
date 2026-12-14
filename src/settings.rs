@@ -140,6 +140,7 @@ pub struct SettingsView {
     /// palettes, user languages and the theme/language files rejected.
     theme_name: Entity<InputState>,
     look_note: Option<SharedString>,
+    i18n_note: Option<SharedString>,
     langs: Vec<(String, String)>,
     scan_errors: Vec<String>,
     /// Icon pack previews rendered in the background, by canonical pack
@@ -325,6 +326,7 @@ impl SettingsView {
             smooth: Default::default(),
             theme_name,
             look_note: None,
+            i18n_note: None,
             langs,
             scan_errors,
             pack_preview: Default::default(),
@@ -460,10 +462,16 @@ impl Render for SettingsView {
             .child(div().pb_2().child(Input::new(&self.query_input).small().cleanable(true)));
 
         let searching = !self.query_input.read(cx).value().trim().is_empty();
+        let mut nav_list = v_flex()
+            .id("settings-nav-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_1();
         for page in Page::ALL {
             let active = self.tab == page && !searching;
             let icon = page.icon().size_4().text_color(if self.tab == page { primary } else { muted });
-            nav = nav.child(
+            nav_list = nav_list.child(
                 h_flex()
                     .id(("set-nav", page as usize))
                     .px_2p5()
@@ -485,6 +493,7 @@ impl Render for SettingsView {
                     })),
             );
         }
+        nav = nav.child(nav_list);
 
         let scroll = self.body_scroll.entry(self.tab).or_default().clone();
         let query = self.query_input.read(cx).value().trim().to_lowercase();
@@ -525,7 +534,12 @@ impl Render for SettingsView {
                                     .border_b_1()
                                     .border_color(border)
                                     .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(page_title))
-                                    .child(div().text_xs().text_color(muted).child("Esc")),
+                                    .child(
+                                        crate::ui::icon_close_btn("settings-close-top", tr("Закрыть настройки (Esc)"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let _ = this.workspace.update(cx, |ws, cx| ws.close_settings(window, cx));
+                                            })),
+                                    ),
                             )
                             .when_some(schema::save_error(), |d, e| {
                                 let text = trf("Настройки не сохранены: {}", &[&crate::i18n::say(&e)]);
@@ -938,20 +952,6 @@ impl SettingsView {
             None => v_flex(),
         };
 
-        let card_bg = crate::glass::panel(cx);
-        let card = move |title: &'static str, body: Div| {
-            v_flex()
-                .w_full()
-                .p_4()
-                .gap_3()
-                .rounded_lg()
-                .bg(card_bg)
-                .border_1()
-                .border_color(border)
-                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(tr(title)))
-                .child(body)
-        };
-
         let scale_card = v_flex()
             .gap_3()
             .child(
@@ -1086,17 +1086,22 @@ impl SettingsView {
         };
         let icon_packs = v_flex().gap_2().child(icon_packs).child(preview);
 
+        let theme_files = self.render_theme_files(dark, cx).into_any_element();
+        let glass_body = self.render_glass(&current, window, cx);
+        let motion_body = self.render_motion(cx);
+
         v_flex()
             .gap_4()
-            .child(card(
+            .child(self.settings_card(
                 "Тема и палитра",
                 v_flex()
                     .gap_3()
                     .child(modes)
                     .child(palettes)
-                    .child(self.render_theme_files(dark, cx)),
+                    .child(theme_files),
+                cx,
             ))
-            .child(card(
+            .child(self.settings_card(
                 "Цвета и скругление",
                 v_flex()
                     .gap_3()
@@ -1119,15 +1124,30 @@ impl SettingsView {
                             }),
                     )
                     .child(own)
+                    .child({
+                        let ratio = crate::design::tokens::contrast_ratio(
+                            crate::themes::rgb_u32(base[2]),
+                            crate::themes::rgb_u32(base[0]),
+                        );
+                        let ok = ratio >= 4.5;
+                        div()
+                            .text_xs()
+                            .text_color(if ok { cx.theme().success } else { cx.theme().warning })
+                            .child(trf(
+                                "Контраст текста: {}:1 ({})",
+                                &[&format!("{ratio:.1}"), &(if ok { "AA" } else { "< AA" })],
+                            ))
+                    })
                     .child(div().text_xs().text_color(muted).child(tr("Акцентный цвет")))
                     .child(accents)
                     .child(div().text_xs().text_color(muted).child(tr("Скругление углов")))
                     .child(radii),
+                cx,
             ))
-            .child(card("Стекло и металл", self.render_glass(&current, window, cx)))
-            .child(card("Шрифты", fonts_body))
-            .child(card("Движение", self.render_motion(cx)))
-            .child(card(
+            .child(self.settings_card("Стекло и металл", glass_body, cx))
+            .child(self.settings_card("Шрифты", fonts_body, cx))
+            .child(self.settings_card("Движение", motion_body, cx))
+            .child(self.settings_card(
                 "Масштаб и набор иконок",
                 v_flex()
                     .gap_3()
@@ -1135,6 +1155,7 @@ impl SettingsView {
                     .child(div().h(px(1.)).bg(border))
                     .child(div().text_xs().text_color(muted).child(tr("Набор иконок")))
                     .child(icon_packs),
+                cx,
             ))
     }
 
@@ -1142,7 +1163,7 @@ impl SettingsView {
     fn render_pack_preview(&self, value: &str, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
-        let px_size = px(PACK_PREVIEW_PX as f32);
+        let px_size = crate::ui::s(PACK_PREVIEW_PX as f32);
         let mut row = h_flex().gap_2().items_center().min_h(px_size + crate::ui::s(16.));
         if matches!(crate::icon_theme::parse_setting(value), crate::icon_theme::Mode::Builtin) {
             // The built-in pack draws its own icons: a folder and a generic file.
@@ -1663,7 +1684,13 @@ impl SettingsView {
             .items_start()
             .cursor_pointer()
             .hover(move |d| d.bg(accent))
-            .child(div().pt(crate::ui::s(2.)).child(Checkbox::new(SharedString::from(format!("{id}-box"))).checked(checked)))
+            .child(
+                div().pt(crate::ui::s(2.)).child(
+                    Checkbox::new(SharedString::from(format!("{id}-box")))
+                        .accessibility_label(tr(label))
+                        .checked(checked),
+                ),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -1741,7 +1768,7 @@ impl SettingsView {
             .child(row(
                 "cv-abr",
                 "Битрейт звука",
-                [128, 192, 256, 320].into_iter().map(|k| (k, format!("{k} kbit/s"))).collect(),
+                [128, 192, 256, 320].into_iter().map(|k| (k, trf("{} кбит/с", &[&k]))).collect(),
                 cfg.audio_kbps,
                 |c, v| c.audio_kbps = v,
                 cx,
@@ -1749,7 +1776,7 @@ impl SettingsView {
             .child(row(
                 "cv-gifw",
                 "Ширина GIF",
-                [320, 480, 640, 800].into_iter().map(|w| (w, format!("{w} px"))).collect(),
+                [320, 480, 640, 800].into_iter().map(|w| (w, trf("{} пикс.", &[&w]))).collect(),
                 cfg.gif_width,
                 |c, v| c.gif_width = v,
                 cx,

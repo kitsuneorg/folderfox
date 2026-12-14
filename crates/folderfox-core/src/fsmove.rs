@@ -8,15 +8,33 @@
 use std::io;
 use std::path::Path;
 
-/// Renames `src` to `dst`, failing with `AlreadyExists` if `dst` exists.
+/// Renames `src` to `dst` within the same filesystem/volume, failing with
+/// `AlreadyExists` if `dst` exists and `CrossesDevices` across volumes.
 ///
 /// - Linux: `renameat2(RENAME_NOREPLACE)` (atomic); falls back to an
 ///   existence check + rename when the kernel or filesystem lacks support.
 /// - Other Unix: existence check + rename (small race window).
-/// - Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
-///   (`MOVEFILE_COPY_ALLOWED` so cross-volume moves of files work).
+/// - Windows: `MoveFileExW` with flags `0` (strictly same-volume, never
+///   replaces and never silently falls back to copy+delete).
 pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     imp::rename_no_replace(src, dst)
+}
+
+/// True when `err` indicates a cross-device / cross-volume rename failure
+/// (`EXDEV` on Unix, `ERROR_NOT_SAME_DEVICE` on Windows).
+pub fn is_cross_device(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -75,8 +93,6 @@ mod imp {
     use super::*;
     use std::os::windows::ffi::OsStrExt as _;
 
-    const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
-
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -89,16 +105,19 @@ mod imp {
     pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
         let (s, d) = (wide(src), wide(dst));
         // SAFETY: both buffers are NUL-terminated UTF-16 and outlive the call.
-        let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), MOVEFILE_COPY_ALLOWED) };
+        // Flags = 0: strictly same-volume, never replaces, never copies.
+        let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), 0) };
         if ok != 0 {
             return Ok(());
         }
         let err = io::Error::last_os_error();
-        // ERROR_FILE_EXISTS (80) / ERROR_ALREADY_EXISTS (183)
-        if matches!(err.raw_os_error(), Some(80 | 183)) {
-            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        match err.raw_os_error() {
+            // ERROR_FILE_EXISTS (80) / ERROR_ALREADY_EXISTS (183)
+            Some(80 | 183) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+            // ERROR_NOT_SAME_DEVICE (17)
+            Some(17) => Err(io::Error::from(io::ErrorKind::CrossesDevices)),
+            _ => Err(err),
         }
-        Err(err)
     }
 }
 

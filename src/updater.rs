@@ -156,14 +156,61 @@ pub fn startup_guard() {
                 if std::process::Command::new(&target).args(args).spawn().is_ok() {
                     std::process::exit(0);
                 }
+                // Handoff failed: actually roll back from .bak before clearing pending_verify.
+                let mut restore_errs = Vec::new();
+                match kind {
+                    PackageKind::AppImage => {
+                        let bak = sidecar_path(&target, "bak");
+                        if bak.exists()
+                            && let Err(e) = std::fs::rename(&bak, &target)
+                        {
+                            restore_errs.push(format!("{}: {e}", bak.display()));
+                        }
+                    }
+                    PackageKind::WindowsZip | PackageKind::LinuxTar => {
+                        if let Some(dir) = target.parent()
+                            && let Ok(rd) = std::fs::read_dir(dir)
+                        {
+                            for entry in rd.flatten() {
+                                let p = entry.path();
+                                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                                    && let Some(orig) = name.strip_suffix(".bak")
+                                {
+                                    let dst = dir.join(orig);
+                                    if let Err(e) = std::fs::rename(&p, &dst) {
+                                        restore_errs.push(format!("{}: {e}", p.display()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if restore_errs.is_empty() {
+                    state.stage = "rolled_back".into();
+                    state.rollback_reason = Some(tr("Не удалось перезапустить обновлённый FolderFox").into());
+                } else {
+                    state.stage = "rollback_failed".into();
+                    state.rollback_reason = Some(trf(
+                        "Обновление не установлено, откат выполнен не полностью: {}",
+                        &[&restore_errs.join("; ")],
+                    ));
+                }
+                save_state(&state);
+                set_status_banner(state.rollback_reason);
             }
             Err(e) => {
                 if let Some(dir) = target.parent() {
                     let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
                 }
                 crate::debug_log!("updater: staged package rejected: {e}");
-                state.stage = "rolled_back".into();
-                state.rollback_reason = Some(trf("Обновление не установлено, выполнен откат: {}", &[&crate::i18n::say(&e)]));
+                let incomplete = e.contains("rollback_incomplete:");
+                state.stage = if incomplete { "rollback_failed".into() } else { "rolled_back".into() };
+                let clean = e.strip_prefix("rollback_incomplete: ").unwrap_or(&e);
+                state.rollback_reason = Some(if incomplete {
+                    trf("Обновление не установлено, откат выполнен не полностью: {}", &[&crate::i18n::say(clean)])
+                } else {
+                    trf("Обновление не установлено, выполнен откат: {}", &[&crate::i18n::say(clean)])
+                });
                 save_state(&state);
                 set_status_banner(state.rollback_reason);
             }
@@ -171,7 +218,7 @@ pub fn startup_guard() {
         return;
     }
 
-    if state.stage == "rolled_back" {
+    if state.stage == "rolled_back" || state.stage == "rollback_failed" {
         set_status_banner(state.rollback_reason);
     }
 }
@@ -411,24 +458,37 @@ fn install_appimage(target: &Path, bytes: &[u8]) -> Result<(), String> {
         std::fs::rename(target, &bak).map_err(|e| fail_new(format!("{}: {e}", target.display())))?;
     }
     if let Err(e) = std::fs::rename(&new, target) {
-        if had {
-            let _ = std::fs::rename(&bak, target);
+        let mut msg = fail_new(format!("{}: {e}", target.display()));
+        if had
+            && let Err(re) = std::fs::rename(&bak, target)
+        {
+            msg = format!("rollback_incomplete: {msg}; {} ({}: {re})", bak.display(), target.display());
         }
-        return Err(fail_new(format!("{}: {e}", target.display())));
+        return Err(msg);
     }
     if probe_binary(target, APPIMAGE_PROBE_TIMEOUT) {
         Ok(())
     } else {
-        let _ = std::fs::remove_file(target);
-        if had {
-            let _ = std::fs::rename(&bak, target);
+        let mut probs = Vec::new();
+        if let Err(e) = std::fs::remove_file(target) {
+            probs.push(format!("{}: {e}", target.display()));
         }
-        Err(tr("новая версия не запустилась").into())
+        if had
+            && let Err(e) = std::fs::rename(&bak, target)
+        {
+            probs.push(format!("{} -> {}: {e}", bak.display(), target.display()));
+        }
+        if probs.is_empty() {
+            Err(tr("новая версия не запустилась").into())
+        } else {
+            Err(format!("rollback_incomplete: {}; {}", tr("новая версия не запустилась"), probs.join("; ")))
+        }
     }
 }
 
 /// Writes every file as `<name>.new`, swaps them in (`<name>` -> `<name>.bak`),
-/// then probes `exe --verify-update`. Any failure restores every original.
+/// then probes `exe --verify-update`. Any failure restores every original and
+/// reports any backup that could not be restored.
 fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String> {
     for (path, bytes) in files {
         let new = sidecar_path(path, "new");
@@ -441,16 +501,25 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
     }
     // (path, had an original that is now at .bak)
     let mut swapped: Vec<(PathBuf, bool)> = Vec::new();
-    let rollback = |swapped: &[(PathBuf, bool)]| {
+    let rollback = |swapped: &[(PathBuf, bool)]| -> Vec<String> {
+        let mut probs = Vec::new();
         for (p, had) in swapped.iter().rev() {
-            let _ = std::fs::remove_file(p);
+            if let Err(e) = std::fs::remove_file(p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                probs.push(format!("{}: {e}", p.display()));
+            }
             if *had {
-                let _ = std::fs::rename(sidecar_path(p, "bak"), p);
+                let bak = sidecar_path(p, "bak");
+                if let Err(e) = std::fs::rename(&bak, p) {
+                    probs.push(format!("{} -> {}: {e}", bak.display(), p.display()));
+                }
             }
         }
         for (p, _) in files {
             let _ = std::fs::remove_file(sidecar_path(p, "new"));
         }
+        probs
     };
     for (path, _) in files {
         let bak = sidecar_path(path, "bak");
@@ -458,16 +527,21 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
         if had {
             let _ = std::fs::remove_file(&bak);
             if let Err(e) = std::fs::rename(path, &bak) {
-                rollback(&swapped);
-                return Err(format!("{}: {e}", path.display()));
+                let probs = rollback(&swapped);
+                let msg = format!("{}: {e}", path.display());
+                return Err(if probs.is_empty() { msg } else { format!("rollback_incomplete: {msg}; {}", probs.join("; ")) });
             }
         }
         if let Err(e) = std::fs::rename(sidecar_path(path, "new"), path) {
-            if had {
-                let _ = std::fs::rename(&bak, path);
+            let mut probs = Vec::new();
+            if had
+                && let Err(re) = std::fs::rename(&bak, path)
+            {
+                probs.push(format!("{} -> {}: {re}", bak.display(), path.display()));
             }
-            rollback(&swapped);
-            return Err(format!("{}: {e}", path.display()));
+            probs.extend(rollback(&swapped));
+            let msg = format!("{}: {e}", path.display());
+            return Err(if probs.is_empty() { msg } else { format!("rollback_incomplete: {msg}; {}", probs.join("; ")) });
         }
         swapped.push((path.clone(), had));
         #[cfg(unix)]
@@ -479,8 +553,13 @@ fn install_files(files: &[(PathBuf, Vec<u8>)], exe: &Path) -> Result<(), String>
     if probe_binary(exe, Duration::from_secs(5)) {
         Ok(())
     } else {
-        rollback(&swapped);
-        Err(tr("новая версия не запустилась (антивирус?)").into())
+        let probs = rollback(&swapped);
+        let base = tr("новая версия не запустилась (антивирус?)");
+        if probs.is_empty() {
+            Err(base.into())
+        } else {
+            Err(format!("rollback_incomplete: {base}; {}", probs.join("; ")))
+        }
     }
 }
 
@@ -789,6 +868,11 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     };
     // An older package still waiting there goes away: forget it first, or the
     // next start would miss its files.
+    if state.stage == "rollback_failed" {
+        return CheckOutcome::Error(
+            "previous update rollback was incomplete; resolve leftover .bak files before updating again".into(),
+        );
+    }
     if state.stage == "staged" {
         state.stage = "idle".into();
         save_state(&state);

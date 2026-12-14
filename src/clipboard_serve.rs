@@ -64,8 +64,10 @@ impl Payloads {
     }
 }
 
+pub const MAX_REQUEST_BYTES: usize = 8 << 20;
+
 /// Request for the helper: "cut" or "copy", " uri" when `text/uri-list` is
-/// wanted too, "\n", then the raw paths, NUL-terminated.
+/// wanted too, "\n", then the raw paths, each NUL-terminated.
 pub fn encode_request(paths: &[PathBuf], cut: bool, uri_list: bool) -> Vec<u8> {
     let mut out =
         format!("{}{}\n", if cut { "cut" } else { "copy" }, if uri_list { " uri" } else { "" }).into_bytes();
@@ -76,8 +78,11 @@ pub fn encode_request(paths: &[PathBuf], cut: bool, uri_list: bool) -> Vec<u8> {
     out
 }
 
-/// Returns (paths, cut, uri_list).
+/// Returns (paths, cut, uri_list). Rejects truncated or oversize requests.
 pub fn decode_request(data: &[u8]) -> Option<(Vec<PathBuf>, bool, bool)> {
+    if data.len() > MAX_REQUEST_BYTES {
+        return None;
+    }
     let nl = data.iter().position(|&b| b == b'\n')?;
     let (cut, uri_list) = match &data[..nl] {
         b"cut" => (true, false),
@@ -86,18 +91,29 @@ pub fn decode_request(data: &[u8]) -> Option<(Vec<PathBuf>, bool, bool)> {
         b"copy uri" => (false, true),
         _ => return None,
     };
-    let paths: Vec<PathBuf> = data[nl + 1..]
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| PathBuf::from(OsStr::from_bytes(s).to_os_string()))
-        .collect();
+    let body = &data[nl + 1..];
+    // Every path must end with NUL; missing trailing NUL indicates truncation.
+    let body = body.strip_suffix(&[0])?;
+    if body.is_empty() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for s in body.split(|&b| b == 0) {
+        if s.is_empty() {
+            return None;
+        }
+        paths.push(PathBuf::from(OsStr::from_bytes(s).to_os_string()));
+    }
     (!paths.is_empty()).then_some((paths, cut, uri_list))
 }
 
 /// Helper entry point; returns the process exit code.
 pub fn run() -> i32 {
     let mut data = Vec::new();
-    if std::io::stdin().take(8 << 20).read_to_end(&mut data).is_err() {
+    if std::io::stdin().take((MAX_REQUEST_BYTES + 1) as u64).read_to_end(&mut data).is_err() {
+        return report(false);
+    }
+    if data.len() > MAX_REQUEST_BYTES {
         return report(false);
     }
     let Some((paths, cut, uri_list)) = decode_request(&data) else { return report(false) };
@@ -265,4 +281,26 @@ pub fn wait_ack(mut out: impl Read + Send + 'static, limit: std::time::Duration)
         let _ = tx.send(buf[..n].starts_with(b"ok"));
     });
     rx.recv_timeout(limit).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_truncated_and_oversize_requests() {
+        let ok = encode_request(&[PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")], false, true);
+        let (paths, cut, uri) = decode_request(&ok).unwrap();
+        assert_eq!(paths, vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
+        assert!(!cut && uri);
+        // Truncated before final NUL must be rejected.
+        assert!(decode_request(&ok[..ok.len() - 1]).is_none());
+        // Empty entry between NULs must be rejected.
+        assert!(decode_request(b"copy\n/tmp/a\0\0").is_none());
+        // Oversize payload must be rejected.
+        let mut big = b"copy\n".to_vec();
+        big.resize(MAX_REQUEST_BYTES + 1, b'a');
+        big.push(0);
+        assert!(decode_request(&big).is_none());
+    }
 }

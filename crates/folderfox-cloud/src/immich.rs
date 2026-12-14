@@ -509,8 +509,9 @@ pub fn download(p: &CloudProfile, entry: &RemoteEntry, dest: &Path, progress: &d
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let (mut out, guard) = crate::ExclusivePart::create(dest)?;
     copy_with(&mut resp.body_mut().as_reader(), &mut out, progress)?;
+    guard.keep();
     Ok(())
 }
 
@@ -532,8 +533,9 @@ pub fn download_thumbnail(p: &CloudProfile, entry: &RemoteEntry, dest: &Path) ->
         let _ = std::fs::create_dir_all(parent);
     }
     use std::io::Read as _;
-    let mut out = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    let (mut out, guard) = crate::ExclusivePart::create(dest)?;
     std::io::copy(&mut resp.body_mut().as_reader().take(THUMB_MAX), &mut out).map_err(|e| e.to_string())?;
+    guard.keep();
     Ok(())
 }
 

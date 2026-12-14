@@ -91,9 +91,26 @@ fn items(cx: &App) -> Vec<Item> {
         haystack: format!("{} {}", a.label, a.row()).to_lowercase().chars().collect(),
         plugin: Some(a),
     });
+    let ui = crate::settings::General::get(cx).ui;
+    let allowed = |id: &str| match id {
+        "OpenDiskUsage" => ui.feat_disk_usage,
+        "OpenDownloads" => crate::downloads_ui::offered(cx),
+        "OpenShelf" | "AddToShelf" => ui.feat_shelf,
+        "OpenTagPicker" => ui.feat_tags,
+        "OpenOrganizer" => ui.feat_organizer,
+        "OpenGitPanel" => ui.feat_git,
+        "OpenRecycleBin" => ui.feat_recycle,
+        "OpenCloudManager" => ui.feat_clouds,
+        "OpenLocalSend" => ui.feat_localsend,
+        "OpenSpeedTest" => ui.feat_speedtest,
+        "FindDuplicates" => ui.feat_dupes,
+        "OpenTerminal" => ui.feat_terminal,
+        "OpenPalette" => false,
+        _ => true,
+    };
     keymap::rows(cx)
         .into_iter()
-        .filter(|(id, ..)| *id != "OpenPalette")
+        .filter(|(id, ..)| allowed(id))
         .map(|(id, label, group, keys, _)| {
             let ru = defs.iter().find(|d| d.id == id).map(|d| d.label).unwrap_or(label);
             // Both the shown and the Russian label are searchable.
@@ -204,19 +221,22 @@ impl Render for Palette {
         let matches = self.matches(cx);
         self.selected = self.selected.min(matches.len().saturating_sub(1));
         let theme = cx.theme();
-        let (active, muted) = (theme.list_active, theme.muted_foreground);
+        let (active, hover, muted) = (theme.list_active, theme.list_hover, theme.muted_foreground);
         let count = matches.len();
+        let path_is_primary = path_jump.is_some() && count == 0;
         v_flex()
             .gap_2()
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| match ev.keystroke.key.as_str() {
                 "down" => {
                     this.selected = (this.selected + 1).min(count.saturating_sub(1));
                     this.scroll.scroll_to_item(this.selected);
+                    cx.stop_propagation();
                     cx.notify();
                 }
                 "up" => {
                     this.selected = this.selected.saturating_sub(1);
                     this.scroll.scroll_to_item(this.selected);
+                    cx.stop_propagation();
                     cx.notify();
                 }
                 _ => {}
@@ -230,7 +250,8 @@ impl Render for Palette {
                         .px_2()
                         .py_1()
                         .rounded_md()
-                        .bg(active)
+                        .when(path_is_primary, |r| r.bg(active))
+                        .when(!path_is_primary, |r| r.hover(move |s| s.bg(hover)))
                         .cursor_pointer()
                         .child(div().text_sm().child(trf("Перейти к пути: {}", &[&target])))
                         .on_click(cx.listener(move |_, _, window, cx| {
@@ -245,8 +266,19 @@ impl Render for Palette {
                     .max_h(crate::ui::s(list_h))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .when(count == 0 && !path_is_primary, |list| {
+                        list.child(
+                            div()
+                                .px_2()
+                                .py_4()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(tr("Ничего не найдено")),
+                        )
+                    })
                     .children(matches.into_iter().enumerate().map(|(row, ix)| {
                         let it = &self.items[ix];
+                        let is_sel = row == self.selected;
                         h_flex()
                             .id(("palette-row", row))
                             .h(crate::ui::s(PALETTE_ROW_H))
@@ -255,17 +287,15 @@ impl Render for Palette {
                             .gap_3()
                             .rounded_md()
                             .cursor_pointer()
-                            .when(row == self.selected, |d| d.bg(active))
+                            .when(is_sel, |d| d.bg(active))
+                            .when(!is_sel, |d| d.hover(move |s| s.bg(hover)))
                             .child(div().text_sm().flex_shrink_0().child(it.label.clone()))
                             .child(div().text_xs().text_color(muted).truncate().child(tr(it.group)))
                             .child(div().flex_1())
-                            .when(!it.keys.is_empty(), |d| {
-                                d.child(div().text_xs().text_color(muted).flex_shrink_0().child(it.keys.clone()))
-                            })
+                            .when(!it.keys.is_empty(), |d| d.child(crate::ui::kbd(it.keys.clone(), cx)))
                             .on_click(cx.listener(move |this, _, window, cx| this.run(ix, window, cx)))
                     })),
             )
-            .child(div().text_xs().text_color(muted).child(tr("↑↓ — выбор, Enter — выполнить, Esc — закрыть")))
     }
 }
 

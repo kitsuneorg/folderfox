@@ -47,6 +47,7 @@ gpui_kit::actions!(
         DeletePermanently,
         CopyFiles,
         CopyPath,
+        CopyNames,
         OpenInNewWindow,
         CutFiles,
         PasteFiles,
@@ -64,6 +65,8 @@ gpui_kit::actions!(
         ExtendPageUp,
         ExtendPageDown,
         SelectAll,
+        InvertSelection,
+        SelectSameExt,
         ClearSelection,
         SelectLeft,
         SelectRight,
@@ -104,14 +107,6 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
-    pub const ALL: [ViewMode; 6] = [
-        ViewMode::Details,
-        ViewMode::List,
-        ViewMode::Cards,
-        ViewMode::Grid,
-        ViewMode::Columns,
-        ViewMode::Timeline,
-    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -154,13 +149,13 @@ const LEVELS: [Level; 18] = [
     Level { kind: ViewKind::Tiles, cell_w: 240., cell_h: 52., visual: 32. },
     Level { kind: ViewKind::Tiles, cell_w: 246., cell_h: 56., visual: 40. },
     Level { kind: ViewKind::Tiles, cell_w: 250., cell_h: 60., visual: 49. },
-    Level { kind: ViewKind::Icons, cell_w: 90., cell_h: 98., visual: 55. },
-    Level { kind: ViewKind::Icons, cell_w: 100., cell_h: 110., visual: 70. },
-    Level { kind: ViewKind::Icons, cell_w: 112., cell_h: 126., visual: 86. },
-    Level { kind: ViewKind::Icons, cell_w: 130., cell_h: 144., visual: 103. },
-    Level { kind: ViewKind::Icons, cell_w: 150., cell_h: 164., visual: 124. },
-    Level { kind: ViewKind::Icons, cell_w: 170., cell_h: 186., visual: 150. },
-    Level { kind: ViewKind::Icons, cell_w: 190., cell_h: 206., visual: 170. },
+    Level { kind: ViewKind::Icons, cell_w: 90., cell_h: 101., visual: 55. },
+    Level { kind: ViewKind::Icons, cell_w: 100., cell_h: 116., visual: 70. },
+    Level { kind: ViewKind::Icons, cell_w: 112., cell_h: 132., visual: 86. },
+    Level { kind: ViewKind::Icons, cell_w: 130., cell_h: 149., visual: 103. },
+    Level { kind: ViewKind::Icons, cell_w: 150., cell_h: 170., visual: 124. },
+    Level { kind: ViewKind::Icons, cell_w: 170., cell_h: 196., visual: 150. },
+    Level { kind: ViewKind::Icons, cell_w: 190., cell_h: 216., visual: 170. },
     Level { kind: ViewKind::Icons, cell_w: 220., cell_h: 236., visual: 190. },
 ];
 impl Level {
@@ -1194,6 +1189,7 @@ pub struct FilePane {
     timeline: timeline::Timeline,
     /// The disk analyzer, while the pane shows its page.
     disk_view: Option<Entity<crate::disk_usage::DiskView>>,
+    _disk_sub: Option<Subscription>,
     downloads_view: Option<Entity<crate::downloads_ui::DownloadsView>>,
     _rebuild_task: Option<Task<()>>,
     /// Lazily loaded Windows Property System column values keyed by full path.
@@ -1344,6 +1340,7 @@ impl FilePane {
             rows_rev: 0,
             timeline: Default::default(),
             disk_view: None,
+            _disk_sub: None,
             downloads_view: None,
             _rebuild_task: None,
             _name_sub: None,
@@ -1611,10 +1608,10 @@ impl FilePane {
     fn mark_color(&self, e: &Entry, cx: &App) -> Option<Hsla> {
         let theme = cx.theme();
         Some(match self.marks.get(&e.key())? {
-            Mark::Only => gpui_kit::rgb(0x22c55e).into(),
+            Mark::Only => theme.success,
             Mark::Newer => theme.primary,
             Mark::Older => theme.muted_foreground,
-            Mark::Differs => gpui_kit::rgb(0xf59e0b).into(),
+            Mark::Differs => theme.warning,
         })
     }
 
@@ -1637,16 +1634,25 @@ impl FilePane {
     }
 
     /// A small coloured git status letter after the name.
-    fn git_badge(&self, e: &Entry) -> Option<AnyElement> {
+    fn git_badge(&self, e: &Entry, cx: &App) -> Option<AnyElement> {
         let c = *self.git.get(&e.name).filter(|c| **c != '!')?;
-        let color: Hsla = match c {
-            'M' => gpui_kit::rgb(0xd29922),
-            'A' | '?' => gpui_kit::rgb(0x3fb950),
-            'D' | 'U' => gpui_kit::rgb(0xf85149),
-            _ => gpui_kit::rgb(0x58a6ff),
-        }
-        .into();
-        Some(div().text_size(crate::ui::s(LIST_SMALL)).text_color(color).flex_shrink_0().child(if c == '?' { "U".into() } else { c.to_string() }).into_any_element())
+        let theme = cx.theme();
+        let color = match c {
+            'M' => theme.warning,
+            'A' | '?' => theme.success,
+            'D' | 'U' => theme.danger,
+            _ => theme.info,
+        };
+        Some(
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(crate::ui::s(LIST_SMALL))
+                .text_color(color)
+                .flex_shrink_0()
+                .child(if c == '?' { "U".into() } else { c.to_string() })
+                .into_any_element(),
+        )
     }
 
     fn toggle_group(&mut self, title: &str, cx: &mut Context<Self>) {
@@ -1697,10 +1703,11 @@ impl FilePane {
         self.sel_paths_cache = None;
     }
 
-    pub fn summary(&self) -> String {
-        // Pages of their own (home, disk usage, downloads): the file count
-        // of the pane says nothing about what they show.
-        if self.disk_view.is_some() || self.downloads_view.is_some() || (fs::is_home(&self.path) && self.search.is_none()) {
+    pub fn summary(&self, cx: &App) -> String {
+        if let Some(dv) = &self.disk_view {
+            return dv.read(cx).status_text();
+        }
+        if self.downloads_view.is_some() || (fs::is_home(&self.path) && self.search.is_none()) {
             return String::new();
         }
         if let Some(err) = &self.error {
@@ -1718,6 +1725,8 @@ impl FilePane {
         // A filter on: what it is and how to drop it, next to the numbers.
         if !l.filter.is_empty() && self.search.is_none() {
             s.push_str(&trf("  ·  фильтр «{}», Esc — сбросить", &[&l.filter]));
+        } else if self.filter_spec().is_active() && self.search.is_none() {
+            s.push_str(&format!("  ·  {}", tr("фильтр активен")));
         }
         match &self.sel_stats {
             (0, _, _) => {}
@@ -1792,7 +1801,7 @@ impl FilePane {
         cx.try_global::<CutMarks>().is_some_and(|c| !c.0.is_empty() && c.0.contains(&self.entry_path(e)))
     }
 
-    fn entry_path(&self, e: &Entry) -> PathBuf {
+    pub(crate) fn entry_path(&self, e: &Entry) -> PathBuf {
         if let Some(full) = e.full() {
             return full.clone();
         }
@@ -1998,11 +2007,15 @@ impl FilePane {
         }
         if !crate::disk_usage::is_page(&path) {
             self.disk_view = None;
+            self._disk_sub = None;
         } else if let Some(view) = self.disk_view.clone().filter(|_| fresh) {
             view.update(cx, |v, cx| v.show(&path, cx));
         } else if self.disk_view.is_none() {
             let (pane, focus) = (cx.entity().downgrade(), self.focus_handle.clone());
-            self.disk_view = Some(cx.new(|cx| crate::disk_usage::DiskView::new(pane, focus, &path, cx)));
+            let dv = cx.new(|cx| crate::disk_usage::DiskView::new(pane, focus, &path, cx));
+            let sub = cx.observe(&dv, |_, _, cx| cx.emit(PaneEvent::Changed));
+            self.disk_view = Some(dv);
+            self._disk_sub = Some(sub);
         }
         self.fresh = fresh;
         self.reveal = fresh;
@@ -2526,7 +2539,7 @@ impl FilePane {
 
     /// Selected entries in display order. Costs the size of the selection,
     /// not of the folder: it runs on every frame (status bar, drag payload).
-    fn selected_entries(&self) -> Vec<&Entry> {
+    pub(crate) fn selected_entries(&self) -> Vec<&Entry> {
         let l = &self.listing;
         let mut rows: Vec<usize> = self.selected.iter().filter_map(|k| l.row_index.get(k).copied()).collect();
         rows.sort_unstable();
@@ -3367,6 +3380,58 @@ impl FilePane {
         cx.notify();
     }
 
+    fn on_invert_selection(&mut self, _: &InvertSelection, _: &mut Window, cx: &mut Context<Self>) {
+        let prev = std::mem::take(&mut self.selected);
+        self.selected = self
+            .listing
+            .rows
+            .iter()
+            .map(|&i| self.listing.view[i].key())
+            .filter(|k| !prev.contains(k))
+            .collect();
+        self.refresh_sel_stats();
+        cx.emit(PaneEvent::Changed);
+        cx.notify();
+    }
+
+    fn on_select_same_ext(&mut self, _: &SelectSameExt, _: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self
+            .cursor
+            .and_then(|r| self.listing.rows.get(r).copied())
+            .map(|i| &self.listing.view[i])
+            .or_else(|| self.selected_entries().into_iter().next());
+        let Some(anchor) = anchor else { return };
+        let want_dir = anchor.is_dir;
+        let want_ext = anchor.ext.to_lowercase();
+        self.selected = self
+            .listing
+            .rows
+            .iter()
+            .map(|&i| &self.listing.view[i])
+            .filter(|e| {
+                if want_dir {
+                    e.is_dir
+                } else {
+                    !e.is_dir && e.ext.to_lowercase() == want_ext
+                }
+            })
+            .map(|e| e.key())
+            .collect();
+        self.refresh_sel_stats();
+        cx.emit(PaneEvent::Changed);
+        cx.notify();
+    }
+
+    fn on_copy_names(&mut self, _: &CopyNames, window: &mut Window, cx: &mut Context<Self>) {
+        let names: Vec<String> = self.selected_entries().into_iter().map(|e| e.name.clone()).collect();
+        if names.is_empty() {
+            return;
+        }
+        let multi = names.len() > 1;
+        cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+        window.push_notification(if multi { tr("Имена скопированы") } else { tr("Имя скопировано") }, cx);
+    }
+
     fn on_clear_selection(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
         // Escape first ends middle-button autoscroll.
         if self.autoscroll.is_some() {
@@ -3823,7 +3888,8 @@ impl FilePane {
         // Only the button deletes: Enter (the dialog's Confirm action) does
         // nothing here, as a key pressed by habit must not destroy files.
         // Esc cancels.
-        window.open_centered(cx, move |dialog, _, _| {
+        window.open_centered(cx, move |dialog, _, cx| {
+            let paths_for_label = paths.clone();
             let (pane, paths) = (pane.clone(), paths.clone());
             let confirm = {
                 let (pane, paths) = (pane, paths);
@@ -3840,13 +3906,40 @@ impl FilePane {
                 }
             };
             let on_click = confirm;
+            let preview_names: Vec<String> = paths_for_label.iter().take(4).map(|p| fs::display_name(p)).collect();
+            let body = if count == 1 {
+                let single = preview_names.first().cloned().unwrap_or_default();
+                div()
+                    .text_sm()
+                    .child(if in_trash {
+                        trf("Удалить «{}» навсегда? Отменить нельзя.", &[&single])
+                    } else {
+                        trf("Удалить «{}» навсегда? Корзина не используется, отменить нельзя.", &[&single])
+                    })
+                    .into_any_element()
+            } else {
+                let extra = count.saturating_sub(preview_names.len());
+                v_flex()
+                    .gap_1p5()
+                    .child(div().text_sm().child(if in_trash {
+                        trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count])
+                    } else {
+                        trf("Объектов: {} в папке «{}». Корзина не используется, отменить нельзя.", &[&count, &place])
+                    }))
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .pl_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .children(preview_names.into_iter().map(|n| div().truncate().child(n)))
+                            .when(extra > 0, |d| d.child(trf("и ещё {}", &[&extra]))),
+                    )
+                    .into_any_element()
+            };
             dialog
                 .title(tr("Удалить навсегда?"))
-                .child(if in_trash {
-                    trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count])
-                } else {
-                    trf("Объектов: {} в папке «{}». Корзина не используется, отменить нельзя.", &[&count, &place])
-                })
+                .child(body)
                 .on_ok(|_, _, _| false)
                 .on_cancel(|_, _, _| true)
                 .footer(
@@ -4265,10 +4358,33 @@ impl FilePane {
     }
 
     fn open_name_dialog(&mut self, mode: NameMode, window: &mut Window, cx: &mut Context<Self>) {
-        let (title, initial) = match &mode {
-            NameMode::Rename(path) => (tr("Переименовать"), fs::display_name(path)),
-            NameMode::NewFolder => (tr("Новая папка"), tr("Новая папка").to_string()),
-            NameMode::NewFile(kind) => (tr("Новый файл"), crate::new_file::default_name(kind)),
+        let (title, initial, ok_label, select_stem) = match &mode {
+            NameMode::Rename(path) => {
+                let name = fs::display_name(path);
+                let is_dir = self
+                    .listing
+                    .entries
+                    .iter()
+                    .find(|e| self.entry_path(e) == *path)
+                    .map(|e| e.is_dir)
+                    .unwrap_or(false);
+                let stem_end = if is_dir {
+                    name.len()
+                } else {
+                    name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len())
+                };
+                (tr("Переименовать"), name, tr("Переименовать"), Some(stem_end))
+            }
+            NameMode::NewFolder => {
+                let name = tr("Новая папка").to_string();
+                let len = name.len();
+                (tr("Новая папка"), name, tr("Создать"), Some(len))
+            }
+            NameMode::NewFile(kind) => {
+                let name = crate::new_file::default_name(kind);
+                let stem_end = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
+                (tr("Новый файл"), name, tr("Создать"), Some(stem_end))
+            }
         };
         let whole = matches!(mode, NameMode::Rename(_)).then(|| initial.clone());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
@@ -4287,6 +4403,9 @@ impl FilePane {
         let id = window.open_centered(cx, move |dialog, window, cx| {
             if first_render.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
+                if let Some(end) = select_stem {
+                    input.update(cx, |st, cx| st.set_selections(vec![(0..end, false)], cx));
+                }
             }
             let pane = pane.clone();
             // However it closes (Cancel, Esc, OK), this dialog's state goes:
@@ -4325,7 +4444,7 @@ impl FilePane {
                                 window.close_dialog(cx);
                             }),
                         )
-                        .child(Button::new("name-ok").primary().label("OK").on_click(
+                        .child(Button::new("name-ok").primary().label(ok_label).on_click(
                             move |_, window, cx| {
                                 let _ = pane.update(cx, |pane, cx| pane.commit_name(window, cx));
                             },
@@ -5059,7 +5178,10 @@ impl FilePane {
         // Where a drag of the name's edge starts from.
         let name_now = name_w.unwrap_or((list_w - self.other_columns_w(&cols, shown, cx)).max(cols.width(COL_NAME)));
         let drop_bg = theme.drag_border;
-        let order = std::iter::once(COL_NAME).chain(cols.order()).filter(move |c| shown[*c]);
+        let order: Vec<usize> = std::iter::once(COL_NAME).chain(cols.order()).filter(|c| shown[*c]).collect();
+        let prop_cols = crate::prop_chooser::active_columns(cx);
+        let last_own = order.last().copied();
+        let has_props = !prop_cols.is_empty();
         h_flex()
             .h(crate::ui::s(28.))
             .flex_shrink_0()
@@ -5070,7 +5192,7 @@ impl FilePane {
             .border_color(border)
             .text_size(crate::ui::s(LIST_SMALL))
             .text_color(muted)
-            .children(order.map(|c| {
+            .children(order.into_iter().map(|c| {
                 let width = if c == COL_NAME { name_now } else { cols.width(c) };
                 h_flex()
                     .id(("th", c))
@@ -5118,8 +5240,7 @@ impl FilePane {
                             .right_0()
                             .h_full()
                             .w(crate::ui::s(6.))
-                            .border_r_1()
-                            .border_color(border)
+                            .when(has_props || Some(c) != last_own, |d| d.border_r_1().border_color(border))
                             .cursor_col_resize()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -5135,7 +5256,7 @@ impl FilePane {
                             ),
                     )
             }))
-            .children(crate::prop_chooser::active_columns(cx).into_iter().enumerate().map(|(pi, col)| {
+            .children(prop_cols.into_iter().enumerate().map(|(pi, col)| {
                 h_flex()
                     .id(("th-prop", pi))
                     .w(crate::ui::s(col.width))
@@ -5376,7 +5497,7 @@ impl FilePane {
         {
             c
         } else if h.entry.is_dir {
-            rgb(0xe3b341).into()
+            theme.warning
         } else {
             muted
         };
@@ -5576,7 +5697,7 @@ impl FilePane {
                             let selected = self.selected.contains(e.key_ref().as_ref());
                             let is_cursor = focused && self.cursor_shown && self.cursor == Some(row);
                             let mark = self.mark_color(&e, cx);
-                            let badge = self.git_badge(&e);
+                            let badge = self.git_badge(&e, cx);
                             let ignored = self.git_ignored(&e);
                             let cut = self.is_cut(&e, cx);
                             let size_text = self.size_label(&e);
@@ -5598,7 +5719,7 @@ impl FilePane {
                                 .when(selected, |d| d.bg(active))
                                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                                 .when(e.hidden, |d| d.opacity(0.55))
-                                .when(ignored, |d| d.opacity(0.45).italic())
+                                .when(ignored, |d| d.opacity(0.5))
                                 .when(cut, |d| d.opacity(0.45))
                                 .overflow_hidden();
                             let cell = if level.kind == ViewKind::List {
@@ -5623,9 +5744,43 @@ impl FilePane {
                                         .child(div().text_size(crate::ui::s(LIST_SMALL)).text_color(muted).child(size_text)),
                                 )
                             } else {
-                                base.flex().flex_col().items_center().gap_1()
-                                    .child(div().size(visual).flex().items_center().justify_center().child(pic))
-                                    .child(name_el(&e, false, true, cx).w_full().text_size(crate::ui::s(LIST_SMALL)).justify_center())
+                                let label_str = {
+                                    let show_ext = crate::settings::General::get(cx).show_extensions;
+                                    let shown = e.shown(show_ext);
+                                    let full = if e.link { format!("↪ {shown}") } else { shown.to_owned() };
+                                    let budget = ((level.cell_w / crate::ui::scale() / 6.5) * 2.0).max(16.0) as usize;
+                                    let chars: Vec<char> = full.chars().collect();
+                                    if chars.len() > budget {
+                                        if crate::settings::General::get(cx).cut_names_in_middle {
+                                            let tail = (budget / 3).max(5);
+                                            let head = budget.saturating_sub(tail + 1);
+                                            let a: String = chars[..head].iter().collect();
+                                            let b: String = chars[chars.len() - tail..].iter().collect();
+                                            format!("{a}…{b}")
+                                        } else {
+                                            let a: String = chars[..budget.saturating_sub(1)].iter().collect();
+                                            format!("{a}…")
+                                        }
+                                    } else {
+                                        full
+                                    }
+                                };
+                                base.flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(div().size(visual).flex_shrink_0().flex().items_end().justify_center().child(pic))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(crate::ui::s(30.))
+                                            .overflow_hidden()
+                                            .text_size(crate::ui::s(LIST_SMALL))
+                                            .line_height(crate::ui::s(15.))
+                                            .text_center()
+                                            .when(e.broken, |d| d.text_color(cx.theme().danger))
+                                            .child(label_str),
+                                    )
                             };
                             row_el = row_el.child(self.item_handlers(cell, row, &e, selected, &selection, drop_bg, true, cx));
                         }
@@ -5718,7 +5873,7 @@ impl FilePane {
                 let selected = self.selected.contains(e.key_ref().as_ref());
                 let is_cursor = focused && self.cursor_shown && self.cursor == Some(row);
                 let mark = self.mark_color(&e, cx);
-                let badge = self.git_badge(&e);
+                let badge = self.git_badge(&e, cx);
                 let ignored = self.git_ignored(&e);
                 let cut = self.is_cut(&e, cx);
                 let size_text = self.size_label(&e);
@@ -5743,6 +5898,7 @@ impl FilePane {
                 } else {
                     None
                 };
+                let mono = cx.theme().mono_font_family.clone();
                 let el = h_flex()
                     .id(("row", row))
                     // For screen readers: an item named by the file, its
@@ -5758,13 +5914,15 @@ impl FilePane {
                     .h(row_h)
                     .px_1()
                     .rounded_sm()
+                    .border_1()
+                    .border_color(if is_cursor && side_active { active_border.opacity(0.65) } else { transparent_black() })
                     .border_l_2()
-                    .border_color(if (selected && side_active) || is_cursor { active_border } else { transparent_black() })
+                    .when(selected && side_active, |d| d.border_color(active_border))
                     .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
                     .when(selected, |d| d.bg(active))
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                     .when(e.hidden, |d| d.opacity(0.55))
-                    .when(ignored, |d| d.opacity(0.45).italic())
+                    .when(ignored, |d| d.opacity(0.5))
                     .when(cut, |d| d.opacity(0.45))
                     .child(
                         h_flex()
@@ -5807,7 +5965,11 @@ impl FilePane {
                             },
                             _ => size_text.clone().into(),
                         };
-                        cell(c).when(c == COL_SIZE, |d| d.text_right()).text_color(muted).child(text)
+                        cell(c)
+                            .when(c == COL_SIZE, |d| d.text_right())
+                            .when(c == COL_SIZE || c == COL_MODIFIED, |d| d.font_family(mono.clone()))
+                            .text_color(muted)
+                            .child(text)
                     }))
                     .children(prop_cols.iter().enumerate().map(|(pi, col)| {
                         let text = prop_vals
@@ -6142,6 +6304,9 @@ impl Render for FilePane {
                     this.copy_paths(paths, window, cx);
                 }
             }))
+            .on_action(cx.listener(Self::on_copy_names))
+            .on_action(cx.listener(Self::on_invert_selection))
+            .on_action(cx.listener(Self::on_select_same_ext))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_delete))
@@ -6454,20 +6619,29 @@ struct Band {
 fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
     match mode {
         NameMode::Rename(old) if fs::display_name(old) == name => Ok(()),
-        // std::fs::rename replaces an existing target on Windows; refuse,
-        // except for a case-only change of the same file.
-        NameMode::Rename(old)
-            if crate::util::name_key(&fs::display_name(old)) != crate::util::name_key(name)
-                && std::fs::symlink_metadata(old.with_file_name(name)).is_ok() =>
-        {
-            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, trf("«{}» уже существует", &[&name])))
-        }
         // Phones (MTP) have no file system paths: the shell renames there.
         NameMode::Rename(old) if fs::is_shell_path(old) => ops::shell_rename(old, name),
         NameMode::NewFolder if fs::is_shell_path(dir) => ops::shell_new_folder(dir, name),
         NameMode::Rename(old) => {
             let to = old.with_file_name(name);
-            let res = std::fs::rename(old, &to);
+            // Case-only rename on case-insensitive Windows targets the same
+            // entry, so `rename_no_replace` would fail with AlreadyExists.
+            let case_only = cfg!(windows)
+                && crate::util::name_key(&fs::display_name(old)) == crate::util::name_key(name);
+            let res = if case_only {
+                std::fs::rename(old, &to)
+            } else {
+                folderfox_core::fsmove::rename_no_replace(old, &to).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            trf("«{}» уже существует", &[&name]),
+                        )
+                    } else {
+                        e
+                    }
+                })
+            };
             if res.is_ok() {
                 crate::tags::queue_moves(&[(old.clone(), to.clone())]);
                 crate::history::record(crate::history::UndoEntry::Rename { from: old.clone(), to });

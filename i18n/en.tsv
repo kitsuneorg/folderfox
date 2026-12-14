@@ -727,6 +727,51 @@ zstd здесь только с быстрым уровнем	zstd is only avail
 Повторено перемещение ({})	Redone move ({})
 Отменено перемещение ({})	Undone move ({})
 Скопированные файлы не найдены	Copied files not found
+Замены нельзя отменить ({}). Файлы оставлены в назначении.	Replacements cannot be undone ({}). Files were kept at the destination.
+Отменено частично. Замены оставлены в назначении ({}). {}	Partially undone. Replacements kept at the destination ({}). {}
+Пустые папки на сервере оставлены (WebDAV не поддерживает безопасное удаление только пустой папки)	Empty folders on the server were kept (WebDAV cannot safely delete only empty folders)
+«{}» изменился после сохранения: исходник в облаке сохранён	"{}" changed after saving: remote source kept
+{} (ссылка пропущена)	{} (symlink skipped)
+{} (спецфайл пропущен)	{} (special file skipped)
+не удалось открыть временный файл для синхронизации	could not open temporary file for sync
+S3: папка не пуста	S3: folder is not empty
+Не удалось перезапустить обновлённый FolderFox	Could not restart updated FolderFox
+Обновление не установлено, откат выполнен не полностью: {}	Update was not installed; rollback was incomplete: {}
+Уже есть подготовленный импорт настроек — перезапустите приложение	A settings import is already staged — restart the app first
+Ошибка удаления пустой папки FTP: {}	FTP rmdir error: {}
+S3: пустой корень XML <{}/>	S3: empty XML root <{}/>
+S3: неполный XML-ответ	S3: incomplete XML response
+S3: некорректный UTF-8: {}	S3: invalid UTF-8: {}
+S3: несовпадение закрывающего тега XML	S3: mismatched XML end tag
+S3: слишком большой ответ	S3: response too large
+S3: обрезанный XML	S3: truncated XML
+S3: неожиданный корень XML <{}>	S3: unexpected XML root <{}>
+S3: лишний корневой элемент XML	S3: unexpected extra XML root
+SFTP RMDIR: символическая ссылка	SFTP RMDIR: symlink
+Не удалось запустить таймер предпросмотра: {}	preview watchdog spawn failed: {}
+Некорректный каталог импорта	invalid import directory
+Неизвестный файл настроек: {}	unknown settings file: {}
+Неполный откат: {}; {}	rollback_incomplete: {}; {}
+Удалить «{}» навсегда? Отменить нельзя.	Delete "{}" permanently? This cannot be undone.
+Удалить «{}» навсегда? Корзина не используется, отменить нельзя.	Delete "{}" permanently? The Recycle Bin is not used and this cannot be undone.
+и ещё {}	and {} more
+Разрешение	Dimensions
+Свернуть/развернуть боковую панель	Collapse/expand sidebar
+Колонки свойств	Property columns
+Тест скорости	Speed test
+Полка: {}	Shelf: {}
+Закрыть настройки (Esc)	Close settings (Esc)
+Контраст текста: {}:1 ({})	Text contrast: {}:1 ({})
+Дисков: {}	Drives: {}
+Закрыть просмотр	Close preview
+Отправить	Push
+Репозиторий не доверен: хуки и автостатус отключены	Repository is not trusted: hooks and auto-status are disabled
+Доверять	Trust
+Палитра команд ({})	Command palette ({})
+Инструменты	Tools
+Корзина  {}	Recycle Bin  {}
+фильтр активен	filter active
+Развернуть панель  {}	Expand sidebar  {}
 Копии отправлены в корзину ({})	Copies moved to trash ({})
 отменено	cancelled
 недопустимое имя в архиве	invalid name in archive
@@ -1450,7 +1495,7 @@ Shell-скрипт	Shell script
 Показать всё	Show everything
 Содержимое	Contents
 Последнее изменение	Last change
-Что можно удалить	What could go
+Что можно удалить	Reclaimable space
 В корзину перемещено: {}, {}	Moved to the bin: {}, {}
 файлов: {}	files: {}
 нет доступа	no access
@@ -2294,3 +2339,30 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Файлы и папки с атрибутом Windows «Скрытый» (и с точкой в начале имени, если они скрыты).	Files and folders with the Windows Hidden attribute.
 Файлы и папки, имя которых начинается с точки (например, .gitignore, .env).	Files and folders whose names start with a dot (e.g. .gitignore, .env).
 Пауза	Pause
+Открыть в новой вкладке	Open in new tab
+Дублировать вкладку	Duplicate tab
+Закрыть другие вкладки	Close other tabs
+Закрыть вкладки справа	Close tabs to the right
+Поменять панели местами	Swap panes
+Открыть эту папку в другой панели	Open this folder in other pane
+Открыть в другой панели	Open in other pane
+Инвертировать выделение	Invert selection
+Выделить с тем же расширением	Select same extension
+Копировать имена	Copy names
+Имя скопировано	Name copied
+Имена скопированы	Names copied
+Предыдущий откат обновления завершился не полностью; разберите оставшиеся файлы .bak перед новым обновлением	previous update rollback was incomplete; resolve leftover .bak files before updating again
+файл изменился сразу после сохранения	file changed right after saving
+Удалить правило	Delete rule
+Удалить ветку	Delete branch
+Убрать с полки	Remove from Shelf
+Откройте две разные папки в двухпанельном режиме для сравнения	Open two different folders in dual-pane mode to compare
+Палитра команд ({})	Command palette ({})
+Терракотовый	Terracotta
+Убрать из индекса	Unstage
+Откатить изменения	Discard changes
+Добавить в индекс	Stage
+Отправлено на {}	Sent to {}
+Коммит создан	Commit created
+Для этой папки пока нет правил	No rules for this folder yet
+Этот компьютер	This PC

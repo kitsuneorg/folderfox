@@ -23,7 +23,7 @@ use crate::i18n::{tr, trf};
 use crate::ops::LinkKind;
 use crate::settings::{General, UiConfig};
 use crate::pane::{
-    AddToShelf, CopyFiles, CopyPath, OpenInNewWindow, CreateArchive, CutFiles, DeletePermanently, DeleteToTrash, ExtractHere,
+    AddToShelf, CopyFiles, CopyNames, CopyPath, OpenInNewWindow, CreateArchive, CutFiles, DeletePermanently, DeleteToTrash, ExtractHere,
     ExtractToFolder, FilePane, NewFolder, Open, OpenTagPicker, PasteFiles, QuickLook, Refresh,
     Rename, RotateImageCcw, RotateImageCw, ShowProperties, ToggleHidden,
 };
@@ -243,7 +243,9 @@ type Flag = fn(&mut UiConfig) -> &mut bool;
 
 /// The rows that can be moved or hidden: id, label, switch, only on Windows.
 /// "Open", deleting for good and the strip on top always stay.
-pub const ROWS: [(&str, &str, Option<Flag>, bool); 26] = [
+pub const ROWS: [(&str, &str, Option<Flag>, bool); 29] = [
+    ("new-tab", "Открыть в новой вкладке", None, false),
+    ("other-pane", "Открыть в другой панели", None, false),
     ("new-window", "Открыть в новом окне", None, false),
     ("quick-look", "Быстрый просмотр", None, false),
     ("open-with", "Открыть с помощью", None, false),
@@ -251,6 +253,7 @@ pub const ROWS: [(&str, &str, Option<Flag>, bool); 26] = [
     ("run-as", "Запуск от имени администратора", Some(|u| &mut u.feat_run_as_admin), true),
     ("location", "Расположение файла", Some(|u| &mut u.feat_open_location), false),
     ("copy-path", "Копировать путь", None, false),
+    ("copy-names", "Копировать имена", None, false),
     ("link", "Создать ссылку", None, false),
     ("extract", "Распаковать", None, false),
     ("pack", "Создать архив…", None, false),
@@ -534,6 +537,8 @@ fn selection_menu(
     // Open.
     rows.action("open", "Открыть", Lucide::FolderOpen, Open);
     if any_dir {
+        rows.action("new-tab", "Открыть в новой вкладке", Lucide::FolderPlus, crate::workspace::OpenInNewTab);
+        rows.action("other-pane", "Открыть в другой панели", Lucide::Columns2, crate::workspace::OpenInOtherPane);
         rows.action("new-window", "Открыть в новом окне", Lucide::AppWindow, OpenInNewWindow);
     }
     if ui.feat_quicklook {
@@ -570,6 +575,7 @@ fn selection_menu(
     // Path, links, archives, conversions.
     rows.group();
     rows.action("copy-path", "Копировать путь", Lucide::Clipboard, CopyPath);
+    rows.action("copy-names", "Копировать имена", Lucide::Clipboard, CopyNames);
     if !spec.links.is_empty() {
         let (links, files, pane) = (spec.links.clone(), files.clone(), pane.clone());
         rows.put("link", move |menu, window, cx| {

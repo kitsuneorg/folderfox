@@ -345,10 +345,24 @@ pub(super) fn same_path(a: &Path, b: &Path) -> bool {
         || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
 }
 
+thread_local! {
+    static JOB_WINDOW_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn with_window<R>(win: u64, f: impl FnOnce() -> R) -> R {
+    JOB_WINDOW_OVERRIDE.with(|c| {
+        let prev = c.replace(Some(win));
+        let out = f();
+        c.set(prev);
+        out
+    })
+}
+
 pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
+    let window = JOB_WINDOW_OVERRIDE.with(|c| c.get()).unwrap_or_else(crate::ui::active_window);
     Job {
         id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
-        window: crate::ui::active_window(),
+        window,
         kind: JobKind::Transfer,
         op,
         dest: dest.clone(),
@@ -890,32 +904,20 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
     }
     let mut done = Done::default();
     let result = run_job_undo_into(job, sources, dest, &mut done);
+    // Invalidate older undo entries whose destinations were replaced by this job.
+    crate::history::invalidate_replaced(&done.replaced_targets);
     // A job that stopped halfway still leaves what it did undoable.
     let entry = match result {
         Ok(entry) => entry,
         Err(e) => {
             for entry in done.entries() {
-                match &entry {
-                    crate::history::UndoEntry::Move(pairs)
-                    | crate::history::UndoEntry::MoveMerge { moves: pairs, .. } => {
-                        crate::tags::queue_moves(pairs);
-                    }
-                    _ => {}
-                }
-                crate::history::record(entry);
+                record_transfer(entry);
             }
             return Err(e);
         }
     };
     if let Some(entry) = entry {
-        match &entry {
-            crate::history::UndoEntry::Move(pairs)
-            | crate::history::UndoEntry::MoveMerge { moves: pairs, .. } => {
-                crate::tags::queue_moves(pairs);
-            }
-            _ => {}
-        }
-        crate::history::record(entry);
+        record_transfer(entry);
     }
     let skipped = std::mem::take(&mut *job.skipped.lock().unwrap_or_else(|e| e.into_inner()));
     match skipped.first() {
@@ -926,6 +928,18 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
         )),
         None => Ok(()),
     }
+}
+
+fn record_transfer(entry: crate::history::UndoEntry) {
+    use crate::history::UndoEntry;
+    let inner = match &entry {
+        UndoEntry::Partial { reversible: Some(inner), .. } => inner.as_ref(),
+        other => other,
+    };
+    if let UndoEntry::Move(pairs) | UndoEntry::MoveMerge { moves: pairs, .. } = inner {
+        crate::tags::queue_moves(pairs);
+    }
+    crate::history::record(entry);
 }
 
 impl Job {
@@ -939,30 +953,142 @@ fn is_special(kind: std::fs::FileType) -> bool {
     !kind.is_file() && !kind.is_dir() && !kind.is_symlink()
 }
 
-/// What a job has finished so far, for undo when it stops halfway: items
-/// moved whole or file by file, and files it wrote fresh (a copy, or a move
-/// whose source could not be removed).
+/// What a job has finished so far, for undo when it stops halfway or finishes:
+/// single source of truth for moves, copies, created dirs and replacements,
+/// indexed by destination path for O(1) revocation on intra-job replacement.
 #[derive(Default, Debug)]
 pub(super) struct Done {
-    pub(super) moves: Vec<(PathBuf, PathBuf)>,
-    pub(super) copied_files: Vec<crate::history::CopiedFile>,
+    moves: Vec<Option<(PathBuf, PathBuf)>>,
+    move_by_dst: HashMap<String, usize>,
+    copied_files: Vec<Option<crate::history::CopiedFile>>,
+    copy_by_dst: HashMap<String, usize>,
     pub(super) copied_dirs: Vec<PathBuf>,
+    moved_dirs: Vec<PathBuf>,
+    replacements: usize,
+    replaced_parents: std::collections::HashSet<PathBuf>,
+    replaced_targets: Vec<PathBuf>,
+}
+
+fn with_replacements(entry: Option<crate::history::UndoEntry>, replacements: usize) -> Option<crate::history::UndoEntry> {
+    if replacements == 0 {
+        return entry;
+    }
+    Some(crate::history::UndoEntry::Partial { reversible: entry.map(Box::new), replacements })
 }
 
 impl Done {
+    fn record_move(&mut self, from: PathBuf, to: PathBuf) {
+        let key = crate::util::path_key(&to);
+        let idx = self.moves.len();
+        self.moves.push(Some((from, to)));
+        self.move_by_dst.insert(key, idx);
+    }
+
+    fn record_copy(&mut self, cf: crate::history::CopiedFile) {
+        let key = crate::util::path_key(&cf.path);
+        let idx = self.copied_files.len();
+        self.copied_files.push(Some(cf));
+        self.copy_by_dst.insert(key, idx);
+    }
+
+    fn mark_parent_replaced(&mut self, from: &Path) {
+        for parent in from.ancestors().skip(1) {
+            if !self.replaced_parents.insert(parent.to_owned()) {
+                break;
+            }
+        }
+    }
+
+    /// Notes that `to` was overwritten by `from` and revokes any earlier undo
+    /// ownership of `to` within this same job so Undo never moves the new
+    /// contents back to an earlier item's source.
+    fn replaced(&mut self, from: &Path, to: &Path) {
+        self.replacements += 1;
+        self.replaced_targets.push(to.to_owned());
+        self.mark_parent_replaced(from);
+        let key = crate::util::path_key(to);
+        if let Some(idx) = self.move_by_dst.remove(&key)
+            && let Some((prev_from, _)) = self.moves[idx].take()
+        {
+            self.mark_parent_replaced(&prev_from);
+        }
+        if let Some(idx) = self.copy_by_dst.remove(&key) {
+            self.copied_files[idx].take();
+        }
+    }
+
+    fn live_moves(&self) -> impl Iterator<Item = &(PathBuf, PathBuf)> {
+        self.moves.iter().flatten()
+    }
+
     pub(super) fn entries(self) -> Vec<crate::history::UndoEntry> {
         let mut out = Vec::new();
-        if !self.copied_files.is_empty() || !self.copied_dirs.is_empty() {
+        let copied_files: Vec<_> = self.copied_files.into_iter().flatten().collect();
+        let moves: Vec<_> = self.moves.into_iter().flatten().collect();
+        if !copied_files.is_empty() || !self.copied_dirs.is_empty() {
             out.push(crate::history::UndoEntry::CopyManifest {
-                files: self.copied_files,
+                files: copied_files,
                 dirs: self.copied_dirs,
             });
         }
         // Last on the stack: undone first.
-        if !self.moves.is_empty() {
-            out.push(crate::history::UndoEntry::Move(self.moves));
+        if !self.moved_dirs.is_empty() {
+            out.push(crate::history::UndoEntry::MoveMerge {
+                moves,
+                created_dirs: self.moved_dirs,
+                pruned_dirs: Vec::new(),
+            });
+        } else if !moves.is_empty() {
+            out.push(crate::history::UndoEntry::Move(moves));
+        }
+        if self.replacements > 0 {
+            let last = out.pop();
+            out.extend(with_replacements(last, self.replacements));
         }
         out
+    }
+}
+
+/// Creates `dir` and any missing ancestors via `create_dir`, refusing to
+/// traverse symlinks or junctions, and records only newly created dirs.
+fn ensure_dir_no_symlink(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("{}: существует не папка", dir.display()),
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = dir.parent() {
+        ensure_dir_no_symlink(parent, created)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {
+            created.push(dir.to_owned());
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let m = std::fs::symlink_metadata(dir)?;
+            if m.file_type().is_symlink() || !m.is_dir() {
+                Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("{}: существует не папка", dir.display()),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -979,26 +1105,36 @@ pub(super) fn run_job_undo_into(
     dest: &Path,
     done: &mut Done,
 ) -> Result<Option<crate::history::UndoEntry>, String> {
+    let entry = run_planned_job(job, sources, dest, done)?;
+    Ok(with_replacements(entry, done.replacements))
+}
+
+fn run_planned_job(
+    job: &Job,
+    sources: &[PathBuf],
+    dest: &Path,
+    done: &mut Done,
+) -> Result<Option<crate::history::UndoEntry>, String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     // Plan: every file with its target, and the folders to create.
     let mut files: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut moved_roots: Vec<PathBuf> = Vec::new();
     let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
-    // Undo records only what this job really created: a skipped, renamed
-    // ("keep both"), replaced or merged target must never be trashed or
-    // moved back by undo, as it may be the user's own file.
-    let mut undo_copied_files: Vec<crate::history::CopiedFile> = Vec::new();
-    let mut undo_created_dirs: Vec<PathBuf> = Vec::new();
-    let mut undo_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
     // Top-level folders: (source, target, target existed before the job).
     let mut root_dirs: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
-    // Top-level files and links: source -> final target if written fresh.
-    let mut root_files: Vec<PathBuf> = Vec::new();
-    let mut fresh: HashMap<PathBuf, PathBuf> = HashMap::new();
     // Exact source directories that entered the plan (so skipped dirs and
     // newly created external empty dirs are never pruned on Move cleanup).
     let mut src_dirs_to_prune: Vec<PathBuf> = Vec::new();
+    // Detect multiple sources targeting the same destination root before the
+    // first rename: colliding roots must go item-by-item so Undo never moves
+    // files from source B back into source A.
+    let mut target_counts: HashMap<String, usize> = HashMap::with_capacity(sources.len());
+    for src in sources {
+        if let Some(name) = src.file_name() {
+            let key = crate::util::path_key(&dest.join(name));
+            *target_counts.entry(key).or_insert(0) += 1;
+        }
+    }
 
     for src in sources {
         if !job.proceed() {
@@ -1006,29 +1142,26 @@ pub(super) fn run_job_undo_into(
         }
         let name = src.file_name().ok_or(tr("плохое имя"))?;
         let mut target = dest.join(name);
+        let colliding = target_counts.get(&crate::util::path_key(&target)).copied().unwrap_or(0) > 1;
         if job.op == FileOp::Move && same_path(src, &target) {
-            moved_roots.push(src.clone());
             continue;
         }
         if job.op == FileOp::Move
+            && !colliding
             && std::fs::symlink_metadata(&target).is_err()
             && folderfox_core::fsmove::rename_no_replace(src, &target).is_ok()
         {
             // Same volume: a rename is the whole move.
-            moved_roots.push(src.clone());
-            done.moves.push((src.clone(), target.clone()));
-            undo_moves.push((src.clone(), target));
+            done.record_move(src.clone(), target);
             continue;
         }
         // Another file system: the system `cp -a` keeps owners, xattrs and
         // ACLs; the source goes only once the copy is whole.
-        if job.op == FileOp::Move {
+        if job.op == FileOp::Move && !colliding {
             match super::mv::move_item(job, src, &target)? {
                 super::mv::Moved::NotDone => {}
                 super::mv::Moved::Moved => {
-                    moved_roots.push(src.clone());
-                    done.moves.push((src.clone(), target.clone()));
-                    undo_moves.push((src.clone(), target));
+                    done.record_move(src.clone(), target);
                     continue;
                 }
                 // The whole copy is there, some of the source stayed: undo
@@ -1036,7 +1169,9 @@ pub(super) fn run_job_undo_into(
                 // the copy may hold the only version of what moved).
                 super::mv::Moved::Partial { moved, why } => {
                     let at = |root: &Path, rel: &Path| if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) };
-                    done.moves.extend(moved.iter().map(|rel| (at(src, rel), at(&target, rel))));
+                    for rel in &moved {
+                        done.record_move(at(src, rel), at(&target, rel));
+                    }
                     return Err(why);
                 }
             }
@@ -1045,25 +1180,38 @@ pub(super) fn run_job_undo_into(
         if meta.file_type().is_symlink() {
             if same_path(src, &target) {
                 if job.op == FileOp::Move {
-                    moved_roots.push(src.clone());
                     continue;
                 }
                 target = imp::unique_name(&target);
             }
-            root_files.push(src.clone());
             links.push((src.clone(), target));
         } else if meta.is_dir() {
+            let mut root_colliding = colliding;
             if same_path(src, &target) {
                 // Copying a folder into its own parent makes "foo (копия)/" instead of writing inside `foo/`.
                 target = imp::unique_name(&target);
+                let cnt = target_counts.entry(crate::util::path_key(&target)).or_insert(0);
+                *cnt += 1;
+                if *cnt > 1 {
+                    root_colliding = true;
+                }
             } else if job.op == FileOp::Move && std::fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir()) {
                 match job.decide_between(src, &target) {
                     Conflict::Skip => continue,
-                    Conflict::Rename => target = imp::unique_name(&target),
+                    Conflict::Rename => {
+                        target = imp::unique_name(&target);
+                        let cnt = target_counts.entry(crate::util::path_key(&target)).or_insert(0);
+                        *cnt += 1;
+                        if *cnt > 1 {
+                            root_colliding = true;
+                        }
+                    }
                     Conflict::Replace => return Err(format!("{}: существует файл с таким именем", target.display())),
                 }
             }
-            root_dirs.push((src.clone(), target.clone(), std::fs::symlink_metadata(&target).is_ok()));
+            if !root_colliding {
+                root_dirs.push((src.clone(), target.clone(), std::fs::symlink_metadata(&target).is_ok()));
+            }
             let mut stack = vec![(src.clone(), target)];
             *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
             while let Some((from, to)) = stack.pop() {
@@ -1098,7 +1246,6 @@ pub(super) fn run_job_undo_into(
         } else if is_special(meta.file_type()) {
             job.skip(src.clone());
         } else {
-            root_files.push(src.clone());
             files.push((src.clone(), target, meta.len()));
         }
     }
@@ -1111,14 +1258,8 @@ pub(super) fn run_job_undo_into(
         if !job.proceed() {
             return Err(tr("отменено").into());
         }
-        let existed_dir = std::fs::symlink_metadata(d).is_ok();
-        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-        if !existed_dir {
-            undo_created_dirs.push(d.clone());
-            if job.op == FileOp::Copy {
-                done.copied_dirs.push(d.clone());
-            }
-        }
+        let target_vec = if job.op == FileOp::Copy { &mut done.copied_dirs } else { &mut done.moved_dirs };
+        ensure_dir_no_symlink(d, target_vec).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     #[allow(unused_mut)]
     for (from, mut to) in links {
@@ -1176,13 +1317,17 @@ pub(super) fn run_job_undo_into(
                 };
                 match pub_res {
                     Ok(()) => {
+                        if replaced {
+                            done.replaced(&from, &to);
+                        }
                         if job.op == FileOp::Move {
                             let unchanged = src_stamp.as_ref().is_some_and(|s| {
                                 std::fs::symlink_metadata(&from).ok().map(|m| FileStamp::of(&m)) == Some(s.clone())
                             });
-                            if !unchanged {
+                            let copy_ok = std::fs::read_link(&to).ok().as_deref() == Some(target.as_path());
+                            if !unchanged || !copy_ok || !job.proceed() {
                                 if !replaced {
-                                    done.copied_files.push(crate::history::CopiedFile::from_disk(to, None));
+                                    done.record_copy(crate::history::CopiedFile::from_link(to, target));
                                 }
                                 return Err(crate::i18n::trf(
                                     "«{}» изменился во время переноса: исходник сохранён",
@@ -1191,20 +1336,17 @@ pub(super) fn run_job_undo_into(
                             }
                             if let Err(e) = std::fs::remove_file(&from) {
                                 if !replaced {
-                                    done.copied_files.push(crate::history::CopiedFile::from_disk(to, None));
+                                    done.record_copy(crate::history::CopiedFile::from_link(to, target));
                                 }
                                 return Err(format!("{}: {e}", from.display()));
                             }
                         }
                         if !replaced {
                             if job.op == FileOp::Move {
-                                done.moves.push((from.clone(), to.clone()));
+                                done.record_move(from.clone(), to.clone());
                             } else {
-                                let cf = crate::history::CopiedFile::from_disk(to.clone(), None);
-                                done.copied_files.push(cf.clone());
-                                undo_copied_files.push(cf);
+                                done.record_copy(crate::history::CopiedFile::from_link(to, target));
                             }
-                            fresh.insert(from.clone(), to);
                         }
                         break;
                     }
@@ -1291,12 +1433,19 @@ pub(super) fn run_job_undo_into(
         let Some((replaced, receipt)) = copied else {
             return Err(format!("{}: файл постоянно меняется", to.display()));
         };
+        if replaced {
+            done.replaced(&from, &to);
+        }
         if job.op == FileOp::Move {
-            // Prove the source at `from` is still the exact version we copied before unlinking it.
-            let same_source = source_still_matches(&from, &receipt, &mut buf);
-            if !same_source {
+            // Prove BOTH source and published copy still match the exact identity
+            // and contents copied before unlinking the original.
+            let both_ok = source_and_copy_still_match(job, &from, &to, &receipt, &mut buf);
+            if !both_ok {
                 if !replaced {
-                    done.copied_files.push(crate::history::CopiedFile::from_disk(to, receipt.sha256));
+                    done.record_copy(crate::history::CopiedFile::from_disk(to, receipt.sha256));
+                }
+                if job.cancel.load(Ordering::Relaxed) {
+                    return Err(tr("отменено").into());
                 }
                 return Err(crate::i18n::trf(
                     "«{}» изменился во время переноса: исходник сохранён",
@@ -1305,13 +1454,18 @@ pub(super) fn run_job_undo_into(
             }
             if let Err(e) = std::fs::remove_file(&from) {
                 #[cfg(windows)]
-                let removed = if let Ok(m) = std::fs::metadata(&from) {
+                let removed = if let Ok(m) = std::fs::symlink_metadata(&from) {
                     let mut perms = m.permissions();
                     if perms.readonly() {
                         #[allow(clippy::permissions_set_readonly_false)]
                         perms.set_readonly(false);
                         let _ = std::fs::set_permissions(&from, perms);
-                        std::fs::remove_file(&from).is_ok()
+                        if std::fs::remove_file(&from).is_ok() {
+                            true
+                        } else {
+                            relock_if_same(&from, &m);
+                            false
+                        }
                     } else {
                         false
                     }
@@ -1322,7 +1476,7 @@ pub(super) fn run_job_undo_into(
                 let removed = false;
                 if !removed {
                     if !replaced {
-                        done.copied_files.push(crate::history::CopiedFile::from_disk(to, receipt.sha256));
+                        done.record_copy(crate::history::CopiedFile::from_disk(to, receipt.sha256));
                     }
                     return Err(format!("{}: {e}", from.display()));
                 }
@@ -1330,13 +1484,10 @@ pub(super) fn run_job_undo_into(
         }
         if !replaced {
             if job.op == FileOp::Move {
-                done.moves.push((from.clone(), to.clone()));
+                done.record_move(from.clone(), to.clone());
             } else {
-                let cf = crate::history::CopiedFile::from_disk(to.clone(), receipt.sha256);
-                done.copied_files.push(cf.clone());
-                undo_copied_files.push(cf);
+                done.record_copy(crate::history::CopiedFile::from_disk(to.clone(), receipt.sha256));
             }
-            fresh.insert(from.clone(), to);
         }
         job.done_files.fetch_add(1, Ordering::Relaxed);
     }
@@ -1347,40 +1498,60 @@ pub(super) fn run_job_undo_into(
     // A move removes only the exact source directories that entered the move plan
     // (deepest first), never touching skipped folders or newly created external dirs.
     if job.op == FileOp::Move {
+        // Only recreate parents needed by reversible items. A move in another
+        // root must not resurrect a folder emptied solely by replacements.
+        let mut replacement_only = done.replaced_parents.clone();
+        if !replacement_only.is_empty() {
+            for (from, _) in done.live_moves() {
+                for parent in from.ancestors().skip(1) {
+                    replacement_only.remove(parent);
+                }
+            }
+        }
         let mut pruned_src_dirs = Vec::new();
         for dir in src_dirs_to_prune.into_iter().rev() {
-            if std::fs::remove_dir(&dir).is_ok() {
+            if std::fs::remove_dir(&dir).is_ok() && !replacement_only.contains(&dir) {
                 pruned_src_dirs.push(dir);
             }
         }
         pruned_src_dirs.reverse();
-        // Collapse a whole folder into one Move entry only when it was newly created
-        // and completely emptied; every other moved item (including merged folders!)
-        // is taken from the authoritative `done.moves` log.
-        let mut collapsed_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let pruned_set: std::collections::HashSet<String> =
+            pruned_src_dirs.iter().map(|p| crate::util::path_key(p)).collect();
+        // Collapse a whole folder into one Move entry only when it was newly created,
+        // non-colliding, and actually pruned by this job; every other moved item is
+        // taken from the authoritative `done` log in O(N * depth).
+        let mut collapsed_dsts: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut collapsed_srcs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut undo_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (src, target, existed) in &root_dirs {
-            if !existed && std::fs::symlink_metadata(src).is_err() {
+            let sk = crate::util::path_key(src);
+            if !existed
+                && !done.replaced_parents.contains(src)
+                && pruned_set.contains(&sk)
+                && std::fs::symlink_metadata(src).is_err()
+            {
                 undo_moves.push((src.clone(), target.clone()));
-                collapsed_roots.push((src.clone(), target.clone()));
+                collapsed_srcs.insert(sk);
+                collapsed_dsts.insert(crate::util::path_key(target));
             }
         }
-        for (from, to) in &done.moves {
-            if collapsed_roots.iter().any(|(_, r)| to == r || to.starts_with(r)) {
+        let under_any = |p: &Path, set: &std::collections::HashSet<String>| {
+            !set.is_empty() && p.ancestors().any(|a| set.contains(&crate::util::path_key(a)))
+        };
+        for (from, to) in done.moves.iter_mut().filter_map(Option::take) {
+            if under_any(&to, &collapsed_dsts) {
                 continue;
             }
-            if !undo_moves.iter().any(|(f, t)| f == from && t == to) {
-                undo_moves.push((from.clone(), to.clone()));
-            }
+            undo_moves.push((from, to));
         }
-        let extra_created: Vec<PathBuf> = undo_created_dirs
+        let extra_created: Vec<PathBuf> = std::mem::take(&mut done.moved_dirs)
             .into_iter()
-            .filter(|d| !collapsed_roots.iter().any(|(_, r)| d == r || d.starts_with(r)))
+            .filter(|d| !under_any(d, &collapsed_dsts))
             .collect();
         let extra_pruned: Vec<PathBuf> = pruned_src_dirs
             .into_iter()
-            .filter(|d| !collapsed_roots.iter().any(|(s, _)| d == s || d.starts_with(s)))
+            .filter(|d| !under_any(d, &collapsed_srcs))
             .collect();
-        let _ = &root_files;
         if !extra_created.is_empty() || !extra_pruned.is_empty() {
             Ok(Some(crate::history::UndoEntry::MoveMerge {
                 moves: undo_moves,
@@ -1391,11 +1562,12 @@ pub(super) fn run_job_undo_into(
             Ok((!undo_moves.is_empty()).then_some(crate::history::UndoEntry::Move(undo_moves)))
         }
     } else {
-        let _ = &fresh;
-        Ok((!undo_copied_files.is_empty() || !undo_created_dirs.is_empty()).then_some(
+        let copied_files: Vec<_> = done.copied_files.iter_mut().filter_map(Option::take).collect();
+        let copied_dirs = std::mem::take(&mut done.copied_dirs);
+        Ok((!copied_files.is_empty() || !copied_dirs.is_empty()).then_some(
             crate::history::UndoEntry::CopyManifest {
-                files: undo_copied_files,
-                dirs: undo_created_dirs,
+                files: copied_files,
+                dirs: copied_dirs,
             },
         ))
     }
@@ -1449,36 +1621,69 @@ impl FileStamp {
             written: m.last_write_time(),
         }
     }
+
+    /// Checks whether `after_rename` is the same file as `self` after an atomic
+    /// publish (`rename`), ignoring fields that the filesystem legitimately
+    /// updates on rename: `ctime` on Unix and `creation_time` on Windows (NTFS
+    /// file tunneling restores a recently deleted name's creation time).
+    fn same_published_file(&self, after_rename: &Self) -> bool {
+        if self.len != after_rename.len || self.modified != after_rename.modified {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.dev != after_rename.dev
+            || self.ino != after_rename.ino
+            || self.mtime_ns != after_rename.mtime_ns
+        {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.written != after_rename.written {
+            return false;
+        }
+        true
+    }
 }
 
 struct CopyReceipt {
     src_stamp: Option<FileStamp>,
+    dst_stamp: Option<FileStamp>,
     bytes_copied: u64,
     sha256: Option<[u8; 32]>,
 }
 
-/// Verifies that `from` still matches the exact identity and contents copied before Move deletes it.
-fn source_still_matches(from: &Path, receipt: &CopyReceipt, buf: &mut [u8]) -> bool {
+fn verify_one_side(
+    job: &Job,
+    path: &Path,
+    expected_stamp: Option<&FileStamp>,
+    expected_bytes: u64,
+    expected_hash: Option<[u8; 32]>,
+    buf: &mut [u8],
+) -> bool {
     use sha2::Digest as _;
     use std::io::Read as _;
-    let Ok(now_meta) = std::fs::symlink_metadata(from) else {
+    if !job.proceed() {
+        return false;
+    }
+    let Some(stamp) = expected_stamp else {
         return false;
     };
-    if !now_meta.is_file() || now_meta.len() != receipt.bytes_copied {
+    let Ok(now_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !now_meta.is_file() || now_meta.len() != expected_bytes || FileStamp::of(&now_meta) != *stamp {
         return false;
     }
-    if let Some(expected) = &receipt.src_stamp
-        && FileStamp::of(&now_meta) != *expected
-    {
-        return false;
-    }
-    if let Some(expected_hash) = receipt.sha256 {
-        let Ok(mut f) = std::fs::File::open(from) else {
+    if let Some(expected_hash) = expected_hash {
+        let Ok(mut f) = std::fs::File::open(path) else {
             return false;
         };
         let mut hasher = sha2::Sha256::new();
         let mut total = 0u64;
         loop {
+            if !job.proceed() {
+                return false;
+            }
             match f.read(buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -1488,14 +1693,30 @@ fn source_still_matches(from: &Path, receipt: &CopyReceipt, buf: &mut [u8]) -> b
                 Err(_) => return false,
             }
         }
-        if total != receipt.bytes_copied || hasher.finalize().as_slice() != expected_hash.as_slice() {
+        if total != expected_bytes || hasher.finalize().as_slice() != expected_hash.as_slice() {
             return false;
         }
     }
-    true
+    // Re-check path identity after the hash pass so an atomic rename-over during
+    // hashing is caught before unlink.
+    let Ok(after_meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    after_meta.is_file() && after_meta.len() == expected_bytes && FileStamp::of(&after_meta) == *stamp
+}
+
+/// Verifies that BOTH `from` and the published copy `to` still match the exact
+/// identity and contents copied, and that the job was not cancelled, before Move unlinks `from`.
+fn source_and_copy_still_match(job: &Job, from: &Path, to: &Path, receipt: &CopyReceipt, buf: &mut [u8]) -> bool {
+    verify_one_side(job, from, receipt.src_stamp.as_ref(), receipt.bytes_copied, receipt.sha256, buf)
+        && verify_one_side(job, to, receipt.dst_stamp.as_ref(), receipt.bytes_copied, receipt.sha256, buf)
+        && job.proceed()
+        && std::fs::symlink_metadata(from).ok().map(|m| FileStamp::of(&m)) == receipt.src_stamp
+        && std::fs::symlink_metadata(to).ok().map(|m| FileStamp::of(&m)) == receipt.dst_stamp
 }
 
 /// Copies `from` to `to` without ever replacing an existing `to` (fails with `AlreadyExists`).
+#[cfg(test)]
 pub(super) fn copy_file(job: &Job, from: &Path, to: &Path, buf: &mut [u8]) -> std::io::Result<()> {
     copy_file_checked(job, from, to, buf, None).map(|_| ())
 }
@@ -1510,7 +1731,7 @@ pub(super) fn copy_then_check_source_for_move_test(
     let mut buf = [0u8; 32];
     let receipt = copy_file_checked(job, from, to, &mut buf, None).expect("copy succeeded");
     mutate_before_unlink();
-    source_still_matches(from, &receipt, &mut buf)
+    source_and_copy_still_match(job, from, to, &receipt, &mut buf)
 }
 
 fn copy_file_checked(
@@ -1556,6 +1777,7 @@ fn copy_file_via_checked(
     let mut unlocked: Option<std::fs::Metadata> = None;
     let mut bytes_copied = 0u64;
     let mut hasher = Some(sha2::Sha256::new());
+    let mut part_stamp: Option<FileStamp> = None;
     let result = (|| -> std::io::Result<()> {
         loop {
             if !job.proceed() {
@@ -1584,6 +1806,9 @@ fn copy_file_via_checked(
         if let Some(m) = &meta {
             let _ = std::fs::set_permissions(&part, m.permissions());
         }
+        // Capture the exact identity of our `.part` file BEFORE publishing it so
+        // post-publish verification proves `to` is still our file (not swapped).
+        part_stamp = std::fs::symlink_metadata(&part).ok().map(|m| FileStamp::of(&m));
         if let Some(expected) = replace_expected {
             // Explicit Replace: verify target still matches the version the user agreed to replace.
             match std::fs::symlink_metadata(to) {
@@ -1607,7 +1832,10 @@ fn copy_file_via_checked(
                     }
                     std::fs::rename(&part, to).map_err(|e| {
                         step_error(e, tr("замена (прежний файл сохранён)"), to)
-                    })
+                    })?;
+                    // Invalidate history immediately on replace (before sync_parent_dir can fail).
+                    crate::history::invalidate_replaced(std::slice::from_ref(&to.to_path_buf()));
+                    Ok(())
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     folderfox_core::fsmove::rename_no_replace(&part, to).map_err(|e| {
@@ -1646,12 +1874,15 @@ fn copy_file_via_checked(
     {
         super::mv::sync_parent_dir(parent).map_err(|e| step_error(e, tr("сохранение под своим именем"), parent))?;
     }
+    let dst_stamp = std::fs::symlink_metadata(to).ok().map(|m| FileStamp::of(&m)).filter(|post| {
+        part_stamp.as_ref().is_none_or(|pre| pre.same_published_file(post))
+    });
     let sha256 = hasher.map(|h| {
         let mut out = [0u8; 32];
         out.copy_from_slice(&h.finalize());
         out
     });
-    Ok(CopyReceipt { src_stamp, bytes_copied, sha256 })
+    Ok(CopyReceipt { src_stamp, dst_stamp, bytes_copied, sha256 })
 }
 
 /// Clears the read-only attribute of `path`, if any.
@@ -1976,7 +2207,7 @@ mod review_803187e {
         assert_eq!(std::fs::read(&files[1]).unwrap(), b"source");
         assert_eq!(std::fs::read(dest.join("b.txt")).unwrap(), b"existing");
         let bytes = job.done_bytes.load(Ordering::Relaxed);
-        assert_eq!(done.moves.len(), 1);
+        assert_eq!(done.live_moves().count(), 1);
         assert_eq!(bytes, 0);
         std::fs::remove_dir_all(d).unwrap();
     }

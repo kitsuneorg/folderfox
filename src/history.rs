@@ -21,6 +21,8 @@ pub enum UndoEntry {
     NewFolder(PathBuf),
     /// A file created from the menu with these contents.
     NewFile { path: PathBuf, bytes: Vec<u8> },
+    /// An overwrite has no saved original. Never silently undo an older job.
+    Partial { reversible: Option<Box<UndoEntry>>, replacements: usize },
     Move(Vec<(PathBuf, PathBuf)>),
     /// A move whose undo failed halfway: (where it came from, where the
     /// user put it, where it is now). Undo brings it from where it is now;
@@ -33,6 +35,13 @@ pub enum UndoEntry {
         /// Destination directories newly created by the forward move (shallowest first).
         created_dirs: Vec<PathBuf>,
         /// Source directories removed once empty by the forward move (shallowest first).
+        pruned_dirs: Vec<PathBuf>,
+    },
+    /// A MoveMerge whose undo failed halfway: preserves current locations of
+    /// moved items alongside both directory lists for retry and redo.
+    MoveMergeBack {
+        moves: Vec<(PathBuf, PathBuf, PathBuf)>,
+        created_dirs: Vec<PathBuf>,
         pruned_dirs: Vec<PathBuf>,
     },
     #[allow(dead_code)]
@@ -51,14 +60,25 @@ pub struct CopiedFile {
     pub len: u64,
     pub modified: Option<std::time::SystemTime>,
     pub sha256: Option<[u8; 32]>,
+    /// Raw symlink target (`read_link`) when the copied item is a symlink.
+    pub link_target: Option<PathBuf>,
 }
 
 impl CopiedFile {
     pub fn from_disk(path: PathBuf, sha256: Option<[u8; 32]>) -> Self {
         let meta = std::fs::symlink_metadata(&path).ok();
+        if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+            let link_target = std::fs::read_link(&path).ok();
+            return Self { path, len: 0, modified: None, sha256: None, link_target };
+        }
         let len = meta.as_ref().map_or(0, |m| m.len());
         let modified = meta.as_ref().and_then(|m| m.modified().ok());
-        Self { path, len, modified, sha256 }
+        Self { path, len, modified, sha256, link_target: None }
+    }
+
+    #[allow(dead_code)]
+    pub fn from_link(path: PathBuf, target: PathBuf) -> Self {
+        Self { path, len: 0, modified: None, sha256: None, link_target: Some(target) }
     }
 
     pub fn unchanged_on_disk(&self) -> bool {
@@ -67,8 +87,14 @@ impl CopiedFile {
         let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
             return false;
         };
+        if let Some(expected_target) = &self.link_target {
+            if !meta.file_type().is_symlink() {
+                return false;
+            }
+            return std::fs::read_link(&self.path).ok().as_deref() == Some(expected_target.as_path());
+        }
         if meta.file_type().is_symlink() {
-            return self.sha256.is_none();
+            return false;
         }
         if !meta.is_file() || meta.len() != self.len {
             return false;
@@ -107,9 +133,18 @@ pub struct UndoResult {
 struct Stacks {
     undo: Vec<UndoEntry>,
     redo: Vec<UndoEntry>,
+    record_gen: u64,
+    in_flight: usize,
+    in_flight_replaced: Vec<PathBuf>,
 }
 
-static STACKS: Mutex<Stacks> = Mutex::new(Stacks { undo: Vec::new(), redo: Vec::new() });
+static STACKS: Mutex<Stacks> = Mutex::new(Stacks {
+    undo: Vec::new(),
+    redo: Vec::new(),
+    record_gen: 0,
+    in_flight: 0,
+    in_flight_replaced: Vec::new(),
+});
 /// Serializes actual filesystem undo/redo I/O across threads and windows without blocking `record()`.
 static APPLY_LOCK: Mutex<()> = Mutex::new(());
 
@@ -154,13 +189,95 @@ pub fn dispatch_redo() -> mpsc::Receiver<Result<UndoResult, String>> {
     reply_rx
 }
 
+fn trim_stack(stack: &mut Vec<UndoEntry>) {
+    if stack.len() > MAX_STACK {
+        let extra = stack.len() - MAX_STACK;
+        stack.drain(..extra);
+    }
+}
+
+/// True if `entry_path` collides with any replaced destination (same path,
+/// ancestor, or descendant).
+fn path_collides(entry_path: &Path, replaced: &[PathBuf]) -> bool {
+    let ek = crate::util::path_key(entry_path);
+    replaced.iter().any(|r| {
+        let rk = crate::util::path_key(r);
+        ek == rk || entry_path.starts_with(r) || r.starts_with(entry_path)
+    })
+}
+
+fn strip_replaced(entry: UndoEntry, replaced: &[PathBuf]) -> Option<UndoEntry> {
+    if replaced.is_empty() {
+        return Some(entry);
+    }
+    match entry {
+        UndoEntry::Rename { ref to, .. } if path_collides(to, replaced) => None,
+        UndoEntry::NewFile { ref path, .. } if path_collides(path, replaced) => None,
+        UndoEntry::BatchRename(mut pairs) => {
+            pairs.retain(|(_, to)| !path_collides(to, replaced));
+            (!pairs.is_empty()).then_some(UndoEntry::BatchRename(pairs))
+        }
+        UndoEntry::BatchRenameBack { pairs, current } => {
+            let mut kept_pairs = Vec::with_capacity(pairs.len());
+            let mut kept_cur = Vec::with_capacity(current.len());
+            for (p, c) in pairs.into_iter().zip(current.into_iter()) {
+                if !path_collides(&p.1, replaced) && !path_collides(&c, replaced) {
+                    kept_pairs.push(p);
+                    kept_cur.push(c);
+                }
+            }
+            (!kept_pairs.is_empty()).then_some(UndoEntry::BatchRenameBack { pairs: kept_pairs, current: kept_cur })
+        }
+        UndoEntry::Move(mut pairs) => {
+            pairs.retain(|(_, dst)| !path_collides(dst, replaced));
+            (!pairs.is_empty()).then_some(UndoEntry::Move(pairs))
+        }
+        UndoEntry::MoveBack(mut triples) => {
+            triples.retain(|(_, dst, now)| !path_collides(dst, replaced) && !path_collides(now, replaced));
+            (!triples.is_empty()).then_some(UndoEntry::MoveBack(triples))
+        }
+        UndoEntry::MoveMerge { mut moves, created_dirs, pruned_dirs } => {
+            moves.retain(|(_, dst)| !path_collides(dst, replaced));
+            (!moves.is_empty() || !created_dirs.is_empty() || !pruned_dirs.is_empty())
+                .then_some(UndoEntry::MoveMerge { moves, created_dirs, pruned_dirs })
+        }
+        UndoEntry::MoveMergeBack { mut moves, created_dirs, pruned_dirs } => {
+            moves.retain(|(_, dst, now)| !path_collides(dst, replaced) && !path_collides(now, replaced));
+            (!moves.is_empty() || !created_dirs.is_empty() || !pruned_dirs.is_empty())
+                .then_some(UndoEntry::MoveMergeBack { moves, created_dirs, pruned_dirs })
+        }
+        UndoEntry::CopyManifest { mut files, dirs } => {
+            files.retain(|f| !path_collides(&f.path, replaced));
+            (!files.is_empty() || !dirs.is_empty()).then_some(UndoEntry::CopyManifest { files, dirs })
+        }
+        UndoEntry::Partial { reversible, replacements } => Some(UndoEntry::Partial {
+            reversible: reversible.and_then(|inner| strip_replaced(*inner, replaced).map(Box::new)),
+            replacements,
+        }),
+        other => Some(other),
+    }
+}
+
+/// Invalidates older undo entries whose destinations were overwritten by a
+/// later job so a second Ctrl+Z cannot move the newly replaced file back to an
+/// earlier job's source.
+pub fn invalidate_replaced(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    let old = std::mem::take(&mut s.undo);
+    s.undo = old.into_iter().filter_map(|e| strip_replaced(e, paths)).collect();
+    if s.in_flight > 0 {
+        s.in_flight_replaced.extend(paths.iter().cloned());
+    }
+}
+
 pub fn record(entry: UndoEntry) {
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    s.record_gen = s.record_gen.wrapping_add(1);
     s.undo.push(entry);
-    if s.undo.len() > MAX_STACK {
-        let extra = s.undo.len() - MAX_STACK;
-        s.undo.drain(..extra);
-    }
+    trim_stack(&mut s.undo);
     s.redo.clear();
 }
 
@@ -176,27 +293,46 @@ pub fn can_redo() -> bool {
 
 pub fn undo() -> Result<UndoResult, String> {
     let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = {
+    let (entry, gen_before) = {
         let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-        s.undo.pop().ok_or_else(|| tr("Нечего отменять").to_string())?
+        let e = s.undo.pop().ok_or_else(|| tr("Нечего отменять").to_string())?;
+        s.in_flight += 1;
+        (e, s.record_gen)
     };
     let mut fixed = None;
-    match apply_inverse(&entry, false, &mut fixed) {
+    // Consume this marker exactly once. Retrying cannot restore an overwritten file.
+    if let UndoEntry::Partial { reversible: None, replacements } = &entry {
+        let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+        s.in_flight = s.in_flight.saturating_sub(1);
+        if s.in_flight == 0 {
+            s.in_flight_replaced.clear();
+        }
+        return Err(trf("Замены нельзя отменить ({}). Файлы оставлены в назначении.", &[replacements]));
+    }
+    let outcome = apply_inverse(&entry, false, &mut fixed);
+    let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    let replaced_during = std::mem::take(&mut s.in_flight_replaced);
+    s.in_flight = s.in_flight.saturating_sub(1);
+    match outcome {
         Ok((inv, res)) => {
             if let Some(inv) = inv {
-                let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-                s.redo.push(inv);
-                if s.redo.len() > MAX_STACK {
-                    let extra = s.redo.len() - MAX_STACK;
-                    s.redo.drain(..extra);
+                // Only push to redo if no new operation was recorded while Undo ran.
+                if s.record_gen == gen_before {
+                    s.redo.push(inv);
+                    trim_stack(&mut s.redo);
                 }
             }
             Ok(res)
         }
         Err(e) => {
-            // Keep failed entry on stack so user can inspect/resolve conflict;
-            // where items now are elsewhere, the entry says so.
-            STACKS.lock().unwrap_or_else(|e| e.into_inner()).undo.push(fixed.unwrap_or(entry));
+            // Keep failed entry below any newer entries recorded during I/O,
+            // stripped of any paths replaced while Undo was running.
+            if let Some(reinsert) = strip_replaced(fixed.unwrap_or(entry), &replaced_during) {
+                let added = s.record_gen.wrapping_sub(gen_before) as usize;
+                let pos = s.undo.len().saturating_sub(added);
+                s.undo.insert(pos, reinsert);
+                trim_stack(&mut s.undo);
+            }
             Err(e)
         }
     }
@@ -204,25 +340,35 @@ pub fn undo() -> Result<UndoResult, String> {
 
 pub fn redo() -> Result<UndoResult, String> {
     let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = {
+    let (entry, gen_before) = {
         let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-        s.redo.pop().ok_or_else(|| tr("Нечего повторять").to_string())?
+        let e = s.redo.pop().ok_or_else(|| tr("Нечего повторять").to_string())?;
+        s.in_flight += 1;
+        (e, s.record_gen)
     };
     let mut fixed = None;
-    match apply_inverse(&entry, true, &mut fixed) {
+    let outcome = apply_inverse(&entry, true, &mut fixed);
+    let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    let replaced_during = std::mem::take(&mut s.in_flight_replaced);
+    s.in_flight = s.in_flight.saturating_sub(1);
+    match outcome {
         Ok((inv, res)) => {
-            if let Some(inv) = inv {
-                let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-                s.undo.push(inv);
-                if s.undo.len() > MAX_STACK {
-                    let extra = s.undo.len() - MAX_STACK;
-                    s.undo.drain(..extra);
-                }
+            if let Some(inv) = inv
+                && let Some(inv) = strip_replaced(inv, &replaced_during)
+            {
+                let added = s.record_gen.wrapping_sub(gen_before) as usize;
+                let pos = s.undo.len().saturating_sub(added);
+                s.undo.insert(pos, inv);
+                trim_stack(&mut s.undo);
             }
             Ok(res)
         }
         Err(e) => {
-            STACKS.lock().unwrap_or_else(|e| e.into_inner()).redo.push(fixed.unwrap_or(entry));
+            // Do not resurrect cleared redo if a new operation was recorded.
+            if s.record_gen == gen_before {
+                s.redo.push(fixed.unwrap_or(entry));
+                trim_stack(&mut s.redo);
+            }
             Err(e)
         }
     }
@@ -242,8 +388,27 @@ fn collect_dirs(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     dirs
 }
 
-/// `fixed`: on an error, the entry as it is now (items that moved to other
-/// places than it said), to keep instead of `entry`.
+/// Track even newly created ancestors so a failed merge can unwind them.
+fn recreate_dir(path: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => created.push(path.to_owned()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && std::fs::symlink_metadata(path)?.is_dir() => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let Some(parent) = path.parent() else { return Err(e) };
+            recreate_dir(parent, created)?;
+            std::fs::create_dir(path)?;
+            created.push(path.to_owned());
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// On failure, fixed holds the retry entry if any items changed location.
 fn apply_inverse(entry: &UndoEntry, is_redo: bool, fixed: &mut Option<UndoEntry>) -> Result<(Option<UndoEntry>, UndoResult), String> {
     apply_inverse_with(entry, is_redo, fixed, &relocate)
 }
@@ -259,6 +424,21 @@ fn apply_inverse_with(
     relocate: Relocate,
 ) -> Result<(Option<UndoEntry>, UndoResult), String> {
     match entry {
+        UndoEntry::Partial { reversible, replacements } => {
+            let Some(inner) = reversible else {
+                return Err(trf("Замены нельзя отменить ({}). Файлы оставлены в назначении.", &[replacements]));
+            };
+            let result = apply_inverse_with(inner, is_redo, fixed, relocate);
+            if let Some(retry) = fixed.take() {
+                *fixed = Some(UndoEntry::Partial {
+                    reversible: Some(Box::new(retry)),
+                    replacements: *replacements,
+                });
+            }
+            let (inverse, mut res) = result?;
+            res.message = trf("Отменено частично. Замены оставлены в назначении ({}). {}", &[replacements, &res.message]);
+            Ok((inverse, res))
+        }
         UndoEntry::Rename { from, to } => {
             safe_rename(to, from)?;
             crate::tags::queue_moves(&[(to.clone(), from.clone())]);
@@ -353,66 +533,11 @@ fn apply_inverse_with(
         }
         UndoEntry::MoveBack(triples) => move_back(triples.clone(), is_redo, fixed, relocate),
         UndoEntry::MoveMerge { moves, created_dirs, pruned_dirs } => {
-            // 1. Recreate pruned source directories top-down, tracking newly created ones for Redo.
-            let mut recreated = Vec::new();
-            for d in pruned_dirs {
-                let existed = std::fs::symlink_metadata(d).is_ok();
-                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-                if !existed {
-                    recreated.push(d.clone());
-                }
-            }
-            // 2. Move files back if any were moved.
-            let (inv_moves, mut res) = if !moves.is_empty() {
-                let triples = moves.iter().map(|(orig, curr)| (orig.clone(), curr.clone(), curr.clone())).collect();
-                match move_back(triples, is_redo, fixed, relocate) {
-                    Ok((inv, res)) => {
-                        let inv_pairs = match inv {
-                            Some(UndoEntry::Move(p)) => p,
-                            _ => Vec::new(),
-                        };
-                        (inv_pairs, res)
-                    }
-                    Err(e) => {
-                        // Roll back any empty directories we just recreated before returning error.
-                        for d in recreated.iter().rev() {
-                            let _ = std::fs::remove_dir(d);
-                        }
-                        return Err(e);
-                    }
-                }
-            } else {
-                let n = created_dirs.len().max(pruned_dirs.len());
-                let msg = if is_redo {
-                    trf("Повторено перемещение ({})", &[&n])
-                } else {
-                    trf("Отменено перемещение ({})", &[&n])
-                };
-                (Vec::new(), UndoResult { message: msg, affected_dirs: Vec::new() })
-            };
-            // 3. Remove only newly created destination directories that are STILL empty
-            // (deepest first), preserving any foreign/user files inside them.
-            let mut pruned_for_redo = Vec::new();
-            for d in created_dirs.iter().rev() {
-                if std::fs::symlink_metadata(d).is_ok() && std::fs::remove_dir(d).is_ok() {
-                    pruned_for_redo.push(d.clone());
-                }
-            }
-            pruned_for_redo.reverse();
-            let dir_affected = collect_dirs(created_dirs.iter().chain(pruned_dirs.iter()).cloned());
-            for d in dir_affected {
-                if !res.affected_dirs.contains(&d) {
-                    res.affected_dirs.push(d);
-                }
-            }
-            let inv = (!inv_moves.is_empty() || !recreated.is_empty() || !pruned_for_redo.is_empty()).then_some(
-                UndoEntry::MoveMerge {
-                    moves: inv_moves,
-                    created_dirs: recreated,
-                    pruned_dirs: pruned_for_redo,
-                },
-            );
-            Ok((inv, res))
+            let triples = moves.iter().map(|(orig, curr)| (orig.clone(), curr.clone(), curr.clone())).collect();
+            apply_move_merge(triples, created_dirs, pruned_dirs, is_redo, fixed, relocate)
+        }
+        UndoEntry::MoveMergeBack { moves, created_dirs, pruned_dirs } => {
+            apply_move_merge(moves.clone(), created_dirs, pruned_dirs, is_redo, fixed, relocate)
         }
         UndoEntry::Copy(created) => {
             let existing: Vec<PathBuf> = created.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
@@ -469,6 +594,85 @@ fn apply_inverse_with(
     }
 }
 
+fn apply_move_merge(
+    triples: Vec<(PathBuf, PathBuf, PathBuf)>,
+    created_dirs: &[PathBuf],
+    pruned_dirs: &[PathBuf],
+    is_redo: bool,
+    fixed: &mut Option<UndoEntry>,
+    relocate: Relocate,
+) -> Result<(Option<UndoEntry>, UndoResult), String> {
+    // 1. Recreate pruned source directories top-down, tracking newly created ones for Redo.
+    let mut recreated = Vec::new();
+    for d in pruned_dirs {
+        if let Err(e) = recreate_dir(d, &mut recreated) {
+            for path in recreated.iter().rev() {
+                let _ = std::fs::remove_dir(path);
+            }
+            return Err(format!("{}: {e}", d.display()));
+        }
+    }
+    // 2. Move files back if any were moved.
+    let (inv_moves, mut res) = if !triples.is_empty() {
+        let mut inner_fixed = None;
+        match move_back(triples, is_redo, &mut inner_fixed, relocate) {
+            Ok((inv, res)) => {
+                let inv_pairs = match inv {
+                    Some(UndoEntry::Move(p)) => p,
+                    _ => Vec::new(),
+                };
+                (inv_pairs, res)
+            }
+            Err(e) => {
+                // Roll back any empty directories we just recreated before returning error.
+                for d in recreated.iter().rev() {
+                    let _ = std::fs::remove_dir(d);
+                }
+                if let Some(UndoEntry::MoveBack(places)) = inner_fixed {
+                    *fixed = Some(UndoEntry::MoveMergeBack {
+                        moves: places,
+                        created_dirs: created_dirs.to_vec(),
+                        pruned_dirs: pruned_dirs.to_vec(),
+                    });
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        let n = created_dirs.len().max(pruned_dirs.len());
+        let msg = if is_redo {
+            trf("Повторено перемещение ({})", &[&n])
+        } else {
+            trf("Отменено перемещение ({})", &[&n])
+        };
+        (Vec::new(), UndoResult { message: msg, affected_dirs: Vec::new() })
+    };
+    // 3. Remove only newly created destination directories that are STILL empty
+    // (deepest first), preserving any foreign/user files inside them.
+    let mut pruned_for_redo = Vec::new();
+    for d in created_dirs.iter().rev() {
+        if std::fs::symlink_metadata(d).is_ok() && std::fs::remove_dir(d).is_ok() {
+            pruned_for_redo.push(d.clone());
+        }
+    }
+    pruned_for_redo.reverse();
+    let dir_affected = collect_dirs(created_dirs.iter().chain(pruned_dirs.iter()).cloned());
+    let mut seen_dirs: HashSet<PathBuf> = res.affected_dirs.iter().cloned().collect();
+    for d in dir_affected {
+        if seen_dirs.insert(d.clone()) {
+            res.affected_dirs.push(d);
+        }
+    }
+    let inv = (!inv_moves.is_empty() || !recreated.is_empty() || !pruned_for_redo.is_empty()).then_some(
+        UndoEntry::MoveMerge {
+            moves: inv_moves,
+            created_dirs: recreated,
+            pruned_dirs: pruned_for_redo,
+        },
+    );
+    Ok((inv, res))
+}
+
 /// Brings each item from where it is now back to where it came from
 /// (`(orig, dest, now)`); the inverse moves it to `dest` again. On an error
 /// what moved goes back, and `fixed` gets the entry with the real places.
@@ -487,10 +691,15 @@ fn move_back(
             return Err(trf("Уже существует: {}", &[&crate::fs::display_name(orig)]));
         }
     }
-    // (from, to) as moved now, and the inverse for redo.
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(triples.len());
+    // (original_index, from, to) as moved during this attempt, and the inverse for redo.
+    let mut moved: Vec<(usize, PathBuf, PathBuf)> = Vec::with_capacity(triples.len());
     let mut inverse: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(triples.len());
     for (k, (orig, dest, now)) in triples.iter().enumerate() {
+        // Already at `orig` from an earlier partial rollback: keep it there.
+        if crate::util::path_eq(now, orig) {
+            inverse.push((dest.clone(), orig.clone()));
+            continue;
+        }
         let result = if orig.parent().is_some_and(|p| std::fs::create_dir_all(p).is_err()) {
             Err(crate::ops::Across { message: trf("Не удалось создать папку для {}", &[&crate::fs::display_name(orig)]), now_at: None })
         } else if std::fs::symlink_metadata(orig).is_ok() && !crate::util::path_eq(now, orig) {
@@ -499,7 +708,7 @@ fn move_back(
             relocate(now, orig)
         };
         let Err(failed) = result else {
-            moved.push((now.clone(), orig.clone()));
+            moved.push((k, now.clone(), orig.clone()));
             inverse.push((dest.clone(), orig.clone()));
             continue;
         };
@@ -508,10 +717,10 @@ fn move_back(
         if let Some(at) = &failed.now_at {
             places[k].2 = at.clone();
         }
-        // Put back what was already moved: the entry stays whole.
-        for (i, (back_to, back_from)) in moved.iter().enumerate().rev() {
+        // Put back what was already moved in this attempt: the entry stays whole.
+        for (idx, back_to, back_from) in moved.iter().rev() {
             if let Err(e) = relocate(back_from, back_to) {
-                places[i].2 = e.now_at.unwrap_or_else(|| back_from.clone());
+                places[*idx].2 = e.now_at.unwrap_or_else(|| back_from.clone());
             }
         }
         let mut message = trf("Не удалось вернуть {}: {}", &[&crate::fs::display_name(now), &failed.message]);
@@ -523,22 +732,24 @@ fn move_back(
         }
         return Err(message);
     }
-    crate::tags::queue_moves(&moved);
-    let dirs = collect_dirs(moved.iter().chain(&inverse).flat_map(|(a, b)| [a.clone(), b.clone()]));
+    let tag_moves: Vec<(PathBuf, PathBuf)> = moved.iter().map(|(_, a, b)| (a.clone(), b.clone())).collect();
+    crate::tags::queue_moves(&tag_moves);
+    let dirs = collect_dirs(tag_moves.iter().chain(&inverse).flat_map(|(a, b)| [a.clone(), b.clone()]));
     let msg = if is_redo {
-        trf("Повторено перемещение ({})", &[&moved.len()])
+        trf("Повторено перемещение ({})", &[&inverse.len()])
     } else {
-        trf("Отменено перемещение ({})", &[&moved.len()])
+        trf("Отменено перемещение ({})", &[&inverse.len()])
     };
     Ok((Some(UndoEntry::Move(inverse)), UndoResult { message: msg, affected_dirs: dirs }))
 }
 
-/// A rename, or across file systems (where a rename fails) a real move.
+/// A rename, or across file systems (where a rename fails with CrossesDevices) a real move.
 fn relocate(from: &Path, to: &Path) -> Result<(), crate::ops::Across> {
     match folderfox_core::fsmove::rename_no_replace(from, to) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(crate::ops::Across { message: trf("Уже существует: {}", &[&crate::fs::display_name(to)]), now_at: None }),
-        Err(_) => crate::ops::move_across(from, to)?,
+        Err(e) if folderfox_core::fsmove::is_cross_device(&e) => crate::ops::move_across(from, to)?,
+        Err(e) => return Err(crate::ops::Across { message: format!("{}: {e}", to.display()), now_at: None }),
     }
     // Brought out of the hidden folder a failed undo left it in: it goes too.
     if let Some(stage) = from.parent()
@@ -633,8 +844,33 @@ fn rename_pairs(pairs: &[(PathBuf, PathBuf)], current: &mut [PathBuf]) -> Result
 }
 
 #[cfg(test)]
+pub(crate) static TEST_HISTORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit9_failed_merge_undo_restores_initial_tree() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("audit9-merge-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let first = d.join("new/a");
+        let taken = d.join("b");
+        std::fs::write(&taken, "keep").unwrap();
+        let entry = UndoEntry::MoveMerge {
+            moves: Vec::new(),
+            created_dirs: Vec::new(),
+            pruned_dirs: vec![first.clone(), taken.clone()],
+        };
+        let res = apply_inverse(&entry, false, &mut None);
+        let left_over = first.exists() || d.join("new").exists();
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(res.is_err());
+        assert!(!left_over, "failed Undo left a newly created source directory");
+    }
+
 
     #[test]
     fn batch_undo_redo_preserves_occupied_staging_name() {
@@ -779,6 +1015,7 @@ mod tests {
 
     #[test]
     fn concurrent_undo_is_serialized_on_chain() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
         let _test_lock = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("folderfox-undo-serial-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -819,6 +1056,44 @@ mod tests {
         assert!(c.exists() && !a.exists() && !b.exists());
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_symlink_with_changed_target_is_not_trashed() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("ff-link-undo-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let link = d.join("l");
+        std::os::unix::fs::symlink("target_a", &link).unwrap();
+        let cf = CopiedFile::from_link(link.clone(), PathBuf::from("target_a"));
+        assert!(cf.unchanged_on_disk());
+        // Retarget symlink: must now be treated as changed.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("target_b", &link).unwrap();
+        assert!(!cf.unchanged_on_disk());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn invalidate_replaced_strips_older_destination_owners() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("ff-inv-rep-{}-{stamp}", std::process::id()));
+        let (a, dst, keep_src, keep_dst) = (d.join("a/x"), d.join("d/x"), d.join("a/y"), d.join("d/y"));
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+            s.undo.push(UndoEntry::Move(vec![(a.clone(), dst.clone()), (keep_src.clone(), keep_dst.clone())]));
+        }
+        invalidate_replaced(std::slice::from_ref(&dst));
+        let s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(s.undo.len(), 1);
+        match &s.undo[0] {
+            UndoEntry::Move(pairs) => assert_eq!(pairs, &vec![(keep_src, keep_dst)]),
+            other => panic!("unexpected entry: {other:?}"),
+        }
     }
 
 }

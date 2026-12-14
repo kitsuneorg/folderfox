@@ -386,7 +386,7 @@ fn render_sharp(src: &Sharp, r: [f32; 4], out: (u32, u32)) -> Result<(Bgra, [f32
 fn decode_image(path: &Path) -> Result<(Bgra, Info, Option<Sharp>), String> {
     let (decoded, orient) = viewers::util::decode_image_path(path)?;
     let (w, h) = (decoded.width(), decoded.height());
-    let mut info = vec![(tr("Размер").into(), format!("{w} × {h}"))];
+    let mut info = vec![(tr("Разрешение").into(), format!("{w} × {h}"))];
     if let Some(note) = orient {
         info.push((tr("Поворот EXIF").into(), note));
     }
@@ -1765,7 +1765,7 @@ fn image_info(path: &Path) -> Info {
         .ok()
         .and_then(|r| r.with_guessed_format().ok())
         .and_then(|r| r.into_dimensions().ok())
-        .map(|(w, h)| vec![(tr("Размер").to_string(), format!("{w} × {h}"))])
+        .map(|(w, h)| vec![(tr("Разрешение").to_string(), format!("{w} × {h}"))])
         .unwrap_or_default()
 }
 
@@ -2494,7 +2494,7 @@ impl Render for Preview {
                     div()
                         .id("model-view")
                         .w_full()
-                        .h(px(THUMB_SIZE as f32))
+                        .h(crate::ui::s(THUMB_SIZE as f32))
                         .flex()
                         .items_center()
                         .justify_center()

@@ -901,5 +901,6 @@ mod tests {
         let p = dir.join("x.docx");
         std::fs::write(&p, b"not a zip").unwrap();
         assert!(load(&p, "docx").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

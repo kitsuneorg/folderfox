@@ -1,416 +1,269 @@
-<div align="center">
+<p align="center"><img src="docs/brand/folderfox-512.png" width="96" alt="FolderFox logo"></p>
 
-# FolderFox
+<h1 align="center">FolderFox</h1>
 
-**A fast native file manager for Windows and Linux**
+<p align="center"><b>A fast native file manager for Windows and Linux that never freezes.</b><br>
+GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes, rich previews, built-in Git, disk map, and clouds in one native app.</p>
 
-Rust · [GPUI](https://www.gpui.rs/) (the Zed engine) · [gpui-kit](https://github.com/longbridge/gpui-kit)
+<p align="center">
+  <a href="https://github.com/kitsuneorg/folderfox/releases/latest"><img src="https://img.shields.io/github/v/release/kitsuneorg/folderfox?label=version&color=e5714a" alt="Latest release"></a>
+  <a href="https://github.com/kitsuneorg/folderfox/stargazers"><img src="https://img.shields.io/github/stars/kitsuneorg/folderfox?style=flat&label=stars&color=e5714a" alt="GitHub stars"></a>
+  <a href="https://github.com/kitsuneorg/folderfox/actions/workflows/build.yml"><img src="https://github.com/kitsuneorg/folderfox/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-e5714a" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/Linux-x86__64-e5714a" alt="Linux x86_64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-e5714a" alt="MIT license"></a>
+</p>
 
-[![build](https://github.com/kitsuneorg/folderfox/actions/workflows/build.yml/badge.svg)](https://github.com/kitsuneorg/folderfox/actions/workflows/build.yml)
+<p align="center">
+  <b>English</b> · <a href="README.ru.md">Русский</a> ·
+  <a href="#download">Download</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#keys">Keys</a> ·
+  <a href="#build">Build</a>
+</p>
 
-[Download](https://github.com/kitsuneorg/folderfox/releases) ·
-[Features](#features) ·
-[Keys](#keys) ·
-[Install](#install) ·
-[Build](#build) ·
-[Русский](README.ru.md)
+<p align="center">
+  <img src="docs/screenshots/dual-en.png" alt="FolderFox dual-pane view with live Markdown preview">
+</p>
+
+<div align="center" id="download">
+
+### Download
+
+| Platform | Package | How to get it |
+| --- | --- | --- |
+| **Windows** | Installer (recommended) | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64-setup.exe`) |
+| **Windows** | Portable ZIP | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64.zip`) |
+| **Windows** | Winget | `winget install kitsuneorg.FolderFox` |
+| **Linux** | Tarball / Installer | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-linux-x64.tar.gz`) |
+| **Linux** | AppImage | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-x86_64.AppImage`) |
+
+[All releases & checksums](https://github.com/kitsuneorg/folderfox/releases) · [Install notes](#install)
 
 </div>
 
-![Icons view with a photo preview](docs/screenshots/tiles-en.png)
+<table align="center">
+  <tr>
+    <td align="center" width="25%"><h3>GPU</h3>Rust + GPUI renderer<br><sub>smooth on 100,000+ files</sub></td>
+    <td align="center" width="25%"><h3>213+</h3>code languages, PDF, Office,<br>RAW, 3D &amp; video preview</td>
+    <td align="center" width="25%"><h3>6</h3>cloud &amp; remote protocols<br><sub>S3, SFTP, FTP, WebDAV, Immich, Cloudreve</sub></td>
+    <td align="center" width="25%"><h3>0</h3>telemetry, accounts or ads<br><sub>MIT open source · SignPath signed</sub></td>
+  </tr>
+</table>
 
-![Two panes with a Markdown preview](docs/screenshots/dual-en.png)
+## Why FolderFox
 
-![Git window: history with a branch graph and the changes of a commit](docs/screenshots/git-en.png)
+- **It stays responsive.** Folder listing, sorting, icons, thumbnails, disk indexing, Git commands, and file transfers all run off the UI thread. A slow network share or a 100,000-file directory never freezes the window.
+- **Built for real file work.** Tabs, dual panes (`Ctrl+\`), F5/F6 copy & move, swap/sync panes (`Ctrl+U`, `Alt+O`), batch rename, folder compare, and an own copy queue with pause, conflict resolution, and verified undo.
+- **Safe with your data.** Files are written atomically to temporary names, moves verify source and destination identity + SHA-256 before removing originals, and heavy/untrusted preview decoders run out-of-process in an isolated worker.
+- **Fits your OS.** On Windows: native Explorer context menu, Recycle Bin, OLE drag-out, MTP phones, and optional default file manager. On Linux: freedesktop trash, system clipboard, USB mount/eject, and native `xdg-desktop-portal` file chooser.
 
-![Disk analyzer: a map of what takes up space](docs/screenshots/disk-en.png)
+## Highlights
 
-
----
-
-FolderFox draws on the GPU, reads a folder with one system call and no extra
-disk access, and stays smooth in folders with hundreds of thousands of
-files. It fits into the system: on Windows the Explorer context menu,
-recycle bin, clipboard and drag and drop work as in Explorer and MTP
-devices open as ordinary folders; on Linux it has its own context menu,
-the freedesktop trash, the system clipboard and USB sticks, and can be the
-default file manager and the system file chooser.
-
-The interface is in Russian or English (Settings → View), switchable on
-the fly; more languages can be added as JSON files.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/dual-en.png" alt="Two panes with a Markdown preview"><br>
+      <b>Dual panes &amp; live preview</b><br>
+      Work across two folders side by side with F5/F6 transfer, folder comparison, and instant previews for Markdown, code, PDF, Office, and 3D.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/tiles-en.png" alt="Icons view with a photo preview"><br>
+      <b>Rich media &amp; photo views</b><br>
+      Details, List, Cards, Grid, Columns, and photo Timeline with smooth zoom, RAW/JXL/AVIF/HEIC/PSD/Figma support, magnifier, and mpv playback.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/git-en.png" alt="Git window: history with a branch graph and commit diff"><br>
+      <b>Built-in Git client</b><br>
+      Inline status badges, history with branch graph, side-by-side diff, file &amp; hunk staging, blame, stashes, tags, worktrees, and conflict tools.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/disk-en.png" alt="Disk analyzer: interactive treemap of disk usage"><br>
+      <b>Interactive disk analyzer</b><br>
+      Spot what takes up space with an interactive treemap and ring chart (`Ctrl+Alt+U`), live filtering, duplicate finder, and safe cleanup.
+    </td>
+  </tr>
+</table>
 
 ## Features
 
-### Navigation
-- **Tabs** and **two panes** per tab (Ctrl+\\); the splitter is dragged with
-  the mouse. Tabs can be reordered and dragged out into **a new window**.
-- Address bar, back / forward history, side mouse buttons.
-- **Ctrl+P**: jump to a recent, pinned or any known folder by a few letters;
-  **/** in the list goes straight to the address bar with folder
-  completions (Tab completes), Esc goes back to the list.
-- **Command palette** (Ctrl+Shift+P): every command by name, with its keys.
-- **Home**: the start page with drives, places, pinned and recent folders.
-- Sidebar: quick access or a **folder tree**; with two panes, shared tabs or
-  **separate tabs per pane**.
-- Sidebar: **pinned folders** (Ctrl+D or drag), drives with used space, USB
-  sticks (mount and eject), **MTP devices**, **network**.
-- Folder shortcuts open inside FolderFox, long paths (>260) work.
-- Tabs, panes and sizes are restored after a restart.
-- **One instance**: a folder opened from another program goes to the
-  running FolderFox, in a new tab or a new window (a setting).
+### Navigation & Workspace
+- **Tabs & dual panes** (`Ctrl+\`), draggable splitters, shared or **per-pane tabs**, drag tabs out into new windows, **Open in new tab** (`Ctrl+Enter`), **Swap panes** (`Ctrl+U`), **Sync / Open in other pane** (`Alt+O` / `Ctrl+Alt+Enter`).
+- **Quick Jump (`Ctrl+P`)** to recent, pinned, or known folders; **`/`** jumps to the address bar with Tab completion; **Command Palette (`Ctrl+Shift+P` / `Ctrl+K`)** for every action.
+- **Sidebar**: quick access or folder tree, pinned folders (`Ctrl+D`), drives with free space, removable USB mount/eject, MTP devices, network shares, and a compact tool dock.
+- **Single instance & session restore**: tabs, panes, views, and window layout persist across restarts; folders opened externally route to the running instance.
+- **Languages**: Russian and English out of the box (switched live in Settings), plus custom JSON translations.
 
-### Files
-- Multi-select (Ctrl/Shift+click, Shift+arrows, Ctrl+A), type-ahead by name.
-- **Own copy queue**: progress, speed, time left, pause, cancel, and
-  "Replace / Skip / Keep both" with "for all". A file is written to a
-  temporary one and replaces the old file only when complete.
-- The clipboard works with other file managers both ways (Explorer on
-  Windows; `wl-copy` / `xclip` on Linux). Cut files are drawn faded.
-- Drag and drop: between panes, onto folders, onto the sidebar, from other
-  programs into FolderFox and (on Windows) **from FolderFox out** to Explorer, a
-  messenger, a browser. To or from a network location it always copies.
-- **Archives**: create one from the selection (zip, tar, tar.gz/xz/zst/bz2,
-  with a compression level), extract here or into a folder, copy files into
-  zip and tar archives.
-- **Properties** (Alt+Enter): type, sizes with live folder totals, dates,
-  permissions and owner, file system, git branch, index options.
-- **Batch rename**: templates `{name}`, `{ext}`, `{n:3}`, `{date}`,
-  `{parent}`, find and replace (regex too), case, live preview.
-- **Compare panes** highlights new, newer, older and different files and
-  selects what the other side lacks: F5 copies it.
-- Symbolic, hard and reflink links (Linux); link targets next to names.
-- "Terminal here" (F4, Ctrl+`), with the terminal of your choice.
+### Files & Operations
+- **Own copy queue**: speed, ETA, pause/resume, cancel, conflict dialog (*Replace / Skip / Keep both* + *for all*), atomic `.part` publishing, and verified cross-device moves.
+- **Undo / Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)**: FIFO-serialized across windows; copy undo verifies file identity before moving to Trash so user edits are never lost.
+- **Power selection**: multi-select, type-ahead, **Invert selection (`Ctrl+Shift+I`)**, **Select same extension (`Ctrl+Shift+E`)**, **Copy path (`Ctrl+Shift+C`)**, **Copy names**, **The Shelf** (collect files from multiple folders and copy/move together).
+- **Archives as folders**: browse `zip`, `7z`, `rar`, `iso/udf`, `tar` (`.gz/.zst/.xz/.bz2`), and split `.001` volumes; create & modify `zip`, `7z`, and `tar` archives (`Alt+F5`), extract (`Alt+F9`).
+- **Batch rename (`Ctrl+Shift+R`)**: templates (`{name}`, `{ext}`, `{n:3}`, `{date}`, `{parent}`), regex find/replace, case transforms, and live preview.
+- **Compare panes (`Ctrl+Shift+D`)** & **Quick Compare** (size/date + on-demand SHA-256 verification), **File converter** (documents, images, audio/video via Craft & ffmpeg), **Auto-organizer**, and **LocalSend** LAN transfer.
 
-### View
-- Details in three sizes, tiles and icons in three sizes with
-  **thumbnails**: Ctrl+wheel or the slider in the bottom right corner.
-- **Interface scale**: Ctrl+= / Ctrl+− / Ctrl+0.
-- Preview on the right or **at the bottom**.
-- **Filters** by type, size, date; masks like `*.jpg; *.png` and regular
-  expressions `/…/` in the filter field.
-- **Grouping** by type, date, size or letter; groups collapse.
-- **Folder sizes** right in the size column (Ctrl+Shift+S), sortable.
-- **Git status** next to file names in repositories; ignored files faded.
-- **Git window** (Ctrl+Alt+G): history with a branch graph and search, changes
-  side by side, staging file by file or part by part, commits, branches,
-  stashes, tags, worktrees and conflicts. The history of a file and the authors
-  of its lines open from the context menu. Private repositories work with the
-  logins Git already has, or FolderFox asks and passes the answer to Git
-  without saving it.
-- Themes: system, light, dark, an accent color, or your own JSON themes.
+### Preview (`Alt+P`) & DirectLook (`Space`)
+- **Images**: PNG, JPEG, WebP, GIF, **JPEG XL, AVIF, HEIC, JPEG 2000**, EXR, HDR, DDS, TGA, **SVG**, **PSD/PSB**, camera **RAW**, and **Figma / FigCraft** — with zoomable magnifier.
+- **Documents & code**: **PDF** (page navigation, `.ai`), **Word / PowerPoint / Excel / OpenDocument**, **Markdown**, **213+ syntax-highlighted languages**, and streamed viewing for huge logs.
+- **Video, audio & 3D**: built-in **mpv** player (seek, volume, audio covers/tags), **STL, OBJ, PLY, 3MF, glTF/GLB, STEP** interactive 3D viewer, font specimens, EXE/DLL metadata, and live folder totals.
 
-### Preview (Alt+P)
-- Images (also JPEG XL, AVIF, HEIC, JPEG 2000, EXR, HDR, DDS, TGA), **SVG**, **PSD/PSB**, camera **RAW**,
-  **Figma / FigCraft** files, with a **magnifier** (wheel, drag, 1:1).
-- **PDF** with page flipping, also `.ai`.
-- **Documents**: Word and PowerPoint as real pages (storytold libraries);
-  on Windows optionally with the same handler as Explorer. Excel and
-  OpenDocument as tables and text.
-- **Video and audio player** in the preview (sound, pause, seek, volume)
-  with mpv: on Windows download it in Settings → Programs (or put
-  `libmpv-2.dll` next to `folderfox.exe`); on Linux the `libmpv2`
-  package. Without it a video frame is shown (freedesktop thumbnailers or
-  ffmpeg).
-- Code with **syntax highlighting** (213 languages), **Markdown** as a
-  formatted page; huge text files and logs are streamed as you scroll.
-- **Archives**: folders inside, sizes, compression; a click previews a file.
-- Folders: what is inside by type and the **total size**, counted live.
-- **3D models**: STL, OBJ, PLY, 3MF, glTF/GLB and **STEP**: rotate with the
-  mouse, zoom with the wheel.
-- Audio tags, length and cover; video length and resolution; **fonts** as
-  a sample text; exe/dll version and publisher.
-- Each kind can be switched off in the settings (Preview tab), along with a
-  size limit for heavy files.
-
-### Search, devices, network
-- **Disk search** (Ctrl+E): **FolderFox's own index** (built the way plocate
-  builds its database: sorted paths in zstd-compressed blocks plus trigram
-  lists; a whole disk is a few dozen MB and a query takes milliseconds),
-  [Everything](https://www.voidtools.com/) on Windows, `plocate` / `locate`
-  on Linux, **fzf** (fuzzy, best matches first) or a walk of the open
-  folder; chosen in the settings. The index updates itself once a day; a
-  folder can be indexed again or left out in its Properties, and the whole
-  index can be reset.
-- **MTP devices** (phones, players, cameras, readers) on Windows: browse,
-  copy both ways, rename, delete, open files. On Linux through GVfs.
-- **Archives as folders**: zip, 7z, tar, tar.gz/zst/xz/bz2 and single
-  .gz/.zst/.xz/.bz2 files; opening a file or copying it out extracts it.
-- Network drives and `\\server\share`; on Linux NFS, SMB, SSHFS, ZFS and
-  **GVfs**: `smb://`, `sftp://`, `ftp://`, `dav://`, `mtp://` addresses
-  connect right from the address bar (with a password prompt), plus
-  "Browse network" and a "Connect to server" form in the sidebar.
-- `sftp://` goes through **sshfs** when it is installed, so ssh-agent keys
-  and the whole `~/.ssh/config` (aliases, IdentityFile, ProxyJump) work.
-- **Clouds and servers as folders**: Nextcloud, WebDAV, Immich, Cloudreve,
-  S3 storage, FTP and SFTP (with aliases and ProxyJump from
-  `~/.ssh/config`, on Windows too).
-
-### Plugins
-- Separate programs, installed in Settings → Plugins and started only when
-  used. FolderFox works the same without them.
-- Only packages signed with the release key are installed. Before every start
-  the files are compared with the signed package.
-- Plugins are released apart from FolderFox, as often as they need, and
-  update by themselves once a day when they have nothing to do (a switch in
-  Settings → Plugins). A version with a known hole is withdrawn and does not
-  start.
-- **Downloader**: files, videos, sound, pictures and torrents by link, with
-  pause and resume; m3u8 videos and all photos of an account too. Uses yt-dlp,
-  gallery-dl and aria2 and fetches them when needed (on Linux, install `aria2`
-  for torrents). A browser extension for Chrome, Edge and Firefox comes with
-  it.
-- **Downloads tab** (Ctrl+J): progress, speed and history of all downloads, a
-  new link for one that has expired, SHA-256 of a file.
-
-### Settings
-- **Every key can be rebound** (Ctrl+,): click a key, press the new
-  combination. A taken combination is removed from the other command with
-  a warning.
-- Changes apply at once, without a restart.
-- "Make default" turns FolderFox into the default file manager (Windows: for
-  your account, no admin; Linux: `xdg-mime`), "Restore" puts the previous
-  one back.
-- The About tab lists the optional external programs (found or not) and
-  the libraries FolderFox is built from, with licenses.
+### Search, Clouds & Plugins
+- **Instant disk search (`Ctrl+E`)**: built-in trigram index (compressed blocks, millisecond queries), plus [Everything](https://www.voidtools.com/) (Windows), `plocate` (Linux), `fzf`, or folder walk.
+- **Clouds & remote servers as folders**: **S3**, **SFTP** (with `~/.ssh/config` aliases, keys & `ProxyJump`), **FTP/FTPS**, **WebDAV / Nextcloud**, **Immich**, and **Cloudreve**, plus SMB/NFS/GVfs/sshfs.
+- **Signed plugins** (Settings → Plugins): isolated add-ons verified against the release key before every launch. Ships with **Downloader** (HTTP, yt-dlp, gallery-dl, aria2 torrents, browser extension, `Ctrl+J` Downloads tab).
 
 ### Windows and Linux
 
-| | Windows | Linux |
-|---|:---:|:---:|
-| File work, tabs, two panes, filters, views | ✅ | ✅ |
-| Copy queue, archives, compare, batch rename | ✅ | ✅ |
-| Preview of images, text, folders, 3D, video | ✅ | ✅ |
-| Native icons and video/PDF thumbnails | ✅ | freedesktop thumbnailers |
-| Context menu | Explorer's | FolderFox's own |
-| System file clipboard | ✅ | `wl-clipboard` / `xclip` |
-| Drag out to other programs | ✅ | — |
-| Trash | ✅ | ✅ (freedesktop) |
-| Disk search | Everything, fzf | plocate, fzf |
-| MTP devices (phones, players, cameras) | ✅ | through GVfs |
-| USB sticks | as drives | mount and eject (`udisksctl`) |
-| System file chooser ("Open…" dialogs) | — | xdg-desktop-portal |
+| Capability | Windows | Linux |
+| --- | :---: | :---: |
+| Dual panes, tabs, views, filters, grouping | ✅ | ✅ |
+| Copy queue, archives, compare, batch rename, Git, disk map | ✅ | ✅ |
+| Preview (images, PDF, Office, code, 3D, video, audio) | ✅ | ✅ |
+| Native icons & thumbnails | ✅ | freedesktop thumbnailers |
+| Context menu | Explorer + FolderFox | FolderFox |
+| System file clipboard | ✅ | Built-in helper / `wl-clipboard` / `xclip` |
+| Drag out to other apps | ✅ (OLE) | Wayland external drag |
+| Trash / Recycle Bin (`trash:///`) | ✅ | ✅ (freedesktop) |
+| Disk search | Built-in index, Everything, fzf | Built-in index, plocate, fzf |
+| MTP devices (phones, cameras) | ✅ (native) | via GVfs |
+| USB drives | Native drives | Mount & eject (`udisksctl`) |
+| System file chooser ("Open / Save" dialogs) | Optional COM dialog | `xdg-desktop-portal` |
 
 ## Install
 
 ### Windows
-From the [releases](https://github.com/kitsuneorg/folderfox/releases):
+From [GitHub Releases](https://github.com/kitsuneorg/folderfox/releases/latest) or `winget install kitsuneorg.FolderFox`:
 
-- `folderfox-vX.Y.Z-windows-x64-setup.exe`: the installer. Installs for you
-  only (no admin) or for all users, adds FolderFox to Start and to "Apps"
-  for uninstalling. Optional, all off by default: a desktop shortcut,
-  "Open in FolderFox" in the Explorer menu of folders and drives, FolderFox as
-  the default file manager (the uninstaller puts the previous one back),
-  and libmpv for the video and music player.
-- `folderfox-vX.Y.Z-windows-x64.zip`: portable. Unpack the whole folder and
-  run `folderfox.exe`.
-
-For disk search run [Everything](https://www.voidtools.com/).
+- **`folderfox-vX.Y.Z-windows-x64-setup.exe`** — installer. Installs per-user (no admin) or for all users, with optional desktop shortcut, Explorer *"Open in FolderFox"*, default file manager integration (restored cleanly on uninstall), and `libmpv`.
+- **`folderfox-vX.Y.Z-windows-x64.zip`** — portable. Unpack and run `folderfox.exe`.
 
 ### Linux
-Download `folderfox-vX.Y.Z-linux-x64.tar.gz`, unpack it and run `./folderfox`, or
-`./install.sh`: it installs FolderFox into `~/.local` and adds a menu entry.
+- **`folderfox-vX.Y.Z-linux-x64.tar.gz`** — unpack and run `./folderfox`, or `./install.sh` to install into `~/.local` with a desktop entry.
+- **`folderfox-vX.Y.Z-x86_64.AppImage`** — `chmod +x` and run (uses system `libmpv2` if installed).
 
-Or take `folderfox-vX.Y.Z-x86_64.AppImage`: `chmod +x` and run, nothing to
-install (libmpv is not inside: the player uses the system one if present).
+**Runtime requirements (Linux):** a Vulkan driver (`mesa-vulkan-drivers` or GPU driver), `libxkbcommon-x11-0`, `libwayland-client0`, and `fontconfig`. Optional tools (checked in *Settings → Programs*): `plocate`/`fzf`, `udisks2`, `wl-clipboard`/`xclip`, `sshfs`, `gvfs`, `xdg-utils`, `libmpv2`, `ffmpeg`.
 
-Needed: a Vulkan driver (Mesa `mesa-vulkan-drivers` or your GPU's driver),
-`libxkbcommon-x11-0`, `libwayland-client0` and fontconfig; desktop
-distributions already have them. Optional, each enables only its feature:
-`plocate` or `fzf` (search), `udisks2` (USB sticks), `wl-clipboard` or
-`xclip` (clipboard), `sshfs` (sftp with your keys), `gvfs` (network, MTP),
-`xdg-utils` (open with), `libmpv2` (player), `ffmpeg` (video frames).
-Settings → Programs shows which ones were found and how to install the rest.
+<details>
+<summary>FolderFox as the system file chooser on Linux (xdg-desktop-portal)</summary>
 
-## FolderFox as the system file chooser (Linux)
+FolderFox implements `org.freedesktop.impl.portal.FileChooser` so browsers, Electron, and GTK/Qt apps can use it for Open/Save dialogs:
 
-FolderFox can replace the "Open / Save" dialog in every app that goes through
-xdg-desktop-portal (browsers, Electron, GTK/Qt programs): it implements
-`org.freedesktop.impl.portal.FileChooser`. The chooser is an ordinary
-FolderFox window (panes, tabs, preview) with a bottom bar: "Select" / "Save",
-"Cancel", a file type list and a name field when saving. Double click or
-Enter on a file picks it; overwriting an existing file asks first.
-
-1. Install: `./install.sh --portal` (puts `folderfox.portal` into
-   `~/.local/share/xdg-desktop-portal/portals` and the D-Bus service into
-   `~/.local/share/dbus-1/services`; for a distribution package copy the
-   same files from `packaging/` into `/usr/share/...` and set `Exec=` to
-   `/usr/bin/folderfox`).
-2. Choose FolderFox in `~/.config/xdg-desktop-portal/portals.conf` (for
-   Hyprland `hyprland-portals.conf`, for Sway `sway-portals.conf` and so on):
-
+1. Run `./install.sh --portal` (installs `folderfox.portal` into `~/.local/share/xdg-desktop-portal/portals` and the D-Bus service into `~/.local/share/dbus-1/services`).
+2. Configure `~/.config/xdg-desktop-portal/portals.conf` (or `hyprland-portals.conf`, `sway-portals.conf`, etc.):
    ```ini
    [preferred]
    default=hyprland;gtk
    org.freedesktop.impl.portal.FileChooser=folderfox
    ```
+3. Run `systemctl --user restart xdg-desktop-portal`.
 
-3. `systemctl --user restart xdg-desktop-portal`.
-
-To test: `folderfox --portal` in a terminal (the service on the session bus),
-then in another one: `gdbus call --session --dest
-org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop
---method org.freedesktop.portal.FileChooser.OpenFile "" "Test" "{}"`. The
-window needs `WAYLAND_DISPLAY` / `DISPLAY` in the environment of the D-Bus
-service: in Hyprland add `exec-once = dbus-update-activation-environment
---systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP`. If something is wrong the
-dialog simply does not open and the app gets a refusal; service logs:
-`journalctl --user -e`.
-
-## Keys
-
-Every combination can be changed in the settings (Ctrl+,). The main ones:
-
-| | |
-|---|---|
-| **Enter** / double click | Open |
-| **Backspace**, Alt+↑ | Parent folder |
-| **Alt+← / Alt+→**, side mouse buttons | Back / forward |
-| **Ctrl+C / X / V** | Copy / cut / paste |
-| **Del** / Shift+Del | To trash / delete for good |
-| **F2** | Rename (several files: batch rename) |
-| **Ctrl+Shift+N** | New folder |
-| **Ctrl+T / Ctrl+W** | New / close tab |
-| **Ctrl+\\** · **Tab** | Two panes · other pane |
-| **F5 / F6** | Copy / move to the other pane |
-| **Ctrl+F** · **Ctrl+Shift+F** | Filter · filters and groups |
-| **Ctrl+E** · **Ctrl+P** | Disk search · go to folder |
-| **Ctrl+Shift+P** | Command palette |
-| **Alt+P** | Preview |
-| **Ctrl+wheel** · **Ctrl+= / −** | Icon size · interface scale |
-| **Ctrl+,** | Settings |
-
-<details>
-<summary>All combinations</summary>
-
-| Keys | Action |
-|---|---|
-| Enter / double click | Open (several files: each in its own program) |
-| Click, Ctrl+click, Shift+click | Select, add, select a range |
-| Shift+arrows / Home / End / PgUp / PgDn | Extend the selection |
-| Ctrl+A / Esc | Select all / clear the selection |
-| Right click, Shift+F10, Menu | Context menu (Shift: extended, Windows); on empty space: the folder menu |
-| Backspace, Alt+↑ | Parent folder |
-| Alt+← / Alt+→ | Back / forward |
-| F2 | Rename |
-| Ctrl+Shift+R | Batch rename |
-| Ctrl+Shift+N | New folder |
-| Alt+F5 | Create archive |
-| Alt+F9 | Extract to folder |
-| Alt+Enter | Properties |
-| Del / Shift+Del | To trash / delete for good |
-| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
-| Ctrl+H | Hidden files (also in Settings → View) |
-| F5, Ctrl+R | Refresh (with two panes F5 copies to the other one) |
-| F6 | Move to the other pane |
-| Ctrl+\\ | Two panes |
-| Tab | Other pane |
-| Ctrl+Shift+D | Compare panes |
-| (no key) | Move tab to a new window (also: right click the tab, or drag it out of the window) |
-| Ctrl+T / Ctrl+W | New / close tab |
-| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
-| Ctrl+L, Alt+D | Address bar |
-| Ctrl+P | Go to folder |
-| Ctrl+Shift+P | Command palette |
-| Ctrl+D | Pin folder |
-| Ctrl+F | Filter |
-| Ctrl+Shift+F | Filters and grouping |
-| Ctrl+J | Downloads tab |
-| Ctrl+E | Disk search |
-| Letters | Jump to a name |
-| Alt+P | Preview |
-| Ctrl+Shift+S | Folder sizes |
-| F4, Ctrl+` | Terminal here |
-| Ctrl+wheel | View: details, tiles, icons |
-| Ctrl+= / Ctrl+- / Ctrl+0 | Interface scale |
-| Ctrl+, | Settings |
-| Drag and drop | Same drive: move; other drive or network: copy. Shift moves, Ctrl copies |
+To test: run `folderfox --portal` in one terminal and in another:
+```sh
+gdbus call --session --dest org.freedesktop.portal.Desktop \
+  --object-path /org/freedesktop/portal/desktop \
+  --method org.freedesktop.portal.FileChooser.OpenFile "" "Test" "{}"
+```
+Make sure `WAYLAND_DISPLAY` / `DISPLAY` is exported to the user D-Bus session (e.g. `dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP`).
 
 </details>
 
-## Where settings live
+## Keys
 
-| File | Contents |
-|---|---|
-| `%APPDATA%\FolderFox\session.json` | Tabs, panes, pinned and recent folders, sizes, scale |
-| `%APPDATA%\FolderFox\keymap.json` | Rebound keys (only the differences from the defaults) |
-| `%APPDATA%\FolderFox\appearance.json` | Theme and accent color |
-| `%APPDATA%\FolderFox\preview.json` | What the preview shows |
-| `%APPDATA%\FolderFox\downloads.json` | History of the Downloads tab |
-| `%APPDATA%\FolderFox\general.json` | Language, search engine, terminal and other general settings |
-| `%APPDATA%\FolderFox\themes\*.json` | Your own themes |
-| `%APPDATA%\FolderFox\i18n\<code>.json` | Your own translations |
+Every shortcut can be rebound in **Settings (`Ctrl+,`)**. Core bindings:
 
-On Linux the same files are in `~/.config/FolderFox/`.
+| Keys | Action |
+| --- | --- |
+| **Enter** / double click | Open |
+| **Ctrl+Enter** | Open folder in new tab |
+| **Backspace** / **Alt+↑** | Parent folder |
+| **Alt+← / Alt+→** | Back / forward |
+| **Ctrl+\\** · **Tab** · **Ctrl+U** | Dual panes · switch side · swap panes |
+| **Alt+O** · **Ctrl+Alt+Enter** | Sync other pane · open folder in other pane |
+| **F5 / F6** | Copy / move to other pane |
+| **F2** · **Ctrl+Shift+R** | Rename · batch rename |
+| **Ctrl+A** · **Ctrl+Shift+I** · **Ctrl+Shift+E** | Select all · invert selection · select same extension |
+| **Ctrl+F** · **Ctrl+E** · **Ctrl+P** | Filter · disk search · quick jump |
+| **Ctrl+Shift+P** / **Ctrl+K** | Command palette |
+| **Alt+P** · **Space** | Preview pane · DirectLook |
+| **Ctrl+Alt+G** · **Ctrl+Alt+U** | Git window · disk analyzer |
+| **Ctrl+Z** / **Ctrl+Shift+Z** | Undo / redo |
+
+<details>
+<summary>All default shortcuts</summary>
+
+| Keys | Action |
+| --- | --- |
+| Enter / double click | Open |
+| Click, Ctrl+click, Shift+click | Select, toggle, range |
+| Shift+arrows / Home / End / PgUp / PgDn | Extend selection |
+| Ctrl+A / Ctrl+Shift+I / Ctrl+Shift+E / Esc | Select all / invert / same extension / clear |
+| Right click, Shift+F10, Menu | Context menu |
+| Backspace, Alt+↑ | Parent folder |
+| Alt+← / Alt+→ | Back / forward |
+| F2 / Ctrl+Shift+R | Rename / batch rename |
+| Ctrl+Shift+N | New folder |
+| Alt+F5 / Alt+F9 | Create archive / extract to folder |
+| Alt+Enter | Properties |
+| Del / Shift+Del | Move to Trash / permanent delete |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
+| Ctrl+Shift+C | Copy path |
+| Ctrl+Z / Ctrl+Shift+Z | Undo / redo |
+| Ctrl+H | Toggle hidden files |
+| F5, Ctrl+R | Refresh (in dual panes, F5 copies to the other pane) |
+| F6 | Move to other pane |
+| Ctrl+\\ / Tab / Ctrl+U / Alt+O / Ctrl+Alt+Enter | Dual panes / switch side / swap / sync other / open in other |
+| Ctrl+Shift+D | Compare panes |
+| Ctrl+T / Ctrl+W / Ctrl+Shift+T | New tab / close tab / reopen closed tab |
+| Ctrl+Enter / Ctrl+Shift+Enter | Open in new tab / open in new window |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+L, Alt+D, / | Focus address bar |
+| Ctrl+P / Ctrl+Shift+P / Ctrl+K | Quick jump / command palette |
+| Ctrl+D | Pin folder |
+| Ctrl+F / Ctrl+Shift+F | Filter / filters & grouping |
+| Ctrl+E | Disk search |
+| Ctrl+J | Downloads tab |
+| Alt+P / Space | Preview pane / DirectLook |
+| Ctrl+Shift+S | Folder sizes |
+| Ctrl+Alt+G / Ctrl+Alt+U / Ctrl+Alt+S / Ctrl+Alt+K | Git / Disk analyzer / Shelf / Clouds |
+| F4, Ctrl+` | Terminal here |
+| Ctrl+wheel | View zoom |
+| Ctrl+= / Ctrl+- / Ctrl+0 | Interface scale |
+| Ctrl+F6 / Ctrl+Shift+F6 | Cycle focus region |
+| Ctrl+, | Settings |
+
+</details>
+
+## Settings & Storage
+
+Settings live in `%APPDATA%\FolderFox\` on Windows and `~/.config/FolderFox/` on Linux (`session.json`, `keymap.json`, `appearance.json`, `preview.json`, `general.json`, `clouds.json`, `downloads.json`, `themes/*.json`, `i18n/*.json`). Full export/import and portable mode are available in Settings.
 
 ## Build
 
 ```sh
-cargo build --release
+cargo build --release --locked
 ```
 
-Windows: Rust with MSVC (`x86_64-pc-windows-msvc`); the result is
-`target/release/folderfox.exe`.
-
-Linux: needs `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
-libvulkan-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev`.
-
-Tests: `cargo test --workspace`; they are run on both systems before a tag.
-
-Developer features (test data, Tracy profiling, heap profiling, valgrind)
-are described in [docs/DEVELOPING.md](docs/DEVELOPING.md).
-
-The Windows code can be checked from Linux without the Windows SDK if
-`llvm-rc` is in `PATH` (a stub that creates the file given after `/fo` is
-enough):
-
-```sh
-rustup target add x86_64-pc-windows-msvc
-cargo check --target x86_64-pc-windows-msvc
-```
-
-A release Windows exe can't be built on Linux: GPUI's release shaders need
-`fxc.exe`, so CI builds the release on `windows-latest`.
-
-### Releases
-CI builds Windows and Linux from a version tag, or when started by hand
-(artifacts `folderfox-windows-x64` and `folderfox-linux-x64`). To release a version: bump `version` in
-`Cargo.toml`, add a section to `CHANGELOG.md`, commit, then
-`git tag vX.Y.Z && git push origin vX.Y.Z`. CI checks that the tag matches
-the version and publishes a release with the exe, zip, tar.gz and AppImage;
-the release text comes from the CHANGELOG.
+- **Windows:** Rust MSVC (`x86_64-pc-windows-msvc`) → `target/release/folderfox.exe`.
+- **Linux:** install `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev`.
+- **Tests:** `cargo test --workspace --locked` (runs on both Windows and Linux in CI before every release).
+- **Developer tools** (test sandbox, Tracy profiling, dhat, valgrind): see [docs/DEVELOPING.md](docs/DEVELOPING.md).
 
 <details>
-<summary>Code layout</summary>
+<summary>Code layout & release process</summary>
 
-| Module | What it does |
-|---|---|
-| `src/workspace.rs` | Window: tabs, toolbar, sidebar, splitters, copy queue, Ctrl+P, compare, windows |
-| `src/pane.rs` | Folder pane: list, icon grid, selection, history, filters, groups, batch rename |
-| `src/fs.rs` | Reading folders (`FindFirstFileExW` on Windows), drives and mounts, MTP through `IShellFolder`, archives |
-| `src/ops.rs` | Copy queue, shell operations (`SHFileOperation`, `IFileOperation`), trash, clipboard, links |
-| `src/preview.rs` | Preview: file kinds, PDF pages, tables, thumbnails, folder contents and size |
-| `src/viewers/` | Format readers: PDF, SVG, PSD, RAW, STEP, Office, audio, fonts, exe, code highlighting, text streaming |
-| `src/prevhandler.rs` | Explorer preview handlers in a child window |
-| `src/model3d.rs` | STL/OBJ/PLY/3MF/glTF loaders and a software rasterizer |
-| `src/icons.rs` | Shell icons on background STA threads |
-| `src/shellmenu.rs` · `src/menu.rs` | Explorer context menu on its own STA thread · FolderFox's own menu (Linux) |
-| `src/dragout.rs` | Drag out through OLE |
-| `src/everything.rs` | Disk search: Everything over IPC (`WM_COPYDATA`), `plocate`, fzf, folder walk |
-| `src/gvfs.rs` · `src/sshfs.rs` | Network locations through GVfs and sshfs |
-| `src/portal.rs` · `src/picker.rs` | xdg-desktop-portal file chooser backend |
-| `src/keymap.rs` · `src/settings.rs` · `src/palette.rs` | Commands and keys, settings window and themes, command palette |
-| `src/session.rs` · `src/instance.rs` | Saved tabs and panes · single instance |
+- **Workspace crates (`crates/`):** `folderfox-core` (platform-independent domain logic), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` & `folderfox-preview-protocol` (out-of-process decoders), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
+- **Root crate (`src/`):** `workspace.rs`, `pane.rs`, `fs.rs`, `ops.rs`, `ops_queue.rs`, `history.rs`, `preview.rs`, `viewers/`, `git_ui.rs`, `disk_usage.rs`, `cloud_vfs.rs`, `index.rs`, `settings.rs`, `updater.rs`.
+- **Releases:** bump `version` in root `Cargo.toml` and all workspace crates, add a `## [X.Y.Z]` section to `CHANGELOG.md` / `CHANGELOG.ru.md`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI verifies `tag == version` and publishes signed Windows & Linux artifacts.
 
 </details>
 
 ## Limitations
 
-- New archives and copying into archives work for zip and tar only; 7z is
-  read-only, RAR is not supported.
-- Disk search on Windows needs a running Everything (or fzf for the open
-  folder).
-- MTP devices are native on Windows only; on Linux they go through GVfs.
-- On Linux there is no dragging out to other programs.
+- Creating and modifying archives supports `zip`, `7z` (create), and `tar`; existing `7z`, `rar`, and `iso` archives are read-only (creating `.rar` requires an external `rar` binary).
+- MTP devices are native on Windows and accessed via GVfs on Linux.
+- External drag-out on Linux requires Wayland.
 
 ## Code signing policy
 
@@ -432,8 +285,7 @@ FolderFox has no telemetry and sends nothing about you or your files anywhere.
 It connects to the network only for:
 
 - update checks: the GitHub releases of this repository (or a mirror you
-  set), turned off in Settings → System and
-  integration;
+  set), turned off in Settings → System and integration;
 - servers you add yourself: cloud accounts, SFTP/FTP/WebDAV, network
   folders, LocalSend (off by default);
 - programs you download in Settings → Programs: libmpv, ffmpeg and fzf from

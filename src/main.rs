@@ -20,6 +20,7 @@ mod api;
 mod apps;
 mod cloud_ui;
 mod cloud_vfs;
+#[cfg(feature = "dev")]
 mod collections_ui;
 mod archive_dialog;
 mod askpass;
@@ -29,6 +30,7 @@ mod convert_craft;
 mod convert_photo_ui;
 mod convert_ui;
 mod compare_ui;
+#[cfg(feature = "dev")]
 mod custom_actions_ui;
 mod defaultfm;
 mod deps;
@@ -106,7 +108,6 @@ mod wsl;
 mod convert;
 mod speedtest;
 mod tags;
-mod theme_studio;
 mod themes;
 mod tree;
 mod ui;
@@ -430,6 +431,7 @@ gpui_kit::assets::icon_assets!(
     [
         AppWindow,
         Archive,
+        ArrowDown,
         ArrowLeftRight,
         ArrowRightLeft,
         ArrowUp,
@@ -504,10 +506,12 @@ gpui_kit::assets::icon_assets!(
         Tag,
         Terminal,
         Trash,
+        TriangleAlert,
         Undo2,
         User,
         Video,
         WandSparkles,
+        Wrench,
         X,
     ]
 );

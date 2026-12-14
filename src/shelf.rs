@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use folderfox_core::shelf::Shelf;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::i18n::{tr, trf};
@@ -84,14 +84,12 @@ impl Render for ShelfModal {
                                 .child(p.parent().map(|d| d.display().to_string()).unwrap_or_default()),
                         )
                         .child(
-                            Button::new(("shelf-rm", i))
-                                .small()
-                                .ghost()
-                                .label("×")
-                                .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::ui::icon_close_btn(("shelf-rm", i), tr("Убрать с полки")).on_click(cx.listener(
+                                move |_, _, _, cx| {
                                     cx.default_global::<ShelfGlobal>().0.remove(&rem);
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         ),
                 );
             }
@@ -118,6 +116,7 @@ impl Render for ShelfModal {
                     .child(
                         Button::new("shelf-clear")
                             .small()
+                            .disabled(!has_items)
                             .label(tr("Очистить"))
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.default_global::<ShelfGlobal>().0.clear();
@@ -131,6 +130,8 @@ impl Render for ShelfModal {
                             .child(
                                 Button::new("shelf-copy-here")
                                     .small()
+                                    .primary()
+                                    .disabled(!has_items)
                                     .label(tr("Копировать сюда"))
                                     .on_click(move |_, window, cx| {
                                         if has_items {
@@ -142,13 +143,25 @@ impl Render for ShelfModal {
                             .child(
                                 Button::new("shelf-move-here")
                                     .small()
-                                    .primary()
+                                    .disabled(!has_items)
                                     .label(tr("Переместить сюда"))
                                     .on_click(move |_, window, cx| {
                                         if has_items {
-                                            drop(ops::run(ops::FileOp::Move, move_items.clone(), Some(target_move.clone())));
-                                            cx.default_global::<ShelfGlobal>().0.clear();
-                                            cx.refresh_windows();
+                                            let moved_snapshot = move_items.clone();
+                                            let rx = ops::run(ops::FileOp::Move, move_items.clone(), Some(target_move.clone()));
+                                            cx.spawn(async move |cx| {
+                                                if matches!(rx.await, Ok(Ok(()))) {
+                                                    let _ = cx.update(|cx| {
+                                                        // Remove only items that were in this move snapshot.
+                                                        let shelf = &mut cx.default_global::<ShelfGlobal>().0;
+                                                        for p in &moved_snapshot {
+                                                            shelf.remove(p);
+                                                        }
+                                                        cx.refresh_windows();
+                                                    });
+                                                }
+                                            })
+                                            .detach();
                                             window.close_dialog(cx);
                                         }
                                     }),

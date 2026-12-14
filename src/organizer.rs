@@ -8,7 +8,7 @@ use chrono::{Datelike as _, Local};
 use folderfox_core::organize::{self, Action, Condition, FileFact, PlannedStep, Rule, StepKind};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -203,6 +203,13 @@ fn apply_moves(steps: &[(PathBuf, PathBuf)]) -> Tally {
         match folderfox_core::fsmove::rename_no_replace(src, dst) {
             Ok(()) => t.applied += 1,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => t.conflicts += 1,
+            Err(e) if folderfox_core::fsmove::is_cross_device(&e) => {
+                match crate::ops::move_across(src, dst) {
+                    Ok(()) => t.applied += 1,
+                    Err(_) if std::fs::symlink_metadata(dst).is_ok() => t.conflicts += 1,
+                    Err(_) => t.errors += 1,
+                }
+            }
             Err(_) => t.errors += 1,
         }
     }
@@ -225,7 +232,7 @@ fn collect_facts(dir: &Path) -> Vec<FileFact> {
                 })
                 .unwrap_or((now_dt.year(), now_dt.month()));
             FileFact {
-                path: dir.join(&e.name),
+                path: e.full().cloned().unwrap_or_else(|| dir.join(&e.name)),
                 name: e.name,
                 ext: e.ext,
                 is_dir: e.is_dir,
@@ -262,7 +269,7 @@ impl Render for OrganizerModal {
             .p_2();
 
         if dir_rules.is_empty() {
-            rules_box = rules_box.child(div().text_xs().text_color(muted).child(tr("Для этой папки пока нет правил.")));
+            rules_box = rules_box.child(div().text_xs().text_color(muted).child(tr("Для этой папки пока нет правил")));
         } else {
             for (idx, r) in dir_rules {
                 rules_box = rules_box.child(
@@ -271,17 +278,17 @@ impl Render for OrganizerModal {
                         .items_center()
                         .child(div().flex_1().text_sm().child(r.name))
                         .child(
-                            Button::new(("org-del", idx))
-                                .small()
-                                .ghost()
-                                .label("×")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            crate::ui::icon_close_btn(("org-del", idx), tr("Удалить правило")).on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     if idx < this.store.rules.len() {
                                         this.store.rules.remove(idx);
+                                        this.preview.clear();
+                                        this.status = None;
                                         save_rules(&this.store);
                                         cx.notify();
                                     }
-                                })),
+                                },
+                            )),
                         ),
                 );
             }
@@ -342,6 +349,8 @@ impl Render for OrganizerModal {
                                     conditions: vec![Condition::ExtIn(exts)],
                                     action: Action::MoveTo(dest),
                                 });
+                                this.preview.clear();
+                                this.status = None;
                                 save_rules(&this.store);
                                 cx.notify();
                             })),
@@ -368,6 +377,7 @@ impl Render for OrganizerModal {
                         Button::new("org-apply")
                             .small()
                             .primary()
+                            .disabled(self.preview.is_empty() || self.applying || self.planning)
                             .label(tr("Применить"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.apply_plan(cx);

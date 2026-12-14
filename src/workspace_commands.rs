@@ -41,8 +41,8 @@ fn clear_finished(keep: usize) {
 
 /// Forgets finished operations that need not be shown any more: in the
 /// operations center only those over the limit, in the panel after a moment.
-/// Returns (an operation is running, number of operations).
-pub(super) fn tidy_jobs(center: bool) -> (bool, usize) {
+/// Returns `(an operation is running, number of operations, state fingerprint)`.
+pub(super) fn tidy_jobs(center: bool) -> (bool, usize, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     if center {
         clear_finished(KEEP_FINISHED);
@@ -59,7 +59,14 @@ pub(super) fn tidy_jobs(center: bool) -> (bool, usize) {
             !(j.finished.load(Relaxed) && ok && expired)
         });
     }
-    (jobs.iter().any(|j| !j.finished.load(Relaxed)), jobs.len())
+    let running = jobs.iter().any(|j| !j.finished.load(Relaxed));
+    let mut fp = jobs.len() as u64;
+    for j in jobs.iter() {
+        let fin = j.finished.load(Relaxed) as u64;
+        let err = j.error.lock().unwrap_or_else(|e| e.into_inner()).is_some() as u64;
+        fp = fp.wrapping_mul(31).wrapping_add(j.id.wrapping_mul(4) | (fin << 1) | err);
+    }
+    (running, jobs.len(), fp)
 }
 
 impl Workspace {
@@ -311,31 +318,53 @@ impl Workspace {
 
     fn view_options(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, hover, active, primary, border) =
-            (theme.muted_foreground, theme.list_hover, theme.list_active, theme.primary, theme.border);
+        let (fg, muted, hover, active, primary, border) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.list_hover,
+            theme.list_active,
+            theme.primary,
+            theme.border,
+        );
         let g = General::get(cx);
         let pane = self.pane().read(cx);
         let (mode, zoom) = (pane.view_mode(), pane.zoom());
-        let tiles = h_flex().gap_1().children(ViewMode::ALL.into_iter().enumerate().map(|(i, m)| {
+        let tile = |i: usize, m: ViewMode| {
             let on = m == mode;
             v_flex()
                 .id(("view-tile", i))
-                .w(crate::ui::s(66.))
+                .flex_1()
+                .min_w_0()
                 .py_2()
+                .px_1()
                 .gap_1()
                 .items_center()
                 .rounded_md()
+                .border_1()
                 .cursor_pointer()
                 .text_xs()
-                .when(on, |d| d.bg(active))
-                .when(!on, |d| d.text_color(muted).hover(move |s| s.bg(hover)))
+                .when(on, |d| d.bg(active).border_color(primary.opacity(0.45)).text_color(fg).font_weight(FontWeight::MEDIUM))
+                .when(!on, |d| d.border_color(transparent_black()).text_color(muted).hover(move |s| s.bg(hover)))
                 .child(Icon::new(view_icon(m)).size_4().when(on, |i| i.text_color(primary)))
-                .child(m.label())
+                .child(div().truncate().child(m.label()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.pane().clone().update(cx, |p, cx| p.set_view_mode(m, cx));
                     cx.notify();
                 }))
-        }));
+        };
+        let row_top = h_flex()
+            .w_full()
+            .gap_1()
+            .child(tile(0, ViewMode::Details))
+            .child(tile(1, ViewMode::List))
+            .child(tile(2, ViewMode::Cards));
+        let row_bottom = h_flex()
+            .w_full()
+            .gap_1()
+            .child(tile(3, ViewMode::Grid))
+            .child(tile(4, ViewMode::Columns))
+            .child(tile(5, ViewMode::Timeline));
+        let tiles = v_flex().w_full().gap_1().child(row_top).child(row_bottom);
         let max = crate::pane::ZOOM_MAX;
         let ws = cx.entity().downgrade();
         let size = h_flex()
@@ -359,7 +388,8 @@ impl Workspace {
             ))
             .child(
                 div()
-                    .w(crate::ui::s(44.))
+                    .min_w(crate::ui::s(56.))
+                    .flex_shrink_0()
                     .text_right()
                     .text_xs()
                     .text_color(muted)
@@ -367,12 +397,20 @@ impl Workspace {
             );
         let line = || div().h(px(1.)).w_full().bg(border);
         let row = |id: &'static str, label: &'static str, on: bool| {
-            let text = h_flex().px_1().h(crate::ui::s(26.)).items_center().child(div().flex_1().text_sm().child(label));
+            let text = h_flex()
+                .id(ElementId::Name(SharedString::from(format!("row-{id}"))))
+                .px_1()
+                .h(crate::ui::s(28.))
+                .rounded_sm()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(div().flex_1().text_sm().child(label));
             (text, Switch::new(id).small().checked(on))
         };
         let setting = |id: &'static str, label: &'static str, on: bool, f: fn(&mut General)| {
             let (text, switch) = row(id, label, on);
-            text.child(switch.on_click(move |_, _, cx| change_general(f, cx)))
+            text.on_click(move |_, _, cx| change_general(f, cx)).child(switch)
         };
         let (dual_row, dual) = row("vo-dual", tr("Две панели"), self.tabs[self.active].right.is_some());
         let (preview_row, preview) = row("vo-preview", tr("Предпросмотр"), self.preview.is_some());
@@ -396,12 +434,20 @@ impl Workspace {
             .child(line())
             .child(
                 v_flex()
-                    .child(dual_row.child(dual.on_click(cx.listener(|this, _, window, cx| {
-                        this.on_toggle_dual(&ToggleDual, window, cx);
-                    }))))
-                    .child(preview_row.child(preview.on_click(cx.listener(|this, _, window, cx| {
-                        this.on_toggle_preview(&TogglePreview, window, cx);
-                    }))))
+                    .child(
+                        dual_row
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_toggle_dual(&ToggleDual, window, cx);
+                            }))
+                            .child(dual),
+                    )
+                    .child(
+                        preview_row
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_toggle_preview(&TogglePreview, window, cx);
+                            }))
+                            .child(preview),
+                    )
                     .child(setting("vo-shelf", tr("Полка"), g.ui.feat_shelf, |g| g.ui.feat_shelf = !g.ui.feat_shelf)),
             )
     }
@@ -428,6 +474,8 @@ impl Workspace {
                     .menu_with_icon(tr("Отменить"), Lucide::Undo2, Box::new(Undo))
                     .menu_with_icon(tr("Повторить"), Lucide::Redo2, Box::new(Redo))
                     .menu_with_icon(tr("Выделить всё"), Lucide::SquareCheck, Box::new(pane::SelectAll))
+                    .menu_with_icon(tr("Инвертировать выделение"), Lucide::ArrowLeftRight, Box::new(pane::InvertSelection))
+                    .menu_with_icon(tr("Выделить с тем же расширением"), Lucide::Files, Box::new(pane::SelectSameExt))
                     .separator()
                     .item(
                         item(tr("Фильтры и группы"), Lucide::SlidersHorizontal, |this, _, cx| {
@@ -438,6 +486,8 @@ impl Workspace {
                     );
                 if dual {
                     menu = menu
+                        .menu_with_icon(tr("Поменять панели местами"), Lucide::ArrowLeftRight, Box::new(SwapPanes))
+                        .menu_with_icon(tr("Открыть эту папку в другой панели"), Lucide::Columns2, Box::new(SyncOtherPane))
                         .item(item(tr("Сравнить панели"), Lucide::ArrowLeftRight, |this, w, cx| {
                             this.on_compare(&ComparePanes, w, cx)
                         }))
@@ -489,7 +539,7 @@ impl Workspace {
                     .small()
                     .icon(icon)
                     .when(!running.is_empty(), |b| b.label(format!("{}%", (share * 100.) as u32)))
-                    .tooltip(tr("Файловые операции")),
+                    .named_tooltip(tr("Файловые операции")),
             )
             .content(|_, _, cx| ops_center(cx))
     }
@@ -758,8 +808,8 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
         _ => fs::display_name(&job.dest),
     };
     let text = match (&error, finished, queued) {
-        // A sign as well as the colour: readable without colours.
-        (Some(e), _, _) => format!("⚠ {verb} → {}: {e}", place),
+        // A sign as well as the colour: readable without colours (icon rendered alongside).
+        (Some(e), _, _) => format!("{verb} → {}: {e}", place),
         (None, true, _) if cancelled && done > 0 => trf(
             "{} → {}: отменено, сделано {} из {}",
             &[&verb, &place, &fs::format_size(done), &fs::format_size(total)],
@@ -830,6 +880,14 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
                         Some((head, tail)) => d
                             .child(div().truncate().text_color(color).child(head.to_string()))
                             .child(div().truncate().text_color(color).child(tail.to_string())),
+                        None if error.is_some() => d.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .text_color(color)
+                                .child(Icon::new(Lucide::TriangleAlert).size_3p5().flex_shrink_0().text_color(danger))
+                                .child(div().flex_1().min_w_0().when(!wrap, |d| d.truncate()).child(text)),
+                        ),
                         None => d.child(div().when(!wrap, |d| d.truncate()).text_color(color).child(text)),
                     }
                 })

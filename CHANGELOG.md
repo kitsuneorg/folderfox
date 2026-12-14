@@ -3,6 +3,23 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.5.0] - 2026-12-14
+
+### Interface & Power-User Features
+
+- **Warm Carbon theme, tabular typography & visual polish:** refreshed the default Carbon palette with warm graphite surfaces and a terracotta fox accent (`#E5714A`, WCAG AA verified), monospaced/tabular numbers in file sizes, dates, disk usage, and drive capacity, separate selection and keyboard-cursor outlines, adaptive contrast labels on disk treemap blocks, unified 4 px bar heights, Lucide icons in Git actions, shared `ui::kbd()` keycaps on Home and Command Palette, and cleaner status copy.
+- **Design, scaling and anti-slop cleanup:** fixed View popover overflow (3×2 grid), scaled titlebar/tabs/sliders/tree indents with `ui::s()`, rebuilt the Git dialog header and compact single-row sidebar tool dock with a "Tools" overflow menu, fixed `disk:///` double-slash breadcrumbs, duplicate Preview Size row, phantom Details right border, and double status bar on `disk:///`, enabled 2-line Grid captions, made Settings navigation scrollable and indexed "Appearance" in Settings search, showed exact filenames in permanent delete and pre-selected filename stem in `F2`, added WCAG AA contrast indicator in Settings → Custom colors, removed the broken duplicate `theme_studio.rs` and marketing workspace modes, and gated `collections_ui`/`custom_actions_ui` behind `--features dev`.
+- **Power-user navigation & selection:** added **Open in new tab** (`Ctrl+Enter`) and expanded tab context menu (Duplicate, Close others, Close to the right, Reopen closed, including per-pane tabs), dual-pane **Swap panes** (`Ctrl+U`), **Sync other pane** (`Alt+O`), **Open in other pane** (`Ctrl+Alt+Enter`), plus **Invert selection** (`Ctrl+Shift+I`), **Select same extension** (`Ctrl+Shift+E`), and **Copy names**.
+
+### Fixes & Reliability
+
+- **Safer file moves, undo/redo and conflict replacement:** `ops_queue` uses a unified O(1) ownership log (`Done`) with colliding-root guards and cross-job history invalidation; cross-volume moves verify both source and published destination (stamp + SHA-256) before unlinking; Windows `rename_no_replace` enforces strict same-volume `MoveFileExW` without silent cross-device fallback; Undo/Redo uses a generation counter (`record_gen`) and `MoveMergeBack` so concurrent operations never resurrect stale redo entries or lose retry targets; symlink copy Undo verifies raw link targets.
+- **Cloud, downloader, updater and IPC hardening:** S3 XML responses are bounded and validated to EOF with `x-amz-copy-source-if-match` and exact rollback; remote empty-dir pruning uses non-recursive `delete_empty_dir` (never recursive WebDAV `DELETE`); cloud downloads use exclusive `create_new` `.part` files with size + fsync verification; downloader restarts cleanly when a redirected/changed URL moves; updater reports every `.bak` restore failure and marks `rollback_failed`; settings import uses atomic `.tmp-<pid>` staging with a `.ready` manifest; Linux clipboard helper validates request framing and size limits; cloud dirty tracking uses a monotonic revision per window; Quick Compare re-stamps files after SHA-256 and handles non-UTF-8 Unix names; search index streams changes + blocks with visibility filtering before `limit`; preview worker aborts cleanly if watchdog thread spawn fails.
+
+### Performance
+
+- **Non-blocking UI & bounded caches:** `ops::run` routing, address-bar path resolution, and `DiskView` filtering run off the GPUI thread; `DiskView` caches duplicate sets and sorted child rows; `Timeline` scrubber uses binary search (`partition_point`); `IconCache` bounds icon-pack textures (`8192`) and pending loads (`512`) with proper `drop_image`; `watch_jobs` avoids idle 4 Hz redraws when a finished error remains in the ops panel; `index::refresh_dirs` performs filesystem listing outside the `CHANGES` lock.
+
 ## [0.4.1] - 2026-12-13
 
 ### Fixes & Reliability

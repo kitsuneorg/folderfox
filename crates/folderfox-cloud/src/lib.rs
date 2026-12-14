@@ -444,6 +444,60 @@ pub fn delete(profile: &CloudProfile, entry: &RemoteEntry) -> Result<(), String>
     }
 }
 
+/// Whether `kind` supports non-recursive removal of an empty folder.
+/// WebDAV/Nextcloud/Cloudreve `DELETE` is recursive per RFC 4918 §9.6.1 and
+/// Immich albums are collections, so those are intentionally excluded.
+pub fn can_prune_empty_dir(kind: CloudKind) -> bool {
+    matches!(kind, CloudKind::Ftp | CloudKind::Sftp | CloudKind::S3)
+}
+
+/// Removes a remote folder ONLY if it is empty (non-recursive).
+/// Returns [`UNSUPPORTED`] on backends whose delete is recursive (WebDAV/Cloudreve/Immich).
+pub fn delete_empty_dir(profile: &CloudProfile, entry: &RemoteEntry) -> Result<(), String> {
+    if !entry.is_dir || !supports(profile.kind, Op::Delete, &entry.rel_path) {
+        return Err(unsupported(profile.kind));
+    }
+    match profile.kind {
+        CloudKind::Ftp => ftp::delete_empty_dir(profile, &entry.rel_path),
+        CloudKind::Sftp => sftp::delete_empty_dir(profile, &entry.rel_path),
+        CloudKind::S3 => s3::delete_empty_dir(profile, &entry.rel_path),
+        CloudKind::WebDav | CloudKind::Nextcloud | CloudKind::Cloudreve | CloudKind::Immich => {
+            Err(UNSUPPORTED.into())
+        }
+    }
+}
+
+/// Creates a download destination exclusively (`create_new`) and removes it on
+/// drop unless [`ExclusivePart::keep`] is called. Prevents overwriting or
+/// deleting a pre-existing file or symlink if creation fails.
+pub(crate) struct ExclusivePart<'a> {
+    path: &'a Path,
+    keep: bool,
+}
+
+impl<'a> ExclusivePart<'a> {
+    pub(crate) fn create(path: &'a Path) -> Result<(std::fs::File, Self), String> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        Ok((file, Self { path, keep: false }))
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for ExclusivePart<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 /// Whether a server-side move inside one account exists for `kind`
 /// (Immich moves photos by album links instead, see [`link_within`]).
 pub fn can_move_within(kind: CloudKind) -> bool {

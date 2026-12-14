@@ -7,10 +7,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use folderfox_core::propcols::{MAX_PROPERTY_COLUMNS, PropColumn};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{tr, trf};
@@ -111,9 +112,10 @@ impl PropChooserModal {
 impl Render for PropChooserModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
+        let (muted, border, hover_bg) = (theme.muted_foreground, theme.border, theme.list_hover);
         let q = self.filter.read(cx).value().trim().to_lowercase();
         let chosen = active_columns(cx);
+        let at_limit = chosen.len() >= MAX_PROPERTY_COLUMNS;
         let items: Vec<(String, String)> = self
             .catalog
             .lock().unwrap_or_else(|e| e.into_inner())
@@ -135,33 +137,45 @@ impl Render for PropChooserModal {
 
         for (i, (canon, label)) in items.into_iter().enumerate() {
             let is_on = chosen.iter().any(|c| c.canonical == canon);
+            let disabled = at_limit && !is_on;
             let canon_c = canon.clone();
             let label_c = label.clone();
             list = list.child(
                 h_flex()
                     .id(("pc-row", i))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
                     .gap_2()
                     .items_center()
-                    .cursor_pointer()
-                    .child(Checkbox::new(("pc-chk", i)).checked(is_on))
+                    .when(!disabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover_bg)))
+                    .when(disabled, |d| d.opacity(0.45))
+                    .child(
+                        Checkbox::new(("pc-chk", i))
+                            .checked(is_on)
+                            .disabled(disabled)
+                            .accessibility_label(crate::i18n::label(&label).to_string()),
+                    )
                     .child(div().flex_1().text_sm().child(crate::i18n::label(&label).to_string()))
                     .child(div().text_xs().text_color(muted).child(canon))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        let g = cx.default_global::<PropColsGlobal>();
-                        if let Some(pos) = g.columns.iter().position(|c| c.canonical == canon_c) {
-                            g.columns.remove(pos);
-                        } else if g.columns.len() < MAX_PROPERTY_COLUMNS {
-                            g.columns.push(PropColumn {
-                                canonical: canon_c.clone(),
-                                label: label_c.clone(),
-                                width: 130.0,
-                                right_align: false,
-                            });
-                        }
-                        save(cx);
-                        cx.refresh_windows();
-                        cx.notify();
-                    })),
+                    .when(!disabled, |d| {
+                        d.on_click(cx.listener(move |_, _, _, cx| {
+                            let g = cx.default_global::<PropColsGlobal>();
+                            if let Some(pos) = g.columns.iter().position(|c| c.canonical == canon_c) {
+                                g.columns.remove(pos);
+                            } else if g.columns.len() < MAX_PROPERTY_COLUMNS {
+                                g.columns.push(PropColumn {
+                                    canonical: canon_c.clone(),
+                                    label: label_c.clone(),
+                                    width: 130.0,
+                                    right_align: false,
+                                });
+                            }
+                            save(cx);
+                            cx.refresh_windows();
+                            cx.notify();
+                        }))
+                    }),
             );
         }
 
@@ -174,7 +188,6 @@ impl Render for PropChooserModal {
                 h_flex().justify_end().child(
                     Button::new("pc-close")
                         .small()
-                        .primary()
                         .label(tr("Готово"))
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),

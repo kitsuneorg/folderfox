@@ -1,7 +1,7 @@
 //! Built-in Git UI: status/staging, inline colored diff, commit, history log,
 //! branch management, stash, fetch/pull/push, and `git init`.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{ButtonA11y as _, CenteredDialog as _};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use gpui_kit::component::diff::{
     Diff, DiffAnnotation, DiffFile, DiffLinePosition, DiffMode, DiffParseOptions, DiffSide, DiffState,
 };
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -571,8 +571,8 @@ impl GitModal {
                 .await;
             match res {
                 Ok(s) => {
-                    let full = if s.trim().is_empty() { tr("Готово.").to_string() } else { s };
-                    let first = full.lines().next().unwrap_or(tr("Готово.")).to_string();
+                    let full = if s.trim().is_empty() { tr("Готово").to_string() } else { s };
+                    let first = full.lines().next().unwrap_or(tr("Готово")).to_string();
                     *out_box.lock().unwrap_or_else(|e| e.into_inner()) = full;
                     *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, false);
                 }
@@ -635,7 +635,7 @@ impl GitModal {
             let ok = res.is_ok();
             match res {
                 Ok(s) => {
-                    let first = s.lines().next().unwrap_or(tr("Коммит создан.")).to_string();
+                    let first = s.lines().next().unwrap_or(tr("Коммит создан")).to_string();
                     *out_box.lock().unwrap_or_else(|e| e.into_inner()) = s;
                     *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, false);
                 }
@@ -817,23 +817,29 @@ impl GitModal {
                     })
                     .when(!view.files.is_empty() && view.conflict.is_none(), |d| {
                         d.child(
-                            Button::new("git-diff-split").xsmall().ghost().selected(split).label(tr("Рядом")).on_click(
-                                cx.listener(|this, _, _, cx| {
+                            Button::new("git-diff-split")
+                                .xsmall()
+                                .ghost()
+                                .icon(Lucide::Columns2)
+                                .selected(split)
+                                .label(tr("Рядом"))
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.diff_state.update(cx, |state, cx| {
                                         let split = state.mode() == DiffMode::Split;
                                         state.set_mode(if split { DiffMode::Unified } else { DiffMode::Split }, cx);
                                     });
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         )
                     })
-                    .child(Button::new("git-diff-close").xsmall().ghost().label("×").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.hide();
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        crate::ui::icon_close_btn("git-diff-close", tr("Закрыть просмотр")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.hide();
+                                cx.notify();
+                            },
+                        )),
+                    ),
             )
             .when_some(view.note.clone(), |d, note| d.child(div().p_2().text_xs().text_color(muted).child(note)))
             .when(!view.files.is_empty(), |d| d.child(div().h(px(self.more.room * if view.conflict.is_some() { 0.95 } else { 0.52 })).text_xs().child(body)))
@@ -841,28 +847,31 @@ impl GitModal {
     }
 }
 
-fn status_color(c: char) -> Hsla {
+fn status_color(c: char, cx: &App) -> Hsla {
+    let t = cx.theme();
     match c {
-        'M' => rgb(0xd29922).into(),
-        'A' | '?' => rgb(0x3fb950).into(),
-        'D' | 'U' => rgb(0xf85149).into(),
-        _ => rgb(0x58a6ff).into(),
+        'M' => t.warning,
+        'A' | '?' => t.success,
+        'D' | 'U' => t.danger,
+        _ => t.info,
     }
 }
 
 impl Render for GitModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let taken = if self.more.lists.pending.is_some() { 440. } else { 330. };
-        self.more.room = f32::from(window.viewport_size().height - crate::ui::s(taken)).max(240.);
+        self.more.room = f32::from(window.viewport_size().height - crate::ui::s(taken)).max(crate::ui::sf(240.));
         let room = self.more.room;
         let theme = cx.theme();
-        let (muted, border, hover, secondary, primary, danger) = (
+        let (fg, muted, border, hover, secondary, primary, danger, warning) = (
+            theme.foreground,
             theme.muted_foreground,
             theme.border,
             theme.list_hover,
             theme.secondary,
             theme.primary,
             theme.danger,
+            theme.warning,
         );
         let summary = self.summary.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let diff = self.diff.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -909,13 +918,15 @@ impl Render for GitModal {
             .gap_2()
             .items_center()
             .justify_between()
-            .flex_wrap()
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
+                    .min_w_0()
                     .child(
-                        div()
+                        h_flex()
+                            .gap_1()
+                            .items_center()
                             .px_2()
                             .py(crate::ui::s(2.))
                             .rounded_md()
@@ -924,35 +935,27 @@ impl Render for GitModal {
                             .border_color(border)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("⎇ {}", repo.branch)),
+                            .child(Icon::new(Lucide::GitBranch).size_3().text_color(warning))
+                            .child(repo.branch.clone()),
                     )
-                    .child(div().text_xs().text_color(muted).child(format!(
+                    .child(div().text_xs().text_color(muted).truncate().child(format!(
                         "↑{} ↓{} · {}: {}",
                         repo.ahead,
                         repo.behind,
                         tr("изменений"),
                         repo.dirty
-                    )))
-                    .when(repo.stash_count > 0, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(primary)
-                                .child(trf("Отложено: {}", &[&repo.stash_count])),
-                        )
-                    }),
+                    ))),
             )
-            // The whole repository's commands, under their own caption: the
-            // commands for one file stay with its row in the list below.
             .child(
                 h_flex()
                     .gap_1()
-                    .flex_wrap()
+                    .flex_shrink_0()
                     .items_center()
-                    .child(div().text_xs().text_color(muted).mr_1().child(tr("Репозиторий:")))
                     .child(
                         Button::new("git-fetch")
                             .xsmall()
+                            .ghost()
+                            .icon(Lucide::Download)
                             .label(tr("Получить"))
                             .tooltip("git fetch --all --prune")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -962,6 +965,8 @@ impl Render for GitModal {
                     .child(
                         Button::new("git-pull")
                             .xsmall()
+                            .ghost()
+                            .icon(Lucide::ArrowDown)
                             .label(tr("Подтянуть"))
                             .tooltip("git pull --rebase")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -971,7 +976,10 @@ impl Render for GitModal {
                     .child(
                         Button::new("git-push")
                             .xsmall()
-                            .label(tr("Отправить коммиты"))
+                            .ghost()
+                            .icon(Lucide::ArrowUp)
+                            .selected(repo.ahead > 0)
+                            .label(tr("Отправить"))
                             .tooltip("git push")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.run_git(&["push"], false, cx);
@@ -981,8 +989,9 @@ impl Render for GitModal {
                         d.child(
                             Button::new("git-stash")
                                 .xsmall()
-                                .label(tr("Отложить"))
-                                .tooltip("git stash push -u")
+                                .ghost()
+                                .icon(Lucide::Archive)
+                                .named_tooltip(tr("Отложить"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_git(&["stash", "push", "-u"], false, cx);
                                 })),
@@ -992,8 +1001,9 @@ impl Render for GitModal {
                         d.child(
                             Button::new("git-stash-pop")
                                 .xsmall()
-                                .label(tr("Вернуть отложенное"))
-                                .tooltip("git stash pop")
+                                .ghost()
+                                .icon(Lucide::PackageOpen)
+                                .named_tooltip(tr("Вернуть отложенное"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_git(&["stash", "pop"], false, cx);
                                 })),
@@ -1005,30 +1015,20 @@ impl Render for GitModal {
                         d.child(
                             Button::new("git-open-remote")
                                 .xsmall()
+                                .ghost()
                                 .icon(Lucide::ExternalLink)
                                 .label(label)
                                 .tooltip(tip)
                                 .on_click(move |_, _, cx| cx.open_url(&url)),
                         )
                     })
-                    .when(!trusted, |d| {
-                        d.child(
-                            Button::new("git-trust")
-                                .xsmall()
-                                .label(tr("Доверять этому репозиторию"))
-                                .tooltip(tr("Разрешить хуки и фильтры репозитория и автоматический статус git в списке файлов"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = crate::gitcmd::trust(&this.dir);
-                                    this.refresh(cx);
-                                })),
-                        )
-                    })
+                    .child(div().w(px(1.)).h(crate::ui::s(14.)).bg(border))
                     .child(
                         Button::new("git-refresh")
                             .xsmall()
                             .ghost()
-                            .label("↻")
-                            .tooltip(tr("Обновить состояние"))
+                            .icon(Lucide::RefreshCw)
+                            .named_tooltip(tr("Обновить состояние"))
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     ),
             );
@@ -1036,13 +1036,61 @@ impl Render for GitModal {
             header_bar = header_bar.opacity(0.75);
         }
 
-        let tab_btn = |id: &'static str, label: String, tab: Tab, active: bool, cx: &mut Context<Self>| {
-            Button::new(id)
-                .xsmall()
-                .selected(active)
-                .label(label)
+        let trust_banner = (!trusted).then(|| {
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .rounded_md()
+                .bg(secondary)
+                .border_1()
+                .border_color(warning.opacity(0.5))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .min_w_0()
+                        .child(Icon::new(Lucide::ShieldCheck).size_3p5().text_color(warning))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .child(tr("Репозиторий не доверен: хуки и автостатус отключены")),
+                        ),
+                )
+                .child(
+                    Button::new("git-trust")
+                        .xsmall()
+                        .label(tr("Доверять"))
+                        .tooltip(tr("Разрешить хуки и фильтры репозитория и автоматический статус git в списке файлов"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = crate::gitcmd::trust(&this.dir);
+                            this.refresh(cx);
+                        })),
+                )
+        });
+
+        let tab_btn = |id: &'static str, label: &'static str, count: Option<usize>, tab: Tab, active: bool, cx: &mut Context<Self>| {
+            let count = count.filter(|&n| n > 0);
+            h_flex()
+                .id(id)
+                .role(Role::Tab)
+                .aria_selected(active)
+                .h_full()
+                .px_1()
+                .gap_1()
+                .items_center()
+                .text_xs()
+                .cursor_pointer()
+                .border_b_2()
+                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(fg).border_color(primary))
+                .when(!active, |d| d.text_color(muted).border_color(transparent_black()).hover(move |s| s.text_color(fg)))
+                .child(label)
+                .when_some(count, |d, n| d.child(div().text_color(muted).child(n.to_string())))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    // Changes shown under one list do not belong to another.
                     if this.tab != tab {
                         this.hide();
                     }
@@ -1056,68 +1104,29 @@ impl Render for GitModal {
         };
 
         let tabs_bar = h_flex()
-            .gap_1()
+            .id("git-tabs-bar")
+            .h(crate::ui::s(32.))
+            .gap_3()
+            .overflow_x_scroll()
             .border_b_1()
             .border_color(border)
-            .pb_2()
-            .child(tab_btn(
-                "git-tab-changes",
-                format!("{} ({})", tr("Изменения"), repo.dirty),
-                Tab::Changes,
-                self.tab == Tab::Changes,
-                cx,
-            ))
-            .child(tab_btn(
-                "git-tab-history",
-                tr("История").into(),
-                Tab::History,
-                self.tab == Tab::History,
-                cx,
-            ))
-            .child(tab_btn(
-                "git-tab-branches",
-                format!("{} ({})", tr("Ветки"), repo.branches.len()),
-                Tab::Branches,
-                self.tab == Tab::Branches,
-                cx,
-            ))
-            .child(tab_btn(
-                "git-tab-stashes",
-                format!("{} ({})", tr("Отложенное"), self.more.lists.stashes.len()),
-                Tab::Stashes,
-                self.tab == Tab::Stashes,
-                cx,
-            ))
-            .child(tab_btn(
-                "git-tab-tags",
-                format!("{} ({})", tr("Теги"), self.more.lists.tags.len()),
-                Tab::Tags,
-                self.tab == Tab::Tags,
-                cx,
-            ))
-            .child(tab_btn(
-                "git-tab-trees",
-                format!("{} ({})", tr("Рабочие копии"), self.more.lists.trees.len()),
-                Tab::Trees,
-                self.tab == Tab::Trees,
-                cx,
-            ))
+            .items_center()
+            .child(tab_btn("git-tab-changes", tr("Изменения"), Some(repo.dirty), Tab::Changes, self.tab == Tab::Changes, cx))
+            .child(tab_btn("git-tab-history", tr("История"), None, Tab::History, self.tab == Tab::History, cx))
+            .child(tab_btn("git-tab-branches", tr("Ветки"), Some(repo.branches.len()), Tab::Branches, self.tab == Tab::Branches, cx))
+            .child(tab_btn("git-tab-stashes", tr("Отложенное"), Some(self.more.lists.stashes.len()), Tab::Stashes, self.tab == Tab::Stashes, cx))
+            .child(tab_btn("git-tab-tags", tr("Теги"), Some(self.more.lists.tags.len()), Tab::Tags, self.tab == Tab::Tags, cx))
+            .child(tab_btn("git-tab-trees", tr("Рабочие копии"), Some(self.more.lists.trees.len()), Tab::Trees, self.tab == Tab::Trees, cx))
             .when(self.more.blame.is_some(), |d| {
-                d.child(tab_btn("git-tab-blame", tr("Авторы строк").into(), Tab::Blame, self.tab == Tab::Blame, cx))
+                d.child(tab_btn("git-tab-blame", tr("Авторы строк"), None, Tab::Blame, self.tab == Tab::Blame, cx))
             })
-            .child(tab_btn(
-                "git-tab-output",
-                tr("Вывод").into(),
-                Tab::Output,
-                self.tab == Tab::Output,
-                cx,
-            ));
+            .child(tab_btn("git-tab-output", tr("Вывод"), None, Tab::Output, self.tab == Tab::Output, cx));
 
         let body: AnyElement = match self.tab {
             Tab::Changes => {
                 let staged = repo.staged.clone();
                 let unstaged = repo.unstaged.clone();
-                let list_h = px(if diff.is_some() { room * 0.36 } else { room - 40. });
+                let list_h = px(if diff.is_some() { room * 0.36 } else { room - crate::ui::sf(40.) });
                 let has_staged = !staged.is_empty();
                 let no_conflicts = self.more.lists.conflicts.is_empty();
                 let has_unstaged = !unstaged.is_empty();
@@ -1187,10 +1196,11 @@ impl Render for GitModal {
                                         }))
                                         .child(
                                             div()
-                                                .w(crate::ui::s(14.))
+                                                .w(crate::ui::s(16.))
+                                                .font_family(cx.theme().mono_font_family.clone())
                                                 .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(status_color(ch.status))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(status_color(ch.status, cx))
                                                 .child(ch.status.to_string()),
                                         )
                                         .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path))
@@ -1198,7 +1208,8 @@ impl Render for GitModal {
                                             Button::new(("git-unstage", i))
                                                 .xsmall()
                                                 .ghost()
-                                                .label("−")
+                                                .icon(IconName::Minus)
+                                                .named_tooltip(tr("Убрать из индекса"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.run_owned(
@@ -1259,10 +1270,11 @@ impl Render for GitModal {
                                         }))
                                         .child(
                                             div()
-                                                .w(crate::ui::s(14.))
+                                                .w(crate::ui::s(16.))
+                                                .font_family(cx.theme().mono_font_family.clone())
                                                 .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(status_color(ch.status))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(status_color(ch.status, cx))
                                                 .child(if ch.status == '?' { "U".into() } else { ch.status.to_string() }),
                                         )
                                         .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path))
@@ -1271,7 +1283,8 @@ impl Render for GitModal {
                                                 Button::new(("git-disc", i))
                                                     .xsmall()
                                                     .ghost()
-                                                    .label("↶")
+                                                    .icon(Lucide::Undo2)
+                                                    .named_tooltip(tr("Откатить изменения"))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         let path = p_disc.clone();
@@ -1290,7 +1303,8 @@ impl Render for GitModal {
                                             Button::new(("git-stage", i))
                                                 .xsmall()
                                                 .ghost()
-                                                .label("+")
+                                                .icon(IconName::Plus)
+                                                .named_tooltip(tr("Добавить в индекс"))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.run_owned(
@@ -1399,7 +1413,7 @@ impl Render for GitModal {
                     .child(
                         v_flex()
                             .id("git-branches-list")
-                            .h(px(room - 40.))
+                            .h(px(room - crate::ui::sf(40.)))
                             .overflow_y_scroll()
                             .border_1()
                             .border_color(border)
@@ -1469,17 +1483,15 @@ impl Render for GitModal {
                                                 })),
                                         )
                                         .child(
-                                            Button::new(("git-dl", i))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("×")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                            crate::ui::icon_close_btn(("git-dl", i), tr("Удалить ветку")).on_click(
+                                                cx.listener(move |this, _, _, cx| {
                                                     this.run_owned(
                                                         vec!["branch".into(), "-d".into(), name_dl.clone()],
                                                         false,
                                                         cx,
                                                     );
-                                                })),
+                                                }),
+                                            ),
                                         )
                                     })
                             }))
@@ -1534,7 +1546,7 @@ impl Render for GitModal {
                 .child(
                     div()
                         .id("git-out")
-                        .h(px(room - 30.))
+                        .h(px(room - crate::ui::sf(30.)))
                         .overflow_y_scroll()
                         .border_1()
                         .border_color(border)
@@ -1554,36 +1566,28 @@ impl Render for GitModal {
         v_flex()
             .gap_3()
             .child(header_bar)
+            .children(trust_banner)
             .children(self.render_confirm(cx))
             .children(self.render_pending(cx))
             .child(tabs_bar)
             .child(body)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(if status_err { danger } else { muted })
-                            .child(if status_msg.is_empty() {
-                                trf("Корень: {}", &[&repo.root.to_string_lossy()])
-                            } else {
-                                status_msg
-                            }),
-                    )
-                    .child(
-                        Button::new("git-close")
-                            .small()
-                            .primary()
-                            .label(tr("Закрыть"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
-            )
+            .child(crate::ui::dialog_footer_row(
+                Some(
+                    div()
+                        .text_color(if status_err { danger } else { muted })
+                        .child(if status_msg.is_empty() {
+                            trf("Корень: {}", &[&repo.root.to_string_lossy()])
+                        } else {
+                            status_msg
+                        })
+                        .into_any_element(),
+                ),
+                [Button::new("git-close")
+                    .small()
+                    .label(tr("Закрыть"))
+                    .on_click(|_, window, cx| window.close_dialog(cx))
+                    .into_any_element()],
+            ))
             .into_any_element()
     }
 }

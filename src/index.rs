@@ -261,10 +261,15 @@ fn base_child_dirs(idx: &mut Index, dir: &Path) -> HashSet<String> {
     out
 }
 
+/// Serializes directory refreshes without holding `CHANGES` during disk I/O
+/// and base-index decompression so concurrent searches are never blocked.
+static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+
 /// Lists `dirs` again into the change layer; a full rebuild starts when the
 /// layer grew too big.
 fn refresh_dirs(dirs: Vec<PathBuf>) {
     crate::folder_sizes::refresh(&dirs);
+    let _refresh_guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut skip = skip_list();
     // FolderFox's own files change on every save: never a reason to list.
     skip.extend(index_dir());
@@ -273,16 +278,54 @@ fn refresh_dirs(dirs: Vec<PathBuf>) {
             || p.file_name().is_some_and(|n| skip_name(&n.to_string_lossy()))
     };
     let Some(mut idx) = index_file().and_then(|f| Index::open(&f).ok()) else { return };
-    let idx = std::cell::RefCell::new(&mut idx);
-    let base = |d: &Path| base_child_dirs(&mut idx.borrow_mut(), d);
-    let overflow = {
-        let mut c = changes();
-        if c.built == 0 {
+    // Snapshot `built` and known child dirs under `CHANGES`, then drop the lock
+    // before doing any directory reads or zstd block decompression.
+    let (built, initial_known): (u64, HashMap<String, HashSet<String>>) = {
+        let c = changes();
+        if c.built == 0 || c.overflow {
             return;
         }
-        for d in dirs {
-            c.refresh(&d, &crate::index_changes::list_fs, &base, &skip_fn);
+        let mut map = HashMap::new();
+        for d in &dirs {
+            if let Some(known) = c.known_child_dirs(d) {
+                map.insert(crate::index_changes::key(&d.to_string_lossy()), known);
+            }
         }
+        (c.built, map)
+    };
+    let mut stack: Vec<(PathBuf, bool)> = dirs.into_iter().map(|d| (d, true)).collect();
+    let mut batch = Vec::new();
+    while let Some((d, check_base)) = stack.pop() {
+        if skip_fn(&d) {
+            continue;
+        }
+        let k = crate::index_changes::key(&d.to_string_lossy());
+        let known: HashSet<String> = match initial_known.get(&k) {
+            Some(s) => s.clone(),
+            None if check_base => base_child_dirs(&mut idx, &d),
+            None => HashSet::new(),
+        };
+        let (mtime, children) = match crate::index_changes::list_fs(&d) {
+            Some((m, mut ch)) => {
+                ch.retain(|c| !skip_fn(&d.join(&c.name)));
+                ch.sort_by_key(|c| crate::index_changes::key(&c.name));
+                (m, Some(ch))
+            }
+            None => (-1, None),
+        };
+        if let Some(ch) = &children {
+            for c in ch.iter().filter(|c| c.is_dir && !known.contains(&crate::index_changes::key(&c.name))) {
+                stack.push((d.join(&c.name), false));
+            }
+        }
+        batch.push((k, d, mtime, children));
+    }
+    let overflow = {
+        let mut c = changes();
+        if c.built != built {
+            return;
+        }
+        c.apply_states(batch);
         c.overflow
     };
     if overflow {
@@ -1121,6 +1164,7 @@ fn path_matches_query(path: &str, q_norm: &str, whole_path: bool, wild: bool) ->
 
 /// Snapshot hits without the entries that are gone, plus the matching
 /// entries of changed folders (first, as they are the newest).
+#[cfg(test)]
 fn merge_changes(
     base: Vec<(PathBuf, bool)>,
     query: &str,
@@ -1159,17 +1203,69 @@ fn merge_changes(
 }
 
 /// Searches FolderFox's own index: the snapshot on disk with the changes
-/// made since it was built.
+/// made since it was built. Applies visibility filtering *before* stopping at
+/// `limit` so deleted prefixes never starve visible matches in later blocks.
 pub fn search(query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<(PathBuf, bool)>, String> {
     let file = index_file().ok_or("no data dir")?;
     if !file.is_file() {
         return Err(tr("индекс FolderFox ещё не построен (Настройки → Поиск)").into());
     }
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let whole_path = q.contains(['/', '\\']);
+    let wild = q.contains(['*', '?']);
+    let q_norm = if whole_path { q.replace('\\', "/") } else { q.clone() };
+    let mut out = Vec::with_capacity(limit.min(256));
+    let mut seen: HashSet<String> = HashSet::new();
     let mut idx = Index::open(&file).map_err(|e| e.to_string())?;
-    // Some snapshot hits may be gone: ask for a few more.
-    let base = search_in(&mut idx, query, limit + limit / 2 + 16, cancelled)?;
     let c = changes();
-    Ok(merge_changes(base, query, limit, &c, cancelled))
+    for (n, (path, is_dir)) in c.entries().enumerate() {
+        if out.len() >= limit || (n % 4096 == 0 && cancelled()) {
+            return Ok(out);
+        }
+        if path_matches_query(&path.to_string_lossy(), &q_norm, whole_path, wild)
+            && seen.insert(crate::index_changes::key(&path.to_string_lossy()))
+        {
+            out.push((path, is_dir));
+        }
+    }
+    if out.len() >= limit {
+        return Ok(out);
+    }
+    let mut candidates = candidate_blocks(&mut idx, &q)?;
+    if cfg!(windows) && whole_path && q.contains('/') {
+        let q_bs = q.replace('/', "\\");
+        let extra = candidate_blocks(&mut idx, &q_bs)?;
+        if !extra.is_empty() {
+            candidates.extend(extra);
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+    }
+    for b in candidates {
+        if cancelled() || out.len() >= limit {
+            break;
+        }
+        let raw = idx.block(b as usize).map_err(|e| e.to_string())?;
+        for (i, rec) in raw.split(|&x| x == 0).filter(|r| r.len() > 1).enumerate() {
+            if i % 4096 == 4095 && cancelled() {
+                return Ok(out);
+            }
+            let path_str = String::from_utf8_lossy(&rec[1..]);
+            if path_matches_query(&path_str, &q_norm, whole_path, wild) {
+                let pb = PathBuf::from(path_str.as_ref());
+                if c.visible(&pb) && seen.insert(crate::index_changes::key(&path_str)) {
+                    out.push((pb, rec[0] == b'd'));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn candidate_blocks(idx: &mut Index, q: &str) -> Result<Vec<u32>, String> {
@@ -1195,6 +1291,7 @@ fn candidate_blocks(idx: &mut Index, q: &str) -> Result<Vec<u32>, String> {
     Ok(acc)
 }
 
+#[cfg(test)]
 fn search_in(idx: &mut Index, query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<(PathBuf, bool)>, String> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {

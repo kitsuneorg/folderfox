@@ -5,10 +5,10 @@
 
 use crate::ui::CenteredDialog as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::tokens::{DesignTokens, RADIUS, SPACING, contrast_ratio};
+use super::tokens::contrast_ratio;
 use crate::i18n::tr;
 use crate::themes;
 
@@ -29,20 +29,34 @@ impl Render for DesignGalleryModal {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let c = DesignTokens::CARBON;
+        let u = crate::themes::rgb_u32;
+        let (canvas, surface, raised, brd, text, mut_c, accent, on_acc, sel, danger, success, warning) = (
+            u(theme.background),
+            u(theme.sidebar),
+            u(theme.secondary),
+            u(theme.border),
+            u(theme.foreground),
+            u(theme.muted_foreground),
+            u(theme.primary),
+            u(theme.primary_foreground),
+            u(theme.list_active),
+            u(theme.danger),
+            u(theme.success),
+            u(theme.warning),
+        );
 
         let swatches: [(&str, u32, Option<u32>); 11] = [
-            ("canvas", c.canvas, Some(c.text)),
-            ("surface", c.surface, Some(c.text)),
-            ("raised", c.raised, Some(c.text)),
-            ("border", c.border, None),
-            ("text", c.text, Some(c.canvas)),
-            ("muted", c.muted, Some(c.canvas)),
-            ("accent", c.accent, Some(c.on_accent)),
-            ("selection", c.selection, Some(c.text)),
-            ("danger", c.danger, Some(c.canvas)),
-            ("success", c.success, Some(c.canvas)),
-            ("warning", c.warning, Some(c.canvas)),
+            ("canvas", canvas, Some(text)),
+            ("surface", surface, Some(text)),
+            ("raised", raised, Some(text)),
+            ("border", brd, None),
+            ("text", text, Some(canvas)),
+            ("muted", mut_c, Some(canvas)),
+            ("accent", accent, Some(on_acc)),
+            ("selection", sel, Some(text)),
+            ("danger", danger, Some(canvas)),
+            ("success", success, Some(canvas)),
+            ("warning", warning, Some(canvas)),
         ];
 
         v_flex()
@@ -58,12 +72,12 @@ impl Render for DesignGalleryModal {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .px(crate::ui::s(SPACING[1]))
-                            .py(crate::ui::s(SPACING[0]))
-                            .rounded(crate::ui::s(RADIUS[0]))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
                             .border_1()
                             .border_color(border)
-                            .child(div().w(crate::ui::s(14.)).h(crate::ui::s(14.)).rounded(crate::ui::s(RADIUS[0])).bg(themes::color(rgb)))
+                            .child(div().w(crate::ui::s(14.)).h(crate::ui::s(14.)).rounded_sm().bg(themes::color(rgb)))
                             .child(div().text_xs().child(format!("{name} #{rgb:06X}")))
                             .children(ratio.map(|r| div().text_xs().text_color(muted).child(r)))
                     })),

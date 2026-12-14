@@ -37,7 +37,7 @@ impl Default for Glass {
             preset: "frosted".into(),
             opacity: None,
             solid_files: false,
-            tint: "3b82f6".into(),
+            tint: "e5714a".into(),
             blur: true,
             shine: 0.4,
         }

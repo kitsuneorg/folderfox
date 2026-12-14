@@ -134,16 +134,57 @@ fn count_actions(text: &str) -> usize {
     serde_json::from_str(text).map_or(0, |v| walk(&v))
 }
 
+const READY_MARKER: &str = ".ready";
+
 /// Lays the files ready for the next start.
 pub fn stage(incoming: &Incoming) -> Result<(), String> {
     let dir = crate::util::config_dir().ok_or("no config folder")?.join(INCOMING);
     stage_in(&dir, incoming)
 }
 
+static STAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn stage_in(dir: &Path, incoming: &Incoming) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(dir);
-    for (name, text) in &incoming.files {
-        crate::util::write_bytes_atomic(&dir.join(name), text.as_bytes(), false).map_err(|e| format!("{name}: {e}"))?;
+    let _guard = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if dir.join(READY_MARKER).is_file() {
+        return Err(crate::i18n::tr("Уже есть подготовленный импорт настроек — перезапустите приложение").into());
+    }
+    let Some(parent) = dir.parent() else {
+        return Err("invalid import directory".into());
+    };
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!("{INCOMING}.tmp-{}-{seq}", std::process::id()));
+    std::fs::create_dir(&tmp).map_err(|e| e.to_string())?;
+    let write_res = (|| -> Result<(), String> {
+        let mut names: Vec<&String> = Vec::with_capacity(incoming.files.len());
+        for (name, text) in &incoming.files {
+            if !known(name) {
+                return Err(format!("unknown settings file: {name}"));
+            }
+            crate::util::write_bytes_atomic(&tmp.join(name), text.as_bytes(), false)
+                .map_err(|e| format!("{name}: {e}"))?;
+            names.push(name);
+        }
+        let manifest = serde_json::to_vec(&names).map_err(|e| e.to_string())?;
+        crate::util::write_bytes_atomic(&tmp.join(READY_MARKER), &manifest, false)
+            .map_err(|e| format!("{READY_MARKER}: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    if dir.exists() && !dir.join(READY_MARKER).is_file() {
+        std::fs::remove_dir_all(dir).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            e.to_string()
+        })?;
+    }
+    if let Err(e) = folderfox_core::fsmove::rename_no_replace(&tmp, dir) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e.to_string());
     }
     Ok(())
 }
@@ -162,9 +203,32 @@ fn apply_in(dir: &Path, stamp: &str) {
     if !from.is_dir() {
         return;
     }
+    let marker = from.join(READY_MARKER);
+    let Ok(raw_manifest) = std::fs::read(&marker) else {
+        // Incomplete staging dir without `.ready`: never apply partial files.
+        crate::report::note("settings import: incomplete staging directory ignored");
+        let _ = std::fs::remove_dir_all(&from);
+        return;
+    };
+    let Ok(names) = serde_json::from_slice::<Vec<String>>(&raw_manifest) else {
+        crate::report::note("settings import: corrupt staging manifest ignored");
+        let _ = std::fs::remove_dir_all(&from);
+        return;
+    };
     let kept = dir.join(format!("before-import-{stamp}"));
     let mut left = false;
-    for (name, text) in collect(&from) {
+    for name in names {
+        if !known(&name) {
+            continue;
+        }
+        let staged = from.join(&name);
+        if !staged.is_file() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&staged) else {
+            left = true;
+            continue;
+        };
         let to = dir.join(&name);
         if to.is_file() {
             let keep = kept.join(&name);
@@ -176,7 +240,7 @@ fn apply_in(dir: &Path, stamp: &str) {
             }
         }
         if crate::util::write_bytes_atomic(&to, text.as_bytes(), false).is_ok() {
-            let _ = std::fs::remove_file(from.join(&name));
+            let _ = std::fs::remove_file(&staged);
         } else {
             left = true;
         }

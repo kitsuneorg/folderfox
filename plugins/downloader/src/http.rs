@@ -771,8 +771,10 @@ fn in_pieces(
     };
     let saved = State::read(&file);
     let same = match saved.as_ref().filter(|s| usable(s)) {
+        // Never splice bytes across different URLs: matching size + ETag/Last-Modified
+        // is not proof of identical content, so a moved URL always restarts cleanly.
+        Some(s) if s.moved => false,
         Some(s) if s.mark == mark && !mark.is_empty() => true,
-        Some(s) if s.moved => same_bytes(req, opts, s, ctl)?,
         _ => false,
     };
     let mut state = match saved {
@@ -889,43 +891,6 @@ impl Drop for Over<'_> {
     }
 }
 
-/// Is what the new link leads to the file begun? Compares a few places.
-fn same_bytes(req: &Request, opts: &Options, state: &State, ctl: &Ctl) -> Result<bool, Stop> {
-    let begun: Vec<&Piece> = state.pieces.iter().filter(|p| p.got > 0).collect();
-    let mut part = std::fs::File::open(&state.part)?;
-    // Start, middle and end of what three of the pieces have.
-    let mut places = std::collections::BTreeMap::new();
-    for i in [0, begun.len() / 2, begun.len().saturating_sub(1)] {
-        let Some(p) = begun.get(i) else { return Ok(true) };
-        let len = p.got.min(64 << 10);
-        for at in [0, (p.got - len) / 2, p.got - len] {
-            places.insert(p.start + at, len);
-        }
-    }
-    for (from, len) in places {
-        let (r, _) = open(opts.client, req, Some((from, Some(from + len - 1))), "").map_err(Stop::Failed)?;
-        if r.status().as_u16() != 206 || range_total(header(&r, "content-range")) != Some(state.total) {
-            return Ok(false);
-        }
-        let mut theirs = Vec::new();
-        match pump(r, &Limit::default(), ctl, |data| {
-            theirs.extend_from_slice(data);
-            Ok((theirs.len() as u64) < len)
-        }) {
-            Cut::Stop(stop) => return Err(stop),
-            Cut::End(Some(e)) => return failed(e),
-            Cut::End(None) => {}
-        }
-        let mut mine = vec![0; len as usize];
-        part.seek(SeekFrom::Start(from))?;
-        part.read_exact(&mut mine)?;
-        if theirs != mine {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// One connection: works on pieces until none is left or it is not wanted.
 fn connection(work: &Work, me: usize) {
     while let Some(i) = work.table.take() {
@@ -1016,14 +981,17 @@ fn one_piece(work: &Work, i: usize, me: usize) -> Result<bool, Stop> {
     }
 }
 
-/// Lets a new link go on with the unfinished file of the old one.
+/// Marks the old partial state as belonging to a new URL so `in_pieces`
+/// discards the previous `.ffdown` file and restarts cleanly.
 pub fn move_state(states: &Path, old: &str, new: &str, dir: &Path) {
+    if old == new {
+        return;
+    }
     let file = state_file(states, old, dir);
     if let Some(state) = State::read(&file).filter(|s| s.url == old) {
-        let state = State { url: new.into(), moved: true, ..state };
+        let state = State { url: new.into(), mark: String::new(), moved: true, ..state };
         if let Ok(json) = serde_json::to_vec(&state)
             && write_private(&state_file(states, new, dir), &json).is_ok()
-            && old != new
         {
             let _ = std::fs::remove_file(file);
         }
@@ -1300,15 +1268,20 @@ mod tests {
             std::fs::remove_file(path).unwrap();
             (first.into_inner(), data)
         };
-        // The same file with another tag.
+        // Changing the link restarts cleanly even when size and ETag match,
+        // so bytes from an older URL are never spliced into the new file.
         begin();
-        let (first, data) = go_on(&serve_with(body.clone(), true, false, usize::MAX, "v2"));
-        assert!(first > 2 << 20 && data == body);
-        // Another file of the same length starts over.
+        let mut tweaked = body.clone();
+        tweaked[100 << 10] ^= 0xff;
+        let (_, data) = go_on(&serve_with(tweaked.clone(), true, false, usize::MAX, "v1"));
+        assert_eq!(data, tweaked);
+        // Another file of the same length and another tag also starts over.
         begin();
         let other: Vec<u8> = body.iter().map(|b| b ^ 1).collect();
         let (_, data) = go_on(&serve_with(other.clone(), true, false, usize::MAX, "v3"));
-        assert!(data == other);
+        assert_eq!(data, other);
+        // No leftover partial files remain.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().is_ok_and(|e| e.path().is_file())).count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

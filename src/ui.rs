@@ -3,7 +3,8 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
 
 // ---------------------------------------------------------------------
@@ -160,7 +161,7 @@ pub fn slider(
         .id(id)
         .relative()
         .w(width)
-        .h(px(HEIGHT))
+        .h(s(HEIGHT))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -169,7 +170,7 @@ pub fn slider(
         .child(
             div()
                 .w_full()
-                .h(s(crate::design::tokens::SPACING[0]))
+                .h(s(4.))
                 .rounded_full()
                 .bg(track)
                 .child(div().h_full().rounded_full().bg(fill).w(relative(frac))),
@@ -177,9 +178,9 @@ pub fn slider(
         .child(
             div()
                 .absolute()
-                .top(px((HEIGHT - THUMB) / 2.))
-                .left(width * frac - px(THUMB / 2.))
-                .size(px(THUMB))
+                .top(s((HEIGHT - THUMB) / 2.))
+                .left(width * frac - s(THUMB / 2.))
+                .size(s(THUMB))
                 .rounded_full()
                 .bg(thumb)
                 .border_2()
@@ -205,6 +206,42 @@ pub fn slider(
                 f(window, cx);
             }
         })
+}
+
+/// Standard footer row for tool modals: optional left status/path text + right-aligned actions.
+pub fn dialog_footer_row(
+    left: Option<AnyElement>,
+    actions: impl IntoIterator<Item = AnyElement>,
+) -> Div {
+    let mut row = h_flex().w_full().items_center().gap_2();
+    if let Some(l) = left {
+        row = row.child(div().flex_1().min_w_0().truncate().text_xs().child(l));
+    } else {
+        row = row.child(div().flex_1());
+    }
+    row.child(h_flex().flex_shrink_0().gap_2().items_center().children(actions))
+}
+
+/// Consistent Lucide icon-only close button for panels/modals (replaces raw `"×"` glyphs).
+pub fn icon_close_btn(id: impl Into<ElementId>, tip: &'static str) -> Button {
+    Button::new(id).xsmall().ghost().icon(IconName::Close).named_tooltip(tip)
+}
+
+/// Monospaced keycap badge for keyboard shortcuts (shared across Home, Palette, Settings).
+pub fn kbd(text: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .px_1p5()
+        .py(s(1.))
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .flex_shrink_0()
+        .child(text.into())
 }
 
 /// Dialogs of FolderFox sit in the middle of the window over a dimmed

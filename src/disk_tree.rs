@@ -663,7 +663,7 @@ fn journal_of(root: &Path) -> Option<(u64, i64)> {
 // -------------------------------------------------------------------- filter
 
 /// `*.mp4|*.mkv >1GB >2y :duplicates holiday`: all parts must hold.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
     /// Alternatives in lower case; with `*`/`?` they match the whole name.
     names: Vec<Vec<String>>,

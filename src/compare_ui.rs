@@ -11,7 +11,7 @@ use std::time::UNIX_EPOCH;
 
 use folderfox_core::compare::{CompareRow, CompareStatus, FileFingerprint, compare_sets};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -79,7 +79,54 @@ pub fn open(left_dir: PathBuf, right_dir: PathBuf, window: &mut Window, cx: &mut
     });
 }
 
-fn scan_dir(dir: &Path, hashes: Option<&HashMap<String, [u8; 32]>>) -> ScanOutcome {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileMetaStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileMetaStamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            len: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            dev: m.dev(),
+            #[cfg(unix)]
+            ino: m.ino(),
+        }
+    }
+}
+
+/// Lossless key for matching files without collapsing distinct non-UTF-8 Unix names.
+fn exact_name_key(os: &std::ffi::OsStr) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        if let Ok(s) = std::str::from_utf8(os.as_bytes()) {
+            return s.to_string();
+        }
+        let mut hex = String::with_capacity(os.as_bytes().len() * 2 + 2);
+        hex.push_str("\0x");
+        for b in os.as_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+    #[cfg(not(unix))]
+    {
+        crate::util::name_key(&os.to_string_lossy())
+    }
+}
+
+fn scan_dir(dir: &Path, hashes: Option<&HashMap<String, ([u8; 32], FileMetaStamp)>>) -> ScanOutcome {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
@@ -104,14 +151,21 @@ fn scan_dir(dir: &Path, hashes: Option<&HashMap<String, [u8; 32]>>) -> ScanOutco
         if !meta.is_file() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let raw_name = entry.file_name();
+        let name = raw_name.to_string_lossy().into_owned();
         let mtime_secs = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
-        let hash_key = if cfg!(windows) { crate::util::name_key(&name) } else { name.clone() };
-        let content_hash = hashes.and_then(|m| m.get(&hash_key).copied());
+        let hash_key = exact_name_key(&raw_name);
+        let cur_stamp = FileMetaStamp::of(&meta);
+        // Only attach a previously computed hash if the file's identity and
+        // metadata still match what was hashed.
+        let content_hash = hashes
+            .and_then(|m| m.get(&hash_key))
+            .filter(|(_, stamped)| *stamped == cur_stamp)
+            .map(|(h, _)| *h);
         out.push(FileFingerprint {
             rel_path: name,
             size: meta.len(),
@@ -126,10 +180,12 @@ fn scan_dir(dir: &Path, hashes: Option<&HashMap<String, [u8; 32]>>) -> ScanOutco
     }
 }
 
-/// SHA-256 of a file; `done` grows per chunk, `None` on error or cancel.
-fn sha256_file(path: &Path, cancel: &AtomicBool, done: &AtomicU64) -> Option<[u8; 32]> {
+/// SHA-256 of a file with before/after metadata verification; `None` if the
+/// file changed during hashing, errored, or was cancelled.
+fn sha256_file_stamped(path: &Path, cancel: &AtomicBool, done: &AtomicU64) -> Option<([u8; 32], FileMetaStamp)> {
     use sha2::{Digest as _, Sha256};
     use std::io::Read as _;
+    let before = FileMetaStamp::of(&std::fs::metadata(path).ok()?);
     let mut f = std::fs::File::open(path).ok()?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -144,7 +200,12 @@ fn sha256_file(path: &Path, cancel: &AtomicBool, done: &AtomicU64) -> Option<[u8
         h.update(&buf[..n]);
         done.fetch_add(n as u64, Ordering::Relaxed);
     }
-    Some(h.finalize().into())
+    drop(f);
+    let after = FileMetaStamp::of(&std::fs::metadata(path).ok()?);
+    if before != after {
+        return None;
+    }
+    Some((h.finalize().into(), after))
 }
 
 /// Scans both folders and compares them by metadata.
@@ -169,17 +230,19 @@ fn compare_hashed(left: &Path, right: &Path, names: &[String], w: &Work) -> Comp
     let (mut lh, mut rh) = (HashMap::new(), HashMap::new());
     let mut hash_errors = 0usize;
     for n in names {
-        let key = if cfg!(windows) { crate::util::name_key(n) } else { n.clone() };
-        match sha256_file(&left.join(n), &w.cancel, &w.done) {
-            Some(h) => {
-                lh.insert(key.clone(), h);
+        let lp = left.join(n);
+        let rp = right.join(n);
+        let key = exact_name_key(std::ffi::OsStr::new(n));
+        match sha256_file_stamped(&lp, &w.cancel, &w.done) {
+            Some(pair) => {
+                lh.insert(key.clone(), pair);
             }
             None if !w.cancel.load(Ordering::Relaxed) => hash_errors += 1,
             None => return CompareOutcome::default(),
         }
-        match sha256_file(&right.join(n), &w.cancel, &w.done) {
-            Some(h) => {
-                rh.insert(key, h);
+        match sha256_file_stamped(&rp, &w.cancel, &w.done) {
+            Some(pair) => {
+                rh.insert(key, pair);
             }
             None if !w.cancel.load(Ordering::Relaxed) => hash_errors += 1,
             None => return CompareOutcome::default(),
@@ -244,6 +307,10 @@ impl QuickCompareModal {
             hashing: false,
             _task: None,
         };
+        if crate::util::path_eq(&m.left_dir, &m.right_dir) {
+            m.right_err = Some(tr("Откройте две разные папки в двухпанельном режиме для сравнения").into());
+            return m;
+        }
         m.rescan(cx);
         m
     }
@@ -434,13 +501,13 @@ impl Render for QuickCompareModal {
                             .label(tr("Проверить содержимое (SHA-256)"))
                             .on_click(cx.listener(|this, _, _, cx| this.verify_hashes(cx))),
                     )
-                    .child({
-                        let btn = Button::new("qc-only-diffs")
+                    .child(
+                        Button::new("qc-only-diffs")
                             .small()
+                            .selected(self.only_diffs)
                             .label(tr("Только различия"))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_only_diffs(cx)));
-                        if self.only_diffs { btn.primary() } else { btn }
-                    })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_only_diffs(cx))),
+                    )
                     .when(busy.is_some(), |d| {
                         d.child(
                             Button::new("qc-cancel")
@@ -530,6 +597,8 @@ mod tests {
         let right = root.join("right");
         std::fs::create_dir_all(&left).unwrap();
         std::fs::create_dir_all(&right).unwrap();
+        // Quick compare checks second-resolution mtimes as well as sizes.
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         for i in 0..305 {
             let name = format!("file_{i:04}.txt");
             std::fs::write(left.join(&name), b"same").unwrap();
@@ -537,6 +606,10 @@ mod tests {
                 std::fs::write(right.join(&name), b"different-length").unwrap();
             } else {
                 std::fs::write(right.join(&name), b"same").unwrap();
+                for dir in [&left, &right] {
+                    let file = std::fs::File::options().write(true).open(dir.join(&name)).unwrap();
+                    file.set_modified(stamp).unwrap();
+                }
             }
         }
         let outcome = compare_dirs(&left, &right);

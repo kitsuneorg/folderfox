@@ -64,6 +64,7 @@ impl DirState {
 }
 
 /// Lists a folder: `None` when it does not exist (or is not a folder).
+#[cfg(test)]
 pub type Lister<'a> = dyn Fn(&Path) -> Option<(i64, Vec<Child>)> + 'a;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -97,6 +98,36 @@ impl Changes {
     /// layer (`base_dirs` = child folders the snapshot has, asked only when
     /// the folder had no state yet) is listed with all its contents.
     /// `skip` leaves folders out (excluded or pruned ones).
+    /// Snapshot of known child directory names currently in the layer for `dir`.
+    pub fn known_child_dirs(&self, dir: &Path) -> Option<HashSet<String>> {
+        let k = path_key(dir);
+        self.dirs
+            .get(&k)
+            .map(|st| st.children.iter().flatten().filter(|c| c.is_dir).map(|c| key(&c.name)).collect())
+    }
+
+    /// Applies pre-listed directory states computed outside the lock.
+    pub fn apply_states(&mut self, states: Vec<(String, PathBuf, i64, Option<Vec<Child>>)>) {
+        for (k, path, mtime, children) in states {
+            if self.overflow {
+                return;
+            }
+            if self.dirs.get(&k).is_some_and(|st| st.mtime == mtime && st.children == children) {
+                continue;
+            }
+            let old = self.dirs.get(&k).and_then(|s| s.children.as_ref()).map_or(0, Vec::len);
+            let new = children.as_ref().map_or(0, Vec::len);
+            self.entries = (self.entries + new).saturating_sub(old);
+            self.dirs.insert(k, DirState { path, mtime, children });
+            self.dirty = true;
+            if self.entries > MAX_ENTRIES {
+                self.overflow = true;
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn refresh(
         &mut self,
         dir: &Path,
