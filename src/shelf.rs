@@ -3,6 +3,7 @@
 
 use crate::ui::CenteredDialog as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use folderfox_core::shelf::Shelf;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,8 +13,14 @@ use gpui_kit::*;
 use crate::i18n::{tr, trf};
 use crate::{fs, ops};
 
+pub(crate) const PREVIEW_LEN: usize = 3;
+
 #[derive(Default)]
-pub struct ShelfGlobal(pub Shelf);
+struct ShelfGlobal {
+    shelf: Shelf,
+    paths: Arc<[PathBuf]>,
+    folders: [bool; PREVIEW_LEN],
+}
 impl Global for ShelfGlobal {}
 
 pub fn init(cx: &mut App) {
@@ -21,13 +28,72 @@ pub fn init(cx: &mut App) {
 }
 
 pub fn add_items(paths: Vec<PathBuf>, cx: &mut App) -> usize {
-    let added = cx.default_global::<ShelfGlobal>().0.add_many(paths);
-    cx.refresh_windows();
+    let added = cx.default_global::<ShelfGlobal>().shelf.add_many(paths);
+    if added > 0 {
+        changed(cx);
+    }
     added
 }
 
 pub fn count(cx: &App) -> usize {
-    cx.try_global::<ShelfGlobal>().map_or(0, |s| s.0.len())
+    cx.try_global::<ShelfGlobal>().map_or(0, |s| s.shelf.len())
+}
+
+pub(crate) fn snapshot(cx: &App) -> (Arc<[PathBuf]>, [bool; PREVIEW_LEN]) {
+    let state = cx.global::<ShelfGlobal>();
+    (state.paths.clone(), state.folders)
+}
+
+// Share the drag payload across frames and keep filesystem probes off the UI thread.
+fn changed(cx: &mut App) {
+    let state = cx.default_global::<ShelfGlobal>();
+    state.paths = Arc::from(state.shelf.items());
+    state.folders = [false; PREVIEW_LEN];
+    let paths = state.paths.clone();
+    cx.refresh_windows();
+    if paths.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let preview = paths.iter().take(PREVIEW_LEN).cloned().collect::<Vec<_>>();
+        let folders = cx.background_spawn(async move {
+            std::array::from_fn(|i| preview.get(i).is_some_and(|p| p.is_dir()))
+        }).await;
+        let _ = cx.update(|cx| {
+            let state = cx.default_global::<ShelfGlobal>();
+            if Arc::ptr_eq(&paths, &state.paths) {
+                state.folders = folders;
+                cx.refresh_windows();
+            }
+        });
+    }).detach();
+}
+
+pub(crate) fn clear(cx: &mut App) {
+    cx.default_global::<ShelfGlobal>().shelf.clear();
+    changed(cx);
+}
+
+pub(crate) fn transfer(op: ops::FileOp, target: PathBuf, cx: &mut App) {
+    let (paths, _) = snapshot(cx);
+    if paths.is_empty() {
+        return;
+    }
+    let rx = ops::run(op, paths.to_vec(), Some(target));
+    if op == ops::FileOp::Move {
+        cx.spawn(async move |cx| {
+            if matches!(rx.await, Ok(Ok(()))) {
+                let _ = cx.update(|cx| {
+                    // Preserve items added while the move was running.
+                    let shelf = &mut cx.default_global::<ShelfGlobal>().shelf;
+                    for p in paths.iter() {
+                        shelf.remove(p);
+                    }
+                    changed(cx);
+                });
+            }
+        }).detach();
+    }
 }
 
 pub struct ShelfModal {
@@ -45,10 +111,7 @@ impl Render for ShelfModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
-        let items: Vec<PathBuf> = cx
-            .try_global::<ShelfGlobal>()
-            .map(|s| s.0.items().to_vec())
-            .unwrap_or_default();
+        let (items, _) = snapshot(cx);
 
         let mut list = v_flex()
             .id("shelf-list")
@@ -86,7 +149,8 @@ impl Render for ShelfModal {
                         .child(
                             crate::ui::icon_close_btn(("shelf-rm", i), tr("Убрать с полки")).on_click(cx.listener(
                                 move |_, _, _, cx| {
-                                    cx.default_global::<ShelfGlobal>().0.remove(&rem);
+                                    cx.default_global::<ShelfGlobal>().shelf.remove(&rem);
+                                    changed(cx);
                                     cx.notify();
                                 },
                             )),
@@ -95,12 +159,9 @@ impl Render for ShelfModal {
             }
         }
 
-        let target = self.target_dir.clone();
         let has_items = !items.is_empty();
-        let copy_items = items.clone();
-        let move_items = items;
-        let target_copy = target.clone();
-        let target_move = target;
+        let target_copy = self.target_dir.clone();
+        let target_move = self.target_dir.clone();
 
         v_flex()
             .gap_3()
@@ -119,8 +180,7 @@ impl Render for ShelfModal {
                             .disabled(!has_items)
                             .label(tr("Очистить"))
                             .on_click(cx.listener(|_, _, _, cx| {
-                                cx.default_global::<ShelfGlobal>().0.clear();
-                                cx.refresh_windows();
+                                clear(cx);
                                 cx.notify();
                             })),
                     )
@@ -135,7 +195,7 @@ impl Render for ShelfModal {
                                     .label(tr("Копировать сюда"))
                                     .on_click(move |_, window, cx| {
                                         if has_items {
-                                            drop(ops::run(ops::FileOp::Copy, copy_items.clone(), Some(target_copy.clone())));
+                                            transfer(ops::FileOp::Copy, target_copy.clone(), cx);
                                             window.close_dialog(cx);
                                         }
                                     }),
@@ -147,21 +207,7 @@ impl Render for ShelfModal {
                                     .label(tr("Переместить сюда"))
                                     .on_click(move |_, window, cx| {
                                         if has_items {
-                                            let moved_snapshot = move_items.clone();
-                                            let rx = ops::run(ops::FileOp::Move, move_items.clone(), Some(target_move.clone()));
-                                            cx.spawn(async move |cx| {
-                                                if matches!(rx.await, Ok(Ok(()))) {
-                                                    let _ = cx.update(|cx| {
-                                                        // Remove only items that were in this move snapshot.
-                                                        let shelf = &mut cx.default_global::<ShelfGlobal>().0;
-                                                        for p in &moved_snapshot {
-                                                            shelf.remove(p);
-                                                        }
-                                                        cx.refresh_windows();
-                                                    });
-                                                }
-                                            })
-                                            .detach();
+                                            transfer(ops::FileOp::Move, target_move.clone(), cx);
                                             window.close_dialog(cx);
                                         }
                                     }),

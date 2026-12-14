@@ -210,6 +210,15 @@ pub fn run_install(
 
 /// Deletes the files of a release (and leftovers of an interrupted install), then the
 /// folder when nothing else is in it. Files that cannot be deleted are reported at the end.
+fn is_self_exe(path: &Path) -> bool {
+    let Ok(me) = std::env::current_exe() else { return false };
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+    };
+    norm(&me) == norm(path)
+}
+
 pub fn remove_files(dir: &Path, sink: Sink) -> Result<(), String> {
     let mut failed = Vec::new();
     let mut names: Vec<String> = KNOWN_FILES.iter().map(|s| s.to_string()).collect();
@@ -229,6 +238,12 @@ pub fn remove_files(dir: &Path, sink: Sink) -> Result<(), String> {
     for (i, n) in names.iter().enumerate() {
         let p = dir.join(n);
         if p.exists() {
+            // A silent uninstall invoked directly from `<install_dir>\folderfox-setup.exe`
+            // cannot unlink itself on Windows while running; `schedule_self_delete` cleans it up
+            // immediately after exit.
+            if is_self_exe(&p) {
+                continue;
+            }
             sink(i as f32 / names.len() as f32, n);
             if let Err(e) = std::fs::remove_file(&p) {
                 failed.push(format!("{n}: {e}"));

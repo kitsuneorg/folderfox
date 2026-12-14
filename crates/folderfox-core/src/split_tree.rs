@@ -70,6 +70,24 @@ impl SplitNode {
         }
     }
 
+    /// Removes leaf `target_id`, collapsing its parent `Split` into the sibling.
+    pub fn close_pane(&mut self, target_id: u64) -> bool {
+        match self {
+            Self::Pane { .. } => false,
+            Self::Split { first, second, .. } => {
+                if matches!(first.as_ref(), Self::Pane { id } if *id == target_id) {
+                    *self = second.as_ref().clone();
+                    return true;
+                }
+                if matches!(second.as_ref(), Self::Pane { id } if *id == target_id) {
+                    *self = first.as_ref().clone();
+                    return true;
+                }
+                first.close_pane(target_id) || second.close_pane(target_id)
+            }
+        }
+    }
+
     /// Clamps all split ratios in the tree to `[MIN_PANE_RATIO, MAX_PANE_RATIO]`
     /// so zero-width/zero-height panels can never occur.
     pub fn clamp_ratios(&mut self) {

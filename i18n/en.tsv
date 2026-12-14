@@ -2366,3 +2366,79 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Коммит создан	Commit created
 Для этой папки пока нет правил	No rules for this folder yet
 Этот компьютер	This PC
+
+# v0.5.1
+Открыть внешнюю ссылку?	Open external link?
+Эта ссылка не является веб-страницей (http/https). Открывайте её только если доверяете файлу:	This link is not a web page (http/https). Only open it if you trust the file:
+Сравнение файлов	Compare files
+Сравнить файлы	Compare files
+не является файлом	is not a file
+Сравниваю…	Comparing…
+Идентичны	Identical
+Различаются	Different
+Загрузка и сравнение файлов…	Loading and comparing files…
+Шторка	Split
+Разница	Diff
+(показаны первые 4000 строк)	(showing first 4,000 lines)
+Только отличия	Differences only
+Бинарные файлы полностью идентичны (SHA-256 совпадает)	Binary files are identical (SHA-256 matches)
+Бинарные файлы различаются	Binary files differ
+Выберите 2 файла в панели или по одному файлу в обеих панелях	Select 2 files in a pane or one file in each pane
+Поиск по вкладкам	Search tabs
+Закрепить / открепить вкладку	Pin / unpin tab
+Переименовать вкладку	Rename tab
+Переименовать вкладку…	Rename tab…
+Закрепить вкладку	Pin tab
+Открепить вкладку	Unpin tab
+Оставьте пустым для имени папки	Leave empty to use the folder name
+Поиск по открытым и закрытым вкладкам…	Search open and recently closed tabs…
+Недавно закрытые	Recently closed
+Переименование	Renaming
+Автоочистка запрещённых символов при переименовании	Auto-clean invalid characters when renaming
+: → « - », /\| → «-», " → «'», *?<> удаляются. Пробелы и точки в конце убираются.	: → " - ", /\| → "-", " → "'", *?<> removed. Trailing spaces and dots are trimmed.
+невозможно перезаписать символическую ссылку: {}	cannot overwrite symlink: {}
+Недостаточно места для распаковки архива	Not enough free space to extract the archive
+Размер файла в ZIP превышает заявленный	ZIP entry exceeds its declared size
+Очистка завершена	Cleanup complete
+Освобождено: {}	Freed: {}
+Пропущено: {}	Skipped: {}
+Свободно: {} → {}	Free space: {} → {}
+Объект изменён, недоступен или защищён	Item changed, unavailable or protected
+Поиск настроек…	Search settings…
+Сбросить по умолчанию	Reset to default
+Формат копирования пути	Copy path format
+В кавычках	Quoted
+Прямые слэши (/)	Forward slashes (/)
+Показывать все размеры в КБ	Show all sizes in KB
+Как в Проводнике Windows (колонка «Размер»)	Like Windows File Explorer (Size column)
+Перетащите файлы на Полку	Drag files onto the Shelf
++{} ещё	+{} more
+Быстрая конвертация (колесо)	Quick convert (radial)
+Быстрая конвертация (колесо)…	Quick convert (radial)…
+Быстрая конвертация	Quick convert
+Для выбранных файлов нет доступных форматов конвертации	No conversion formats available for the selected files
+Слои PSD будут сведены в одно изображение	PSD layers will be flattened into a single image
+Прозрачность не сохранится в этом формате	Transparency will not be preserved in this format
+Видео будет преобразовано в анимацию без звука	Video will be converted to an animation without audio
+Сжатие с потерями качества	Lossy compression
+Конвертация без потерь качества	Lossless conversion
+{} файлов → *.{}	{} files → *.{}
+{} файлов	{} files
+Формат	Format
+Результат	Output
+Папка: {}	Folder: {}
+Конвертировать	Convert
+Параметры…	Options…
+← / → — выбор формата · Enter — конвертировать · Esc — закрыть	← / → choose format · Enter convert · Esc close
+Закрыть дубликаты вкладок	Close duplicate tabs
+Разделить по горизонтали	Split horizontally
+Разделить по вертикали	Split vertically
+Закрыть панель сплита	Close split pane
+Быстрый переход	Quick jump
+Папка или файл: часть пути или имени	Folder or file: part of path or name
+Папки	Folders
+↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит	↑↓ select · Enter open · Ctrl+Enter open in split
+WebDAV: небезопасный или некорректный редирект	WebDAV: unsafe or invalid redirect
+WebDAV: неподдерживаемый редирект или слишком много перенаправлений	WebDAV: unsupported redirect or too many redirects
+запасной запрос releases/latest: нет заголовка Location (HTTP {})	releases/latest fallback: missing Location (HTTP {})
+запасной запрос releases/latest: неожиданный Location '{}'	releases/latest fallback: unexpected Location '{}'

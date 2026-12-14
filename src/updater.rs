@@ -40,6 +40,8 @@ use crate::i18n::{tr, trf};
 
 /// Default GitHub Releases API endpoint for FolderFox.
 pub const RELEASES_API: &str = "https://api.github.com/repos/kitsuneorg/folderfox/releases/latest";
+pub const RELEASES_LATEST_WEB: &str = "https://github.com/kitsuneorg/folderfox/releases/latest";
+const RELEASES_DOWNLOAD_BASE: &str = "https://github.com/kitsuneorg/folderfox/releases/download";
 
 /// Embedded minisign public key (base64, `RW...`). Debug builds may override it
 /// with `FOLDERFOX_UPDATE_PUBKEY` for testing; release builds always use this one.
@@ -806,30 +808,20 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
         .build()
         .new_agent();
 
-    let mut resp = match agent
-        .get(&api_url)
-        .header("User-Agent", &format!("FolderFox/{CURRENT_VERSION}"))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-    {
-        Ok(r) => r,
-        Err(e) => return CheckOutcome::Error(e.to_string()),
+    let release_info = match fetch_release_via_api(&agent, &api_url) {
+        Ok(info) => info,
+        Err(ApiFetchErr::RateLimited) => match fetch_release_via_redirect(mirror) {
+            Ok(info) => info,
+            Err(e) => return CheckOutcome::Error(e),
+        },
+        Err(ApiFetchErr::Other(e)) => return CheckOutcome::Error(e),
     };
 
-    let body: serde_json::Value = match resp.body_mut().read_json() {
-        Ok(v) => v,
-        Err(e) => return CheckOutcome::Error(e.to_string()),
-    };
-
-    let tag = body["tag_name"].as_str().unwrap_or("");
-    let remote_ver = tag.trim_start_matches('v');
+    let remote_ver = release_info.tag.trim_start_matches('v');
     if remote_ver.is_empty() || !is_newer_version(CURRENT_VERSION, remote_ver) {
         return CheckOutcome::UpToDate;
     }
-    let html_url = body["html_url"]
-        .as_str()
-        .unwrap_or("https://github.com/kitsuneorg/folderfox/releases")
-        .to_string();
+    let html_url = release_info.html_url;
 
     let Ok(exe) = std::env::current_exe() else {
         return CheckOutcome::Error("cannot locate current executable".into());
@@ -839,10 +831,24 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     };
 
     let package = package_asset(kind, remote_ver);
-    let (Some((zip_url, size)), Some((sig_url, _))) =
-        (find_asset(&body, &package), find_asset(&body, &format!("{package}.minisig")))
-    else {
-        return CheckOutcome::AvailableUnsigned { version: remote_ver.to_string(), url: html_url };
+    let (zip_url, size, sig_url) = match release_info.body {
+        Some(ref body) => {
+            let (Some((zu, sz)), Some((su, _))) =
+                (find_asset(body, &package), find_asset(body, &format!("{package}.minisig")))
+            else {
+                return CheckOutcome::AvailableUnsigned { version: remote_ver.to_string(), url: html_url };
+            };
+            (zu, sz, su)
+        }
+        None => {
+            let zu = format!("{RELEASES_DOWNLOAD_BASE}/{}/{package}", release_info.tag);
+            let su = format!("{zu}.minisig");
+            let sz = head_content_length(&agent, &apply_mirror(mirror, &zu)).unwrap_or(0);
+            if sz == 0 {
+                return CheckOutcome::AvailableUnsigned { version: remote_ver.to_string(), url: html_url };
+            }
+            (zu, sz, su)
+        }
     };
     let Some(dir) = target.parent() else {
         return CheckOutcome::Error("cannot locate install folder".into());
@@ -899,6 +905,96 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     save_state(&state);
 
     CheckOutcome::Staged { version: remote_ver.to_string() }
+}
+
+struct ReleaseInfo {
+    tag: String,
+    html_url: String,
+    body: Option<serde_json::Value>,
+}
+
+enum ApiFetchErr {
+    RateLimited,
+    Other(String),
+}
+
+fn fetch_release_via_api(agent: &ureq::Agent, api_url: &str) -> Result<ReleaseInfo, ApiFetchErr> {
+    let mut resp = match agent
+        .get(api_url)
+        .header("User-Agent", &format!("FolderFox/{CURRENT_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(403 | 429)) => return Err(ApiFetchErr::RateLimited),
+        Err(e) => return Err(ApiFetchErr::Other(e.to_string())),
+    };
+    let body: serde_json::Value = resp.body_mut().read_json().map_err(|e| ApiFetchErr::Other(e.to_string()))?;
+    let tag = body["tag_name"].as_str().unwrap_or("").to_string();
+    let html_url = body["html_url"]
+        .as_str()
+        .unwrap_or("https://github.com/kitsuneorg/folderfox/releases")
+        .to_string();
+    Ok(ReleaseInfo { tag, html_url, body: Some(body) })
+}
+
+/// Fallback when GitHub API returns 403/429 (e.g. shared office/VPN IP):
+/// `github.com/.../releases/latest` responds with 302 `Location: .../releases/tag/vX.Y.Z`
+/// without consuming GitHub REST API rate-limit quota.
+fn fetch_release_via_redirect(mirror: &str) -> Result<ReleaseInfo, String> {
+    let url = apply_mirror(mirror, RELEASES_LATEST_WEB);
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .new_agent();
+    let resp = agent
+        .get(&url)
+        .header("User-Agent", &format!("FolderFox/{CURRENT_VERSION}"))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let loc = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| format!("запасной запрос releases/latest: нет заголовка Location (HTTP {})", resp.status()))?;
+    let tag = parse_tag_from_redirect_location(loc)
+        .ok_or_else(|| format!("запасной запрос releases/latest: неожиданный Location '{loc}'"))?;
+    Ok(ReleaseInfo {
+        html_url: format!("https://github.com/kitsuneorg/folderfox/releases/tag/{tag}"),
+        tag,
+        body: None,
+    })
+}
+
+/// Extracts the release tag (`v0.5.1`) from a GitHub `/releases/tag/<tag>` redirect URL.
+pub(crate) fn parse_tag_from_redirect_location(location: &str) -> Option<String> {
+    let (_, tail) = location.split_once("/releases/tag/")?;
+    let tag = tail.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty()
+        || tag.len() > 64
+        || tag == "."
+        || tag == ".."
+        || tag.contains("..")
+        || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+fn head_content_length(agent: &ureq::Agent, url: &str) -> Option<u64> {
+    let resp = agent
+        .head(url)
+        .header("User-Agent", &format!("FolderFox/{CURRENT_VERSION}"))
+        .call()
+        .ok()?;
+    resp.headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 /// Address and size of a release file.
@@ -969,6 +1065,7 @@ pub fn apply_mirror(mirror: &str, url: &str) -> String {
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     let parse = |s: &str| -> (u32, u32, u32, bool, u32) {
         let s = s.trim().trim_start_matches('v');
+        let s = s.split('+').next().unwrap_or(s);
         let (core, pre) = match s.split_once('-') {
             Some((c, p)) => (c, Some(p)),
             None => (s, None),
@@ -1274,5 +1371,21 @@ mod tests {
         assert_eq!(std::fs::read(&img).unwrap(), b"OLD_IMAGE");
         assert!(!sidecar_path(&img, "new").exists() && !sidecar_path(&img, "bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirect_fallback_parses_tag_and_ignores_build_metadata() {
+        assert_eq!(
+            parse_tag_from_redirect_location("https://github.com/kitsuneorg/folderfox/releases/tag/v0.5.1").as_deref(),
+            Some("v0.5.1")
+        );
+        assert_eq!(
+            parse_tag_from_redirect_location("/kitsuneorg/folderfox/releases/tag/v0.6.0-rc.1?foo=1").as_deref(),
+            Some("v0.6.0-rc.1")
+        );
+        assert_eq!(parse_tag_from_redirect_location("https://github.com/kitsuneorg/folderfox/releases"), None);
+        assert_eq!(parse_tag_from_redirect_location("https://github.com/kitsuneorg/folderfox/releases/tag/../../evil"), None);
+        assert!(!is_newer_version("0.5.1+build.1", "0.5.1+build.2"));
+        assert!(is_newer_version("0.5.0+abc", "0.5.1+def"));
     }
 }

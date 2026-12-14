@@ -30,6 +30,7 @@ mod convert_craft;
 mod convert_photo_ui;
 mod convert_ui;
 mod compare_ui;
+mod file_compare_ui;
 #[cfg(feature = "dev")]
 mod custom_actions_ui;
 mod defaultfm;
@@ -106,6 +107,9 @@ mod shelf;
 mod sysaccent;
 mod wsl;
 mod convert;
+mod convert_radial_ui;
+mod disk_cleanup;
+mod file_progress;
 mod speedtest;
 mod tags;
 mod themes;

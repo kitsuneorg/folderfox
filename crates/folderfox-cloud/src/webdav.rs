@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use base64::Engine as _;
+use ureq::http::{Response, Uri};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
@@ -22,6 +23,7 @@ fn auth_header(p: &CloudProfile) -> Option<String> {
 /// unless non-standard methods are allowed.
 fn dav_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .max_redirects(0)
         .allow_non_standard_methods(true)
         .timeout_global(Some(std::time::Duration::from_secs(60)))
         .build()
@@ -31,10 +33,59 @@ fn dav_agent() -> ureq::Agent {
 /// Agent for file bodies: no overall deadline, but a dead server is noticed.
 fn transfer_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .max_redirects(0)
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .timeout_recv_response(Some(std::time::Duration::from_secs(120)))
         .build()
         .into()
+}
+
+// Resolve before rebuilding the request with credentials. Compare the entire
+// authority so that redirects cannot switch ports or introduce userinfo.
+fn redirect_target(from: &Uri, location: &str) -> Option<Uri> {
+    let location = location.split('#').next()?.trim();
+    let scheme = from.scheme_str()?;
+    let authority = from.authority()?;
+    let next: Uri = if location.starts_with("//") {
+        format!("{scheme}:{location}").parse().ok()?
+    } else if location.split(['/', '?']).next()?.contains(':') {
+        location.parse().ok()?
+    } else {
+        let path = if location.starts_with('/') {
+            location.to_owned()
+        } else if location.starts_with('?') {
+            format!("{}{location}", from.path())
+        } else if !location.is_empty() {
+            let (dir, _) = from.path().rsplit_once('/')?;
+            format!("{dir}/{location}")
+        } else {
+            return None;
+        };
+        Uri::builder().scheme(scheme).authority(authority.clone()).path_and_query(path).build().ok()?
+    };
+    let secure = next.scheme_str()? == "https" || (scheme == "http" && next.scheme_str()? == "http");
+    (secure && next.authority()? == authority && !authority.as_str().contains('@')).then_some(next)
+}
+
+fn follow_redirects(
+    url: &str,
+    mut send: impl FnMut(&Uri) -> Result<Response<ureq::Body>, String>,
+) -> Result<Response<ureq::Body>, String> {
+    let mut uri = url.parse::<Uri>().map_err(|e| format!("WebDAV build error: {e}"))?;
+    for hop in 0..=5 {
+        let response = send(&uri)?;
+        if !response.status().is_redirection() {
+            return Ok(response);
+        }
+        if hop == 5 || !matches!(response.status().as_u16(), 301 | 302 | 307 | 308) {
+            break;
+        }
+        uri = response.headers().get("location")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|location| redirect_target(&uri, location))
+            .ok_or("WebDAV: небезопасный или некорректный редирект")?;
+    }
+    Err("WebDAV: неподдерживаемый редирект или слишком много перенаправлений".into())
 }
 
 fn base_url(p: &CloudProfile) -> String {
@@ -124,20 +175,22 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
 </d:propfind>"#;
 
     let agent = dav_agent();
-    let mut builder = ureq::http::Request::builder()
-        .method("PROPFIND")
-        .uri(&url)
-        .header("Depth", "1")
-        .header("Content-Type", "application/xml; charset=utf-8");
-    if let Some(auth) = auth_header(p) {
-        builder = builder.header("Authorization", auth);
-    }
-    let req = builder
-        .body(propfind_body)
-        .map_err(|e| format!("WebDAV build error: {e}"))?;
-    let mut resp = agent
-        .run(req)
-        .map_err(|e| format!("WebDAV PROPFIND error: {e}"))?;
+    let mut resp = follow_redirects(&url, |uri| {
+        let mut builder = ureq::http::Request::builder()
+            .method("PROPFIND")
+            .uri(uri.clone())
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml; charset=utf-8");
+        if let Some(auth) = auth_header(p) {
+            builder = builder.header("Authorization", auth);
+        }
+        let req = builder
+            .body(propfind_body)
+            .map_err(|e| format!("WebDAV build error: {e}"))?;
+        agent
+            .run(req)
+            .map_err(|e| format!("WebDAV PROPFIND error: {e}"))
+    })?;
     let xml = resp
         .body_mut()
         .read_to_string()
@@ -227,9 +280,12 @@ pub fn parse_multistatus(xml: &str, rel_path: &str, self_path: &str) -> Result<V
         if Some(i) == self_ix {
             continue;
         }
-        let decoded = decode_percent(r.href.trim_end_matches('/'));
-        let name = decoded.rsplit('/').next().unwrap_or("").to_string();
-        if name.is_empty() {
+        let href = r.href.split(['?', '#']).next().unwrap_or("");
+        let path = href.split_once("://").map_or(href, |(_, rest)| {
+            rest.split_once('/').map_or("", |(_, path)| path)
+        });
+        let name = decode_percent(path.trim_end_matches('/').rsplit('/').next().unwrap_or(""));
+        if matches!(name.as_str(), "" | "." | "..") || name.contains(['/', '\\', '\0']) {
             continue;
         }
         let child_rel = if rel_prefix.is_empty() { name.clone() } else { format!("{rel_prefix}/{name}") };
@@ -254,11 +310,14 @@ fn local_name(raw: &str) -> String {
 
 pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Progress) -> Result<(), String> {
     let url = full_url(p, rel_path);
-    let mut req = transfer_agent().get(&url);
-    if let Some(auth) = auth_header(p) {
-        req = req.header("Authorization", &auth);
-    }
-    let mut resp = req.call().map_err(|e| format!("WebDAV GET error: {e}"))?;
+    let agent = transfer_agent();
+    let mut resp = follow_redirects(&url, |uri| {
+        let mut req = agent.get(uri.clone());
+        if let Some(auth) = auth_header(p) {
+            req = req.header("Authorization", &auth);
+        }
+        req.call().map_err(|e| format!("WebDAV GET error: {e}"))
+    })?;
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -280,25 +339,44 @@ pub fn put(
 ) -> Result<(), String> {
     let rel = join_rel(remote_dir, name);
     let url = full_url(p, &rel);
-    let file = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::open(src).map_err(|e| e.to_string())?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut reader = ProgressReader::new(file, progress);
-    let mut req = transfer_agent()
-        .put(&url)
-        .header("Content-Type", "application/octet-stream")
-        .header("Content-Length", size.to_string());
-    // Without Replace never overwrite a file that appeared in the meantime.
-    if !overwrite {
-        req = req.header("If-None-Match", "*");
+    let agent = transfer_agent();
+    let sent = std::cell::Cell::new(0);
+    // Replaying a PUT must not count already transmitted bytes twice.
+    struct Replay<'a> {
+        progress: &'a dyn Progress,
+        sent: &'a std::cell::Cell<u64>,
+        position: std::cell::Cell<u64>,
     }
-    if let Some(auth) = auth_header(p) {
-        req = req.header("Authorization", &auth);
+    impl Progress for Replay<'_> {
+        fn cancelled(&self) -> bool { self.progress.cancelled() }
+        fn bytes(&self, n: u64) {
+            let pos = self.position.get() + n;
+            self.position.set(pos);
+            if pos > self.sent.get() {
+                self.progress.bytes(pos - self.sent.replace(pos));
+            }
+        }
     }
-    match req.send(ureq::SendBody::from_reader(&mut reader)) {
-        Ok(_) => Ok(()),
-        Err(_) if progress.cancelled() => Err(CANCELLED.into()),
-        Err(e) => Err(format!("WebDAV PUT error: {e}")),
-    }
+    follow_redirects(&url, |uri| {
+        use std::io::Seek as _;
+        file.rewind().map_err(|e| e.to_string())?;
+        let replay = Replay { progress, sent: &sent, position: 0.into() };
+        let mut reader = ProgressReader::new(&mut file, &replay);
+        let mut req = agent.put(uri.clone())
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", size.to_string());
+        if !overwrite {
+            req = req.header("If-None-Match", "*");
+        }
+        if let Some(auth) = auth_header(p) {
+            req = req.header("Authorization", &auth);
+        }
+        req.send(ureq::SendBody::from_reader(&mut reader)).map_err(|e| {
+            if progress.cancelled() { CANCELLED.into() } else { format!("WebDAV PUT error: {e}") }
+        })
+    }).map(|_| ())
 }
 
 fn join_rel(dir: &str, name: &str) -> String {
@@ -308,18 +386,20 @@ fn join_rel(dir: &str, name: &str) -> String {
 
 /// Sends a body-less WebDAV request (`MKCOL`, `MOVE`).
 fn dav_call(p: &CloudProfile, method: &str, url: &str, extra: &[(&str, String)]) -> Result<(), String> {
-    let mut builder = ureq::http::Request::builder().method(method).uri(url);
-    if let Some(auth) = auth_header(p) {
-        builder = builder.header("Authorization", auth);
-    }
-    for (k, v) in extra {
-        builder = builder.header(*k, v.as_str());
-    }
-    let req = builder.body(()).map_err(|e| format!("WebDAV build error: {e}"))?;
-    dav_agent()
-        .run(req)
-        .map(|_| ())
-        .map_err(|e| format!("WebDAV {method} error: {e}"))
+    let agent = dav_agent();
+    follow_redirects(url, |uri| {
+        let mut builder = ureq::http::Request::builder().method(method).uri(uri.clone());
+        if let Some(auth) = auth_header(p) {
+            builder = builder.header("Authorization", auth);
+        }
+        for (k, v) in extra {
+            builder = builder.header(*k, v.as_str());
+        }
+        let req = builder.body(()).map_err(|e| format!("WebDAV build error: {e}"))?;
+        agent
+            .run(req)
+            .map_err(|e| format!("WebDAV {method} error: {e}"))
+    }).map(|_| ())
 }
 
 /// Creates the collection `name` inside `parent_rel`.
@@ -342,13 +422,7 @@ pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str)
 }
 
 pub fn delete(p: &CloudProfile, rel_path: &str) -> Result<(), String> {
-    let url = full_url(p, rel_path);
-    let mut req = dav_agent().delete(&url);
-    if let Some(auth) = auth_header(p) {
-        req = req.header("Authorization", &auth);
-    }
-    req.call().map_err(|e| format!("WebDAV DELETE error: {e}"))?;
-    Ok(())
+    dav_call(p, "DELETE", &full_url(p, rel_path), &[])
 }
 
 #[cfg(test)]
@@ -398,6 +472,63 @@ mod tests {
             key_file: String::new(),
             jumps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn redirects_stay_on_the_same_authority_without_downgrade() {
+        let url = "https://dav.example/root/a";
+        let from = url.parse().unwrap();
+        for bad in ["http://dav.example/b", "https://other.example/b", "//other.example/b",
+                    "https://dav.example:444/b", "https://dav.example@other.example/b"] {
+            assert!(redirect_target(&from, bad).is_none(), "{bad}");
+        }
+        for good in ["https://dav.example/root/b", "/root/b", "b"] {
+            assert_eq!(redirect_target(&from, good).unwrap(), "https://dav.example/root/b");
+        }
+        assert_eq!(redirect_target(&"http://dav.example/a".parse().unwrap(), url).unwrap(), from);
+    }
+
+    #[test]
+    fn follows_at_most_five_same_host_redirects() {
+        for redirects in [5, 6] {
+            let mut requests = 0;
+            let response = follow_redirects("https://dav.example/0", |uri| {
+                assert_eq!(uri.path(), format!("/{requests}"));
+                requests += 1;
+                let mut builder = Response::builder();
+                if requests <= redirects {
+                    builder = builder.status(307).header("Location", format!("/{requests}"));
+                }
+                Ok(builder.body(ureq::Body::builder().data(Vec::new())).unwrap())
+            });
+            assert_eq!(requests, 6);
+            assert_eq!(response.is_ok(), redirects == 5);
+        }
+    }
+
+    #[test]
+    fn agents_return_redirects_for_validation() {
+        for agent in [dav_agent(), transfer_agent()] {
+            let (url, server) = serve_once("307 Temporary Redirect\r\nLocation: //other.example/");
+            let err = follow_redirects(&url, |uri| {
+                agent.get(uri.clone()).call().map_err(|e| e.to_string())
+            }).unwrap_err();
+            assert_eq!(err, "WebDAV: небезопасный или некорректный редирект");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_decoded_names() {
+        let mut xml = String::from("<multistatus>");
+        for href in ["", "/", "/dav/.", "/dav/%2e%2E", "/dav/a%2Fb", "/dav/a%5Cb",
+                     "/dav/a%00b", "/dav/a\\b", "/dav/ok%23x?query=/ignored"] {
+            xml.push_str(&format!("<response><href>{href}</href></response>"));
+        }
+        xml.push_str("</multistatus>");
+        let entries = parse_multistatus(&xml, "", "dav").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "ok#x");
     }
 
     #[test]

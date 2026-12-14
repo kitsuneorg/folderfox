@@ -408,7 +408,7 @@ fn extract_limited_observed(
         let p = clean(p);
         (safe_archive_rel(&p).is_some() && (p == inner || p.starts_with(&format!("{inner}/")))).then_some(p)
     };
-    unpack_with_password(arc, &wanted, &|p| out_path(&target, inner, p), limit, None, obs)?;
+    unpack_with_password(arc, dest, &wanted, &|p| out_path(&target, inner, p), limit, None, obs)?;
     Ok(target)
 }
 
@@ -557,10 +557,27 @@ pub fn extract_all_observed(
         safe_archive_rel(&c).is_some().then_some(c)
     };
     if subfolder {
-        let target = free_name(dest.join(stem(arc)));
+        // Extract smartly: if every entry in the archive lives under one single
+        // top-level folder matching the archive's own name, unwrap it directly
+        // into `dest` instead of creating a redundant `foo/foo/...` wrapper.
+        let arc_stem = stem(arc);
+        let single_root = single_root_dir(arc)
+            .filter(|r| crate::util::name_key(r) == crate::util::name_key(&arc_stem));
+        let target = free_name(dest.join(single_root.as_deref().unwrap_or(&arc_stem)));
         std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        let place_smart = |p: &str| -> Option<PathBuf> {
+            if let Some(root_name) = single_root.as_deref() {
+                let rest = p.strip_prefix(root_name)?.strip_prefix('/').unwrap_or("");
+                if rest.is_empty() {
+                    return Some(target.clone());
+                }
+                safe_rel(rest).map(|r| target.join(r))
+            } else {
+                safe_rel(p).map(|r| target.join(r))
+            }
+        };
         if let Err(e) =
-            unpack_with_password(arc, &wanted, &|p| safe_rel(p).map(|r| target.join(r)), MAX_EXTRACT_BYTES, password, obs)
+            unpack_with_password(arc, &target, &wanted, &place_smart, MAX_EXTRACT_BYTES, password, obs)
         {
             drop_if_password_error(&e, &target);
             return Err(e);
@@ -595,8 +612,34 @@ pub fn extract_all_observed(
             safe_rel(p).map(|r| dest.join(r))
         }
     };
-    unpack_with_password(arc, &wanted, &place, MAX_EXTRACT_BYTES, password, obs)?;
+    unpack_with_password(arc, dest, &wanted, &place, MAX_EXTRACT_BYTES, password, obs)?;
     Ok(dest.to_path_buf())
+}
+
+/// Returns `Some(name)` when every entry in `arc` resides inside one single
+/// top-level directory `name` (so "Extract to folder" can avoid `name/name/`).
+fn single_root_dir(arc: &Path) -> Option<String> {
+    let items = index(arc).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut root: Option<String> = None;
+    let mut has_dir_or_nested = false;
+    for item in items.iter() {
+        let top = item.path.split('/').next().unwrap_or_default();
+        if top.is_empty() || safe_rel(top).is_none() {
+            return None;
+        }
+        if item.is_dir || item.path.contains('/') {
+            has_dir_or_nested = true;
+        }
+        match &root {
+            None => root = Some(top.to_string()),
+            Some(prev) if crate::util::name_key(prev) == crate::util::name_key(top) => {}
+            Some(_) => return None,
+        }
+    }
+    has_dir_or_nested.then_some(root?).filter(|r| !r.is_empty())
 }
 
 /// Writes the entries `wanted` accepts (it returns the cleaned path) to
@@ -605,6 +648,7 @@ pub fn extract_all_observed(
 /// worker threads inside `folderfox-archive`.
 fn unpack_with_password(
     arc: &Path,
+    root: &Path,
     wanted: &dyn Fn(&str) -> Option<String>,
     place: &dyn Fn(&str) -> Option<PathBuf>,
     limit: u64,
@@ -619,10 +663,10 @@ fn unpack_with_password(
             return Err(folderfox_archive::CANCELLED.into());
         }
         if is_dir {
-            return std::fs::create_dir_all(&out).map_err(|e| e.to_string());
+            return folderfox_archive::create_dir_all_no_symlink(root, &out).map_err(|e| e.to_string());
         }
         if let Some(dir) = out.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            folderfox_archive::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
         }
         // Never truncate an existing file or follow a symlink: take a free name instead.
         let (mut file, actual) = folderfox_archive::create_new_unique(&out).map_err(|e| e.to_string())?;
@@ -649,6 +693,7 @@ fn unpack_with_password(
     if kind == Kind::Zip {
         folderfox_archive::zip_arc::unpack(
             arc,
+            root,
             wanted,
             place,
             limit,

@@ -62,8 +62,20 @@ fn run_install(cli: &Cli) -> i32 {
 
 fn run_uninstall(cli: &Cli, raw_args: &[String]) -> i32 {
     if cli.silent {
+        let target_dir = flow::uninstall_target(cli).map(|(d, _)| d);
+        let running_from_install = target_dir.as_deref().is_some_and(|d| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|me| me.parent().map(|p| p.to_string_lossy().replace('/', "\\")))
+                .is_some_and(|me_dir| {
+                    let a = me_dir.strip_prefix(r"\\?\").unwrap_or(&me_dir).trim_end_matches('\\');
+                    let b = d.replace('/', "\\");
+                    let b = b.strip_prefix(r"\\?\").unwrap_or(&b).trim_end_matches('\\');
+                    a.eq_ignore_ascii_case(b)
+                })
+        });
         let code = flow::silent_uninstall(cli);
-        if cli.from_copy && !cli.elevated_child {
+        if code == 0 && !cli.elevated_child && (cli.from_copy || running_from_install) {
             win::schedule_self_delete();
         }
         return code;

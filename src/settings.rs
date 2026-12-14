@@ -24,6 +24,54 @@ use pages::Page;
 pub use schema::*;
 
 
+/// Supplement the searchable rows with links for custom controls and common aliases.
+/// Reuse existing Russian captions as keywords so the translation table covers them.
+const SEARCH_LINKS: &[(Page, &str, &str, &str)] = &[
+    (Page::General, "Список файлов", "Файлы", "files view hidden extensions columns"),
+    (Page::General, "Язык интерфейса", "Язык / Language", "language locale"),
+    (Page::General, "Мышь и прокрутка", "Плавный масштаб файлов", "behavior mouse gestures scroll zoom"),
+    (Page::General, "Формат копирования пути", "Копирование", "copy path format clipboard raw quoted forward slash"),
+    (Page::General, "Показывать все размеры в КБ", "Размеры папок в списке", "size in kb kilobytes file size"),
+    (Page::General, "Переименование", "Автоочистка запрещённых символов при переименовании", "rename sanitize"),
+    (Page::Look, "Тема и палитра", "Цвета и скругление", "appearance theme dark light colors palette"),
+    (Page::Look, "Масштаб и набор иконок", "Шрифты", "scale icons dpi fonts"),
+    (Page::Look, "Стекло и металл", "Движение", "glass blur opacity motion animation"),
+    (Page::Layout, "Панели и элементы окна", "Вид вкладок", "interface layout panels sidebar tabs modules"),
+    (Page::Layout, "Облака", "Места и сеть", "cloud webdav nextcloud sftp immich cloudreve network"),
+    (Page::Menu, "Команды меню", "Открыть с помощью", "context menu right click open with"),
+    (Page::Archives, "Создание архивов", "Распаковка", "archives zip rar 7z extract compression"),
+    (Page::Archives, "Конвертация", "Путь к ffmpeg (пусто — найти в PATH)", "convert ffmpeg quality"),
+    (Page::Preview, "Что показывать", "Тяжёлые файлы", "preview pdf video audio images raw size limit"),
+    (Page::Preview, "Вокруг предпросмотра", "Быстрый просмотр: автозапуск", "quick look autoplay"),
+    (Page::Search, "Поиск по диску (Ctrl+E)", "Диски в индексе", "search engine index everything locate fzf"),
+    (Page::Plugins, "Плагины", "Плагины", "plugins extensions addons"),
+    (Page::Programs, "Скачать ffmpeg, mpv, fzf", "внешние программы", "programs download tools ffmpeg mpv fzf"),
+    (Page::System, "Файловые операции и очередь дисков", "Очередь операций по дискам", "copy disk queue recycle bin"),
+    (Page::System, "Файловый менеджер по умолчанию", "Фоновый режим", "system integration explorer default tray"),
+    (Page::System, "Перенос настроек", "Диагностика", "import export portable diagnostics"),
+    (Page::System, "Обновления", "Тихие фоновые обновления", "automatic updates mirror proxy"),
+    (Page::Developer, "Редактор кода", "Терминал", "developer editor terminal git debug"),
+    (Page::Keys, "Горячие клавиши", "Найти команду", "keyboard shortcuts hotkeys bindings"),
+    (Page::About, "Обновления", "О программе", "about version updates"),
+    (Page::About, "Сообщить о проблеме", "Диагностика", "report bug feedback"),
+];
+
+/// Look up both source and translated labels regardless of the active locale.
+fn matches_setting(text: &'static str, query: &str) -> bool {
+    static EN: std::sync::LazyLock<std::collections::HashMap<&str, &str>> = std::sync::LazyLock::new(|| {
+        include_str!("../i18n/en.tsv").lines().filter_map(|line| line.split_once('\t')).collect()
+    });
+    let has = |s: &str| s.to_lowercase().contains(query);
+    has(text) || has(tr(text)) || EN.get(text).is_some_and(|en| has(en))
+}
+
+fn matches_command(id: &str, query: &str) -> bool {
+    static LABELS: std::sync::LazyLock<std::collections::HashMap<&str, &str>> = std::sync::LazyLock::new(|| {
+        keymap::actions().into_iter().map(|def| (def.id, def.label)).collect()
+    });
+    LABELS.get(id).is_some_and(|label| matches_setting(label, query))
+}
+
 /// The key being recorded: a command and which of its keys (None = a new one).
 #[derive(Clone, Copy, PartialEq)]
 struct Capture {
@@ -84,6 +132,8 @@ pub struct SettingsView {
     glass_dirty: Rc<std::cell::Cell<bool>>,
     /// Scroll position of the page, one per tab.
     body_scroll: std::collections::HashMap<Page, ScrollHandle>,
+    search_scroll: ScrollHandle,
+    defaults: General,
     smooth: crate::motion::SmoothScroll,
     /// Interface / monospace font pickers (installed families are listed once).
     fonts: Option<FontPickers>,
@@ -181,11 +231,12 @@ impl SettingsView {
             st.set_value(General::get(cx).convert.ffmpeg, window, cx);
             st
         });
-        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск по настройкам")));
+        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск настроек…")));
         let view = cx.entity().downgrade();
         let subs = vec![
-            cx.subscribe(&query_input, |_, _, ev: &InputEvent, cx| {
+            cx.subscribe(&query_input, |this, _, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
+                    this.search_scroll.set_offset(Default::default());
                     cx.notify();
                 }
             }),
@@ -230,6 +281,7 @@ impl SettingsView {
             }),
 
             cx.observe_global_in::<General>(window, |this, window, cx| {
+                this.query_input.update(cx, |f, cx| f.set_placeholder(tr("Поиск настроек…"), window, cx));
                 this.filter.update(cx, |f, cx| f.set_placeholder(tr("Найти команду"), window, cx));
             }),
             cx.subscribe(&filter, |_, _, ev: &InputEvent, cx| {
@@ -239,15 +291,27 @@ impl SettingsView {
             }),
             // While recording, take every keystroke before any key binding
             // sees it, so even Tab, Esc or keys already in use can be assigned.
-            // Plain Esc outside recording closes the full-window settings view.
+            // Esc clears the search before closing the settings view.
             cx.intercept_keystrokes({
                 let ws = workspace.clone();
+                let owner = window.window_handle().window_id();
+                let search = query_input.clone();
                 move |ev, window, cx| {
+                    if window.window_handle().window_id() != owner {
+                        return;
+                    }
                     let recording = view.read_with(cx, |v, _| v.capture.is_some()).unwrap_or(false);
                     if !recording {
-                        if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                        if ev.keystroke.modifiers == Modifiers::control() && ev.keystroke.key == "f" {
                             cx.stop_propagation();
-                            let _ = ws.update(cx, |ws, cx| ws.close_settings(window, cx));
+                            search.focus_handle(cx).focus(window, cx);
+                        } else if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                            cx.stop_propagation();
+                            if search.read(cx).value().is_empty() {
+                                let _ = ws.update(cx, |ws, cx| ws.close_settings(window, cx));
+                            } else {
+                                search.update(cx, |input, cx| input.set_value("", window, cx));
+                            }
                         }
                         return;
                     }
@@ -307,6 +371,8 @@ impl SettingsView {
             preset_pick: None,
             preset_undo: None,
             query_input,
+            search_scroll: Default::default(),
+            defaults: General::default(),
             found: Default::default(),
             found_tab: std::cell::Cell::new(Page::General),
             found_query: Default::default(),
@@ -495,7 +561,11 @@ impl Render for SettingsView {
         }
         nav = nav.child(nav_list);
 
-        let scroll = self.body_scroll.entry(self.tab).or_default().clone();
+        let scroll = if searching {
+            self.search_scroll.clone()
+        } else {
+            self.body_scroll.entry(self.tab).or_default().clone()
+        };
         let query = self.query_input.read(cx).value().trim().to_lowercase();
         let (page_title, content): (&'static str, AnyElement) = if !query.is_empty() {
             (tr("Поиск по настройкам"), self.render_search_results(&query, window, cx))
@@ -556,7 +626,45 @@ impl Render for SettingsView {
 impl SettingsView {
     fn render_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match page {
-            Page::General => self.render_general_section(cx).into_any_element(),
+            Page::General => {
+                let general = General::get(cx);
+                let formats = [
+                    ("raw", "Как есть"),
+                    ("quoted", "В кавычках"),
+                    ("forward_slash", "Прямые слэши (/)"),
+                ].into_iter().map(|(key, label)| {
+                    let next = General { copy_path_format: key.into(), ..general.clone() };
+                    (tr(label).into(), general.copy_path_format == key, next)
+                }).collect();
+                let files = v_flex()
+                    .child(h_flex().gap_2()
+                        .child(div().flex_1().min_w_0().child(self.choice(
+                            "copy-path-format", "Формат копирования пути", "", formats, cx,
+                        )))
+                        .when(general.copy_path_format != self.defaults.copy_path_format, |d| {
+                            d.child(self.reset_btn("copy-path-format", |g, defaults| {
+                                g.copy_path_format.clone_from(&defaults.copy_path_format);
+                            }, cx))
+                        }))
+                    .child(self.switch(
+                        "size-in-kb",
+                        "Показывать все размеры в КБ",
+                        "Как в Проводнике Windows (колонка «Размер»)",
+                        |g| &mut g.size_in_kb,
+                        cx,
+                    ));
+                let rename = v_flex().child(self.switch(
+                    "sanitize-rename",
+                    "Автоочистка запрещённых символов при переименовании",
+                    ": → « - », /\\| → «-», \" → «'», *?<> удаляются. Пробелы и точки в конце убираются.",
+                    |g| &mut g.sanitize_rename,
+                    cx,
+                ));
+                self.render_general_section(cx)
+                    .child(self.settings_card("Файлы", files, cx))
+                    .child(self.settings_card("Переименование", rename, cx))
+                    .into_any_element()
+            }
             Page::Look => self.render_appearance(window, cx).into_any_element(),
             Page::Layout => self.render_interface_section(cx).into_any_element(),
             Page::Menu => self.render_menu_section(cx).into_any_element(),
@@ -1211,8 +1319,7 @@ impl SettingsView {
     /// interface language or in the original) contains the query.
     fn query_matches(&self, label: &'static str, hint: Option<&'static str>) -> bool {
         let q = self.found_query.borrow();
-        let has = |t: &str| t.to_lowercase().contains(q.as_str());
-        has(tr(label)) || has(label) || hint.is_some_and(|h| has(tr(h)) || has(h))
+        matches_setting(label, &q) || hint.is_some_and(|h| matches_setting(h, &q))
     }
 
     /// Search results: every matching option row and every card whose title
@@ -1227,16 +1334,25 @@ impl SettingsView {
             let _ = self.render_page(page, window, cx);
         }
         let mut hits = self.found.borrow_mut().take().unwrap_or_default();
-        let keys = keymap::rows(cx).iter().filter(|r| r.1.to_lowercase().contains(query)).count();
+        let keys = keymap::rows(cx).iter().filter(|r| matches_command(r.0, query)).count();
         let mut list = v_flex().w_full().gap_3();
-        if hits.is_empty() && keys == 0 {
-            return div().text_sm().text_color(muted).child(tr("Ничего не найдено")).into_any_element();
-        }
+        let mut any = keys > 0;
         for tab in Page::ALL {
+            let links: Vec<_> = SEARCH_LINKS.iter().enumerate().filter_map(|(i, &(page, title, keywords, aliases))| {
+                if page != tab || !(matches_setting(title, query) || matches_setting(keywords, query) || aliases.contains(query)) {
+                    return None;
+                }
+                Some(Button::new(("settings-link", i)).ghost().small().label(tr(title))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.query_input.update(cx, |input, cx| input.set_value("", window, cx));
+                        this.open_page(page, cx);
+                    })))
+            }).collect();
             let items: Vec<AnyElement> = hits.extract_if(.., |(t, _)| *t == tab).map(|(_, e)| e).collect();
-            if items.is_empty() {
+            if items.is_empty() && links.is_empty() && !matches_setting(tab.title(), query) {
                 continue;
             }
+            any = true;
             list = list.child(
                 v_flex()
                     .gap_1()
@@ -1253,8 +1369,12 @@ impl SettingsView {
                                 this.open_page(tab, cx);
                             })),
                     )
+                    .when(!links.is_empty(), |d| d.child(h_flex().flex_wrap().gap_1().children(links)))
                     .children(items),
             );
+        }
+        if !any {
+            return div().text_sm().text_color(muted).child(tr("Ничего не найдено")).into_any_element();
         }
         if keys > 0 {
             let q = query.to_string();
@@ -1662,6 +1782,57 @@ impl SettingsView {
             ))
     }
 
+    fn reset_btn(
+        &self,
+        id: &'static str,
+        restore: impl Fn(&mut General, &General) + 'static,
+        cx: &Context<Self>,
+    ) -> Button {
+        Button::new(SharedString::from(format!("reset-{id}")))
+            .ghost()
+            .small()
+            .label("↺")
+            .named_tooltip(tr("Сбросить по умолчанию"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                let mut general = General::get(cx);
+                restore(&mut general, &this.defaults);
+                set_general(general, cx);
+            }))
+    }
+
+    // Only rows backed by General can be restored via set_general.
+    fn toggle_field(id: &str) -> Option<fn(&mut General) -> &mut bool> {
+        Some(match id {
+            "show-extensions" => |g| &mut g.show_extensions,
+            "cut-names-in-middle" => |g| &mut g.cut_names_in_middle,
+            "empty-hints" => |g| &mut g.empty_hints,
+            "show-hidden" => |g| &mut g.show_hidden,
+            "show-system" => |g| &mut g.show_system,
+            "localized-names" => |g| &mut g.localized_names,
+            "show-link-targets" => |g| &mut g.show_link_targets,
+            "folder-sizes" => |g| &mut g.folder_sizes,
+            "compact-columns" => |g| &mut g.columns.compact,
+            "adaptive-view" => |g| &mut g.adaptive_view,
+            "ui-hover-cards" => |g| &mut g.ui.hover_cards,
+            "mouse-gestures" => |g| &mut g.mouse_gestures,
+            "list-scrollbar" => |g| &mut g.list_scrollbar,
+            "middle-autoscroll" => |g| &mut g.middle_autoscroll,
+            "smooth-scroll" => |g| &mut g.smooth_scroll,
+            "smooth-zoom" => |g| &mut g.smooth_zoom,
+            "clipboard-uri-list" => |g| &mut g.clipboard_files,
+            "size-in-kb" => |g| &mut g.size_in_kb,
+            "sanitize-rename" => |g| &mut g.sanitize_rename,
+            "keep-in-tray" => |g| &mut g.keep_in_tray,
+            "catch-explorer" => |g| &mut g.catch_explorer,
+            "fast-recycle" => |g| &mut g.fast_recycle,
+            "disk-queue" => |g| &mut g.disk_queue_enabled,
+            "auto-update" => |g| &mut g.auto_update,
+            "feat-clouds" => |g| &mut g.ui.feat_clouds,
+            _ => return None,
+        })
+    }
+
     fn toggle_row(
         &self,
         id: &'static str,
@@ -1698,6 +1869,12 @@ impl SettingsView {
                     .child(div().text_sm().child(tr(label)))
                     .when_some(hint, |d, h| d.child(div().text_xs().text_color(muted).child(tr(h)))),
             )
+            .when_some(Self::toggle_field(id), |row, field| {
+                let default = *field(&mut self.defaults.clone());
+                row.when(checked != default, |row| {
+                    row.child(self.reset_btn(id, move |g, _| *field(g) = default, cx))
+                })
+            })
             .on_click(cx.listener(move |this, _, _, cx| on_toggle(this, cx)))
             .into_any_element();
         if self.found.borrow().is_some() && self.query_matches(label, hint) {
@@ -1935,6 +2112,11 @@ impl SettingsView {
                         .on_click(cx.listener(move |_, _, _, cx| set_general(next.clone(), cx))),
                 );
             }
+            if general.disk_queue_max_per_disk != self.defaults.disk_queue_max_per_disk {
+                slots = slots.child(self.reset_btn("disk-queue-max", |g, defaults| {
+                    g.disk_queue_max_per_disk = defaults.disk_queue_max_per_disk;
+                }, cx));
+            }
             ops_body = ops_body.child(slots);
         }
 
@@ -2008,6 +2190,9 @@ impl SettingsView {
                     .selected(general.search == key)
                     .on_click(cx.listener(move |_, _, _, cx| set_general(next.clone(), cx))),
             );
+        }
+        if general.search != self.defaults.search {
+            row = row.child(self.reset_btn("search-engine", |g, defaults| g.search.clone_from(&defaults.search), cx));
         }
         let engine_body = v_flex()
             .gap_2()
@@ -2391,7 +2576,7 @@ impl SettingsView {
             let group_rows: Vec<_> = rows
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.2 == group && (query.is_empty() || r.1.to_lowercase().contains(&query)))
+                .filter(|(_, r)| r.2 == group && (query.is_empty() || matches_command(r.0, &query)))
                 .collect();
             if group_rows.is_empty() {
                 continue;

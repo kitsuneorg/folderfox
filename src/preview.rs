@@ -2268,7 +2268,13 @@ impl Render for Preview {
             }
             Content::Markdown { text, truncated } => v_flex()
                 .gap_1()
-                .child(TextView::markdown("preview-markdown", text.clone()).selectable(true).text_sm().w_full())
+                .child(
+                    TextView::markdown("preview-markdown", text.clone())
+                        .selectable(true)
+                        .text_sm()
+                        .w_full()
+                        .on_link_click(|url, _, window, cx| open_markdown_link(url.as_ref(), window, cx)),
+                )
                 .when(*truncated, |d| d.child(note(tr("… показано начало файла"))))
                 .into_any_element(),
             Content::Folder(stats) => {
@@ -3605,10 +3611,75 @@ fn checkerboard(image: (f32, f32), loupe: Loupe, cx: &App) -> AnyElement {
     .into_any_element()
 }
 
+fn is_safe_web_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+}
+
+fn open_markdown_link(raw_url: &str, window: &mut Window, cx: &mut App) {
+    let url = raw_url.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    if is_safe_web_url(&url) {
+        cx.open_url(&url);
+        return;
+    }
+    let display = if url.chars().count() > 240 {
+        let head: String = url.chars().take(240).collect();
+        format!("{head}…")
+    } else {
+        url.clone()
+    };
+    window.open_dialog(cx, move |d, _, cx| {
+        let target = url.clone();
+        let shown = display.clone();
+        let muted = cx.theme().muted_foreground;
+        d.title(tr("Открыть внешнюю ссылку?"))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(tr("Эта ссылка не является веб-страницей (http/https). Открывайте её только если доверяете файлу:")))
+                    .child(div().text_xs().text_color(muted).child(shown)),
+            )
+            .footer(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("md-link-cancel")
+                            .label(tr("Отмена"))
+                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("md-link-open")
+                            .primary()
+                            .label(tr("Открыть"))
+                            .on_click(move |_, w, cx| {
+                                cx.open_url(&target);
+                                w.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn safe_web_url_allows_only_http_and_https() {
+        assert!(is_safe_web_url("https://example.com/a"));
+        assert!(is_safe_web_url("  HTTP://example.com "));
+        assert!(!is_safe_web_url("file:///etc/passwd"));
+        assert!(!is_safe_web_url("ms-msdt:/id"));
+        assert!(!is_safe_web_url("C:\\Windows\\System32\\cmd.exe"));
+        assert!(!is_safe_web_url("javascript:alert(1)"));
+        assert!(!is_safe_web_url(""));
+    }
 
     #[test]
     fn selection_splits_highlights() {

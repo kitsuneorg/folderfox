@@ -186,17 +186,66 @@ pub fn build(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<PopupMenu> {
+    build_filtered(spec, "", pane, focus, window, cx)
+}
+
+/// Builds the popup for `spec`, optionally filtering rows by `filter` (type-to-search).
+pub fn build_filtered(
+    spec: Spec,
+    filter: &str,
+    pane: WeakEntity<FilePane>,
+    focus: FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<PopupMenu> {
     let g = General::get(cx);
-    PopupMenu::build(window, cx, move |menu, window, cx| {
-        let menu = menu.action_context(focus.clone()).min_w(crate::ui::s(320.));
+    let query = filter.trim().to_string();
+    PopupMenu::build(window, cx, move |mut menu, window, cx| {
+        menu = menu.action_context(focus.clone()).min_w(crate::ui::s(320.));
+        if !query.is_empty() {
+            let q_disp = query.clone();
+            menu = menu
+                .item(PopupMenuItem::element(move |_, cx| {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .w_full()
+                        .child(Icon::new(Lucide::Search).size(crate::ui::s(13.)).text_color(cx.theme().primary))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(q_disp.clone()),
+                        )
+                }))
+                .separator();
+        }
         if spec.trash {
             trash_menu(menu, &spec, &pane)
         } else if spec.selection.is_empty() {
-            background_menu(menu, &spec, &g, &pane, focus.clone(), window, cx)
+            background_menu(menu, &spec, &g, &pane, focus.clone(), &query, window, cx)
         } else {
-            selection_menu(menu, &spec, &g, &pane, focus.clone(), window, cx)
+            selection_menu(menu, &spec, &g, &pane, focus.clone(), &query, window, cx)
         }
     })
+}
+
+/// Returns true if menu row `id` matches the user's type-to-filter `query` (RU, EN, or id).
+pub(crate) fn row_matches_filter(id: &str, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if id.to_lowercase().contains(&q) {
+        return true;
+    }
+    if let Some((_, ru, _, _)) = ROWS.iter().find(|r| r.0 == id) {
+        if ru.to_lowercase().contains(&q) || tr(ru).to_lowercase().contains(&q) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The menu of the Recycle Bin: nothing but restoring and deleting works there.
@@ -349,9 +398,33 @@ impl Rows {
         self,
         mut menu: PopupMenu,
         g: &General,
+        filter: &str,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
+        if !filter.is_empty() {
+            let mut matched = 0usize;
+            for group in self.groups {
+                for (id, add) in group {
+                    if place(g, &id) == Place::Hidden {
+                        continue;
+                    }
+                    if row_matches_filter(&id, filter) {
+                        menu = add(menu, window, cx);
+                        matched += 1;
+                    }
+                }
+            }
+            if matched == 0 {
+                menu = menu.item(PopupMenuItem::element(|_, cx| {
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr("Ничего не найдено"))
+                }));
+            }
+            return menu;
+        }
         let mut more: Vec<Add> = Vec::new();
         let mut system = None;
         for group in self.groups {
@@ -430,19 +503,24 @@ fn background_menu(
     g: &General,
     pane: &WeakEntity<FilePane>,
     focus: FocusHandle,
+    filter: &str,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let ui = &g.ui;
-    let menu = menu.item(action_strip(
-        vec![
-            strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
-            strip(Lucide::Undo2, "Отменить", Box::new(Undo), true),
-            strip(Lucide::Redo2, "Повторить", Box::new(Redo), true),
-            strip(Lucide::RefreshCw, "Обновить", Box::new(Refresh), true),
-        ],
-        focus,
-    ));
+    let menu = if filter.is_empty() {
+        menu.item(action_strip(
+            vec![
+                strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
+                strip(Lucide::Undo2, "Отменить", Box::new(Undo), true),
+                strip(Lucide::Redo2, "Повторить", Box::new(Redo), true),
+                strip(Lucide::RefreshCw, "Обновить", Box::new(Refresh), true),
+            ],
+            focus,
+        ))
+    } else {
+        menu
+    };
     let mut rows = Rows::default();
     rows.action("new-folder", "Новая папка", Lucide::FolderPlus, NewFolder);
     if spec.new_files {
@@ -491,7 +569,7 @@ fn background_menu(
     });
     rows.action("properties", "Свойства", Lucide::Info, ShowProperties);
     system_row(&mut rows, pane, true);
-    rows.show(menu, g, window, cx)
+    rows.show(menu, g, filter, window, cx)
 }
 
 /// Files Windows can start with administrator rights.
@@ -513,6 +591,7 @@ fn selection_menu(
     g: &General,
     pane: &WeakEntity<FilePane>,
     focus: FocusHandle,
+    filter: &str,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -522,16 +601,20 @@ fn selection_menu(
     let any_dir = files.iter().any(|p| p.is_dir());
 
     // Everyday commands.
-    let menu = menu.item(action_strip(
-        vec![
-            strip(Lucide::Scissors, "Вырезать", Box::new(CutFiles), true),
-            strip(Lucide::Copy, "Копировать", Box::new(CopyFiles), true),
-            strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
-            strip(Lucide::PencilLine, "Переименовать", Box::new(Rename), single),
-            strip(Lucide::Trash, "В корзину", Box::new(DeleteToTrash), true),
-        ],
-        focus,
-    ));
+    let menu = if filter.is_empty() {
+        menu.item(action_strip(
+            vec![
+                strip(Lucide::Scissors, "Вырезать", Box::new(CutFiles), true),
+                strip(Lucide::Copy, "Копировать", Box::new(CopyFiles), true),
+                strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
+                strip(Lucide::PencilLine, "Переименовать", Box::new(Rename), single),
+                strip(Lucide::Trash, "В корзину", Box::new(DeleteToTrash), true),
+            ],
+            focus,
+        ))
+    } else {
+        menu
+    };
     let mut rows = Rows::default();
 
     // Open.
@@ -598,6 +681,9 @@ fn selection_menu(
     if spec.pack || spec.archives {
         rows.action("pack", "Создать архив…", Lucide::Package, CreateArchive);
     }
+    if files.len() == 2 && !any_dir {
+        rows.action("compare-files", "Сравнить файлы", Lucide::Columns2, crate::workspace::CompareFiles);
+    }
     if ui.feat_convert {
         convert_row(&mut rows, g, &files, any_dir, pane);
     }
@@ -651,7 +737,7 @@ fn selection_menu(
     // this cannot be undone.
     rows.group();
     rows.action("delete", "Удалить навсегда…", Lucide::TriangleAlert, DeletePermanently);
-    rows.show(menu, g, window, cx)
+    rows.show(menu, g, filter, window, cx)
 }
 
 /// "Open with": programs of the file type, editors, any other program.

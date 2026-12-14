@@ -257,3 +257,100 @@ mod system_tests {
         assert!(super::windows_build() >= 10240, "{}", super::windows_build());
     }
 }
+
+pub use windows_build as windows_build_number;
+
+/// Request Desktop Acrylic. A false result leaves fallback selection to the caller.
+pub fn apply_acrylic_backdrop(hwnd: isize) -> bool {
+    use windows::Win32::Graphics::Dwm::{
+        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute,
+    };
+    if hwnd == 0 || windows_build_number() < 22621 {
+        return false;
+    }
+    let kind = DWMSBT_TRANSIENTWINDOW;
+    unsafe {
+        DwmSetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw const kind).cast(),
+            size_of_val(&kind) as u32,
+        )
+        .is_ok()
+    }
+}
+
+/// Call on the owning UI thread for a window already using legacy Acrylic.
+pub fn install_legacy_acrylic_resize_pause(hwnd: isize) {
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    if hwnd != 0 && (22000..22621).contains(&windows_build_number()) {
+        // The same callback/id pair updates the existing subclass on repeated installs.
+        let _ = unsafe { SetWindowSubclass(HWND(hwnd as *mut _), Some(resize_proc), 1, 0) };
+    }
+}
+
+unsafe extern "system" fn resize_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+    id: usize,
+    _: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY,
+    };
+    match msg {
+        WM_ENTERSIZEMOVE => set_legacy_accent(hwnd, false),
+        WM_EXITSIZEMOVE => set_legacy_accent(hwnd, true),
+        WM_NCDESTROY => unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(resize_proc), id);
+        },
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+fn set_legacy_accent(hwnd: HWND, acrylic: bool) {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::core::{BOOL, s, w};
+
+    #[repr(C)]
+    struct AccentPolicy {
+        state: u32,
+        flags: u32,
+        gradient: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct Attribute {
+        kind: u32,
+        data: *mut AccentPolicy,
+        size: usize,
+    }
+    type SetAttribute = unsafe extern "system" fn(HWND, *mut Attribute) -> BOOL;
+    // This optional user32 export has no windows-rs binding. Match GPUI's
+    // WCA_ACCENT_POLICY layout and keep a nonzero alpha for legacy Acrylic.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(w!("user32.dll")) else {
+            return;
+        };
+        let Some(proc) = GetProcAddress(module, s!("SetWindowCompositionAttribute")) else {
+            return;
+        };
+        let set: SetAttribute = std::mem::transmute(proc);
+        let mut policy = AccentPolicy {
+            state: if acrylic { 4 } else { 3 },
+            flags: if acrylic { 0 } else { 2 },
+            gradient: if acrylic { 0x01000000 } else { 0 },
+            animation: 0,
+        };
+        let mut attr = Attribute {
+            kind: 19,
+            data: &mut policy,
+            size: size_of_val(&policy),
+        };
+        let _ = set(hwnd, &mut attr);
+    }
+}

@@ -82,6 +82,10 @@ pub struct SessionTab {
     pub sort_col: Option<usize>,
     #[serde(default)]
     pub sort_desc: Option<bool>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub custom_title: Option<String>,
 }
 
 impl SessionTab {
@@ -174,6 +178,8 @@ mod tests {
             zoom_f: Some(4.5),
             sort_col: None,
             sort_desc: None,
+            pinned: false,
+            custom_title: None,
         })
         .unwrap();
         assert!(json.contains(&format!("\"zoom\":{}", crate::pane::zoom_to_old(4.5))), "{json}");

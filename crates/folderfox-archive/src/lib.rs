@@ -16,6 +16,64 @@ pub mod zip_arc;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
+/// Best-effort preflight. The destination may not exist yet, and some
+/// filesystems do not report space. Writes still have to handle disk-full errors.
+pub fn check_free_space(dest: &Path, required: u64) -> Result<(), String> {
+    if required == 0 {
+        return Ok(());
+    }
+    let path = std::path::absolute(dest).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.ancestors().find(|p| p.is_dir())
+        && let Some(free) = available_bytes(dir)
+        && free < required
+    {
+        return Err("Недостаточно места для распаковки архива".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn available_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, unused: *mut u64) -> i32;
+    }
+    let wide: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0;
+    // SAFETY: wide is NUL-terminated, free is writable and both optional outputs are null.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(unix)]
+fn available_bytes(dir: &Path) -> Option<u64> {
+    // POSIX df avoids binding platform-specific statvfs layouts without libc.
+    let output = std::process::Command::new("/bin/df")
+        .env("LC_ALL", "C")
+        .arg("-Pk")
+        .arg(dir)
+        .output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let row = text.lines().nth(1)?;
+    let mut prev = None;
+    for field in row.split_ascii_whitespace() {
+        if field.strip_suffix('%').is_some_and(|s| s.parse::<u64>().is_ok()) {
+            return prev.map(|blocks: u64| blocks.saturating_mul(1024));
+        }
+        prev = field.parse().ok();
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn available_bytes(_: &Path) -> Option<u64> {
+    None
+}
+
 #[derive(Clone, Debug)]
 pub struct ArchiveItem {
     /// Forward-slash relative path inside the archive, no leading/trailing slash.
@@ -246,6 +304,74 @@ pub fn numbered_path(path: &Path, n: u32) -> PathBuf {
     path.with_file_name(numbered)
 }
 
+/// Creates `dir` and any missing parent directories under `root`, refusing to
+/// traverse or create through any pre-existing symbolic link (or Windows
+/// junction/reparse point) at or below `root`.
+pub fn create_dir_all_no_symlink(root: &Path, dir: &Path) -> std::io::Result<()> {
+    let rel = dir.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("extract path escapes destination root: {}", dir.display()),
+        )
+    })?;
+    match std::fs::symlink_metadata(root) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to extract into symlink: {}", root.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(root)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe path component in {}", dir.display()),
+            ));
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to extract through symlink: {}", cur.display()),
+                    ));
+                }
+                if !m.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("expected directory, found file: {}", cur.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let m = std::fs::symlink_metadata(&cur)?;
+                        if m.file_type().is_symlink() || !m.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("refusing to extract through symlink: {}", cur.display()),
+                            ));
+                        }
+                    }
+                    Err(ce) => return Err(ce),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Creates `path` exclusively (never truncates, never follows a symlink at
 /// `path`). If the name is taken, `name (2).ext`, `name (3).ext`... is tried.
 /// Returns the open file and the path actually created.
@@ -284,6 +410,28 @@ mod tests {
             assert!(!d.join("nowhere").exists(), "symlink must not be followed");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_no_symlink_rejects_existing_dir_symlink() {
+        let base = std::env::temp_dir().join(format!("folderfox-arc-dirsym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("dest");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+
+        let err = create_dir_all_no_symlink(&root, &root.join("sub/nested")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!outside.join("nested").exists(), "must not create directories through symlink");
+
+        // Normal nested directory under root succeeds.
+        create_dir_all_no_symlink(&root, &root.join("real/nested")).unwrap();
+        assert!(root.join("real/nested").is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

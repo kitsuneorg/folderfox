@@ -39,6 +39,13 @@ gpui_kit::actions!(
         OpenInNewTab,
         CloseTab,
         ReopenTab,
+        SearchTabs,
+        PinTab,
+        RenameTab,
+        CloseDuplicateTabs,
+        SplitHorizontal,
+        SplitVertical,
+        CloseSplitPane,
         NextTab,
         PrevTab,
         FocusAddress,
@@ -60,6 +67,7 @@ gpui_kit::actions!(
         ToggleFocusMode,
         ToggleRail,
         OpenQuickCompare,
+        CompareFiles,
         OpenSmartCollections,
         OpenCustomActions,
         ZoomIn,
@@ -139,15 +147,55 @@ struct Place {
     icon: Lucide,
 }
 
-/// One tab: a pane, plus a second one in dual mode.
+/// Arbitrary nested horizontal/vertical split layout for a single tab,
+/// backed by `folderfox_core::split_tree::SplitNode`.
+struct SplitLayout {
+    tree: folderfox_core::split_tree::SplitNode,
+    panes: std::collections::HashMap<u64, Entity<FilePane>>,
+    active_id: u64,
+    next_id: u64,
+}
+
+impl SplitLayout {
+    fn from_tab(left: Entity<FilePane>, right: Option<Entity<FilePane>>, right_active: bool) -> Self {
+        let mut panes = std::collections::HashMap::new();
+        panes.insert(1, left);
+        let (tree, active_id, next_id) = match right {
+            Some(r) => {
+                panes.insert(2, r);
+                (
+                    folderfox_core::split_tree::SplitNode::from_dual(1, Some(2)),
+                    if right_active { 2 } else { 1 },
+                    3,
+                )
+            }
+            None => (folderfox_core::split_tree::SplitNode::single(1), 1, 2),
+        };
+        Self { tree, panes, active_id, next_id }
+    }
+
+    fn active_pane(&self) -> Option<&Entity<FilePane>> {
+        self.panes.get(&self.active_id).or_else(|| self.panes.values().next())
+    }
+}
+
+/// One tab: a pane, plus a second one in dual mode or an arbitrary nested split tree.
 struct TabPanes {
     left: Entity<FilePane>,
     right: Option<Entity<FilePane>>,
     right_active: bool,
+    split: Option<SplitLayout>,
+    pinned: bool,
+    custom_title: Option<String>,
 }
 
 impl TabPanes {
     fn active(&self) -> &Entity<FilePane> {
+        if let Some(split) = &self.split
+            && let Some(p) = split.active_pane()
+        {
+            return p;
+        }
         match &self.right {
             Some(right) if self.right_active => right,
             _ => &self.left,
@@ -155,8 +203,45 @@ impl TabPanes {
     }
 
     fn inactive(&self) -> Option<&Entity<FilePane>> {
+        if let Some(split) = &self.split {
+            return split
+                .panes
+                .iter()
+                .find(|&(&id, _)| id != split.active_id)
+                .map(|(_, p)| p);
+        }
         let right = self.right.as_ref()?;
         Some(if self.right_active { &self.left } else { right })
+    }
+
+    fn display_title(&self, cx: &App) -> String {
+        if let Some(custom) = self.custom_title.as_deref().filter(|s| !s.trim().is_empty()) {
+            return custom.to_string();
+        }
+        if let Some(split) = &self.split {
+            let mut titles = Vec::new();
+            let mut stack = vec![&split.tree];
+            while let Some(node) = stack.pop() {
+                match node {
+                    folderfox_core::split_tree::SplitNode::Pane { id } => {
+                        if let Some(p) = split.panes.get(id) {
+                            titles.push(p.read(cx).title());
+                        }
+                    }
+                    folderfox_core::split_tree::SplitNode::Split { first, second, .. } => {
+                        stack.push(second);
+                        stack.push(first);
+                    }
+                }
+            }
+            if !titles.is_empty() {
+                return titles.join(" | ");
+            }
+        }
+        match &self.right {
+            Some(right) => format!("{} | {}", self.left.read(cx).title(), right.read(cx).title()),
+            None => self.left.read(cx).title(),
+        }
     }
 }
 
@@ -168,6 +253,8 @@ pub struct TabSpec {
     pub right_active: bool,
     /// File to put the cursor on once the folder is listed.
     pub select: Option<String>,
+    pub pinned: bool,
+    pub custom_title: Option<String>,
 }
 
 impl TabSpec {
@@ -820,6 +907,9 @@ impl Workspace {
                 left: self.side_tabs[0][self.side_active[0]].clone(),
                 right: Some(self.side_tabs[1][self.side_active[1]].clone()),
                 right_active: saved.tabs.get(saved.active).is_some_and(|t| t.right_active),
+                split: None,
+                pinned: false,
+                custom_title: None,
             }];
             self.restore_rest(&saved, window, cx);
             self.activate(0, window, cx);
@@ -835,6 +925,8 @@ impl Workspace {
             };
             self.add_tab(existing(tab.left), window, cx);
             let ix = self.tabs.len() - 1;
+            self.tabs[ix].pinned = tab.pinned;
+            self.tabs[ix].custom_title = tab.custom_title.filter(|s| !s.trim().is_empty());
             let apply_view = |pane: &Entity<FilePane>, cx: &mut Context<Self>| {
                 if zoom.is_some() || sort_col.is_some() || view.is_some() {
                     pane.update(cx, |p, cx| {
@@ -972,14 +1064,15 @@ impl Workspace {
         self.places.iter().for_each(|p| push(&p.path));
         self.drives.iter().for_each(|d| push(&d.path));
         let ws = cx.entity().downgrade();
-        let view = cx.new(|cx| QuickJump::new(items, ws, window, cx));
+        let root = self.pane().read(cx).path.clone();
+        let view = cx.new(|cx| QuickJump::new(items, root, ws, window, cx));
         let input = view.read(cx).input.clone();
         let first = std::cell::Cell::new(true);
         window.open_centered(cx, move |dialog, window, cx| {
             if first.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
-            dialog.title(tr("Перейти к папке")).w(crate::ui::s(640.)).child(view.clone())
+            dialog.title(tr("Быстрый переход")).w(crate::ui::s(680.)).child(view.clone())
         });
     }
 
@@ -1245,6 +1338,8 @@ impl Workspace {
                         zoom_f: Some(p.zoom()),
                         sort_col: Some(sort_col),
                         sort_desc: Some(sort_desc),
+                        pinned: t.pinned,
+                        custom_title: t.custom_title.clone(),
                         view: match p.view_mode() {
                             crate::pane::ViewMode::List => Some("list".into()),
                             crate::pane::ViewMode::Columns => Some("columns".into()),
@@ -1498,6 +1593,8 @@ impl Workspace {
             self.open_right(ix, right, window, cx);
             self.tabs[ix].right_active = spec.right_active;
         }
+        self.tabs[ix].pinned = spec.pinned;
+        self.tabs[ix].custom_title = spec.custom_title;
     }
 
     /// Moves a tab into a window of its own and closes it here. A window's
@@ -1525,6 +1622,8 @@ impl Workspace {
                 right: t.right.as_ref().map(|r| r.read(cx).path.clone()),
                 right_active: t.right_active,
                 select: None,
+                pinned: false,
+                custom_title: t.custom_title.clone(),
             };
             if self.tabs.len() > 1 {
                 self.close_tab(ix, window, cx);
@@ -1560,14 +1659,35 @@ impl Workspace {
 
     fn open_tab_menu(&mut self, ix: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let ws = cx.weak_entity();
-        let several = self.tabs.len() > 1;
-        let has_right = !self.per_pane && ix + 1 < self.tabs.len();
-        let can_close_others = !self.per_pane && several;
+        let is_pinned = self.tabs.get(ix).is_some_and(|t| t.pinned);
+        let several = self.tabs.len() > 1 && !is_pinned;
+        let has_right = !self.per_pane && self.tabs.iter().skip(ix + 1).any(|t| !t.pinned);
+        let can_close_others = !self.per_pane && self.tabs.iter().enumerate().any(|(i, t)| i != ix && !t.pinned);
+        let has_dups = !self.per_pane && self.has_duplicate_tabs(cx);
         let has_closed = !self.closed_tabs.is_empty();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let (dup, to_window, close, close_others, close_right, reopen) =
-                (ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone(), ws.clone());
+            let (pin, ren, dup, to_window, close, close_others, close_right, close_dups, reopen) = (
+                ws.clone(),
+                ws.clone(),
+                ws.clone(),
+                ws.clone(),
+                ws.clone(),
+                ws.clone(),
+                ws.clone(),
+                ws.clone(),
+                ws.clone(),
+            );
             menu.min_w(crate::ui::s(220.))
+                .item(
+                    PopupMenuItem::new(if is_pinned { tr("Открепить вкладку") } else { tr("Закрепить вкладку") })
+                        .on_click(move |_, _, cx| {
+                            let _ = pin.update(cx, |this, cx| this.toggle_pin_tab(ix, cx));
+                        }),
+                )
+                .item(PopupMenuItem::new(tr("Переименовать вкладку…")).on_click(move |_, window, cx| {
+                    let _ = ren.update(cx, |this, cx| this.rename_tab_dialog(ix, window, cx));
+                }))
+                .separator()
                 .item(PopupMenuItem::new(tr("Дублировать вкладку")).on_click(move |_, window, cx| {
                     let _ = dup.update(cx, |this, cx| this.duplicate_tab(ix, window, cx));
                 }))
@@ -1590,6 +1710,13 @@ impl Workspace {
                         .disabled(!has_right)
                         .on_click(move |_, window, cx| {
                             let _ = close_right.update(cx, |this, cx| this.close_tabs_right(ix, window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("Закрыть дубликаты вкладок"))
+                        .disabled(!has_dups)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_dups.update(cx, |this, cx| this.close_duplicate_tabs(window, cx));
                         }),
                 )
                 .separator()
@@ -1650,9 +1777,7 @@ impl Workspace {
                                         let removed = this.side_tabs[side].remove(i);
                                         this.push_closed_tab(TabSpec {
                                             left: removed.read(cx).path.clone(),
-                                            right: None,
-                                            right_active: false,
-                                            select: None,
+                                            ..TabSpec::default()
                                         });
                                     }
                                 }
@@ -1672,9 +1797,7 @@ impl Workspace {
                                     let removed = this.side_tabs[side].pop().unwrap();
                                     this.push_closed_tab(TabSpec {
                                         left: removed.read(cx).path.clone(),
-                                        right: None,
-                                        right_active: false,
-                                        select: None,
+                                        ..TabSpec::default()
                                     });
                                 }
                                 this.side_active[side] = this.side_active[side].min(this.side_tabs[side].len().saturating_sub(1));
@@ -1703,6 +1826,224 @@ impl Workspace {
         cx.notify();
     }
 
+    fn toggle_pin_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.per_pane || ix >= self.tabs.len() {
+            return;
+        }
+        let now_pinned = !self.tabs[ix].pinned;
+        self.tabs[ix].pinned = now_pinned;
+        let active_id = self.tabs.get(self.active).map(|t| t.left.entity_id());
+        let tab = self.tabs.remove(ix);
+        let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        let target = if now_pinned { pinned_count } else { pinned_count };
+        self.tabs.insert(target, tab);
+        if let Some(id) = active_id
+            && let Some(pos) = self.tabs.iter().position(|t| t.left.entity_id() == id)
+        {
+            self.active = pos;
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn rename_tab_dialog(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        let initial = tab.custom_title.clone().unwrap_or_else(|| tab.display_title(cx));
+        let ws = cx.weak_entity();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial).placeholder(tr("Оставьте пустым для имени папки")));
+        let input_focus = input.clone();
+        window.open_centered(cx, move |d, window, cx| {
+            let ws_ok = ws.clone();
+            let input_ok = input.clone();
+            let input_enter = input.clone();
+            let ws_enter = ws.clone();
+            input_focus.update(cx, |s, cx| s.focus(window, cx));
+            d.title(tr("Переименовать вкладку"))
+                .w(crate::ui::s(400.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&input))
+                        .on_key_down(move |ev, w, cx| {
+                            if ev.keystroke.key == "enter" {
+                                let val = input_enter.read(cx).value().trim().to_string();
+                                let _ = ws_enter.update(cx, |this, cx| {
+                                    if let Some(t) = this.tabs.get_mut(ix) {
+                                        t.custom_title = (!val.is_empty()).then_some(val);
+                                        this.schedule_save(cx);
+                                        cx.notify();
+                                    }
+                                });
+                                w.close_dialog(cx);
+                            }
+                        }),
+                )
+                .footer(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("tab-ren-cancel")
+                                .label(tr("Отмена"))
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("tab-ren-ok")
+                                .primary()
+                                .label(tr("Сохранить"))
+                                .on_click(move |_, w, cx| {
+                                    let val = input_ok.read(cx).value().trim().to_string();
+                                    let _ = ws_ok.update(cx, |this, cx| {
+                                        if let Some(t) = this.tabs.get_mut(ix) {
+                                            t.custom_title = (!val.is_empty()).then_some(val);
+                                            this.schedule_save(cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                    w.close_dialog(cx);
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn open_tab_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open_items: Vec<(usize, String, String, bool)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, t)| {
+                let title = t.display_title(cx);
+                let path = t.active().read(cx).path.to_string_lossy().into_owned();
+                (ix, title, path, t.pinned)
+            })
+            .collect();
+        let closed_items: Vec<(usize, String, String)> = self
+            .closed_tabs
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(ix, spec)| {
+                let title = spec
+                    .custom_title
+                    .clone()
+                    .unwrap_or_else(|| fs::display_name(&spec.left));
+                let path = spec.left.to_string_lossy().into_owned();
+                (ix, title, path)
+            })
+            .collect();
+        let ws = cx.weak_entity();
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск по открытым и закрытым вкладкам…")));
+        let q_focus = query.clone();
+        window.open_centered(cx, move |d, window, cx| {
+            q_focus.update(cx, |s, cx| s.focus(window, cx));
+            let needle = query.read(cx).value().trim().to_lowercase();
+            let theme = cx.theme();
+            let fg = theme.foreground;
+            let muted = theme.muted_foreground;
+            let hover = theme.list_hover;
+            let primary = theme.primary;
+            let border = theme.border;
+            let matches = |title: &str, path: &str| {
+                needle.is_empty()
+                    || title.to_lowercase().contains(&needle)
+                    || path.to_lowercase().contains(&needle)
+            };
+            let mut list = v_flex().id("tab-search-list").gap_1().max_h(crate::ui::s(380.)).overflow_y_scroll();
+            for (ix, title, path, pinned) in &open_items {
+                if !matches(title, path) {
+                    continue;
+                }
+                let ws_pick = ws.clone();
+                let ix = *ix;
+                let pinned = *pinned;
+                list = list.child(
+                    h_flex()
+                        .id(("tab-search-open", ix))
+                        .px_2()
+                        .py_1p5()
+                        .gap_2()
+                        .rounded_md()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(move |_, w, cx| {
+                            let _ = ws_pick.update(cx, |this, cx| {
+                                this.settings_view = None;
+                                this.activate(ix, w, cx);
+                            });
+                            w.close_dialog(cx);
+                        })
+                        .child(
+                            Icon::new(if pinned { Lucide::Pin } else { Lucide::Folder })
+                                .size_3p5()
+                                .text_color(if pinned { primary } else { muted }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).truncate().child(title.clone()))
+                                .child(div().text_xs().text_color(muted).truncate().child(path.clone())),
+                        ),
+                );
+            }
+            if !closed_items.is_empty() {
+                let any_closed = closed_items.iter().any(|(_, t, p)| matches(t, p));
+                if any_closed {
+                    list = list.child(
+                        div()
+                            .pt_2()
+                            .mt_1()
+                            .border_t_1()
+                            .border_color(border)
+                            .text_xs()
+                            .text_color(muted)
+                            .child(tr("Недавно закрытые")),
+                    );
+                    for (ix, title, path) in &closed_items {
+                        if !matches(title, path) {
+                            continue;
+                        }
+                        let ws_pick = ws.clone();
+                        let ix = *ix;
+                        list = list.child(
+                            h_flex()
+                                .id(("tab-search-closed", ix))
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .rounded_md()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .on_click(move |_, w, cx| {
+                                    let _ = ws_pick.update(cx, |this, cx| {
+                                        if ix < this.closed_tabs.len() {
+                                            let spec = this.closed_tabs.remove(ix);
+                                            this.open_spec(spec, w, cx);
+                                        }
+                                    });
+                                    w.close_dialog(cx);
+                                })
+                                .child(Icon::new(Lucide::Clock).size_3p5().text_color(muted))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().text_xs().text_color(fg).truncate().child(title.clone()))
+                                        .child(div().text_xs().text_color(muted).truncate().child(path.clone())),
+                                ),
+                        );
+                    }
+                }
+            }
+            d.title(tr("Поиск по вкладкам"))
+                .w(crate::ui::s(480.))
+                .child(v_flex().gap_2().child(Input::new(&query)).child(list))
+        });
+    }
+
     fn duplicate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else { return };
         let spec = TabSpec {
@@ -1710,6 +2051,8 @@ impl Workspace {
             right: tab.right.as_ref().map(|r| r.read(cx).path.clone()),
             right_active: tab.right_active,
             select: None,
+            pinned: false,
+            custom_title: tab.custom_title.clone(),
         };
         if self.per_pane {
             let path = if spec.right_active { spec.right.unwrap_or(spec.left) } else { spec.left };
@@ -1723,39 +2066,221 @@ impl Workspace {
         if self.per_pane || self.tabs.len() <= 1 || keep >= self.tabs.len() {
             return;
         }
+        let keep_id = self.tabs[keep].left.entity_id();
         for i in (0..self.tabs.len()).rev() {
-            if i != keep {
+            if i != keep && !self.tabs[i].pinned {
                 let removed = self.tabs.remove(i);
                 let spec = TabSpec {
                     left: removed.left.read(cx).path.clone(),
                     right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
                     right_active: removed.right_active,
                     select: None,
+                    pinned: false,
+                    custom_title: removed.custom_title,
                 };
                 self.push_closed_tab(spec);
             }
         }
         self.forget_closed_panes();
-        self.activate(0, window, cx);
+        let next = self.tabs.iter().position(|t| t.left.entity_id() == keep_id).unwrap_or(0);
+        self.activate(next, window, cx);
     }
 
     fn close_tabs_right(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.per_pane || ix + 1 >= self.tabs.len() {
             return;
         }
-        while self.tabs.len() > ix + 1 {
-            let removed = self.tabs.pop().unwrap();
-            let spec = TabSpec {
-                left: removed.left.read(cx).path.clone(),
-                right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
-                right_active: removed.right_active,
-                select: None,
-            };
-            self.push_closed_tab(spec);
+        for i in (ix + 1..self.tabs.len()).rev() {
+            if !self.tabs[i].pinned {
+                let removed = self.tabs.remove(i);
+                let spec = TabSpec {
+                    left: removed.left.read(cx).path.clone(),
+                    right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
+                    right_active: removed.right_active,
+                    select: None,
+                    pinned: false,
+                    custom_title: removed.custom_title,
+                };
+                self.push_closed_tab(spec);
+            }
         }
         self.forget_closed_panes();
         let next = self.active.min(self.tabs.len().saturating_sub(1));
         self.activate(next, window, cx);
+    }
+
+    fn has_duplicate_tabs(&self, cx: &App) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let p = t.active().read(cx).path.clone();
+            if !seen.insert(p) && !t.pinned && i != self.active {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn close_duplicate_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.per_pane || self.tabs.len() <= 1 {
+            return;
+        }
+        let active_id = self.tabs[self.active].left.entity_id();
+        let mut seen = std::collections::HashSet::new();
+        let mut keep = vec![true; self.tabs.len()];
+        // Pinned tabs and the active tab always stay; among unpinned duplicates keep the first.
+        for (i, t) in self.tabs.iter().enumerate() {
+            let p = t.active().read(cx).path.clone();
+            if t.pinned || i == self.active {
+                seen.insert(p);
+            }
+        }
+        for (i, t) in self.tabs.iter().enumerate() {
+            if t.pinned || i == self.active {
+                continue;
+            }
+            let p = t.active().read(cx).path.clone();
+            if !seen.insert(p) {
+                keep[i] = false;
+            }
+        }
+        for i in (0..self.tabs.len()).rev() {
+            if !keep[i] {
+                let removed = self.tabs.remove(i);
+                let spec = TabSpec {
+                    left: removed.left.read(cx).path.clone(),
+                    right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
+                    right_active: removed.right_active,
+                    select: None,
+                    pinned: false,
+                    custom_title: removed.custom_title,
+                };
+                self.push_closed_tab(spec);
+            }
+        }
+        self.forget_closed_panes();
+        let next = self.tabs.iter().position(|t| t.left.entity_id() == active_id).unwrap_or(0);
+        self.activate(next, window, cx);
+    }
+
+    /// Splits the active pane in the current tab along `axis` (Horizontal = side-by-side,
+    /// Vertical = stacked), opening `path` in the newly created leaf. Supports arbitrary nesting.
+    fn split_active_pane(
+        &mut self,
+        axis: folderfox_core::split_tree::SplitAxis,
+        path: PathBuf,
+        first_side: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.per_pane {
+            return;
+        }
+        let new_pane = self.new_pane(path, window, cx);
+        let tab = &mut self.tabs[self.active];
+        if tab.split.is_none() {
+            let left = tab.left.clone();
+            let right = tab.right.clone();
+            let ra = tab.right_active;
+            tab.split = Some(SplitLayout::from_tab(left, right, ra));
+        }
+        if let Some(split) = tab.split.as_mut() {
+            let target_id = split.active_id;
+            let new_id = split.next_id;
+            split.next_id += 1;
+            if split.tree.split_pane(target_id, new_id, axis) {
+                if first_side {
+                    swap_split_children(&mut split.tree, target_id, new_id);
+                }
+                split.panes.insert(new_id, new_pane.clone());
+                split.active_id = new_id;
+            }
+        }
+        new_pane.update(cx, |p, cx| p.focus(window, cx));
+        let active = self.active;
+        self.activate(active, window, cx);
+        cx.notify();
+    }
+
+    fn activate_split_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = {
+            let tab = &mut self.tabs[self.active];
+            let Some(split) = tab.split.as_mut() else { return };
+            if !split.panes.contains_key(&id) {
+                return;
+            }
+            split.active_id = id;
+            split.panes.get(&id).cloned()
+        };
+        if let Some(pane) = pane {
+            pane.update(cx, |p, cx| p.focus(window, cx));
+            let active = self.active;
+            self.activate(active, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn close_split_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let remaining_pane = {
+            let tab = &mut self.tabs[self.active];
+            let Some(split) = tab.split.as_mut() else { return };
+            if split.panes.len() <= 1 {
+                return;
+            }
+            if split.tree.close_pane(id) {
+                split.panes.remove(&id);
+                if split.active_id == id {
+                    split.active_id = *split.panes.keys().next().unwrap_or(&1);
+                }
+                if split.panes.len() == 1 {
+                    let sole = split.panes.values().next().cloned();
+                    tab.split = None;
+                    if let Some(p) = sole {
+                        tab.left = p.clone();
+                        tab.right = None;
+                        tab.right_active = false;
+                        Some(p)
+                    } else {
+                        None
+                    }
+                } else {
+                    split.active_pane().cloned()
+                }
+            } else {
+                None
+            }
+        };
+        self.forget_closed_panes();
+        if let Some(p) = remaining_pane {
+            p.update(cx, |p, cx| p.focus(window, cx));
+            let active = self.active;
+            self.activate(active, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn drop_tab_into_split(
+        &mut self,
+        dragged_ix: usize,
+        axis: folderfox_core::split_tree::SplitAxis,
+        first_side: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.per_pane || dragged_ix >= self.tabs.len() {
+            return;
+        }
+        let path = self.tabs[dragged_ix].active().read(cx).path.clone();
+        let should_close = dragged_ix != self.active && self.tabs.len() > 1 && !self.tabs[dragged_ix].pinned;
+        self.split_active_pane(axis, path, first_side, window, cx);
+        if should_close {
+            let active_id = self.tabs[self.active].left.entity_id();
+            if dragged_ix < self.tabs.len() {
+                self.tabs.remove(dragged_ix);
+                self.forget_closed_panes();
+                self.active = self.tabs.iter().position(|t| t.left.entity_id() == active_id).unwrap_or(0);
+            }
+        }
+        cx.notify();
     }
 
     fn on_open_in_new_tab(&mut self, _: &OpenInNewTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1836,7 +2361,7 @@ impl Workspace {
             self.activate(0, window, cx);
             return;
         }
-        self.tabs.push(TabPanes { left: pane, right: None, right_active: false });
+        self.tabs.push(TabPanes { left: pane, right: None, right_active: false, split: None, pinned: false, custom_title: None });
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
@@ -1856,6 +2381,9 @@ impl Workspace {
             left: pick(&self.side_tabs[0], self.side_active[0]),
             right: Some(pick(&self.side_tabs[1], self.side_active[1])),
             right_active,
+            split: None,
+            pinned: false,
+            custom_title: None,
         }];
         self.active = 0;
     }
@@ -1889,8 +2417,8 @@ impl Workspace {
             let mut tabs = Vec::new();
             for _ in 0..n {
                 match (l.next(), r.next()) {
-                    (Some(left), right) => tabs.push(TabPanes { left, right, right_active: false }),
-                    (None, Some(left)) => tabs.push(TabPanes { left, right: None, right_active: false }),
+                    (Some(left), right) => tabs.push(TabPanes { left, right, right_active: false, split: None, pinned: false, custom_title: None }),
+                    (None, Some(left)) => tabs.push(TabPanes { left, right: None, right_active: false, split: None, pinned: false, custom_title: None }),
                     (None, None) => {}
                 }
             }
@@ -2024,7 +2552,7 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.len() <= 1 || ix >= self.tabs.len() {
+        if self.tabs.len() <= 1 || ix >= self.tabs.len() || self.tabs[ix].pinned {
             return;
         }
         let removed = self.tabs.remove(ix);
@@ -2033,6 +2561,8 @@ impl Workspace {
             right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
             right_active: removed.right_active,
             select: None,
+            pinned: false,
+            custom_title: removed.custom_title,
         };
         self.push_closed_tab(spec);
         self.forget_closed_panes();
@@ -2731,10 +3261,8 @@ impl Workspace {
             }
             // Two panes: both names, left first, whichever side is active,
             // so the tab keeps its name while Tab moves between them.
-            let title = match &tab.right {
-                Some(right) => format!("{} | {}", tab.left.read(cx).title(), right.read(cx).title()),
-                None => tab.left.read(cx).title(),
-            };
+            let title = tab.display_title(cx);
+            let is_pinned = tab.pinned;
             let is_search_tab = tab.active().read(cx).is_search();
             let tab_path = tab.active().read(cx).path.clone();
             let is_home = fs::is_home(&tab_path);
@@ -2862,31 +3390,36 @@ impl Workspace {
                         Icon::new(IconName::Folder).size_3p5().text_color(if active { primary } else { muted })
                     })
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(
-                        h_flex()
-                            .id(("close-tab", ix))
-                            .role(Role::Button)
-                            .aria_label(tr("Закрыть вкладку"))
-                            .when(!active, |d| d.opacity(0.).group_hover("tab", |s| s.opacity(1.)))
-                            .size(crate::ui::s(18.))
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .text_color(muted)
-                            .hover(move |s| s.bg(hover_bg).text_color(fg))
-                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("Закрыть вкладку")).build(window, cx))
-                            .child(Icon::new(IconName::Close).size_3())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    window.prevent_default();
-                                    this.close_tab(ix, window, cx);
-                                }),
-                            ),
-                    )
+                    .when(is_pinned, |d| {
+                        d.child(Icon::new(Lucide::Pin).size_3().text_color(if active { primary } else { muted }))
+                    })
+                    .when(!is_pinned, |d| {
+                        d.child(
+                            h_flex()
+                                .id(("close-tab", ix))
+                                .role(Role::Button)
+                                .aria_label(tr("Закрыть вкладку"))
+                                .when(!active, |d| d.opacity(0.).group_hover("tab", |s| s.opacity(1.)))
+                                .size(crate::ui::s(18.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_color(muted)
+                                .hover(move |s| s.bg(hover_bg).text_color(fg))
+                                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("Закрыть вкладку")).build(window, cx))
+                                .child(Icon::new(IconName::Close).size_3())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        window.prevent_default();
+                                        this.close_tab(ix, window, cx);
+                                    }),
+                                ),
+                        )
+                    })
                     .with_animation(
                         ("tab-in", tab.left.entity_id()),
                         Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease),
@@ -3640,20 +4173,161 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn render_split_node(
+        &self,
+        node: &folderfox_core::split_tree::SplitNode,
+        split: &SplitLayout,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use folderfox_core::split_tree::{SplitAxis, SplitNode};
+        match node {
+            SplitNode::Pane { id } => {
+                let id = *id;
+                let Some(pane) = split.panes.get(&id) else {
+                    return div().flex_1().into_any_element();
+                };
+                let active = split.active_id == id;
+                pane.update(cx, |p, cx| p.set_side_active(active, cx));
+                let title = pane.read(cx).title();
+                let theme = cx.theme();
+                let (border, primary, muted, fg, bar_bg) = (
+                    theme.border,
+                    theme.primary,
+                    theme.muted_foreground,
+                    theme.foreground,
+                    crate::glass::title(theme.title_bar, cx),
+                );
+                let view = self.pane_view(pane, cx);
+                v_flex()
+                    .id(("split-leaf", id as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(if active { primary.opacity(0.65) } else { border.opacity(0.5) })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.activate_split_pane(id, window, cx);
+                        }),
+                    )
+                    .child(
+                        h_flex()
+                            .h(crate::ui::s(24.))
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .bg(bar_bg)
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(if active { fg } else { muted })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .id(("split-close", id as usize))
+                                    .cursor_pointer()
+                                    .p(px(2.))
+                                    .rounded_sm()
+                                    .text_color(muted)
+                                    .hover(move |s| s.text_color(fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_split_pane(id, window, cx);
+                                        }),
+                                    )
+                                    .child(Icon::new(Lucide::X).size(crate::ui::s(12.))),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().bg(crate::glass::files(cx)).child(view))
+                    .into_any_element()
+            }
+            SplitNode::Split { axis, ratio, first, second } => {
+                let first_el = self.render_split_node(first, split, cx);
+                let second_el = self.render_split_node(second, split, cx);
+                let border = cx.theme().border;
+                match axis {
+                    SplitAxis::Horizontal => h_flex()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(div().h_full().min_w_0().flex_shrink_0().w(relative(*ratio)).child(first_el))
+                        .child(div().w(px(2.)).h_full().bg(border))
+                        .child(div().h_full().flex_1().min_w_0().overflow_hidden().child(second_el))
+                        .into_any_element(),
+                    SplitAxis::Vertical => v_flex()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(div().w_full().min_h_0().flex_shrink_0().h(relative(*ratio)).child(first_el))
+                        .child(div().h(px(2.)).w_full().bg(border))
+                        .child(div().w_full().flex_1().min_h_0().overflow_hidden().child(second_el))
+                        .into_any_element(),
+                }
+            }
+        }
+    }
+
+    fn wrap_tab_split_drop_zones(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        if self.per_pane || !cx.has_active_drag() {
+            return content;
+        }
+        use folderfox_core::split_tree::SplitAxis;
+        let primary = cx.theme().primary;
+        let zone = |id: &'static str, axis: SplitAxis, first_side: bool, pos: fn(Div) -> Div, cx: &mut Context<Self>| {
+            pos(div().absolute())
+                .id(id)
+                .drag_over::<DraggedTab>(move |s, _, _, _| {
+                    s.bg(primary.opacity(0.18)).border_2().border_color(primary)
+                })
+                .on_drop(cx.listener(move |this, d: &DraggedTab, window, cx| {
+                    cx.stop_propagation();
+                    this.drop_tab_into_split(d.ix, axis, first_side, window, cx);
+                }))
+        };
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(content)
+            .child(zone("drop-split-left", SplitAxis::Horizontal, true, |d| d.left_0().top_0().bottom_0().w(relative(0.22)), cx))
+            .child(zone("drop-split-right", SplitAxis::Horizontal, false, |d| d.right_0().top_0().bottom_0().w(relative(0.22)), cx))
+            .child(zone("drop-split-top", SplitAxis::Vertical, true, |d| d.top_0().left(relative(0.22)).right(relative(0.22)).h(relative(0.24)), cx))
+            .child(zone("drop-split-bottom", SplitAxis::Vertical, false, |d| d.bottom_0().left(relative(0.22)).right(relative(0.22)).h(relative(0.24)), cx))
+            .into_any_element()
+    }
+
     fn render_center(&self, cx: &mut Context<Self>) -> AnyElement {
         let _part = crate::perf::part("ws:center");
         let tab = &self.tabs[self.active];
+        if let Some(split) = &tab.split {
+            let tree_el = self.render_split_node(&split.tree, split, cx);
+            return self.wrap_tab_split_drop_zones(tree_el, cx);
+        }
         let Some(right) = &tab.right else {
             // One pane is always the side copied from.
             tab.left.update(cx, |pane, cx| pane.set_side_active(true, cx));
             let view = self.pane_view(&tab.left, cx);
-            return div().flex_1().min_w_0().h_full().overflow_hidden().bg(crate::glass::files(cx)).child(view).into_any_element();
+            let single = div().flex_1().min_w_0().h_full().overflow_hidden().bg(crate::glass::files(cx)).child(view).into_any_element();
+            return self.wrap_tab_split_drop_zones(single, cx);
         };
         let center_box = self.center_box.clone();
         // A saved 15/85 split may leave one side too narrow: each keeps
         // PANE_MIN_W while the two fit (the saved share stays).
         let split = visible_split(self.split, f32::from(center_box.get().size.width) / crate::ui::scale());
-        h_flex()
+        let dual = h_flex()
             .relative()
             .flex_1()
             .min_w_0()
@@ -3676,7 +4350,8 @@ impl Workspace {
                     .overflow_hidden()
                     .child(self.render_side(right, tab.right_active, cx)),
             )
-            .into_any_element()
+            .into_any_element();
+        self.wrap_tab_split_drop_zones(dual, cx)
     }
 
     /// Per-pane tabs: the tab strip of one side.
@@ -4095,6 +4770,31 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_type_path))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_reopen_tab))
+            .on_action(cx.listener(|this, _: &SearchTabs, window, cx| this.open_tab_search(window, cx)))
+            .on_action(cx.listener(|this, _: &PinTab, _, cx| {
+                let active = this.active;
+                this.toggle_pin_tab(active, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameTab, window, cx| {
+                let active = this.active;
+                this.rename_tab_dialog(active, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseDuplicateTabs, window, cx| {
+                this.close_duplicate_tabs(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitHorizontal, window, cx| {
+                let path = this.pane().read(cx).path.clone();
+                this.split_active_pane(folderfox_core::split_tree::SplitAxis::Horizontal, path, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitVertical, window, cx| {
+                let path = this.pane().read(cx).path.clone();
+                this.split_active_pane(folderfox_core::split_tree::SplitAxis::Vertical, path, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseSplitPane, window, cx| {
+                if let Some(id) = this.tabs[this.active].split.as_ref().map(|s| s.active_id) {
+                    this.close_split_pane(id, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_focus_address))
@@ -4150,6 +4850,32 @@ impl Render for Workspace {
                     .map(|r| r.read(cx).path.clone())
                     .unwrap_or_else(|| left.clone());
                 crate::compare_ui::open(left, right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CompareFiles, window, cx| {
+                let active_files = this.pane().read(cx).selected_local_files(3);
+                if active_files.len() == 2 {
+                    crate::file_compare_ui::open(active_files[0].clone(), active_files[1].clone(), window, cx);
+                    return;
+                }
+                let t = &this.tabs[this.active];
+                if let Some(right_pane) = &t.right {
+                    let pick_one = |pane: &Entity<FilePane>| -> Option<PathBuf> {
+                        let p = pane.read(cx);
+                        p.selected_local_files(1).into_iter().next().or_else(|| {
+                            p.cursor_item()
+                                .filter(|(path, e)| !e.is_dir && !crate::cloud_vfs::is_cloud(path))
+                                .map(|(path, _)| path)
+                        })
+                    };
+                    if let (Some(l), Some(r)) = (pick_one(&t.left), pick_one(right_pane)) {
+                        crate::file_compare_ui::open(l, r, window, cx);
+                        return;
+                    }
+                }
+                window.push_notification(
+                    tr("Выберите 2 файла в панели или по одному файлу в обеих панелях"),
+                    cx,
+                );
             }))
             .on_action(cx.listener(|this, _: &OpenSmartCollections, window, cx| {
                 #[cfg(feature = "dev")]
@@ -4634,10 +5360,33 @@ impl Render for Workspace {
     }
 }
 
-/// Ctrl+P: jump to a recent, pinned or other known folder by typing part of it.
+/// Swaps `first` and `second` inside the `Split` node whose children are `a` and `b`.
+fn swap_split_children(node: &mut folderfox_core::split_tree::SplitNode, a: u64, b: u64) {
+    use folderfox_core::split_tree::SplitNode;
+    if let SplitNode::Split { first, second, .. } = node {
+        let is_pair = matches!((first.as_ref(), second.as_ref()), (SplitNode::Pane { id: x }, SplitNode::Pane { id: y }) if (*x == a && *y == b) || (*x == b && *y == a));
+        if is_pair {
+            std::mem::swap(first, second);
+            return;
+        }
+        swap_split_children(first, a, b);
+        swap_split_children(second, a, b);
+    }
+}
+
+#[derive(Clone)]
+struct JumpRow {
+    path: PathBuf,
+    is_file: bool,
+}
+
+/// Ctrl+P: universal fuzzy jump to known folders AND indexed files, with Ctrl+Enter to open in split.
 pub struct QuickJump {
     input: Entity<InputState>,
     items: Vec<PathBuf>,
+    root: PathBuf,
+    file_results: Vec<PathBuf>,
+    _search_task: Option<Task<()>>,
     selected: usize,
     scroll: ScrollHandle,
     workspace: WeakEntity<Workspace>,
@@ -4645,26 +5394,67 @@ pub struct QuickJump {
 }
 
 impl QuickJump {
-    fn new(items: Vec<PathBuf>, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Папка: часть пути или имени")));
+    fn new(items: Vec<PathBuf>, root: PathBuf, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Папка или файл: часть пути или имени")));
         let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => {
                 this.selected = 0;
                 this.scroll.scroll_to_item(0);
+                this.schedule_file_search(cx);
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } => this.accept(window, cx),
+            InputEvent::PressEnter { .. } => {
+                let in_split = window.modifiers().control;
+                this.accept(in_split, window, cx);
+            }
             _ => {}
         })];
-        Self { input, items, selected: 0, scroll: ScrollHandle::new(), workspace, _subs: subs }
+        Self {
+            input,
+            items,
+            root,
+            file_results: Vec::new(),
+            _search_task: None,
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            workspace,
+            _subs: subs,
+        }
+    }
+
+    fn schedule_file_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value().trim().to_string();
+        if query.chars().count() < 2 {
+            self._search_task = None;
+            self.file_results.clear();
+            return;
+        }
+        let root = self.root.clone();
+        let engine = crate::settings::General::get(cx).search_engine();
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+            let reply = crate::everything::search(query, root, engine);
+            if let Ok(Ok(entries)) = reply.await {
+                let files: Vec<PathBuf> = entries
+                    .into_iter()
+                    .filter(|e| !e.is_dir)
+                    .take(25)
+                    .filter_map(|e| e.full().cloned())
+                    .collect();
+                let _ = this.update(cx, |this, cx| {
+                    this.file_results = files;
+                    cx.notify();
+                });
+            }
+        }));
     }
 
     /// Subsequence match over the lowercased path; closer, later and
     /// name-only matches rank higher.
-    fn matches(&self, cx: &App) -> Vec<PathBuf> {
+    fn folder_matches(&self, cx: &App) -> Vec<PathBuf> {
         let q: Vec<char> = self.input.read(cx).value().to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
         if q.is_empty() {
-            return self.items.iter().take(50).cloned().collect();
+            return self.items.iter().take(40).cloned().collect();
         }
         let mut scored: Vec<(i64, &PathBuf)> = self
             .items
@@ -4687,27 +5477,110 @@ impl QuickJump {
             })
             .collect();
         scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-        scored.into_iter().take(50).map(|(_, p)| p.clone()).collect()
+        scored.into_iter().take(25).map(|(_, p)| p.clone()).collect()
     }
 
-    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.matches(cx).get(self.selected).cloned() else { return };
+    fn rows(&self, cx: &App) -> (Vec<JumpRow>, usize) {
+        let folders = self.folder_matches(cx);
+        let folder_count = folders.len();
+        let mut out: Vec<JumpRow> = folders.into_iter().map(|path| JumpRow { path, is_file: false }).collect();
+        for f in &self.file_results {
+            out.push(JumpRow { path: f.clone(), is_file: true });
+        }
+        (out, folder_count)
+    }
+
+    fn accept(&mut self, in_split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (rows, _) = self.rows(cx);
+        let Some(row) = rows.get(self.selected).cloned() else { return };
         window.close_dialog(cx);
-        let _ = self.workspace.update(cx, |ws, cx| ws.navigate(path, window, cx));
+        let _ = self.workspace.update(cx, |ws, cx| {
+            let (target_dir, select_name) = if row.is_file {
+                let parent = row.path.parent().map(Path::to_path_buf).unwrap_or_else(|| row.path.clone());
+                let name = row.path.file_name().map(|n| n.to_string_lossy().into_owned());
+                (parent, name)
+            } else {
+                (row.path, None)
+            };
+            if in_split {
+                ws.split_active_pane(folderfox_core::split_tree::SplitAxis::Horizontal, target_dir, false, window, cx);
+                if let Some(name) = select_name {
+                    ws.pane().update(cx, |p, _| p.select_name(name));
+                }
+            } else {
+                ws.navigate(target_dir, window, cx);
+                if let Some(name) = select_name {
+                    ws.pane().update(cx, |p, _| p.select_name(name));
+                }
+            }
+        });
     }
 }
 
 impl Render for QuickJump {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let matches = self.matches(cx);
-        let count = matches.len();
+        let (rows, folder_count) = self.rows(cx);
+        let count = rows.len();
         self.selected = self.selected.min(count.saturating_sub(1));
         let theme = cx.theme();
-        let (active, muted) = (theme.list_active, theme.muted_foreground);
+        let (active, muted, primary) = (theme.list_active, theme.muted_foreground, theme.primary);
         let _ = window;
+        let mut list_children: Vec<AnyElement> = Vec::with_capacity(rows.len() + 2);
+        if folder_count > 0 {
+            list_children.push(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(tr("Папки"))
+                    .into_any_element(),
+            );
+        }
+        for (i, row) in rows.into_iter().enumerate() {
+            if i == folder_count && row.is_file {
+                list_children.push(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted)
+                        .child(tr("Файлы"))
+                        .into_any_element(),
+                );
+            }
+            let label = fs::display_name(&row.path);
+            let full = row
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| row.path.to_string_lossy().into_owned());
+            let icon = if row.is_file { Lucide::File } else { Lucide::Folder };
+            list_children.push(
+                h_flex()
+                    .id(("jump", i))
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(i == self.selected, |d| d.bg(active))
+                    .child(Icon::new(icon).size_3p5().text_color(if row.is_file { muted } else { primary }))
+                    .child(div().text_sm().flex_shrink_0().child(label))
+                    .child(div().text_xs().text_color(muted).truncate().child(full))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.selected = i;
+                        this.accept(window.modifiers().control, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         v_flex()
             .gap_2()
-            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| match ev.keystroke.key.as_str() {
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
                 "down" => {
                     this.selected = (this.selected + 1).min(count.saturating_sub(1));
                     this.scroll.scroll_to_item(this.selected);
@@ -4718,6 +5591,10 @@ impl Render for QuickJump {
                     this.scroll.scroll_to_item(this.selected);
                     cx.notify();
                 }
+                "enter" if ev.keystroke.modifiers.control => {
+                    this.accept(true, window, cx);
+                    cx.stop_propagation();
+                }
                 _ => {}
             }))
             .child(Input::new(&self.input))
@@ -4727,26 +5604,9 @@ impl Render for QuickJump {
                     .max_h(crate::ui::s(380.))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .children(matches.into_iter().enumerate().map(|(i, p)| {
-                        let label = fs::display_name(&p);
-                        let full = p.to_string_lossy().into_owned();
-                        h_flex()
-                            .id(("jump", i))
-                            .px_2()
-                            .py_1()
-                            .gap_3()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .when(i == self.selected, |d| d.bg(active))
-                            .child(div().text_sm().flex_shrink_0().child(label))
-                            .child(div().text_xs().text_color(muted).truncate().child(full))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.selected = i;
-                                this.accept(window, cx);
-                            }))
-                    })),
+                    .children(list_children),
             )
-            .child(div().text_xs().text_color(muted).child(tr("↑↓ — выбор, Enter — перейти")))
+            .child(div().text_xs().text_color(muted).child(tr("↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит")))
     }
 }
 
@@ -5037,7 +5897,7 @@ pub fn api_state(cx: &mut App) -> serde_json::Value {
 pub fn api_open(path: PathBuf, new_tab: bool, select: Option<String>, cx: &mut App) {
     let spec = if let Some(sel) = select {
         let dir = if path.is_dir() { path } else { path.parent().map(Path::to_path_buf).unwrap_or(path) };
-        TabSpec { left: dir, select: Some(sel), right: None, right_active: false }
+        TabSpec { left: dir, select: Some(sel), ..TabSpec::default() }
     } else if let Some(resolved) = resolve_target(&path) {
         resolved
     } else {

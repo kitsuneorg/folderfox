@@ -3,6 +3,25 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.5.1] - 2026-12-14
+
+### Features & UX
+
+- **Nested split panes & drag-tab-to-split:** arbitrary horizontal and vertical split layouts (`SplitHorizontal` `Ctrl+Shift+\`, `SplitVertical` `Ctrl+Alt+S`, `CloseSplitPane`) powered by `SplitNode`, plus dragging any tab onto the left/right/top/bottom edge of a pane to open it directly in a split.
+- **File comparison (`Shift+F2` / `Space` on 2 files):** side-by-side / split-curtain / pixel-diff image comparison with diff percentage, virtualized LCS text diff with *Differences only* filter, and binary SHA-256 comparison — all computed off the UI thread.
+- **Universal `Ctrl+P` Quick Jump:** unified fuzzy jump across folders and indexed files (`Folders` / `Files` sections), with `Ctrl+Enter` to open directly in a split pane.
+- **Interactive Shelf Dropzone:** drop files directly onto the sidebar Shelf card, preview stacked items, run quick copy/move/clear actions, or drag the whole stack back into any folder.
+- **Radial Quick Converter (`Ctrl+Alt+C`) & inline file progress badges:** format-selection ring with output filename preview and specific lossy/PSD-flatten hints, plus per-file progress and completion checkmarks in the file list.
+- **Tabs & renaming upgrades:** pin tabs (left-aligned with pin icon, protected from close), custom tab titles (`RenameTab`), `SearchTabs` (`Ctrl+Shift+B`) across open and recently closed tabs, `CloseDuplicateTabs`, sequential `Tab`/`Shift+Tab` inline renaming, and automatic Windows-invalid character sanitization (toggleable in Settings).
+- **Searchable Settings & Context Menu:** bilingual (`Ctrl+F` RU/EN) Settings search with per-setting `↺` reset buttons, type-to-filter in the FolderFox context menu, flicker-free pane search refinement, Copy path format (`Raw` / `Quoted` / `Forward slashes`), optional Explorer-style KB file sizes, smart archive extraction (avoids double `foo/foo/` nesting), and automatic navigation up to the nearest existing parent when the open folder is deleted externally.
+- **Safe Disk Cleanup with Before → After report:** bounded cleanup plan (up to 2,000 items), pre-delete symlink/metadata verification, JSONL cleanup log, and a summary card showing freed space and drive free space before → after.
+
+### Performance, Windows & Security
+
+- **Windows installer & WinGet reliability:** static CRT (`+crt-static`) for `folderfox-setup.exe` (no VCRedist dependency), fixed `--uninstall --silent` self-delete exit code, and added GitHub build provenance attestations (`gh attestation verify`).
+- **Windows rendering & transfer speed:** modern DWM Acrylic (`DWMWA_SYSTEMBACKDROP_TYPE = 3`) on Windows 11 22H2+ with move/resize pause on 21H2, seek-penalty-aware `fastcopy` thread scaling (HDD: 1 thread, SSD↔SSD: 4–12 threads), and 4-thread parallel small-file copy over SMB/network shares.
+- **Security hardening:** archive extraction blocks symlink directory traversal (`create_dir_all_no_symlink`), checks free disk space, and caps ZIP entries to their declared uncompressed size; Markdown preview confirms non-`http(s)` links; WebDAV blocks `https → http` downgrade and cross-host redirects and filters unsafe entry names; Windows Fast Recycle Bin verifies `$Recycle.Bin\<SID>` is not a reparse point and matches owner SID; 7-Zip/WinRAR drag-and-drop protects temporary files before OLE drop completes; auto-updater falls back to `releases/latest` redirect when GitHub API is rate-limited (403/429) and ignores SemVer `+build` metadata.
+
 ## [0.5.0] - 2026-12-14
 
 ### Interface & Power-User Features

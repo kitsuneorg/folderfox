@@ -23,11 +23,12 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::disk_cleanup::{self, CleanupPlan};
 use crate::disk_tree::{self, Changed, Filter, Hint, Kind, Progress, Tree};
 use crate::fs;
 use crate::i18n::{tr, trf};
 use crate::pane::{self, FilePane};
-use crate::ui::{ButtonA11y as _, s, sf};
+use crate::ui::{ButtonA11y as _, CenteredDialog as _, s, sf};
 
 /// The page with all drives; a folder follows for its analysis.
 pub const URI: &str = "disk:///";
@@ -238,6 +239,8 @@ pub struct DiskView {
     area: Rc<Cell<Bounds<Pixels>>>,
     scroll: UniformListScrollHandle,
     smooth: crate::motion::SmoothScroll,
+    cleanup_report: Option<disk_cleanup::CleanupOutcome>,
+    cleaning: bool,
     /// What was moved to the Recycle Bin a moment ago.
     undo: Option<(Vec<PathBuf>, SystemTime, u64, Task<()>)>,
     drives: Vec<fs::DriveInfo>,
@@ -282,6 +285,8 @@ impl DiskView {
             area: Default::default(),
             scroll: UniformListScrollHandle::new(),
             smooth: Default::default(),
+            cleanup_report: None,
+            cleaning: false,
             undo: None,
             drives: Vec::new(),
             spots: Vec::new(),
@@ -787,24 +792,170 @@ impl DiskView {
     }
 
     fn delete(&mut self, forever: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.dir.clone().filter(|_| !self.cleaning) else {
+            return;
+        };
         let (paths, size) = self.chosen();
         if paths.is_empty() {
             return;
         }
-        // A whole drive or a home folder is never meant.
         let home = dirs::home_dir();
         if paths.iter().any(|p| p.parent().is_none() || Some(p) == home.as_ref()) {
             window.push_notification(tr("Эту папку целиком удалить нельзя"), cx);
             return;
         }
-        self.undo = None;
-        let (gone, since) = (paths.clone(), SystemTime::now());
-        let view = cx.entity().downgrade();
-        self.with_pane(window, cx, move |p, window, cx| {
-            p.delete_paths(paths, forever, window, cx, move |cx| {
-                let _ = view.update(cx, |v, cx| v.offer_undo(gone.clone(), since, size, cx));
+        self.cleaning = true;
+        let selection = self.selected.clone();
+        let tree = self.tree.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let plan = cx
+                .background_spawn(async move {
+                    let free = fs::space_of(&root).map(|s| s.0);
+                    disk_cleanup::build_plan(&root, &paths, free)
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    v.cleaning = false;
+                    if v.dir.as_ref() == Some(&plan.root)
+                        && v.selected == selection
+                        && tree
+                            .as_ref()
+                            .zip(v.tree.as_ref())
+                            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+                    {
+                        v.confirm_cleanup(plan, forever, size, window, cx);
+                    }
+                });
             });
+        })
+        .detach();
+    }
+
+    fn confirm_cleanup(
+        &mut self,
+        plan: CleanupPlan,
+        forever: bool,
+        size: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = plan.items.len();
+        let plan = Arc::new(plan);
+        if count == 0 {
+            self.run_cleanup(plan, forever, size, cx);
+            return;
+        }
+        let view = cx.entity().downgrade();
+        let confirmed = plan.clone();
+        let start = move |_: &mut Window, cx: &mut App| {
+            let _ = view.update(cx, |v, cx| v.run_cleanup(confirmed.clone(), forever, size, cx));
+        };
+        if !forever {
+            pane::confirm_bulk(crate::ops::FileOp::Recycle, count, None, window, cx, start);
+            return;
+        }
+        let body = if count == 1 {
+            trf(
+                "Удалить «{}» навсегда? Корзина не используется, отменить нельзя.",
+                &[&fs::display_name(&plan.items[0].path)],
+            )
+        } else {
+            let names = plan
+                .items
+                .iter()
+                .take(4)
+                .map(|i| fs::display_name(&i.path))
+                .collect::<Vec<_>>();
+            format!(
+                "{}\n{}",
+                trf(
+                    "Объектов: {} в папке «{}». Корзина не используется, отменить нельзя.",
+                    &[&count, &fs::display_name(&plan.root)]
+                ),
+                names.join(", ")
+            )
+        };
+        // Like FilePane, never let Enter confirm an irreversible operation.
+        window.open_centered(cx, move |dialog, _, _| {
+            let start = start.clone();
+            dialog
+                .title(tr("Удалить навсегда?"))
+                .child(body.clone())
+                .on_ok(|_, _, _| false)
+                .on_cancel(|_, _, _| true)
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("du-cancel")
+                                .label(tr("Отмена"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("du-delete")
+                                .danger()
+                                .label(tr("Удалить навсегда"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    start(window, cx);
+                                }),
+                        ),
+                )
         });
+    }
+
+    fn run_cleanup(&mut self, plan: Arc<CleanupPlan>, forever: bool, size: u64, cx: &mut Context<Self>) {
+        if self.cleaning || self.dir.as_ref() != Some(&plan.root) {
+            return;
+        }
+        self.cleaning = true;
+        self.cleanup_report = None;
+        self.undo = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (report, gone, since, size) = cx
+                .background_spawn(async move {
+                    let since = SystemTime::now();
+                    let gone = std::cell::RefCell::new(Vec::new());
+                    let report = disk_cleanup::execute_plan(&plan, forever, |batch| {
+                        crate::ops::trash_paths(batch)?;
+                        gone.borrow_mut().extend_from_slice(batch);
+                        Ok(())
+                    });
+                    let dirs = plan
+                        .items
+                        .iter()
+                        .filter_map(|i| i.path.parent().map(Path::to_owned))
+                        .collect();
+                    crate::ops::note_changed_dirs(dirs);
+                    let gone = gone.into_inner();
+                    let size = if report.skipped == 0 {
+                        size
+                    } else {
+                        let moved: HashSet<_> = gone.iter().collect();
+                        plan.items
+                            .iter()
+                            .filter(|i| moved.contains(&i.path))
+                            .map(|i| i.expected_size)
+                            .sum()
+                    };
+                    (report, gone, since, size)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.cleaning = false;
+                if !gone.is_empty() {
+                    v.offer_undo(gone, since, size, cx);
+                }
+                v.cleanup_report = Some(report);
+                v.rescan(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn offer_undo(&mut self, gone: Vec<PathBuf>, since: SystemTime, size: u64, cx: &mut Context<Self>) {
@@ -1297,6 +1448,51 @@ impl DiskView {
     /// Contextual action strip under the picture: hidden in idle/hover state
     /// (passive status lives in the Workspace status bar), shown only for Undo
     /// or active selection actions.
+    fn render_cleanup(&self, report: &disk_cleanup::CleanupOutcome, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut details = vec![
+            trf("Освобождено: {}", &[&fs::format_size(report.freed_bytes)]),
+            trf("Удалено: {}", &[&report.deleted]),
+        ];
+        if report.skipped > 0 {
+            details.push(trf("Пропущено: {}", &[&report.skipped]));
+        }
+        if let Some((before, after)) = report.free_before.zip(report.free_after) {
+            details.push(trf(
+                "Свободно: {} → {}",
+                &[&fs::format_size(before), &fs::format_size(after)],
+            ));
+        }
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .bg(cx.theme().secondary.opacity(0.6))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_sm().child(tr("Очистка завершена")))
+                    .child(div().text_xs().child(details.join("  ·  ")))
+                    .when_some(report.errors.first(), |d, error| {
+                        d.child(div().text_xs().truncate().child(crate::i18n::say(error)))
+                    }),
+            )
+            .child(
+                Button::new("du-dismiss")
+                    .small()
+                    .ghost()
+                    .label("×")
+                    .named_tooltip(tr("Закрыть"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cleanup_report = None;
+                        cx.notify();
+                    })),
+            )
+    }
+
     fn render_foot(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
@@ -1317,6 +1513,7 @@ impl DiskView {
                 Button::new("du-undo").small().icon(Lucide::Undo2).label(tr("Отменить")).on_click(cx.listener(
                     |this, _, window, cx| {
                         let Some((gone, since, ..)) = this.undo.take() else { return };
+                        this.cleanup_report = None;
                         let back = crate::trash::undelete(gone, since);
                         cx.spawn_in(window, async move |_, cx| {
                             if let Ok(Err(e)) = back.await {
@@ -1642,6 +1839,7 @@ impl Render for DiskView {
                 }
             }))
             .children(bar)
+            .children(self.cleanup_report.as_ref().map(|report| self.render_cleanup(report, cx)))
             .child(div().flex_1().min_h_0().child(body))
     }
 }

@@ -471,6 +471,10 @@ impl UiConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// General options, in `%APPDATA%\\FolderFox\\general.json`:
 /// `{"search":"auto","language":"ru","disk_search":true}`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -490,6 +494,15 @@ pub struct General {
     pub show_link_targets: bool,
     /// Hidden files (dot files, Windows hidden attribute) in every pane; Ctrl+H flips it.
     pub show_hidden: bool,
+    /// Replace Windows-invalid characters when confirming a single rename.
+    #[serde(default = "default_true")]
+    pub sanitize_rename: bool,
+    /// Copy path format: "raw" (as-is), "quoted" ("..."), or "forward_slash" (with `/`).
+    #[serde(default)]
+    pub copy_path_format: String,
+    /// Show every file size in the Size column in KB (like Windows File Explorer).
+    #[serde(default)]
+    pub size_in_kb: bool,
     /// Terminal command for "open terminal here" (empty = automatic).
     pub terminal: String,
     /// Folders handed over by other programs: "tab" (a new tab of the open
@@ -583,6 +596,9 @@ impl Default for General {
             fields_open: false,
             show_link_targets: false,
             show_hidden: false,
+            sanitize_rename: default_true(),
+            copy_path_format: "raw".into(),
+            size_in_kb: false,
             terminal: String::new(),
             folder_target: "tab".into(),
             show_perf: cfg!(feature = "dev"),
@@ -641,6 +657,19 @@ impl General {
             _ => Engine::Auto,
         }
     }
+    pub fn format_copy_path(&self, path: &std::path::Path) -> String {
+        format_copy_path(path, &self.copy_path_format)
+    }
+}
+
+/// Formats a path for clipboard "Copy path" according to `fmt` ("raw" | "quoted" | "forward_slash").
+pub fn format_copy_path(path: &std::path::Path, fmt: &str) -> String {
+    let raw = path.to_string_lossy();
+    match fmt {
+        "quoted" => format!("\"{}\"", raw.replace('"', "\\\"")),
+        "forward_slash" => raw.replace('\\', "/"),
+        _ => raw.into_owned(),
+    }
 }
 
 fn general_file() -> Option<std::path::PathBuf> {
@@ -662,6 +691,7 @@ pub fn init_general(cx: &mut App) {
         saved.ui.layout_version = 3;
     }
     crate::fs::LOCALIZED_NAMES.store(saved.localized_names, std::sync::atomic::Ordering::Relaxed);
+    crate::fs::SIZE_IN_KB.store(saved.size_in_kb, std::sync::atomic::Ordering::Relaxed);
     crate::gesture::set_enabled(saved.mouse_gestures);
     crate::motion::set_smooth_scroll(saved.smooth_scroll);
     crate::report::set_enabled(saved.keep_log);
@@ -706,6 +736,7 @@ pub fn save_error() -> Option<String> {
 
 pub fn set_general(g: General, cx: &mut App) {
     crate::fs::LOCALIZED_NAMES.store(g.localized_names, std::sync::atomic::Ordering::Relaxed);
+    crate::fs::SIZE_IN_KB.store(g.size_in_kb, std::sync::atomic::Ordering::Relaxed);
     crate::gesture::set_enabled(g.mouse_gestures);
     crate::motion::set_smooth_scroll(g.smooth_scroll);
     crate::report::set_enabled(g.keep_log);

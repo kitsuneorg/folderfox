@@ -269,6 +269,63 @@ fn estimate_size(path: &Path) -> u64 {
     total
 }
 
+// Keep both directories open without delete sharing until the move completes.
+fn open_bin_directory(path: &Path) -> Result<std::fs::File, ()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let dir = OpenOptions::new()
+        .access_mode(0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .map_err(|_| ())?;
+    let meta = dir.metadata().map_err(|_| ())?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(());
+    }
+    Ok(dir)
+}
+
+fn check_bin_owner(path: &Path, sid: &str) -> Result<(), ()> {
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{
+        EqualSid, IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut user = PSID::default();
+    // The owner SID borrows the descriptor. Free both LocalAlloc buffers after comparison.
+    unsafe {
+        ConvertStringSidToSidW(PCWSTR(wide(sid).as_ptr()), &mut user).map_err(|_| ())?;
+        let status = GetNamedSecurityInfoW(
+            PCWSTR(wide(path).as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            &mut descriptor,
+        );
+        let trusted = status.is_ok()
+            && !owner.0.is_null()
+            && IsValidSid(owner).as_bool()
+            && (EqualSid(owner, user).is_ok()
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+                || IsWellKnownSid(owner, WinLocalSystemSid).as_bool());
+        let _ = LocalFree(Some(HLOCAL(user.0)));
+        if status.is_ok() {
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        trusted.then_some(()).ok_or(())
+    }
+}
+
 fn recycle_one(path: &Path, sid: &str) -> Result<PathBuf, ()> {
     let drive = local_drive_letter(path).ok_or(())?;
     let drive_root = format!("{drive}:\\");
@@ -306,9 +363,6 @@ fn recycle_one(path: &Path, sid: &str) -> Result<PathBuf, ()> {
 
     // Ensure `<Drive>:\$Recycle.Bin\<SID>` already exists (so Windows manages its ACLs + desktop.ini).
     let bin_dir = PathBuf::from(format!("{drive}:\\$Recycle.Bin\\{sid}"));
-    if !bin_dir.is_dir() {
-        return Err(());
-    }
 
     // Preserve extension for files (matching Explorer's `$Rxxxxxx.ext` / `$Ixxxxxx.ext`).
     let ext_suffix = if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
@@ -323,6 +377,10 @@ fn recycle_one(path: &Path, sid: &str) -> Result<PathBuf, ()> {
 
     let size_bytes = estimate_size(path);
     let info_bytes = encode_info_v2(&clean_str, size_bytes, now_filetime());
+
+    let _root = open_bin_directory(bin_dir.parent().ok_or(())?)?;
+    let _bin = open_bin_directory(&bin_dir)?;
+    check_bin_owner(&bin_dir, sid)?;
 
     for _ in 0..16 {
         let id = generate_id();

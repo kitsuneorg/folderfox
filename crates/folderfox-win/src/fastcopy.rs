@@ -30,6 +30,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
+use crate::copy_workers::Drive;
 use crate::journal::JournalWriter;
 use crate::wide::long_path;
 
@@ -131,6 +132,80 @@ pub fn spread_across_folders(mut jobs: Vec<CopyJob>) -> Vec<CopyJob> {
     out
 }
 
+fn probe_drive(letter: char) -> Drive {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    const DRIVE_REMOTE: u32 = 4;
+    let root = crate::wide::wide(format!(r"{letter}:\"));
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_REMOTE {
+        return Drive::Network;
+    }
+    let Ok(volume) = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .open(format!(r"\\.\{letter}:"))
+    else {
+        return Drive::Unknown;
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let mut desc = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let size = size_of_val(&desc) as u32;
+    let mut bytes = 0;
+    // Synchronous IOCTL, both buffers and the volume handle live through the call.
+    let result = unsafe {
+        DeviceIoControl(
+            HANDLE(volume.as_raw_handle()),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&raw const query).cast()),
+            size_of_val(&query) as u32,
+            Some((&raw mut desc).cast()),
+            size,
+            Some(&mut bytes),
+            None,
+        )
+    };
+    if result.is_err() || bytes < size || desc.Size < size {
+        Drive::Unknown
+    } else if desc.IncursSeekPenalty != 0 {
+        Drive::Hdd
+    } else {
+        Drive::Ssd
+    }
+}
+
+fn batch_workers(jobs: &[CopyJob]) -> usize {
+    use std::path::{Component, Prefix};
+    // Cache per batch so remapped drives are detected on the next transfer.
+    let mut drives = HashMap::new();
+    let mut kind = Drive::Ssd;
+    for path in jobs.iter().flat_map(|job| [&job.src, &job.dst]) {
+        let drive = match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => Drive::Network,
+                Prefix::Disk(c) | Prefix::VerbatimDisk(c) => {
+                    let letter = char::from(c.to_ascii_uppercase());
+                    *drives.entry(letter).or_insert_with(|| probe_drive(letter))
+                }
+                _ => Drive::Unknown,
+            },
+            _ => Drive::Unknown,
+        };
+        kind = kind.max(drive);
+        if kind == Drive::Network {
+            break;
+        }
+    }
+    kind.workers(std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .min(jobs.len())
+}
+
 /// Executes a batch of planned file copies/moves in parallel using `CopyFile2`.
 pub fn execute_batch(
     jobs: Vec<CopyJob>,
@@ -160,10 +235,7 @@ pub fn execute_batch(
     let made_dirs: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
     let next_idx = AtomicUsize::new(0);
     let failed: Mutex<Vec<(PathBuf, PathBuf, String)>> = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(2, 8)
-        .min(jobs.len().max(1));
+    let threads = batch_workers(&jobs);
 
     let started = Instant::now();
     std::thread::scope(|s| {

@@ -643,6 +643,117 @@ impl Workspace {
         .detach();
     }
 
+    fn render_shelf_card(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        use crate::shelf;
+
+        let (paths, folders) = shelf::snapshot(cx);
+        let count = paths.len();
+        let theme = cx.theme();
+        let (muted, primary, border, accent) = (theme.muted_foreground, theme.primary, theme.border, theme.accent);
+        let hint = trf("Полка  {}", &[&keymap::shortcut("OpenShelf", cx)]);
+        let header = h_flex()
+            .id("sb-dock-shelf")
+            .role(Role::Button)
+            .aria_label(trf("Полка: {}", &[&count]))
+            .items_center()
+            .gap_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(move |s| s.bg(accent))
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(window, cx))
+            .child(Icon::new(Lucide::Layers).size_3p5().text_color(if count > 0 { primary } else { muted }))
+            .when(!compact, |d| d.child(div().flex_1().font_weight(FontWeight::MEDIUM).child(tr("Полка"))))
+            .when(count > 0, |d| {
+                d.child(div().rounded_full().bg(accent).px_1().text_xs().child(count.to_string()))
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.on_open_shelf(&OpenShelf, window, cx)));
+        if compact {
+            return header.flex_col().justify_center().w(crate::ui::s(31.)).py_1().flex_shrink_0().into_any_element();
+        }
+
+        let card = v_flex()
+            .id("sidebar-shelf-card")
+            .flex_shrink_0()
+            .m_1()
+            .p_1p5()
+            .gap_1()
+            .text_xs()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .drag_over::<DraggedFiles>(move |s, _, _, _| s.border_dashed().border_color(primary).bg(accent))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_dashed().border_color(primary).bg(accent))
+            .on_drop(|d: &DraggedFiles, _, cx| {
+                shelf::add_items(d.paths.to_vec(), cx);
+            })
+            .on_drop(|d: &ExternalPaths, _, cx| {
+                shelf::add_items(d.paths().to_vec(), cx);
+            })
+            .child(header);
+        if count == 0 {
+            return card.child(div().text_color(muted).child(tr("Перетащите файлы на Полку"))).into_any_element();
+        }
+
+        let mut stack = v_flex()
+            .id("sidebar-shelf-stack")
+            .cursor(CursorStyle::OpenHand)
+            .rounded_sm()
+            .hover(move |s| s.bg(accent));
+        for (path, folder) in paths.iter().zip(folders) {
+            stack = stack.child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(Icon::new(if folder { IconName::Folder } else { IconName::File }).size_3().text_color(muted))
+                    .child(div().flex_1().min_w_0().truncate().child(fs::display_name(path))),
+            );
+        }
+        if count > shelf::PREVIEW_LEN {
+            stack = stack.child(
+                div().self_start().rounded_full().px_1().bg(accent).text_color(muted)
+                    .child(trf("+{} ещё", &[&(count - shelf::PREVIEW_LEN)])),
+            );
+        }
+        let stack = stack.on_drag(DraggedFiles { paths }, |d, _, _, cx| {
+            let label = match d.paths.as_ref() {
+                [one] => fs::display_name(one),
+                many => trf("Файлов: {}", &[&many.len()]),
+            };
+            cx.new(|_| pane::DragPreview { label: label.into() })
+        });
+
+        let pane = self.pane().read(cx);
+        let dir = &pane.path;
+        let disabled = pane.is_search()
+            || pane.in_trash()
+            || fs::is_home(dir)
+            || crate::disk_usage::is_page(dir)
+            || crate::downloads_ui::is_page(dir);
+        let mut card = card.child(stack);
+        for (id, label, op) in [
+            ("sb-shelf-copy", tr("Копировать сюда"), ops::FileOp::Copy),
+            ("sb-shelf-move", tr("Переместить сюда"), ops::FileOp::Move),
+        ] {
+            card = card.child(
+                Button::new(id)
+                    .xsmall()
+                    .label(label)
+                    .disabled(disabled)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let target = this.pane().read(cx).path.clone();
+                        shelf::transfer(op, target, cx);
+                    })),
+            );
+        }
+        card.child(
+            Button::new("sb-shelf-clear")
+                .xsmall()
+                .ghost()
+                .label(tr("Очистить"))
+                .on_click(|_, _, cx| shelf::clear(cx)),
+        ).into_any_element()
+    }
+
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         self.render_sidebar_as(false, cx)
     }
@@ -804,13 +915,13 @@ impl Workspace {
         };
 
         // Compact single-row tool dock at the bottom of the sidebar (fits 170 px):
-        // 4 primary tools + "Инструменты" overflow menu + Recycle Bin on the right.
-        let dock_shelf_n = crate::shelf::count(cx);
+        // 3 primary tools + "Инструменты" overflow menu + Recycle Bin on the right.
+        let shelf_card = (ui_dock.show_sidebar_tools && ui_dock.feat_shelf)
+            .then(|| self.render_shelf_card(compact, cx));
         let dl_offered = crate::downloads_ui::offered(cx);
         let any_overflow_tool = true;
         let any_dock_tool = ui_dock.feat_git
             || ui_dock.feat_disk_usage
-            || ui_dock.feat_shelf
             || ui_dock.feat_terminal
             || ui_dock.feat_recycle
             || any_overflow_tool;
@@ -822,19 +933,6 @@ impl Workspace {
                 .min_w_0()
                 .gap_0p5()
                 .items_center()
-                .when(ui_dock.feat_shelf, |d| {
-                    d.child(
-                        Button::new("sb-dock-shelf")
-                            .ghost()
-                            .xsmall()
-                            .selected(dock_shelf_n > 0)
-                            .icon(Lucide::Layers)
-                            .named_tooltip(trf("Полка  {}", &[&keymap::shortcut("OpenShelf", cx)]))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_shelf(&OpenShelf, window, cx);
-                            })),
-                    )
-                })
                 .when(ui_dock.feat_disk_usage, |d| {
                     d.child(
                         Button::new("sb-dock-disk")
@@ -993,6 +1091,7 @@ impl Workspace {
                 .text_sm()
                 .child(switch)
                 .child(self.render_tree(&current, cx))
+                .children(shelf_card)
                 .children(tools_dock)
                 .into_any_element();
         }
@@ -1383,6 +1482,7 @@ impl Workspace {
             .when(!compact, |d| d.track_focus(&self.sidebar_focus))
             .child(switch)
             .child(div().id("sidebar").flex_1().min_h_0().overflow_y_scroll().child(list.pb_2()))
+            .children(shelf_card)
             .children(tools_dock)
             .into_any_element()
     }

@@ -152,7 +152,7 @@ fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path, limit: u64) -
             let combined = format!("{root_name}/{rest}");
             let Some(rel) = safe_rel(&combined) else { continue };
             let target = dest.join(rel);
-            written = write_node(fs, n, &target, &mut buf, written, limit)?;
+            written = write_node(fs, n, dest, &target, &mut buf, written, limit)?;
             if first_out.is_none() {
                 first_out = Some(dest.join(root_name));
             }
@@ -163,7 +163,7 @@ fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path, limit: u64) -
 
         let Some(rel) = safe_rel(rel_str) else { continue };
         let target = dest.join(rel);
-        written = write_node(fs, n, &target, &mut buf, written, limit)?;
+        written = write_node(fs, n, dest, &target, &mut buf, written, limit)?;
         if first_out.is_none() {
             first_out = Some(target);
         }
@@ -174,17 +174,18 @@ fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path, limit: u64) -
 fn write_node<F: FileSystem>(
     fs: &mut F,
     n: &Node,
+    root: &Path,
     target: &Path,
     buf: &mut [u8],
     written: u64,
     limit: u64,
 ) -> Result<u64, String> {
     if n.is_dir {
-        std::fs::create_dir_all(target).map_err(|e| e.to_string())?;
+        crate::create_dir_all_no_symlink(root, target).map_err(|e| e.to_string())?;
         return Ok(written);
     }
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        crate::create_dir_all_no_symlink(root, parent).map_err(|e| e.to_string())?;
     }
     fs.open(n.id, OpenMode::Read)
         .map_err(|e| format!("Ошибка открытия файла ISO: {e}"))?;

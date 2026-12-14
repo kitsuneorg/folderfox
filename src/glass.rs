@@ -340,7 +340,7 @@ pub fn sync(seen: &mut Option<(bool, WindowBackgroundAppearance)>, window: &mut 
     }
     let before = seen.replace(now);
     #[cfg(windows)]
-    if before.is_some_and(|b| b.1 == WindowBackgroundAppearance::MicaBackdrop)
+    if before.is_some_and(|b| matches!(b.1, WindowBackgroundAppearance::MicaBackdrop | WindowBackgroundAppearance::Blurred))
         && let Some(hwnd) = crate::look::hwnd(window)
     {
         // gpui only ever switches this material on.
@@ -349,6 +349,16 @@ pub fn sync(seen: &mut Option<(bool, WindowBackgroundAppearance)>, window: &mut 
     #[cfg(not(windows))]
     let _ = before;
     window.set_background_appearance(now.1);
+    #[cfg(windows)]
+    if now.1 == WindowBackgroundAppearance::Blurred
+        && let Some(hwnd) = crate::look::hwnd(window)
+    {
+        // Prefer modern DWM Acrylic on Win11 22H2+ (smooth resize/drag); on Win11 21H2
+        // pause legacy SetWindowCompositionAttribute Acrylic during move/resize.
+        if !folderfox_win::win_extras::apply_acrylic_backdrop(hwnd.0 as isize) {
+            folderfox_win::win_extras::install_legacy_acrylic_resize_pause(hwnd.0 as isize);
+        }
+    }
     // The library's root paints the theme background under the window; the
     // material takes its place.
     window.defer(cx, move |window, cx| {

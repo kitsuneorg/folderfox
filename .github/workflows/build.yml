@@ -103,6 +103,7 @@ jobs:
           7z a -tzip -mx=9 "$PWD\payload.zip" "$stage\*" | Out-Null
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:FOLDERFOX_SETUP_PAYLOAD = "$PWD\payload.zip"
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo build -p folderfox-setup --release --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -207,8 +208,10 @@ jobs:
     needs: [windows, linux, test]
     runs-on: ubuntu-latest
     permissions:
-      # Needed to create the GitHub release.
+      # Needed to create the GitHub release and sign build provenance attestations.
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -251,6 +254,13 @@ jobs:
             minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f" -t "folderfox $version $name" < /dev/null
           done
           rm -f "$RUNNER_TEMP/minisign.key"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/release-windows/*
+            artifacts/folderfox-linux-x64/*.tar.gz
+            artifacts/folderfox-linux-x64/*.AppImage
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           name: FolderFox ${{ github.ref_name }}

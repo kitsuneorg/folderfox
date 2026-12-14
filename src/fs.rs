@@ -27,6 +27,8 @@ pub struct EntryExtra {
 
 /// Show the folder names Windows localizes ("Загрузки" for `Downloads`).
 pub static LOCALIZED_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Show every file size in the list's Size column in KB, matching Windows File Explorer.
+pub static SIZE_IN_KB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -1562,6 +1564,31 @@ pub fn format_size(bytes: u64) -> String {
         format!("{} {}", decimal(value, 1), tr(UNITS[unit]))
     } else {
         format!("{value:.0} {}", tr(UNITS[unit]))
+    }
+}
+
+/// Formats a byte count in KB (matching Windows File Explorer's Size column: `0 КБ`, `1 КБ`, `1 234 КБ`).
+pub fn format_size_kb(bytes: u64) -> String {
+    let kb = if bytes == 0 { 0 } else { bytes.div_ceil(1024) };
+    let digits = kb.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    let sep = if tr(",") == "." { ',' } else { ' ' };
+    for (i, ch) in digits.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            grouped.push(sep);
+        }
+        grouped.push(ch);
+    }
+    let grouped: String = grouped.chars().rev().collect();
+    format!("{grouped} {}", tr("КБ"))
+}
+
+/// Formats a file size for the file list's Size column (respects `SIZE_IN_KB`).
+pub fn format_list_size(bytes: u64) -> String {
+    if SIZE_IN_KB.load(std::sync::atomic::Ordering::Relaxed) {
+        format_size_kb(bytes)
+    } else {
+        format_size(bytes)
     }
 }
 

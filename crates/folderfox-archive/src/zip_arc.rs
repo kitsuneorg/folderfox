@@ -56,8 +56,8 @@ fn dedupe_target(out: PathBuf, seen: &mut std::collections::HashSet<String>) -> 
 /// reserving every chunk against the shared `used`/`limit` budget BEFORE writing.
 /// On any failure only `actual` (the file created by this call) is removed — never
 /// a pre-existing file at `out` — and `obs.file_done()` is not invoked.
-fn write_entry(
-    entry: &mut dyn io::Read,
+fn write_entry<R: io::Read + ?Sized>(
+    entry: &mut zip::read::ZipFile<'_, R>,
     out: &Path,
     used: &std::sync::atomic::AtomicU64,
     limit: u64,
@@ -70,7 +70,25 @@ fn write_entry(
     obs.begin_file(&out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     let (mut file, actual) = crate::create_new_unique(out).map_err(|e| e.to_string())?;
     let res = (|| -> Result<u64, String> {
-        let n = crate::copy_observed_limited(entry, &mut file, used, limit, limit_err, obs)?;
+        let declared = entry.size();
+        let mut capped = entry.by_ref().take(declared);
+        let n = crate::copy_observed_limited(&mut capped, &mut file, used, limit, limit_err, obs)?;
+        // Take synthesizes EOF at the limit. Probe the decoder for one more
+        // byte, including for zero-length entries, without writing it.
+        if n == declared {
+            const OVERSIZE: &str = "Размер файла в ZIP превышает заявленный";
+            match entry.read(&mut [0]) {
+                Ok(0) => {}
+                Ok(_) => return Err(OVERSIZE.into()),
+                // zip 9 also enforces this bound internally in its CRC reader.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData
+                    && e.to_string() == "File is larger than its declared uncompressed size" =>
+                {
+                    return Err(OVERSIZE.into());
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
         file.flush().map_err(|e| e.to_string())?;
         Ok(n)
     })();
@@ -111,6 +129,7 @@ fn map_zip_err(e: zip::result::ZipError, pw_needed_err: &str, bad_pw_err: &str) 
 #[allow(clippy::too_many_arguments)]
 pub fn unpack(
     arc: &Path,
+    root: &Path,
     wanted: &dyn Fn(&str) -> Option<String>,
     place: &dyn Fn(&str) -> Option<PathBuf>,
     limit: u64,
@@ -123,6 +142,7 @@ pub fn unpack(
     let file = crate::volume::open_source(arc).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut tasks: Vec<(usize, PathBuf)> = Vec::new();
+    let mut required = 0u64;
     let mut any_encrypted = false;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Folders are created only after the password was checked, so a wrong
@@ -141,6 +161,7 @@ pub fn unpack(
             any_encrypted = true;
             first_encrypted.get_or_insert(i);
         }
+        required = required.saturating_add(raw.size());
         tasks.push((i, dedupe_target(out, &mut seen)));
     }
     if any_encrypted && password.is_none() {
@@ -154,14 +175,15 @@ pub fn unpack(
     if obs.cancelled() {
         return Err(crate::CANCELLED.to_string());
     }
+    crate::check_free_space(root, required.min(limit))?;
     for dir in &dirs {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        crate::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
     }
 
     if tasks.len() >= 8 {
         for (_, out) in &tasks {
             if let Some(dir) = out.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                crate::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
             }
         }
         let workers = std::thread::available_parallelism()
@@ -237,7 +259,7 @@ pub fn unpack(
                     .map_err(|e| map_zip_err(e, pw_needed_err, bad_pw_err))?,
             };
             if let Some(dir) = out.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                crate::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
             }
             let _ = write_entry(&mut e, &out, &written_total, limit, limit_err, obs)?;
         }
@@ -465,6 +487,7 @@ mod tests {
     fn unpack_all(arc: &Path, dest: &Path) -> Result<(), String> {
         unpack(
             arc,
+            dest,
             &|p| Some(p.to_string()),
             &|p| Some(dest.join(p)),
             u64::MAX,
@@ -529,7 +552,7 @@ mod tests {
         write_memory_entries(&arc, &[("big.txt", &[b'x'; 1000])]).unwrap();
         let out = d.join("out");
         std::fs::create_dir_all(&out).unwrap();
-        let r = unpack(&arc, &|p| Some(p.to_string()), &|p| Some(out.join(p)), 10, None, "limit", "pw", "bad", &crate::NoObserver);
+        let r = unpack(&arc, &out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), 10, None, "limit", "pw", "bad", &crate::NoObserver);
         assert_eq!(r.unwrap_err(), "limit");
         assert!(!out.join("big.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -561,7 +584,41 @@ mod tests {
     }
 
     fn unpack_obs(arc: &Path, dest: &Path, obs: &dyn Observer) -> Result<(), String> {
-        unpack(arc, &|p| Some(p.to_string()), &|p| Some(dest.join(p)), u64::MAX, None, "limit", "pw", "badpw", obs)
+        unpack(arc, dest, &|p| Some(p.to_string()), &|p| Some(dest.join(p)), u64::MAX, None, "limit", "pw", "badpw", obs)
+    }
+
+    #[test]
+    fn rejects_understated_size_and_removes_partial_output() {
+        for declared in [0u32, 65_536] {
+            let d = tmp(&format!("overshoot-{declared}"));
+            let arc = d.join("t.zip");
+            write_memory_entries(&arc, &[("large.bin", &vec![7; 100_000])]).unwrap();
+            let mut data = std::fs::read(&arc).unwrap();
+            // The central directory supplies ZipFile::size().
+            let header = data.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+            data[header + 24..header + 28].copy_from_slice(&declared.to_le_bytes());
+            std::fs::write(&arc, data).unwrap();
+            let out = d.join("out");
+            let obs = cancel_after(usize::MAX, u64::MAX);
+            let err = unpack_obs(&arc, &out, &obs).unwrap_err();
+            assert_eq!(err, "Размер файла в ZIP превышает заявленный");
+            assert_eq!(obs.bytes.into_inner(), u64::from(declared));
+            assert_eq!(obs.files.into_inner(), 0);
+            assert!(!out.join("large.bin").exists());
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn checks_space_before_creating_destination() {
+        let d = tmp("free-space");
+        let out = d.join("missing/sub");
+        crate::check_free_space(&out, 0).unwrap();
+        assert_eq!(crate::check_free_space(&out, u64::MAX).unwrap_err(),
+                   "Недостаточно места для распаковки архива");
+        assert!(!out.exists());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
@@ -637,7 +694,7 @@ mod tests {
         let items = list(&arc).unwrap();
         assert!(items.iter().filter(|i| !i.is_dir).all(|i| i.encrypted));
         let run = |pw: Option<&str>, out: &Path| {
-            unpack(&arc, &|p| Some(p.to_string()), &|p| Some(out.join(p)), u64::MAX, pw, "limit", "needed", "wrong", &crate::NoObserver)
+            unpack(&arc, out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), u64::MAX, pw, "limit", "needed", "wrong", &crate::NoObserver)
         };
         let o1 = d.join("o1");
         assert!(run(None, &o1).unwrap_err().contains(PASSWORD_REQUIRED_PREFIX));
@@ -674,6 +731,7 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         let err = unpack(
             &arc,
+            &out,
             &|p| Some(p.to_string()),
             &|p| Some(out.join(p)),
             500, // 10 * 200 = 2000 bytes > 500 byte limit
@@ -720,6 +778,7 @@ mod tests {
         // Budget allows at most 3 files (384 bytes) out of 10 (1280 bytes).
         let res = unpack(
             &arc,
+            &dst,
             &|p| Some(p.to_string()),
             &|p| Some(dst.join(p)),
             400,

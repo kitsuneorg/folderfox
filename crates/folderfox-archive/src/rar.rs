@@ -74,7 +74,7 @@ impl rarchive::Sink for Sink<'_> {
         };
         let target = self.st.dest.join(&rel);
         if e.is_dir {
-            std::fs::create_dir_all(&target)?;
+            crate::create_dir_all_no_symlink(self.st.dest, &target)?;
             let mut first = self.st.first_out.lock().unwrap_or_else(|e| e.into_inner());
             if first.is_none() {
                 *first = Some(target);
@@ -82,7 +82,7 @@ impl rarchive::Sink for Sink<'_> {
             return Ok(false);
         }
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::create_dir_all_no_symlink(self.st.dest, parent)?;
         }
         let (file, actual) = crate::create_new_unique(&target)?;
         self.st.obs.begin_file(&rel_str);

@@ -150,7 +150,12 @@ fn write_file(
             dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(parent.to_path_buf());
         }
     }
-    let mut f = std::fs::File::create(target).map_err(|e| e.to_string())?;
+    if let Ok(m) = std::fs::symlink_metadata(target)
+        && m.file_type().is_symlink()
+    {
+        return Err(format!("невозможно перезаписать символическую ссылку: {}", target.display()));
+    }
+    let (mut f, _) = crate::create_new_unique(target).map_err(|e| e.to_string())?;
     f.write_all(data).map_err(|e| e.to_string())?;
     if let Some(t) = mtime {
         let _ = f.set_modified(t);

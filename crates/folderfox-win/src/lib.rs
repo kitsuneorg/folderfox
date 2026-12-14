@@ -3,6 +3,7 @@
 //! Every function here may block (disk, network, Shell COM). Never invoke these
 //! on the GPUI UI thread.
 
+pub mod archiver_drop;
 #[cfg(windows)]
 pub mod assoc;
 #[cfg(windows)]
@@ -13,6 +14,8 @@ pub mod explorer_catch;
 pub mod fast_recycle;
 #[cfg(windows)]
 pub mod fastcopy;
+#[cfg(any(windows, test))]
+mod copy_workers;
 #[cfg(windows)]
 pub mod fastdelete;
 #[cfg(windows)]
@@ -63,3 +66,16 @@ pub mod vfiles;
 pub mod wide;
 #[cfg(windows)]
 pub mod win_extras;
+
+#[cfg(not(windows))]
+pub mod win_extras {
+    pub fn windows_build_number() -> u32 {
+        0
+    }
+
+    pub fn apply_acrylic_backdrop(_hwnd: isize) -> bool {
+        false
+    }
+
+    pub fn install_legacy_acrylic_resize_pause(_hwnd: isize) {}
+}
