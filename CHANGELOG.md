@@ -3,6 +3,16 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.5.3] - 2026-12-15
+
+### Fixes (Linux & UI)
+
+- **Linux clipboard file pasting:** disabled `wl-clipboard-rs` automatic text mirroring (`omit_additional_text_mime_types(true)`) so `file:///...` URIs no longer leak into `text/plain;charset=utf-8` / `UTF8_STRING`; matched Thunar's MIME set and target ordering on both Wayland and X11.
+- **`Backspace` & text-input focus:** excluded `Input` from `FilePane` (`FilePane && !Input`) and `Undo`/`Redo` (`Workspace && !Input`) key contexts and guarded `GoUp` when a dialog is open, so `Backspace` deletes text normally in all inputs instead of navigating to the parent folder.
+- **Folder/file creation from context menu on Linux:** fixed context menu `DismissEvent` stealing focus back from newly opened dialogs ("New folder", "New file", "Rename"), routed "New folder" directly to the pane, focused name inputs via `InputState::focus`, and guarded `NewFolder` on `folderfox:home`.
+- **Smooth splitter dragging:** added a full-window drag-capture overlay while resizing splitters so fast mouse movement on Linux/Windows never loses the drag or triggers hover repaints on underlying lists.
+- **Spreadsheet preview & QuickLook (`Space`):** fixed horizontal scrolling and drag-panning by setting the explicit total sheet width on the grid container, added `Shift+wheel` horizontal scrolling, and clipped long cell text cleanly with ellipsis so it never overflows adjacent cells.
+
 ## [0.5.2] - 2026-12-15
 
 ### Plugins & Semantic Search

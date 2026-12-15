@@ -142,12 +142,17 @@ fn serve_wayland(p: &Payloads) -> bool {
     let src = |bytes: &[u8], mime: MimeType| MimeSource { source: Source::Bytes(bytes.into()), mime_type: mime };
     let mut opts = Options::new();
     opts.foreground(true);
-    // MimeType::Text also offers text/plain, STRING, UTF8_STRING and TEXT.
-    let mut sources = vec![src(&p.gnome, MimeType::Specific("x-special/gnome-copied-files".into()))];
+    // wl-clipboard-rs treats `text/uri-list` as text and would otherwise mirror
+    // `file:///...` into `text/plain;charset=utf-8`, `UTF8_STRING`, `STRING` and
+    // `TEXT`. Advertise the exact Thunar-compatible targets explicitly instead.
+    opts.omit_additional_text_mime_types(true);
+    let mut sources = Vec::with_capacity(4);
     if let Some(uris) = &p.uri_list {
         sources.push(src(uris, MimeType::Specific("text/uri-list".into())));
     }
-    sources.push(src(&p.plain, MimeType::Text));
+    sources.push(src(&p.gnome, MimeType::Specific("x-special/gnome-copied-files".into())));
+    sources.push(src(&p.plain, MimeType::Specific("text/plain;charset=utf-8".into())));
+    sources.push(src(&p.plain, MimeType::Specific("UTF8_STRING".into())));
     let prepared = opts.prepare_copy_multi(sources);
     let Ok(prepared) = prepared else { return false };
     report(true);
@@ -223,14 +228,15 @@ fn x11_owner(p: &Payloads) -> X11Result<()> {
         .chars()
         .map(|c| if (c as u32) < 256 { c as u32 as u8 } else { b'?' })
         .collect();
-    let mut table: Vec<(Atom, Atom, &[u8])> = vec![(gnome, gnome, &p.gnome)];
+    let mut table: Vec<(Atom, Atom, &[u8])> = Vec::with_capacity(7);
     if let Some(uris) = &p.uri_list {
         table.push((uri_list, uri_list, uris));
     }
+    table.push((gnome, gnome, &p.gnome));
     table.extend([
         (plain_utf8, plain_utf8, &p.plain[..]),
-        (plain, plain, &p.plain[..]),
         (utf8, utf8, &p.plain[..]),
+        (plain, plain, &p.plain[..]),
         (text, utf8, &p.plain[..]),
         (AtomEnum::STRING.into(), AtomEnum::STRING.into(), &latin1[..]),
     ]);

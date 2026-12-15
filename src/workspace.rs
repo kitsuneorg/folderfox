@@ -5353,6 +5353,38 @@ impl Render for Workspace {
                     })
             })
             .children(tab_menu)
+            // Full-window capture shield while dragging any splitter so fast
+            // mouse motion never drops the drag or triggers pane hover work.
+            .when_some(self.dragging.map(|d| d.0), |root, which| {
+                let horizontal = which == Splitter::PreviewBottom;
+                root.child(
+                    div()
+                        .id("splitter-drag-shield")
+                        .absolute()
+                        .inset_0()
+                        .when(!horizontal, |d| d.cursor_col_resize())
+                        .when(horizontal, |d| d.cursor_row_resize())
+                        .on_mouse_move(cx.listener(Self::on_drag_splitter))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if this.dragging.take().is_some() {
+                                    this.schedule_save(cx);
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if this.dragging.take().is_some() {
+                                    this.schedule_save(cx);
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                )
+            })
             // Painted last: marks the end of the frame for `perf`.
             .child(canvas(|_, _, _| {}, |_, _, _, _| crate::perf::painted()).absolute().size_0());
         // Linux: client-side frame (shadow and resize edges); no-op elsewhere.

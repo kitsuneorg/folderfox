@@ -522,7 +522,9 @@ fn background_menu(
         menu
     };
     let mut rows = Rows::default();
-    rows.action("new-folder", "Новая папка", Lucide::FolderPlus, NewFolder);
+    rows.pane("new-folder", tr("Новая папка"), Lucide::FolderPlus, &pane, |p, w, cx| {
+        p.on_new_folder(&NewFolder, w, cx);
+    });
     if spec.new_files {
         let (templates, pane) = (spec.templates.clone(), pane.clone());
         rows.put("new-file", move |menu, window, cx| {

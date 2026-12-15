@@ -3182,13 +3182,16 @@ impl Preview {
                         .text_color(muted)
                         .child(text)
                 };
+                let total_w: f32 = ROW_NUM_W + widths.iter().filter(|&&w| w > 0.0).sum::<f32>();
                 let header = h_flex()
+                    .w(crate::ui::s(total_w))
+                    .flex_shrink_0()
                     .child(head(ROW_NUM_W, String::new(), false))
                     .children((0..cols).filter(|&c| widths[c] > 0.0).map(|c| head(widths[c], column_name(c), false)));
                 let sel_bg = theme.selection;
                 let (picked, all) = (self.sheet_cell, self.sheet_all);
                 let body = current.rows.iter().enumerate().map(|(r, row)| {
-                    h_flex().child(head(ROW_NUM_W, (r + 1).to_string(), true)).children(
+                    h_flex().w(crate::ui::s(total_w)).flex_shrink_0().child(head(ROW_NUM_W, (r + 1).to_string(), true)).children(
                         (0..cols).filter(|&c| widths[c] > 0.0).map(|c| {
                             let style = current.styles.get(r).and_then(|s| s.get(c)).copied().unwrap_or_default();
                             let on = all || picked == Some((r, c));
@@ -3208,6 +3211,7 @@ impl Preview {
                 });
                 v_flex()
                     .size_full()
+                    .min_w_0()
                     .min_h_0()
                     .gap_2()
                     .child({
@@ -3262,7 +3266,29 @@ impl Preview {
                                 }
                             }))
                             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.sheet_drag = None))
-                            .child(v_flex().border_t_1().border_l_1().border_color(border).child(header).children(body)),
+                            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.sheet_drag = None))
+                            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                                if ev.modifiers.shift {
+                                    let delta = ev.delta.pixel_delta(crate::ui::s(24.));
+                                    let dx = if f32::from(delta.x).abs() > 0.1 { delta.x } else { delta.y };
+                                    let off = this.sheet_scroll.offset();
+                                    let max = this.sheet_scroll.max_offset();
+                                    let next_x = (off.x + dx).clamp(-max.x, px(0.));
+                                    this.sheet_scroll.set_offset(point(next_x, off.y));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                v_flex()
+                                    .w(crate::ui::s(total_w))
+                                    .flex_shrink_0()
+                                    .border_t_1()
+                                    .border_l_1()
+                                    .border_color(border)
+                                    .child(header)
+                                    .children(body),
+                            ),
                     )
                     .into_any_element()
             }
@@ -3386,7 +3412,7 @@ fn sheet_cell(
         .text_color(color.map_or(fg, |c| gpui_kit::rgb(c).into()))
         .when(style.bold, |d| d.font_weight(gpui_kit::FontWeight::BOLD))
         .when(style.italic, |d| d.italic())
-        .child(div().truncate().child(text))
+        .child(div().w_full().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text))
 }
 
 type Bitmap = (u32, u32, Vec<u8>);

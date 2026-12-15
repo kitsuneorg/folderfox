@@ -29,8 +29,9 @@ pub struct ActionDef {
     pub make: fn() -> Box<dyn Action>,
 }
 
-const PANE: &str = "FilePane";
+const PANE: &str = "FilePane && !Input";
 const WS: &str = "Workspace";
+const WS_NO_INPUT: &str = "Workspace && !Input";
 
 macro_rules! def {
     ($id:literal, $label:literal, $group:literal, $ctx:expr, [$($key:literal),*], $action:expr) => {
@@ -69,8 +70,8 @@ pub fn actions() -> Vec<ActionDef> {
         def!("CopyNames", "Копировать имена", "Файлы", PANE, [], CopyNames),
         def!("CutFiles", "Вырезать", "Файлы", PANE, ["ctrl-x"], CutFiles),
         def!("PasteFiles", "Вставить", "Файлы", PANE, ["ctrl-v"], PasteFiles),
-        def!("Undo", "Отменить", "Файлы", WS, ["ctrl-z"], Undo),
-        def!("Redo", "Повторить", "Файлы", WS, ["ctrl-shift-z"], Redo),
+        def!("Undo", "Отменить", "Файлы", WS_NO_INPUT, ["ctrl-z"], Undo),
+        def!("Redo", "Повторить", "Файлы", WS_NO_INPUT, ["ctrl-shift-z"], Redo),
         def!("Rename", "Переименовать", "Файлы", PANE, ["f2"], Rename),
         def!("BatchRenameOpen", "Переименовать несколько", "Файлы", PANE, ["ctrl-shift-r"], BatchRenameOpen),
         def!("NewFolder", "Новая папка", "Файлы", PANE, ["ctrl-shift-n"], NewFolder),

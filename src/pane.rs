@@ -3364,6 +3364,9 @@ impl FilePane {
     }
 
     fn on_go_up(&mut self, _: &GoUp, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
         self.go_up(window, cx);
     }
 
@@ -4197,7 +4200,7 @@ impl FilePane {
     }
 
     pub(crate) fn on_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.is_some() || self.in_trash() {
+        if self.search.is_some() || self.in_trash() || fs::is_home(&self.path) {
             return;
         }
         if crate::cloud_vfs::is_cloud(&self.path) && !crate::cloud_vfs::allows(&self.path, folderfox_cloud::Op::Mkdir) {
@@ -4514,10 +4517,12 @@ impl FilePane {
         let first_render = Cell::new(true);
         let id = window.open_centered(cx, move |dialog, window, cx| {
             if first_render.replace(false) {
-                input.focus_handle(cx).focus(window, cx);
-                if let Some(end) = select_stem {
-                    input.update(cx, |st, cx| st.set_selections(vec![(0..end, false)], cx));
-                }
+                input.update(cx, |st, cx| {
+                    st.focus(window, cx);
+                    if let Some(end) = select_stem {
+                        st.set_selections(vec![(0..end, false)], cx);
+                    }
+                });
             }
             let pane = pane.clone();
             // However it closes (Cancel, Esc, OK), this dialog's state goes:
@@ -4903,7 +4908,9 @@ impl FilePane {
         let menu = menu::build(spec.clone(), cx.weak_entity(), self.focus_handle.clone(), window, cx);
         let sub = cx.subscribe_in(&menu, window, |this, m, _: &DismissEvent, window, cx| {
             this.ctx_menu = None;
-            if window.focused(cx).is_none() || m.focus_handle(cx).contains_focused(window, cx) {
+            if !window.has_active_dialog(cx)
+                && (window.focused(cx).is_none() || m.focus_handle(cx).contains_focused(window, cx))
+            {
                 this.focus(window, cx);
             }
             cx.notify();
@@ -4918,7 +4925,9 @@ impl FilePane {
         let menu = menu::build_filtered(spec.clone(), &next_filter, cx.weak_entity(), self.focus_handle.clone(), window, cx);
         let sub = cx.subscribe_in(&menu, window, |this, m, _: &DismissEvent, window, cx| {
             this.ctx_menu = None;
-            if window.focused(cx).is_none() || m.focus_handle(cx).contains_focused(window, cx) {
+            if !window.has_active_dialog(cx)
+                && (window.focused(cx).is_none() || m.focus_handle(cx).contains_focused(window, cx))
+            {
                 this.focus(window, cx);
             }
             cx.notify();
