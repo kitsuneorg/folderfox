@@ -52,7 +52,7 @@ jobs:
 
   windows:
     needs: meta
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025
     env:
       ID: ${{ needs.meta.outputs.id }}
       VERSION: ${{ needs.meta.outputs.version }}
