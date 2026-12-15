@@ -5378,14 +5378,24 @@ fn swap_split_children(node: &mut folderfox_core::split_tree::SplitNode, a: u64,
 struct JumpRow {
     path: PathBuf,
     is_file: bool,
+    score: Option<f32>,
+    kind: String,
+    snippet: String,
+    location: String,
 }
 
-/// Ctrl+P: universal fuzzy jump to known folders AND indexed files, with Ctrl+Enter to open in split.
+/// Ctrl+P: universal fuzzy jump to known folders AND indexed files, plus optional
+/// semantic search when a `Capability::Search` plugin is active. Ctrl+Enter opens in split.
 pub struct QuickJump {
     input: Entity<InputState>,
     items: Vec<PathBuf>,
     root: PathBuf,
     file_results: Vec<PathBuf>,
+    has_semantic: bool,
+    semantic_mode: bool,
+    semantic_loading: bool,
+    semantic_error: String,
+    semantic_results: Vec<folderfox_plugin::SearchHit>,
     _search_task: Option<Task<()>>,
     selected: usize,
     scroll: ScrollHandle,
@@ -5396,11 +5406,12 @@ pub struct QuickJump {
 impl QuickJump {
     fn new(items: Vec<PathBuf>, root: PathBuf, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Папка или файл: часть пути или имени")));
+        let has_semantic = crate::plugins::search_plugin_id().is_some();
         let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => {
                 this.selected = 0;
                 this.scroll.scroll_to_item(0);
-                this.schedule_file_search(cx);
+                this.schedule_search(cx);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => {
@@ -5414,6 +5425,11 @@ impl QuickJump {
             items,
             root,
             file_results: Vec::new(),
+            has_semantic,
+            semantic_mode: false,
+            semantic_loading: false,
+            semantic_error: String::new(),
+            semantic_results: Vec::new(),
             _search_task: None,
             selected: 0,
             scroll: ScrollHandle::new(),
@@ -5422,13 +5438,58 @@ impl QuickJump {
         }
     }
 
-    fn schedule_file_search(&mut self, cx: &mut Context<Self>) {
+    fn set_semantic_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !self.has_semantic || self.semantic_mode == on {
+            return;
+        }
+        self.semantic_mode = on;
+        self.selected = 0;
+        self.scroll.scroll_to_item(0);
+        self.semantic_error.clear();
+        self.schedule_search(cx);
+        cx.notify();
+    }
+
+    fn schedule_search(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().trim().to_string();
         if query.chars().count() < 2 {
             self._search_task = None;
             self.file_results.clear();
+            self.semantic_results.clear();
+            self.semantic_loading = false;
+            self.semantic_error.clear();
             return;
         }
+        if self.semantic_mode {
+            self.semantic_loading = true;
+            self.semantic_error.clear();
+            self._search_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
+                let (tx, rx) = futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let res = crate::plugins::search(&query, None, 25, std::time::Duration::from_secs(20));
+                    let _ = tx.send(res);
+                });
+                if let Ok(res) = rx.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.semantic_loading = false;
+                        match res {
+                            Ok(hits) => {
+                                this.semantic_results = hits;
+                                this.semantic_error.clear();
+                            }
+                            Err(err) => {
+                                this.semantic_results.clear();
+                                this.semantic_error = err;
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }));
+            return;
+        }
+        self.semantic_loading = false;
         let root = self.root.clone();
         let engine = crate::settings::General::get(cx).search_engine();
         self._search_task = Some(cx.spawn(async move |this, cx| {
@@ -5481,11 +5542,43 @@ impl QuickJump {
     }
 
     fn rows(&self, cx: &App) -> (Vec<JumpRow>, usize) {
+        if self.semantic_mode {
+            let out = self
+                .semantic_results
+                .iter()
+                .map(|h| JumpRow {
+                    path: h.path.clone(),
+                    is_file: true,
+                    score: Some(h.score),
+                    kind: h.kind.clone(),
+                    snippet: h.snippet.clone(),
+                    location: h.location.clone(),
+                })
+                .collect();
+            return (out, 0);
+        }
         let folders = self.folder_matches(cx);
         let folder_count = folders.len();
-        let mut out: Vec<JumpRow> = folders.into_iter().map(|path| JumpRow { path, is_file: false }).collect();
+        let mut out: Vec<JumpRow> = folders
+            .into_iter()
+            .map(|path| JumpRow {
+                path,
+                is_file: false,
+                score: None,
+                kind: String::new(),
+                snippet: String::new(),
+                location: String::new(),
+            })
+            .collect();
         for f in &self.file_results {
-            out.push(JumpRow { path: f.clone(), is_file: true });
+            out.push(JumpRow {
+                path: f.clone(),
+                is_file: true,
+                score: None,
+                kind: String::new(),
+                snippet: String::new(),
+                location: String::new(),
+            });
         }
         (out, folder_count)
     }
@@ -5523,10 +5616,42 @@ impl Render for QuickJump {
         let count = rows.len();
         self.selected = self.selected.min(count.saturating_sub(1));
         let theme = cx.theme();
-        let (active, muted, primary) = (theme.list_active, theme.muted_foreground, theme.primary);
+        let (active, muted, primary, danger) = (theme.list_active, theme.muted_foreground, theme.primary, theme.danger);
         let _ = window;
         let mut list_children: Vec<AnyElement> = Vec::with_capacity(rows.len() + 2);
-        if folder_count > 0 {
+        if self.semantic_mode {
+            if self.semantic_loading {
+                list_children.push(
+                    div()
+                        .px_2()
+                        .py_3()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(tr("Поиск по смыслу…"))
+                        .into_any_element(),
+                );
+            } else if !self.semantic_error.is_empty() {
+                list_children.push(
+                    div()
+                        .px_2()
+                        .py_3()
+                        .text_xs()
+                        .text_color(danger)
+                        .child(self.semantic_error.clone())
+                        .into_any_element(),
+                );
+            } else if rows.is_empty() {
+                list_children.push(
+                    div()
+                        .px_2()
+                        .py_3()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(tr("Введите запрос (от 2 символов) для поиска по смыслу"))
+                        .into_any_element(),
+                );
+            }
+        } else if folder_count > 0 {
             list_children.push(
                 div()
                     .px_2()
@@ -5539,7 +5664,7 @@ impl Render for QuickJump {
             );
         }
         for (i, row) in rows.into_iter().enumerate() {
-            if i == folder_count && row.is_file {
+            if !self.semantic_mode && i == folder_count && row.is_file {
                 list_children.push(
                     div()
                         .px_2()
@@ -5557,27 +5682,53 @@ impl Render for QuickJump {
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| row.path.to_string_lossy().into_owned());
-            let icon = if row.is_file { Lucide::File } else { Lucide::Folder };
-            list_children.push(
-                h_flex()
-                    .id(("jump", i))
-                    .px_2()
-                    .py_1()
-                    .gap_2()
-                    .items_center()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(i == self.selected, |d| d.bg(active))
-                    .child(Icon::new(icon).size_3p5().text_color(if row.is_file { muted } else { primary }))
-                    .child(div().text_sm().flex_shrink_0().child(label))
-                    .child(div().text_xs().text_color(muted).truncate().child(full))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.selected = i;
-                        this.accept(window.modifiers().control, window, cx);
-                    }))
-                    .into_any_element(),
-            );
+            let icon = if !row.is_file {
+                Lucide::Folder
+            } else {
+                match row.kind.as_str() {
+                    "code" => Lucide::Code,
+                    "text" | "doc" | "pdf" => Lucide::FileText,
+                    "image" | "video" => Lucide::Image,
+                    "audio" => Lucide::Music,
+                    _ => Lucide::File,
+                }
+            };
+            let score_badge = row.score.map(|s| format!("{}%", (s * 100.0).round() as u32));
+            let loc = row.location;
+            let snippet = row.snippet;
+            let item = v_flex()
+                .id(("jump", i))
+                .px_2()
+                .py_1()
+                .gap_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(i == self.selected, |d| d.bg(active))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(icon).size_3p5().text_color(if row.is_file { muted } else { primary }))
+                        .child(div().text_sm().flex_shrink_0().child(label))
+                        .when_some(score_badge, |d, pct| {
+                            d.child(div().text_xs().text_color(primary).flex_shrink_0().child(pct))
+                        })
+                        .when(!loc.is_empty(), |d| {
+                            d.child(div().text_xs().text_color(muted).flex_shrink_0().child(loc))
+                        })
+                        .child(div().text_xs().text_color(muted).truncate().child(full)),
+                )
+                .when(!snippet.is_empty(), |d| {
+                    d.child(div().pl_5().text_xs().text_color(muted).truncate().child(snippet))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.selected = i;
+                    this.accept(window.modifiers().control, window, cx);
+                }));
+            list_children.push(item.into_any_element());
         }
+        let semantic_mode = self.semantic_mode;
+        let has_semantic = self.has_semantic;
         v_flex()
             .gap_2()
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
@@ -5591,12 +5742,39 @@ impl Render for QuickJump {
                     this.scroll.scroll_to_item(this.selected);
                     cx.notify();
                 }
+                "tab" if this.has_semantic => {
+                    this.set_semantic_mode(!this.semantic_mode, cx);
+                    cx.stop_propagation();
+                }
                 "enter" if ev.keystroke.modifiers.control => {
                     this.accept(true, window, cx);
                     cx.stop_propagation();
                 }
                 _ => {}
             }))
+            .when(has_semantic, |d| {
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("jump-mode-std")
+                                .xsmall()
+                                .when(!semantic_mode, |b| b.primary())
+                                .when(semantic_mode, |b| b.ghost())
+                                .label(tr("Файлы и папки"))
+                                .on_click(cx.listener(|this, _, _, cx| this.set_semantic_mode(false, cx))),
+                        )
+                        .child(
+                            Button::new("jump-mode-sem")
+                                .xsmall()
+                                .when(semantic_mode, |b| b.primary())
+                                .when(!semantic_mode, |b| b.ghost())
+                                .icon(Lucide::Search)
+                                .label(tr("По смыслу"))
+                                .on_click(cx.listener(|this, _, _, cx| this.set_semantic_mode(true, cx))),
+                        ),
+                )
+            })
             .child(Input::new(&self.input))
             .child(
                 v_flex()
@@ -5606,7 +5784,11 @@ impl Render for QuickJump {
                     .track_scroll(&self.scroll)
                     .children(list_children),
             )
-            .child(div().text_xs().text_color(muted).child(tr("↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит")))
+            .child(div().text_xs().text_color(muted).child(if has_semantic {
+                tr("↑↓ — выбор · Tab — по смыслу · Enter — перейти · Ctrl+Enter — в сплит")
+            } else {
+                tr("↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит")
+            }))
     }
 }
 

@@ -13,11 +13,12 @@ members = [
     "crates/folderfox-setup",
     "crates/folderfox-plugin",
     "plugins/downloader",
+    "plugins/semantic",
 ]
 
 [package]
 name = "folderfox"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"

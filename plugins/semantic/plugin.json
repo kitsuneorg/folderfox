@@ -1,0 +1,89 @@
+{
+  "api": 1,
+  "id": "semantic",
+  "version": "0.1.0",
+  "name": { "en": "Semantic Search", "ru": "Умный поиск" },
+  "about": {
+    "en": "Local semantic search across text, code, documents, photos and media (EmbeddingGemma 2). Model is downloaded separately.",
+    "ru": "Локальный поиск по смыслу среди текстов, кода, документов, фото и медиа (EmbeddingGemma 2). Модель скачивается отдельно."
+  },
+  "program": "folderfox-plugin-semantic",
+  "min_app": "0.5.2",
+  "permissions": ["network", "files", "programs"],
+  "capabilities": ["search"],
+  "actions": [
+    {
+      "id": "index-folder",
+      "title": { "en": "Index this folder for semantic search", "ru": "Индексировать папку для умного поиска" },
+      "places": ["background", "folders"]
+    },
+    {
+      "id": "reindex-all",
+      "title": { "en": "Reindex configured folders", "ru": "Переиндексировать выбранные папки" },
+      "places": ["settings"]
+    },
+    {
+      "id": "download-model",
+      "title": { "en": "Download model and engine (~865 MB)", "ru": "Скачать модель и движок (~865 МБ)" },
+      "places": ["settings"]
+    },
+    {
+      "id": "clear-index",
+      "title": { "en": "Clear semantic index", "ru": "Очистить индекс умного поиска" },
+      "places": ["settings"]
+    }
+  ],
+  "settings": [
+    {
+      "id": "folders",
+      "type": "lines",
+      "title": { "en": "Indexed folders", "ru": "Индексируемые папки" },
+      "hint": {
+        "en": "One folder path per line. You can also add a folder from its context menu.",
+        "ru": "По одному пути в строке. Папку также можно добавить из контекстного меню."
+      }
+    },
+    {
+      "id": "exclude",
+      "type": "lines",
+      "default": "node_modules\ntarget\n.git\nbuild\ndist\n__pycache__\n.venv",
+      "title": { "en": "Excluded folder names", "ru": "Исключаемые папки" },
+      "hint": {
+        "en": "One directory name per line to skip while indexing.",
+        "ru": "По одному имени папки в строке — они будут пропущены при индексации."
+      }
+    },
+    {
+      "id": "include_media",
+      "type": "toggle",
+      "default": "1",
+      "title": { "en": "Index photos and video frames (mmproj, +555 MB)", "ru": "Индексировать фото и кадры видео (mmproj, +555 МБ)" },
+      "hint": {
+        "en": "Downloads the multimodal projector alongside the text model so images can be searched by meaning.",
+        "ru": "Скачивает мультимодальный энкодер вместе с текстовой моделью для поиска по содержанию картинок."
+      }
+    },
+    {
+      "id": "device",
+      "type": "choice",
+      "default": "auto",
+      "title": { "en": "Compute backend", "ru": "Ускорение вычислений" },
+      "options": [
+        { "id": "auto", "title": { "en": "Auto (Vulkan GPU, CPU fallback)", "ru": "Авто (Vulkan GPU, резерв CPU)" } },
+        { "id": "cpu", "title": { "en": "CPU only", "ru": "Только CPU" } }
+      ]
+    },
+    {
+      "id": "threads",
+      "type": "choice",
+      "default": "auto",
+      "title": { "en": "CPU threads", "ru": "Потоки CPU" },
+      "options": [
+        { "id": "auto", "title": { "en": "Auto", "ru": "Авто" } },
+        { "id": "2", "title": { "en": "2", "ru": "2" } },
+        { "id": "4", "title": { "en": "4", "ru": "4" } },
+        { "id": "8", "title": { "en": "8", "ru": "8" } }
+      ]
+    }
+  ]
+}

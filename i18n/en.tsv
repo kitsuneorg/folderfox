@@ -2442,3 +2442,12 @@ WebDAV: небезопасный или некорректный редирек�
 WebDAV: неподдерживаемый редирект или слишком много перенаправлений	WebDAV: unsupported redirect or too many redirects
 запасной запрос releases/latest: нет заголовка Location (HTTP {})	releases/latest fallback: missing Location (HTTP {})
 запасной запрос releases/latest: неожиданный Location '{}'	releases/latest fallback: unexpected Location '{}'
+Умный поиск	Semantic Search
+Локальный поиск по смыслу среди текстов, кода, документов, фото и медиа (EmbeddingGemma 2). Модель скачивается отдельно.	Local semantic search across text, code, documents, photos and media (EmbeddingGemma 2). Model is downloaded separately.
+Плагин умного поиска не установлен или выключен	Semantic search plugin is not installed or is disabled
+Превышено время ожидания поиска	Search timed out
+Поиск по смыслу…	Searching by meaning…
+Введите запрос (от 2 символов) для поиска по смыслу	Type a query (2+ characters) to search by meaning
+Файлы и папки	Files and folders
+По смыслу	By meaning
+↑↓ — выбор · Tab — по смыслу · Enter — перейти · Ctrl+Enter — в сплит	↑↓ — select · Tab — by meaning · Enter — open · Ctrl+Enter — split

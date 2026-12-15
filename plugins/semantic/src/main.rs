@@ -1,0 +1,393 @@
+//! FolderFox Semantic Search plugin (`folderfox-plugin-semantic`).
+//!
+//! Speaks `folderfox_plugin` JSON-lines over stdin/stdout, downloads
+//! EmbeddingGemma 2 + `llama.cpp` on demand with SHA-256 verification,
+//! indexes user folders incrementally into a pure-Rust vector store, and
+//! serves low-latency `ToPlugin::Search` queries.
+
+mod config;
+mod extract;
+mod models;
+mod runtime;
+mod store;
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use folderfox_plugin::{FromPlugin, Job, Phase, ToPlugin, receive, send};
+use walkdir::WalkDir;
+
+use crate::config::Config;
+use crate::extract::ExtractedItem;
+use crate::models::JobControl;
+use crate::runtime::EmbedRuntime;
+use crate::store::{IndexedFile, VectorStore};
+
+static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct State {
+    cfg: RwLock<Config>,
+    store: RwLock<VectorStore>,
+    runtime: Mutex<EmbedRuntime>,
+    jobs: Mutex<HashMap<String, Arc<JobControl>>>,
+}
+
+fn main() {
+    let mut state: Option<Arc<State>> = None;
+
+    receive(|msg| match msg {
+        ToPlugin::Hello { lang, data, ffmpeg, settings, .. } => {
+            let cfg = Config::from_hello(lang, data, ffmpeg, &settings);
+            let store = VectorStore::load(&cfg.index_path());
+            let st = Arc::new(State {
+                cfg: RwLock::new(cfg),
+                store: RwLock::new(store),
+                runtime: Mutex::new(EmbedRuntime::new()),
+                jobs: Mutex::new(HashMap::new()),
+            });
+            let idle_st = Arc::downgrade(&st);
+            std::thread::spawn(move || {
+                while let Some(st) = idle_st.upgrade() {
+                    std::thread::sleep(Duration::from_secs(30));
+                    if let Ok(mut rt) = st.runtime.try_lock() {
+                        rt.stop_if_idle();
+                    }
+                }
+            });
+            state = Some(st);
+        }
+        ToPlugin::Settings { settings } => {
+            if let Some(st) = &state {
+                st.cfg.write().unwrap().apply(&settings);
+            }
+        }
+        ToPlugin::Pause { job, on } => {
+            if let Some(st) = &state {
+                if let Some(ctl) = st.jobs.lock().unwrap().get(&job) {
+                    ctl.paused.store(on, Ordering::Relaxed);
+                }
+            }
+        }
+        ToPlugin::Cancel { job } => {
+            if let Some(st) = &state {
+                if let Some(ctl) = st.jobs.lock().unwrap().get(&job) {
+                    ctl.cancelled.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        ToPlugin::Run { action, dir, paths, .. } => {
+            let Some(st) = state.clone() else { return };
+            match action.as_str() {
+                "download-model" => spawn_download(st),
+                "index-folder" => {
+                    let targets = collect_targets(dir, paths);
+                    if !targets.is_empty() {
+                        save_extra_folders(&st.cfg.read().unwrap(), &targets);
+                        spawn_index(st, targets);
+                    }
+                }
+                "reindex-all" => {
+                    let targets = all_configured_folders(&st.cfg.read().unwrap());
+                    if targets.is_empty() {
+                        let cfg = st.cfg.read().unwrap();
+                        send(&FromPlugin::Say {
+                            text: cfg
+                                .t(
+                                    "No folders configured yet. Right-click a folder and choose \"Index this folder\" or add paths in plugin settings.",
+                                    "Папки для индексации не выбраны. Нажмите ПКМ на папке → «Индексировать папку» или укажите пути в настройках плагина.",
+                                )
+                                .into(),
+                        });
+                    } else {
+                        spawn_index(st, targets);
+                    }
+                }
+                "clear-index" => {
+                    let cfg = st.cfg.read().unwrap().clone();
+                    let mut store = st.store.write().unwrap();
+                    store.clear();
+                    let _ = fs::remove_file(cfg.index_path());
+                    send(&FromPlugin::Say {
+                        text: cfg.t("Semantic index cleared.", "Индекс умного поиска очищен.").into(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        ToPlugin::Search { id, query, root, limit } => {
+            let Some(st) = state.clone() else {
+                send(&FromPlugin::SearchResults { id, items: Vec::new(), error: "plugin not initialized".into() });
+                return;
+            };
+            std::thread::spawn(move || handle_search(st, id, query, root, limit));
+        }
+        ToPlugin::Again { .. } | ToPlugin::Forget { .. } | ToPlugin::Wake => {}
+    });
+
+    if let Some(st) = state {
+        st.runtime.lock().unwrap().stop();
+    }
+}
+
+fn handle_search(st: Arc<State>, id: u64, query: String, root: Option<PathBuf>, limit: usize) {
+    let cfg = st.cfg.read().unwrap().clone();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        send(&FromPlugin::SearchResults { id, items: Vec::new(), error: String::new() });
+        return;
+    }
+    if st.store.read().unwrap().chunk_count() == 0 {
+        send(&FromPlugin::SearchResults {
+            id,
+            items: Vec::new(),
+            error: cfg
+                .t(
+                    "Index is empty. Right-click a folder -> \"Index this folder for semantic search\".",
+                    "Индекс пуст. Нажмите ПКМ на папке → «Индексировать папку для умного поиска».",
+                )
+                .into(),
+        });
+        return;
+    }
+    let query_vec = {
+        let mut rt = st.runtime.lock().unwrap();
+        rt.embed_query(&cfg, trimmed)
+    };
+    match query_vec {
+        Ok(vec) => {
+            let items = st.store.read().unwrap().search(&vec, root.as_deref(), limit.clamp(1, 200));
+            send(&FromPlugin::SearchResults { id, items, error: String::new() });
+        }
+        Err(error) => {
+            send(&FromPlugin::SearchResults { id, items: Vec::new(), error });
+        }
+    }
+}
+
+fn spawn_download(st: Arc<State>) {
+    let job_id = format!("sem-dl-{}", JOB_SEQ.fetch_add(1, Ordering::Relaxed));
+    let ctl = Arc::new(JobControl::default());
+    st.jobs.lock().unwrap().insert(job_id.clone(), ctl.clone());
+    std::thread::spawn(move || {
+        let cfg = st.cfg.read().unwrap().clone();
+        let title = cfg.t("Downloading EmbeddingGemma 2 + llama.cpp", "Загрузка EmbeddingGemma 2 + llama.cpp").to_string();
+        let dest = cfg.models_dir();
+        report_job(&job_id, &title, &dest, Phase::Running, 0, 0, cfg.t("Preparing…", "Подготовка…"), "");
+
+        let res = models::ensure_assets(&cfg, &ctl, |done, total, note| {
+            let phase = if ctl.paused.load(Ordering::Relaxed) { Phase::Paused } else { Phase::Running };
+            report_job(&job_id, &title, &dest, phase, done, total, note, "");
+        });
+        finish_job(&st, &job_id, &title, &dest, &ctl, res);
+    });
+}
+
+fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
+    let job_id = format!("sem-idx-{}", JOB_SEQ.fetch_add(1, Ordering::Relaxed));
+    let ctl = Arc::new(JobControl::default());
+    st.jobs.lock().unwrap().insert(job_id.clone(), ctl.clone());
+    std::thread::spawn(move || {
+        let cfg = st.cfg.read().unwrap().clone();
+        let dest = targets.first().cloned().unwrap_or_else(|| cfg.data.clone());
+        let title = cfg.t("Semantic indexing", "Индексация умного поиска").to_string();
+        report_job(&job_id, &title, &dest, Phase::Running, 0, 0, cfg.t("Checking model…", "Проверка модели…"), "");
+
+        // 1. Ensure model & runtime exist (downloads automatically if missing).
+        if let Err(e) = models::ensure_assets(&cfg, &ctl, |done, total, note| {
+            report_job(&job_id, &title, &dest, Phase::Running, done, total, note, "");
+        }) {
+            finish_job(&st, &job_id, &title, &dest, &ctl, Err(e));
+            return;
+        }
+
+        // 2. Discover candidate files.
+        let mut files: Vec<(PathBuf, u64, u64)> = Vec::new();
+        for root in &targets {
+            if !root.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|e| {
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    if e.file_type().is_dir() {
+                        let name = e.file_name().to_string_lossy().to_lowercase();
+                        return !cfg.exclude.contains(&name);
+                    }
+                    true
+                })
+                .flatten()
+            {
+                if ctl.cancelled.load(Ordering::Relaxed) {
+                    finish_job(&st, &job_id, &title, &dest, &ctl, Err("cancelled".into()));
+                    return;
+                }
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let p = entry.path();
+                let Some(ext) = p.extension().and_then(|e| e.to_str()) else { continue };
+                if extract::classify_extension(&ext.to_ascii_lowercase()).is_none() {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else { continue };
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                files.push((p.to_path_buf(), meta.len(), mtime));
+            }
+        }
+
+        // Prune deleted files under these roots.
+        {
+            let mut store = st.store.write().unwrap();
+            for root in &targets {
+                store.prune_missing_under(root);
+            }
+        }
+
+        let total = files.len() as u64;
+        let mut indexed = 0u64;
+        let mut last_save = Instant::now();
+
+        for (i, (path, size, mtime)) in files.iter().enumerate() {
+            if let Err(e) = ctl.wait_if_paused() {
+                let _ = st.store.read().unwrap().save(&cfg.index_path());
+                finish_job(&st, &job_id, &title, &dest, &ctl, Err(e));
+                return;
+            }
+            let done = (i + 1) as u64;
+            if !st.store.read().unwrap().needs_index(path, *size, *mtime) {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            report_job(&job_id, &title, &dest, Phase::Running, done, total, name, "");
+
+            let Some(extracted) = extract::extract_file(path, *size, cfg.include_media, cfg.ffmpeg.as_deref()) else {
+                continue;
+            };
+            let mut embedded_chunks = Vec::new();
+            for item in extracted.items {
+                if let Err(e) = ctl.wait_if_paused() {
+                    let _ = st.store.read().unwrap().save(&cfg.index_path());
+                    finish_job(&st, &job_id, &title, &dest, &ctl, Err(e));
+                    return;
+                }
+                let vec_res = {
+                    let mut rt = st.runtime.lock().unwrap();
+                    match &item {
+                        ExtractedItem::Text { title, text, .. } => rt.embed_document(&cfg, title, text),
+                        ExtractedItem::Image { jpeg, fallback_text, .. } => rt
+                            .embed_image(&cfg, jpeg)
+                            .or_else(|_| rt.embed_document(&cfg, name, fallback_text)),
+                    }
+                };
+                if let Ok(vec) = vec_res {
+                    let (snippet, location) = match item {
+                        ExtractedItem::Text { snippet, location, .. } => (snippet, location),
+                        ExtractedItem::Image { snippet, location, .. } => (snippet, location),
+                    };
+                    embedded_chunks.push((snippet, location, vec));
+                }
+            }
+            if !embedded_chunks.is_empty() {
+                st.store.write().unwrap().upsert_file(
+                    IndexedFile {
+                        path: path.clone(),
+                        size: *size,
+                        mtime_secs: *mtime,
+                        kind: extracted.kind.to_string(),
+                    },
+                    embedded_chunks,
+                );
+                indexed += 1;
+                if last_save.elapsed() >= Duration::from_secs(15) {
+                    let _ = st.store.read().unwrap().save(&cfg.index_path());
+                    last_save = Instant::now();
+                }
+            }
+        }
+
+        let save_res = st.store.read().unwrap().save(&cfg.index_path());
+        if let Ok(()) = &save_res {
+            let total_files = st.store.read().unwrap().file_count();
+            send(&FromPlugin::Say {
+                text: if cfg.is_ru() {
+                    format!("Индексация завершена: обновлено {indexed}, всего в индексе {total_files}.")
+                } else {
+                    format!("Indexing finished: updated {indexed}, total indexed {total_files}.")
+                },
+            });
+        }
+        finish_job(&st, &job_id, &title, &dest, &ctl, save_res);
+    });
+}
+
+fn report_job(id: &str, title: &str, dest: &Path, phase: Phase, done: u64, total: u64, note: &str, error: &str) {
+    send(&FromPlugin::Job {
+        job: Job {
+            id: id.to_string(),
+            title: title.to_string(),
+            dest: dest.to_path_buf(),
+            phase,
+            done,
+            total,
+            note: note.to_string(),
+            error: error.to_string(),
+            ..Default::default()
+        },
+    });
+}
+
+fn finish_job(st: &State, id: &str, title: &str, dest: &Path, ctl: &JobControl, res: Result<(), String>) {
+    st.jobs.lock().unwrap().remove(id);
+    match res {
+        Ok(()) => report_job(id, title, dest, Phase::Done, 1, 1, "", ""),
+        Err(_) if ctl.cancelled.load(Ordering::Relaxed) => report_job(id, title, dest, Phase::Cancelled, 0, 0, "", ""),
+        Err(e) => report_job(id, title, dest, Phase::Failed, 0, 0, "", &e),
+    }
+}
+
+fn collect_targets(dir: Option<PathBuf>, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_dir()).collect();
+    if out.is_empty() {
+        if let Some(d) = dir.filter(|p| p.is_dir()) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn save_extra_folders(cfg: &Config, added: &[PathBuf]) {
+    let path = cfg.extra_folders_path();
+    let mut set: BTreeSet<PathBuf> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for p in added {
+        set.insert(p.clone());
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&set) {
+        let _ = fs::write(&path, json);
+    }
+}
+
+fn all_configured_folders(cfg: &Config) -> Vec<PathBuf> {
+    let mut set: BTreeSet<PathBuf> = cfg.folders.iter().cloned().collect();
+    if let Ok(s) = fs::read_to_string(cfg.extra_folders_path()) {
+        if let Ok(extra) = serde_json::from_str::<BTreeSet<PathBuf>>(&s) {
+            set.extend(extra);
+        }
+    }
+    set.into_iter().collect()
+}

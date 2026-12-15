@@ -163,6 +163,7 @@ impl Plugin {
             ToPlugin::Again { item, link } => self.queue.again(&item, &link),
             ToPlugin::Forget { item } => self.queue.forget(&item),
             ToPlugin::Wake => self.inbox(),
+            ToPlugin::Search { .. } => {}
         }
     }
 

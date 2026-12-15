@@ -3,6 +3,14 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.5.2] - 2026-12-15
+
+### Plugins & Semantic Search
+
+- **Search provider capability in `folderfox-plugin`:** added backward-compatible `Capability::Search`, `SearchHit`, `ToPlugin::Search`, and `FromPlugin::SearchResults` so signed plugins can answer semantic/content search queries without bloating the core binary.
+- **Semantic Search plugin (`semantic`, pure Rust):** new optional signed plugin powered by **EmbeddingGemma 2** (`ggml-org/embeddinggemma-2-GGUF`) and on-demand official `llama.cpp` binaries (Vulkan GPU with CPU fallback, SHA-256 verified). Indexes text, code, Office documents, PDFs, images, and video frames incrementally into a compact binary vector store (`index.bin`).
+- **Semantic mode in `Ctrl+P` (`QuickJump`):** when a search plugin is installed and active, `Ctrl+P` adds a **Files and folders / By meaning** toggle (`Tab`), displaying relevance `%`, matched line/timestamp location, and text snippet, with `Enter` to navigate and `Ctrl+Enter` to open in a split pane.
+
 ## [0.5.1] - 2026-12-14
 
 ### Features & UX

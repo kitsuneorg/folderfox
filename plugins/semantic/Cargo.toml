@@ -1,0 +1,20 @@
+[package]
+name = "folderfox-plugin-semantic"
+version = "0.1.0"
+edition = "2024"
+description = "Local multimodal semantic search for FolderFox (EmbeddingGemma 2)"
+license = "MIT"
+publish = false
+
+[dependencies]
+folderfox-plugin = { path = "../../crates/folderfox-plugin" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+ureq = { version = "3", default-features = false, features = ["rustls", "json", "gzip"] }
+sha2 = "0.11"
+base64 = "0.22"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+flate2 = "1.1"
+tar = "0.4"
+walkdir = "2.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }

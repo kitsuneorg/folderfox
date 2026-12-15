@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use folderfox_plugin::{API, Field, FromPlugin, MAX_LINE, Manifest, Permission, Phase, RESUME_FILE, ToPlugin, Values};
+use folderfox_plugin::{
+    API, Capability, Field, FromPlugin, MAX_LINE, Manifest, Permission, Phase, RESUME_FILE, SearchHit, ToPlugin, Values,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{tr, trf};
@@ -70,12 +72,20 @@ pub struct Offer {
     pub permissions: &'static [Permission],
 }
 
-pub const CATALOG: [Offer; 1] = [Offer {
-    id: "downloader",
-    name: "Загрузчик",
-    about: "Скачивает файлы в несколько потоков с докачкой, торренты, видео и галереи с сайтов. Принимает ссылки из браузера.",
-    permissions: &[Permission::Network, Permission::Files, Permission::Programs, Permission::Browser],
-}];
+pub const CATALOG: [Offer; 2] = [
+    Offer {
+        id: "downloader",
+        name: "Загрузчик",
+        about: "Скачивает файлы в несколько потоков с докачкой, торренты, видео и галереи с сайтов. Принимает ссылки из браузера.",
+        permissions: &[Permission::Network, Permission::Files, Permission::Programs, Permission::Browser],
+    },
+    Offer {
+        id: "semantic",
+        name: "Умный поиск",
+        about: "Локальный поиск по смыслу среди текстов, кода, документов, фото и медиа (EmbeddingGemma 2). Модель скачивается отдельно.",
+        permissions: &[Permission::Network, Permission::Files, Permission::Programs],
+    },
+];
 
 #[derive(Clone, Debug)]
 pub struct Installed {
@@ -490,6 +500,8 @@ struct Session {
 
 static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
 static SERIAL: AtomicU64 = AtomicU64::new(1);
+static SEARCH_SEQ: AtomicU64 = AtomicU64::new(1);
+static SEARCH_WAITERS: Mutex<BTreeMap<u64, mpsc::Sender<Result<Vec<SearchHit>, String>>>> = Mutex::new(BTreeMap::new());
 static EVENTS: OnceLock<futures::channel::mpsc::UnboundedSender<Event>> = OnceLock::new();
 /// What a plugin is told when it starts; kept in step with the settings.
 static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
@@ -604,6 +616,48 @@ pub fn wake(id: &str) {
     if folderfox_plugin::valid_id(id) {
         let id = id.to_string();
         std::thread::spawn(move || deliver(&id, ToPlugin::Wake));
+    }
+}
+
+/// First active, usable installed plugin that advertises [`Capability::Search`].
+pub fn search_plugin_id() -> Option<String> {
+    let setup = lock(&SETUP).clone()?;
+    list()
+        .iter()
+        .find(|p| {
+            p.usable()
+                && setup.prefs.active(&p.manifest.id)
+                && p.manifest.capabilities.contains(&Capability::Search)
+        })
+        .map(|p| p.manifest.id.clone())
+}
+
+/// Runs a blocking semantic search against the active search plugin. Call off the UI thread.
+pub fn search(query: &str, root: Option<PathBuf>, limit: usize, timeout: Duration) -> Result<Vec<SearchHit>, String> {
+    let Some(plugin_id) = search_plugin_id() else {
+        return Err(tr("Плагин умного поиска не установлен или выключен").into());
+    };
+    let req_id = SEARCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel();
+    lock(&SEARCH_WAITERS).insert(req_id, tx);
+    let send_res = deliver(
+        &plugin_id,
+        ToPlugin::Search { id: req_id, query: query.to_string(), root, limit: limit.clamp(1, 200) },
+    );
+    if let Err(e) = send_res {
+        lock(&SEARCH_WAITERS).remove(&req_id);
+        return Err(e);
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            lock(&SEARCH_WAITERS).remove(&req_id);
+            Err(tr("Превышено время ожидания поиска").into())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            lock(&SEARCH_WAITERS).remove(&req_id);
+            Err(tr("Плагин не отвечает").into())
+        }
     }
 }
 
@@ -756,6 +810,12 @@ fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, 
                     return;
                 }
             }
+            Ok(FromPlugin::SearchResults { id: req_id, items, error }) => {
+                if let Some(tx) = lock(&SEARCH_WAITERS).remove(&req_id) {
+                    let res = if error.is_empty() { Ok(items) } else { Err(error) };
+                    let _ = tx.send(res);
+                }
+            }
             Err(_) => {}
         }
     }
@@ -819,14 +879,20 @@ pub(crate) mod tests {
 
     #[test]
     fn the_catalogue_tells_what_the_plugin_says() {
-        let m = Manifest::parse(include_str!("../plugins/downloader/plugin.json")).unwrap();
-        let offer = CATALOG.iter().find(|o| o.id == m.id).unwrap();
-        assert!(crate::plugin_updates::app_is(&m.min_app), "{}", m.min_app);
-        assert_eq!(m.permissions, offer.permissions);
-        assert_eq!((m.name.get("ru"), m.about.get("ru")), (offer.name, offer.about));
+        let manifests = [
+            include_str!("../plugins/downloader/plugin.json"),
+            include_str!("../plugins/semantic/plugin.json"),
+        ];
         let english = include_str!("../i18n/en.tsv");
-        for (ru, en) in [(offer.name, m.name.get("en")), (offer.about, m.about.get("en"))] {
-            assert!(english.lines().any(|l| l.split_once('\t') == Some((ru, en))), "{ru}");
+        for raw in manifests {
+            let m = Manifest::parse(raw).unwrap();
+            let offer = CATALOG.iter().find(|o| o.id == m.id).unwrap();
+            assert!(crate::plugin_updates::app_is(&m.min_app), "{}", m.min_app);
+            assert_eq!(m.permissions, offer.permissions);
+            assert_eq!((m.name.get("ru"), m.about.get("ru")), (offer.name, offer.about));
+            for (ru, en) in [(offer.name, m.name.get("en")), (offer.about, m.about.get("en"))] {
+                assert!(english.lines().any(|l| l.split_once('\t') == Some((ru, en))), "{ru}");
+            }
         }
     }
 

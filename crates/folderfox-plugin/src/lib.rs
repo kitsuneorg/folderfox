@@ -108,6 +108,29 @@ pub struct Field {
     pub links: bool,
 }
 
+/// Optional capabilities a plugin provides beyond actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Capability {
+    /// Answers semantic/content search queries (`ToPlugin::Search` -> `FromPlugin::SearchResults`).
+    Search,
+}
+
+/// One search match returned by a plugin with [`Capability::Search`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchHit {
+    pub path: PathBuf,
+    /// Similarity score in `0.0..=1.0` (higher is better).
+    pub score: f32,
+    /// Content kind label (e.g. "text", "code", "pdf", "image", "audio", "video").
+    pub kind: String,
+    /// Short matched excerpt or caption.
+    pub snippet: String,
+    /// Optional location inside the file (e.g. "p. 3", "01:24").
+    pub location: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub api: u32,
@@ -122,6 +145,8 @@ pub struct Manifest {
     pub min_app: String,
     #[serde(default)]
     pub permissions: Vec<Permission>,
+    #[serde(default)]
+    pub capabilities: Vec<Capability>,
     #[serde(default)]
     pub actions: Vec<Action>,
     #[serde(default)]
@@ -206,6 +231,15 @@ pub enum ToPlugin {
     Forget { item: String },
     /// Something was left for the plugin in its data folder.
     Wake,
+    /// Query a plugin with [`Capability::Search`].
+    Search {
+        id: u64,
+        query: String,
+        #[serde(default)]
+        root: Option<PathBuf>,
+        #[serde(default)]
+        limit: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +301,14 @@ pub enum FromPlugin {
     /// Nothing left to do. `seen`: messages taken so far, so that FolderFox
     /// does not stop a plugin it has just written to.
     Idle { seen: u64 },
+    /// Reply to [`ToPlugin::Search`].
+    SearchResults {
+        id: u64,
+        #[serde(default)]
+        items: Vec<SearchHit>,
+        #[serde(default)]
+        error: String,
+    },
 }
 
 /// Writes one message; false once FolderFox is gone.

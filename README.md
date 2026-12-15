@@ -112,7 +112,7 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 ### Search, Clouds & Plugins
 - **Instant disk search (`Ctrl+E`)**: built-in trigram index (compressed blocks, millisecond queries), plus [Everything](https://www.voidtools.com/) (Windows), `plocate` (Linux), `fzf`, or folder walk.
 - **Clouds & remote servers as folders**: **S3**, **SFTP** (with `~/.ssh/config` aliases, keys & `ProxyJump`), **FTP/FTPS**, **WebDAV / Nextcloud**, **Immich**, and **Cloudreve**, plus SMB/NFS/GVfs/sshfs.
-- **Signed plugins** (Settings → Plugins): isolated add-ons verified against the release key before every launch. Ships with **Downloader** (HTTP, yt-dlp, gallery-dl, aria2 torrents, browser extension, `Ctrl+J` Downloads tab).
+- **Signed plugins** (Settings → Plugins): isolated add-ons verified against the release key before every launch. Ships with **Downloader** (HTTP, yt-dlp, gallery-dl, aria2 torrents, browser extension, `Ctrl+J` Downloads tab) and **Semantic Search** (local multimodal search by meaning via EmbeddingGemma 2 + `llama.cpp`, integrated into `Ctrl+P`).
 
 ### Windows and Linux
 
@@ -293,7 +293,7 @@ It connects to the network only for:
 - plugins you install: the package and the signed list of plugin versions
   come from the GitHub releases of this repository; with plugins installed
   and their updates on, the list is fetched once a day. The downloader connects to the links you give it and fetches
-  yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg.
+  yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg. The Semantic Search plugin downloads the EmbeddingGemma 2 GGUF model from Hugging Face and `llama.cpp` binaries from GitHub only when you trigger a download or index; all indexing and search runs locally.
 
 The browser extension sends links only to FolderFox on this computer. The list
 of files and the button over videos need access to the sites you open; they are
