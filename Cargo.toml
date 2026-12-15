@@ -111,6 +111,7 @@ dhat-heap = ["dep:dhat"]
 
 # Simulated windows and clicks for UI tests; never part of a release build.
 [dev-dependencies]
+tempfile = "3"
 # Signing packages in the tests of the plugins.
 base64 = "0.22"
 blake2 = "0.11"

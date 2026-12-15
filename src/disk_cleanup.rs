@@ -234,30 +234,21 @@ fn append_log(config: Option<&Path>, plan: &CleanupPlan, out: &CleanupOutcome, p
 mod tests {
     use super::*;
 
-    struct Sandbox(PathBuf);
+    struct Sandbox(tempfile::TempDir);
 
     impl Sandbox {
         fn new() -> Self {
-            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-            let root = std::env::temp_dir().join(format!("folderfox-cleanup-{}-{nonce}", std::process::id()));
-            fs::create_dir(&root).unwrap();
-            Self(root)
+            Self(tempfile::tempdir().unwrap())
         }
 
         fn file(&self, name: &str) -> PathBuf {
-            let path = self.0.join(name);
+            let path = self.0.path().join(name);
             fs::write(&path, b"abc").unwrap();
             path
         }
 
         fn remove(&self, plan: &CleanupPlan) -> CleanupOutcome {
-            execute(plan, true, |_| panic!("unexpected trash call"), Some(&self.0))
-        }
-    }
-
-    impl Drop for Sandbox {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            execute(plan, true, |_| panic!("unexpected trash call"), Some(self.0.path()))
         }
     }
 
@@ -265,7 +256,7 @@ mod tests {
     fn bounded_plan() {
         let dir = Sandbox::new();
         let paths: Vec<_> = (0..=MAX_PLAN_ITEMS).map(|id| dir.file(&id.to_string())).collect();
-        let plan = build_plan(&dir.0, &paths, None);
+        let plan = build_plan(dir.0.path(), &paths, None);
         assert!(plan.truncated);
         assert_eq!(plan.items.len(), MAX_PLAN_ITEMS);
         assert_eq!(plan.skipped, 1);
@@ -277,8 +268,8 @@ mod tests {
         let dir = Sandbox::new();
         let other = Sandbox::new();
         let file = dir.file("one");
-        let paths = [dir.0.clone(), other.file("two"), file.clone(), file];
-        let plan = build_plan(&dir.0, &paths, None);
+        let paths = [dir.0.path().to_path_buf(), other.file("two"), file.clone(), file];
+        let plan = build_plan(dir.0.path(), &paths, None);
         assert_eq!(plan.items.len(), 1);
         assert_eq!(plan.skipped, 3);
     }
@@ -290,10 +281,10 @@ mod tests {
         let dir = Sandbox::new();
         let other = Sandbox::new();
         let target = other.file("target");
-        let link = dir.0.join("link");
-        symlink(&other.0, &link).unwrap();
+        let link = dir.0.path().join("link");
+        symlink(other.0.path(), &link).unwrap();
         let candidate = dir.file("candidate");
-        let plan = build_plan(&dir.0, &[link.clone(), link.join("target"), candidate.clone()], None);
+        let plan = build_plan(dir.0.path(), &[link.clone(), link.join("target"), candidate.clone()], None);
         assert_eq!(plan.items.len(), 1);
         fs::remove_file(&candidate).unwrap();
         symlink(&target, &candidate).unwrap();
@@ -309,10 +300,10 @@ mod tests {
         let dir = Sandbox::new();
         let other = Sandbox::new();
         let target = other.file("keep");
-        let folder = dir.0.join("folder");
+        let folder = dir.0.path().join("folder");
         fs::create_dir(&folder).unwrap();
-        std::os::unix::fs::symlink(&other.0, folder.join("link")).unwrap();
-        let plan = build_plan(&dir.0, std::slice::from_ref(&folder), None);
+        std::os::unix::fs::symlink(other.0.path(), folder.join("link")).unwrap();
+        let plan = build_plan(dir.0.path(), std::slice::from_ref(&folder), None);
         assert_eq!(dir.remove(&plan).deleted, 1);
         assert!(!folder.exists());
         assert!(target.exists());
@@ -322,7 +313,7 @@ mod tests {
     fn modified_before_delete() {
         let dir = Sandbox::new();
         let file = dir.file("changed");
-        let plan = build_plan(&dir.0, std::slice::from_ref(&file), None);
+        let plan = build_plan(dir.0.path(), std::slice::from_ref(&file), None);
         fs::write(&file, b"longer").unwrap();
         let result = dir.remove(&plan);
         assert_eq!((result.deleted, result.skipped, result.freed_bytes), (0, 1, 0));
@@ -335,7 +326,7 @@ mod tests {
         let dir = Sandbox::new();
         let good = dir.file("good");
         let changed = dir.file("changed");
-        let plan = build_plan(&dir.0, &[good.clone(), changed.clone()], None);
+        let plan = build_plan(dir.0.path(), &[good.clone(), changed.clone()], None);
         fs::write(&changed, b"other").unwrap();
         let result = execute(
             &plan,
@@ -344,7 +335,7 @@ mod tests {
                 assert_eq!(paths, std::slice::from_ref(&good));
                 Err("cancelled".into())
             },
-            Some(&dir.0),
+            Some(dir.0.path()),
         );
         assert_eq!((result.deleted, result.skipped), (0, 2));
         assert_eq!(result.errors.len(), 2);
@@ -355,7 +346,7 @@ mod tests {
     fn same_size_rewrite_with_changed_time_is_skipped() {
         let dir = Sandbox::new();
         let file = dir.file("rewrite");
-        let plan = build_plan(&dir.0, std::slice::from_ref(&file), None);
+        let plan = build_plan(dir.0.path(), std::slice::from_ref(&file), None);
         fs::write(&file, b"xyz").unwrap();
         fs::File::options()
             .write(true)
@@ -372,7 +363,7 @@ mod tests {
     fn replacement_with_matching_size_and_time_is_skipped() {
         let dir = Sandbox::new();
         let file = dir.file("original");
-        let plan = build_plan(&dir.0, std::slice::from_ref(&file), None);
+        let plan = build_plan(dir.0.path(), std::slice::from_ref(&file), None);
         let modified = fs::metadata(&file).unwrap().modified().unwrap();
         let other = dir.file("replacement");
         fs::File::options()
@@ -390,15 +381,15 @@ mod tests {
     fn successful_trash_does_not_claim_reclaimed_space() {
         let dir = Sandbox::new();
         let file = dir.file("move");
-        let plan = build_plan(&dir.0, std::slice::from_ref(&file), None);
+        let plan = build_plan(dir.0.path(), std::slice::from_ref(&file), None);
         let result = execute(
             &plan,
             false,
             |batch| {
                 assert_eq!(batch, std::slice::from_ref(&file));
-                fs::rename(&file, dir.0.join("trash")).map_err(|e| e.to_string())
+                fs::rename(&file, dir.0.path().join("trash")).map_err(|e| e.to_string())
             },
-            Some(&dir.0),
+            Some(dir.0.path()),
         );
         assert_eq!((result.deleted, result.skipped, result.freed_bytes), (1, 0, 0));
     }
@@ -407,12 +398,12 @@ mod tests {
     fn permanent_delete_appends_json_lines() {
         let dir = Sandbox::new();
         let file = dir.file("file");
-        let plan = build_plan(&dir.0, std::slice::from_ref(&file), Some(42));
+        let plan = build_plan(dir.0.path(), std::slice::from_ref(&file), Some(42));
         let result = dir.remove(&plan);
         assert_eq!((result.deleted, result.skipped, result.freed_bytes), (1, 0, 3));
         assert!(!file.exists());
         let log = result.log_path.unwrap();
-        assert_eq!(log, dir.0.join("cleanup-log.jsonl"));
+        assert_eq!(log, dir.0.path().join("cleanup-log.jsonl"));
         assert_eq!(dir.remove(&plan).skipped, 1);
         let lines: Vec<serde_json::Value> = fs::read_to_string(log)
             .unwrap()

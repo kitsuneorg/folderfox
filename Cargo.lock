@@ -4250,6 +4250,7 @@ dependencies = [
  "sha2 0.11.3",
  "stl_io",
  "tar",
+ "tempfile",
  "tobj",
  "ttf-parser",
  "ureq",
@@ -4281,6 +4282,7 @@ dependencies = [
  "ruzstd",
  "sevenz-rust2",
  "tar",
+ "tempfile",
  "zip",
 ]
 

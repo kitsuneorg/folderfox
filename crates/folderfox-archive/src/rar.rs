@@ -211,18 +211,15 @@ mod collision_tests {
     }
 
     fn check(inner: &str, cancel: bool) {
-        use std::time::UNIX_EPOCH;
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let d = std::env::temp_dir().join(format!("ff-rar-{}-{unique}", std::process::id()));
-        std::fs::create_dir(&d).unwrap();
-        let out = d.join("out");
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("out");
         std::fs::create_dir(&out).unwrap();
         let old = out.join("report.txt");
         let copy = out.join("report (2).txt");
         std::fs::write(&old, b"old").unwrap();
         // rarchive accepts ZIP. Exercise this module's extract and Sink,
         // including cancellation after creation, independently of the codec.
-        let archive = d.join("fixture.zip");
+        let archive = d.path().join("fixture.zip");
         let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
         writer.start_file("report.txt", zip::write::SimpleFileOptions::default()).unwrap();
         writer.write_all(b"new").unwrap();
@@ -233,7 +230,7 @@ mod collision_tests {
         let kept = std::fs::read(&old).ok();
         let created = std::fs::read(&copy).ok();
         let count = std::fs::read_dir(&out).unwrap().count();
-        std::fs::remove_dir_all(&d).unwrap();
+        d.close().unwrap();
         assert_eq!(kept.as_deref(), Some(&b"old"[..]), "existing file must survive");
         if cancel {
             assert_eq!(result.unwrap_err(), crate::CANCELLED);
