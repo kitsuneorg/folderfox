@@ -108,6 +108,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("ZoomReset", "Автомасштаб интерфейса", "Вид и поиск", WS, ["ctrl-0"], ZoomReset),
         def!("OpenPalette", "Палитра команд", "Вид и поиск", WS, ["ctrl-shift-p", "ctrl-k"], OpenPalette),
         def!("QuickJumpOpen", "Перейти к папке", "Навигация", WS, ["ctrl-p"], QuickJumpOpen),
+        def!("OpenSemanticSearch", "Умный поиск (по смыслу)", "Вид и поиск", WS, ["ctrl-alt-f"], OpenSemanticSearch),
         def!("OpenTerminal", "Терминал здесь", "Файлы", WS, ["ctrl-`", "f4"], OpenTerminal),
         def!("ToggleFolderSizes", "Размеры папок", "Вид и поиск", WS, ["ctrl-shift-s"], ToggleFolderSizes),
         def!("ComparePanes", "Сравнить панели", "Вкладки и панели", WS, ["ctrl-shift-d"], ComparePanes),

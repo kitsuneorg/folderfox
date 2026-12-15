@@ -13,6 +13,7 @@ macro_rules! prof_scope {
 mod about;
 mod parent_columns;
 mod recent_files;
+mod semantic_ui;
 mod trash;
 #[cfg(target_os = "linux")]
 mod clipboard_serve;

@@ -978,6 +978,18 @@ impl Workspace {
                             .named_tooltip(tr("Инструменты"))
                             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
                                 menu = menu.min_w(crate::ui::s(230.));
+                                if crate::plugins::search_plugin_id().is_some() {
+                                    let ws = ws_menu.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(tr("Умный поиск…"))
+                                            .icon(Lucide::ScanEye)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = ws.update(cx, |this, cx| {
+                                                    this.on_open_semantic_search(&OpenSemanticSearch, window, cx)
+                                                });
+                                            }),
+                                    );
+                                }
                                 if dl_offered {
                                     let ws = ws_menu.clone();
                                     menu = menu.item(

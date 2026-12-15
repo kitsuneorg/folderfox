@@ -5,8 +5,9 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 
 ## [0.5.3] - 2026-12-15
 
-### Fixes (Linux & UI)
+### Features & Fixes (Linux, Semantic Search & UI)
 
+- **Dedicated Semantic Search window (`Ctrl+Alt+F`):** two-column DigUp-style modal (accessible from the toolbar, Tools menu, `Ctrl+Alt+F`, or `Ctrl+P`) with modality filter chips (`All / Text / Code / Documents / Photos / Media`), scope toggle (`Everywhere / Current folder`), matched location & excerpt card, and a live embedded `Preview` pane that updates as you browse results.
 - **Linux clipboard file pasting:** disabled `wl-clipboard-rs` automatic text mirroring (`omit_additional_text_mime_types(true)`) so `file:///...` URIs no longer leak into `text/plain;charset=utf-8` / `UTF8_STRING`; matched Thunar's MIME set and target ordering on both Wayland and X11.
 - **`Backspace` & text-input focus:** excluded `Input` from `FilePane` (`FilePane && !Input`) and `Undo`/`Redo` (`Workspace && !Input`) key contexts and guarded `GoUp` when a dialog is open, so `Backspace` deletes text normally in all inputs instead of navigating to the parent folder.
 - **Folder/file creation from context menu on Linux:** fixed context menu `DismissEvent` stealing focus back from newly opened dialogs ("New folder", "New file", "Rename"), routed "New folder" directly to the pane, focused name inputs via `InputState::focus`, and guarded `NewFolder` on `folderfox:home`.

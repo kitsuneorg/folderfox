@@ -939,6 +939,8 @@ fn record_transfer(entry: crate::history::UndoEntry) {
     if let UndoEntry::Move(pairs) | UndoEntry::MoveMerge { moves: pairs, .. } = inner {
         crate::tags::queue_moves(pairs);
     }
+    #[cfg(test)]
+    let _history_guard = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     crate::history::record(entry);
 }
 

@@ -2451,3 +2451,17 @@ WebDAV: неподдерживаемый редирект или слишком 
 Файлы и папки	Files and folders
 По смыслу	By meaning
 ↑↓ — выбор · Tab — по смыслу · Enter — перейти · Ctrl+Enter — в сплит	↑↓ — select · Tab — by meaning · Enter — open · Ctrl+Enter — split
+В папке	Show in folder
+В сплите	Open in split
+Везде	Everywhere
+Все	All
+Медиа	Media
+Окно с превью	Preview window
+Опишите файл, сцену, документ или смысл…	Describe a file, scene, document, or idea…
+Совпадение	Match
+Текущая папка	Current folder
+Умный поиск  {}	Semantic Search  {}
+Умный поиск (по смыслу)	Semantic Search (by meaning)
+Умный поиск…	Semantic Search…
+Установите и включите плагин «Умный поиск» в Настройки → Плагины	Install and enable the "Semantic Search" plugin in Settings → Plugins
+↑↓ — выбор · Enter — открыть · Alt+Enter — в папке · Ctrl+Enter — в сплите · Esc — закрыть	↑↓ — select · Enter — open · Alt+Enter — reveal · Ctrl+Enter — split · Esc — close

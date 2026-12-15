@@ -74,6 +74,7 @@ gpui_kit::actions!(
         ZoomOut,
         ZoomReset,
         QuickJumpOpen,
+        OpenSemanticSearch,
         OpenTerminal,
         ToggleFolderSizes,
         ComparePanes,
@@ -1052,6 +1053,11 @@ impl Workspace {
         self.recent_net.truncate(10);
     }
 
+    pub(crate) fn on_open_semantic_search(&mut self, _: &OpenSemanticSearch, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.pane().read(cx).path.clone();
+        crate::semantic_ui::open(root, cx.entity().downgrade(), window, cx);
+    }
+
     fn on_quick_jump(&mut self, _: &QuickJumpOpen, window: &mut Window, cx: &mut Context<Self>) {
         let mut items: Vec<PathBuf> = Vec::new();
         let mut push = |p: &PathBuf| {
@@ -1515,7 +1521,7 @@ impl Workspace {
         });
     }
 
-    fn pane(&self) -> &Entity<FilePane> {
+    pub(crate) fn pane(&self) -> &Entity<FilePane> {
         self.tabs[self.active].active()
     }
 
@@ -2164,7 +2170,7 @@ impl Workspace {
 
     /// Splits the active pane in the current tab along `axis` (Horizontal = side-by-side,
     /// Vertical = stacked), opening `path` in the newly created leaf. Supports arbitrary nesting.
-    fn split_active_pane(
+    pub(crate) fn split_active_pane(
         &mut self,
         axis: folderfox_core::split_tree::SplitAxis,
         path: PathBuf,
@@ -2756,7 +2762,7 @@ impl Workspace {
         }
     }
 
-    fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.pane().update(cx, |pane, cx| pane.navigate(path, window, cx));
     }
 
@@ -3775,6 +3781,18 @@ impl Workspace {
                             Animation::new(crate::motion::FAST).with_easing(crate::motion::ease),
                             |d, t| d.opacity(t),
                         ),
+                )
+            })
+            .when(crate::plugins::search_plugin_id().is_some(), |d| {
+                d.child(
+                    Button::new("tb-semantic-btn")
+                        .ghost()
+                        .small()
+                        .icon(Lucide::ScanEye)
+                        .named_tooltip(trf("Умный поиск  {}", &[&keymap::shortcut("OpenSemanticSearch", cx)]))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_open_semantic_search(&OpenSemanticSearch, window, cx);
+                        })),
                 )
             })
             .map(|bar| {
@@ -4811,6 +4829,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_create_test_data))
             .on_action(cx.listener(Self::on_pin_folder))
             .on_action(cx.listener(Self::on_quick_jump))
+            .on_action(cx.listener(Self::on_open_semantic_search))
             .on_action(cx.listener(Self::on_palette))
             .on_action(cx.listener(Self::on_open_terminal))
             .on_action(cx.listener(Self::on_compare))
@@ -5804,6 +5823,20 @@ impl Render for QuickJump {
                                 .icon(Lucide::Search)
                                 .label(tr("По смыслу"))
                                 .on_click(cx.listener(|this, _, _, cx| this.set_semantic_mode(true, cx))),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("jump-open-sem-full")
+                                .xsmall()
+                                .ghost()
+                                .icon(Lucide::ScanEye)
+                                .label(tr("Окно с превью"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let root = this.root.clone();
+                                    let ws = this.workspace.clone();
+                                    window.close_dialog(cx);
+                                    crate::semantic_ui::open(root, ws, window, cx);
+                                })),
                         ),
                 )
             })
