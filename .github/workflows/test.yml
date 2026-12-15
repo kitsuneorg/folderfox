@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest]
+        os: [blacksmith-32vcpu-ubuntu-2404, blacksmith-32vcpu-windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 150 || 90 }}
     env:
