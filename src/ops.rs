@@ -753,9 +753,16 @@ pub fn open_terminal(dir: &Path, custom: Option<&str>) -> Result<(), String> {
         candidates.push(with("alacritty", &["--working-directory"]));
         candidates.push(with("wezterm", &["start", "--cwd"]));
         candidates.push(with("ghostty", &["--working-directory"]));
+        candidates.push(with("rio", &["--working-dir"]));
         candidates.push(with("konsole", &["--workdir"]));
+        candidates.push(with("kgx", &["--working-directory"]));
         candidates.push(with("gnome-terminal", &["--working-directory"]));
+        candidates.push(with("ptyxis", &["--new-window", "--working-directory"]));
         candidates.push(with("xfce4-terminal", &["--working-directory"]));
+        candidates.push(with("tilix", &["--working-directory"]));
+        candidates.push(with("terminator", &["--working-directory"]));
+        candidates.push(with("mate-terminal", &["--working-directory"]));
+        candidates.push(with("lxterminal", &["--working-directory"]));
         for t in ["x-terminal-emulator", "xterm"] {
             candidates.push((t.into(), vec![]));
         }

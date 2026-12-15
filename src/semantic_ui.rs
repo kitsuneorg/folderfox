@@ -72,6 +72,7 @@ pub fn open(root: PathBuf, workspace: WeakEntity<Workspace>, window: &mut Window
         dialog
             .title(tr("Умный поиск"))
             .w(crate::ui::s(980.))
+            .on_ok(|_, _, _| false)
             .child(view.clone())
     });
 }

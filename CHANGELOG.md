@@ -3,6 +3,14 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.5.4] - 2026-12-15
+
+### Fixes & Improvements
+
+- **Linux dialogs (`New Folder`, `New File`, `Rename`, `Semantic Search`):** fixed `Enter` silently closing the dialog before `commit_name` could run (`Dialog::on_ok` returned `true` by default in `gpui-base 0.13`, clearing `name_input` before `InputEvent::PressEnter` ran).
+- **Accurate editor & terminal detection (Linux & Windows):** stopped misidentifying OpenZFS's `/sbin/zed` / `/usr/sbin/zed` daemon as the Zed code editor; verified Unix executable bits in `PATH`; added detection for `vim`, `nvim`, `hx` (Helix), `nano`, `micro`, `gvim`, `neovide`, `nvim-qt`, JetBrains IDEs, and Flatpak editors; auto-wrapped TUI editors (`vim`/`nvim`/`hx`/`nano`/`micro`) in the detected Linux terminal on launch; expanded terminal detection (`Windows Terminal`, `Rio`, `GNOME Console (kgx)`, `Ptyxis`, `Tilix`, `Terminator`, `MATE Terminal`, `LXTerminal`, `Sakura`, `URxvt`).
+- **Dependency updates:** updated 21 safe patch/minor crates (`tar 0.4.47`, `rarchive 0.1.2`, `lzma-rust2 0.26.1`, `ppmd-rust 1.6.0`, `wgpu 30.0.2`, `tokio 1.54.2`, `gpui-fast-* 0.1.23`, `indexmap 2.15.0`, `tracing*`, etc.) without pulling in `aws-lc-sys`/`cmake`.
+
 ## [0.5.3] - 2026-12-15
 
 ### Features & Fixes (Linux, Semantic Search & UI)

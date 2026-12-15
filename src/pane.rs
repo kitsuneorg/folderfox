@@ -4536,9 +4536,14 @@ impl FilePane {
                 }
             };
             let (on_esc, on_closed, on_cancel_btn) = (forget.clone(), forget.clone(), forget);
+            let pane_enter = pane.clone();
             dialog
                 .title(title)
                 .w(crate::ui::s(420.))
+                .on_ok(move |_, window, cx| {
+                    let _ = pane_enter.update(cx, |pane, cx| pane.commit_name(None, window, cx));
+                    false
+                })
                 .on_cancel(move |_, _, cx| {
                     on_esc(cx);
                     true
