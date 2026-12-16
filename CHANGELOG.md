@@ -3,6 +3,16 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.5.5] - 2026-12-16
+
+### Security, Reliability & Audit Fixes
+
+- **Startup & Markdown safety:** switched CLI parsing to `args_os()` so non-UTF-8 Linux paths never crash at startup; fixed UTF-8 byte-slice panic on multibyte Markdown URLs; hardened external Markdown link confirmation (`open_centered`, `DialogId`, `Enter` via `.on_ok`).
+- **Dialogs, shortcuts & UI responsiveness:** fixed archive password dialog focus and `Enter` submit; resolved default shortcut collisions (`QuickConvert` → `Ctrl+Alt+Q`, `SplitVertical` → `Ctrl+Alt+V`) and preserved defaults when invalid keys are stripped from `keymap.json`; made Tab Search live-filter on typing and open on `Enter`; moved settings import staging, cloud keychain calls (with 5s `secret-tool` timeout), preview thumbnail/info prep, and context-menu selection probes off the UI thread; cached settings page disk lookups; fixed file-compare Curtain alignment, image decode limits, and `RenderImage` GPU cleanup; ensured closing a LocalSend offer via `Esc`/close immediately rejects and clears pending state.
+- **Archives, file ops & Linux trash:** created archive/conversion/rotation temp files exclusively (`create_new` + `O_NOFOLLOW`), refused silent plaintext appends into encrypted ZIPs without a password, fixed copying folders into symlinked destination directories, hardened cross-device (`EXDEV`) Linux trash restore and payload-first trash emptying, enforced preview byte limits on RAR extraction, blocked `".. "` trailing-dot/space archive paths on Windows, and reported parallel ZIP worker open errors.
+- **Cloud & Windows hardening:** disabled automatic redirects on Immich API calls (`x-api-key` never leaks cross-origin) and verified `2xx` responses on downloads; fixed `with_scheme` host/IP parsing (`localhost.evil.com` no longer downgraded to HTTP) and non-ASCII `parse_http_date` panics; added backup-swap rollback on Cloudreve overwrites, pre-rename checks on FTP, streaming byte limits on cloud thumbnails, SFTP symlink-loop protection, and case-sensitive remote path comparison; hardened Windows virtual paste (`vfiles`), Recycle Bin `$I` restore validation, `desktop.ini` 64 KiB read cap, USN `nameindex` subdirectory retention, `DllCanUnloadNow` refcounting, silent `--all-users` uninstall cleanup, and multi-install `update_state.json` isolation.
+- **Plugins (`semantic` & `downloader`) & CI:** fixed `semantic` model downloads on moderate connections (`timeout_per_read` + `timeout_recv_response` + HTTP 416 resume), added single-flight locking, `index.bin` bounds validation and atomic save, `--api-key` auth for `llama-server`, inactivity `Idle` reporting, stale chunk cleanup, and bounded `pdftotext` stdout; prevented duplicate plugin spawns during shutdown and replaced per-keystroke search threads with a single latest-wins worker; added `timeout_per_read`, process-group `SIGKILL`, and atomic inbox claim in `downloader`; upgraded CI to `cargo-nextest` with faster release builds (`codegen-units = 16`) on standard GitHub runners.
+
 ## [0.5.4] - 2026-12-15
 
 ### Fixes & Improvements

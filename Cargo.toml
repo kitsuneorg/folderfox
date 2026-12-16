@@ -18,7 +18,7 @@ members = [
 
 [package]
 name = "folderfox"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"
@@ -167,7 +167,7 @@ windows = { version = "0.101", features = [
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = true
 # unwind: STEP tessellation (truck) may panic on odd geometry; caught per shell.
 panic = "unwind"

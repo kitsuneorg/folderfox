@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [blacksmith-8vcpu-ubuntu-2404, blacksmith-8vcpu-windows-2025]
+        os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ contains(matrix.os, 'windows') && 150 || 90 }}
     env:
@@ -43,6 +43,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          shared-key: "test-${{ matrix.os }}"
           cache-on-failure: true
       - uses: taiki-e/install-action@nextest
       - name: Clippy
@@ -70,5 +71,7 @@ jobs:
         timeout-minutes: 10
         run: cargo test --doc --workspace --locked
       # Verify release-mode compilation (catches #[cfg(not(debug_assertions))] issues on every PR).
+      # Windows release compilation is already verified by build.yml on tags/manual runs.
       - name: Release check
+        if: runner.os == 'Linux'
         run: cargo check --workspace --release --locked
