@@ -505,4 +505,63 @@ mod tests {
         assert_eq!(display("ctrl-\\"), "Ctrl+\\");
         assert_eq!(display("f5"), "F5");
     }
+
+    #[test]
+    fn pane_and_undo_bindings_exclude_input_context() {
+        let defs = super::actions();
+        for id in ["GoUp", "DeleteToTrash", "Undo", "Redo", "SelectAll", "CopyFiles", "CutFiles", "PasteFiles"] {
+            let def = defs.iter().find(|a| a.id == id).unwrap_or_else(|| panic!("missing action {id}"));
+            assert!(
+                def.context.contains("!Input"),
+                "action {id} must exclude Input context, got {:?}",
+                def.context
+            );
+        }
+    }
+
+    #[::gpui::test]
+    fn backspace_in_focused_input_does_not_trigger_go_up(cx: &mut ::gpui::TestAppContext) {
+        use gpui_kit::component::input::{Input, InputState};
+        use gpui_kit::*;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        crate::test_support::init_app(cx);
+        let go_up_fired = Rc::new(Cell::new(false));
+        let flag = go_up_fired.clone();
+
+        struct InputInsidePane {
+            input: Entity<InputState>,
+            go_up_fired: Rc<Cell<bool>>,
+        }
+
+        impl Render for InputInsidePane {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let flag = self.go_up_fired.clone();
+                div()
+                    .key_context("FilePane")
+                    .on_action(move |_: &crate::pane::GoUp, _w, _cx| {
+                        flag.set(true);
+                    })
+                    .child(Input::new(&self.input))
+            }
+        }
+
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            input.update(cx, |s, cx| {
+                s.set_value("hello", window, cx);
+                s.focus(window, cx);
+            });
+            InputInsidePane { input, go_up_fired: flag }
+        });
+
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("end backspace");
+        vcx.run_until_parked();
+
+        assert!(!go_up_fired.get(), "GoUp must not fire when Input is focused");
+        let value = view.read_with(vcx, |v, cx| v.input.read(cx).value().to_string());
+        assert_eq!(value, "hell", "Backspace must delete a character inside the focused Input");
+    }
 }

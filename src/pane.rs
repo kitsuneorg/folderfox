@@ -7403,4 +7403,66 @@ mod grid_cache_tests {
         });
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[::gpui::test]
+    fn new_folder_dialog_enter_creates_folder_and_invalid_keeps_open(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+
+        let pane_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let slot = pane_slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(path.clone(), window, cx));
+            *slot.borrow_mut() = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = pane_slot.borrow().clone().unwrap();
+        vcx.run_until_parked();
+
+        // Open New Folder dialog and verify input is focused.
+        vcx.update(|window, cx| {
+            pane.update(cx, |p, cx| p.on_new_folder(&NewFolder, window, cx));
+        });
+        vcx.run_until_parked();
+
+        let input = pane.read_with(vcx, |p, _| {
+            assert!(p.name_dialog.is_some(), "NewFolder must open name dialog");
+            p.name_input.clone().expect("name_input must be set")
+        });
+
+        // Pressing Enter on an empty/whitespace name must keep the dialog open (`on_ok` returns false).
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.set_value("   ", window, cx);
+                s.focus(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        pane.read_with(vcx, |p, _| {
+            assert!(p.name_dialog.is_some(), "invalid name must keep the dialog open");
+        });
+
+        // Entering a valid folder name and pressing Enter must create the folder and close the dialog.
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.set_value("CreatedByTest", window, cx);
+                s.focus(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        assert!(
+            dir.path().join("CreatedByTest").is_dir(),
+            "Enter in NewFolder dialog must create the folder on disk"
+        );
+        pane.read_with(vcx, |p, _| {
+            assert!(p.name_dialog.is_none(), "dialog must close after folder creation");
+        });
+    }
 }

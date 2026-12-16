@@ -34,13 +34,18 @@ fn is_executable_file(p: &Path) -> bool {
     }
 }
 
-/// Full path of an executable program in PATH.
-pub fn in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+/// Full path of an executable program in an explicit `PATH`-style search list.
+pub(crate) fn find_in_path(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
         .filter(|d| d.is_absolute())
         .map(|d| d.join(name))
         .find(|p| is_executable_file(p))
+}
+
+/// Full path of an executable program in PATH.
+pub fn in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    find_in_path(name, &path)
 }
 
 /// On Linux, `/sbin/zed` and `/usr/sbin/zed` are the OpenZFS Event Daemon,
@@ -408,5 +413,44 @@ mod tests {
     fn zfs_event_daemon_is_not_zed_editor() {
         assert!(!super::is_real_zed_editor(std::path::Path::new("/sbin/zed")));
         assert!(!super::is_real_zed_editor(std::path::Path::new("/usr/sbin/zed")));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let zed_app_bin = tmp.path().join("zed.app").join("bin").join("zed");
+        std::fs::create_dir_all(zed_app_bin.parent().unwrap()).unwrap();
+        std::fs::write(&zed_app_bin, b"#!/bin/sh\n").unwrap();
+        assert!(super::is_real_zed_editor(&zed_app_bin));
+    }
+
+    #[test]
+    fn find_in_path_checks_executable_bit_and_finds_editors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let nvim = bin_dir.join("nvim");
+        let hx = bin_dir.join("hx");
+        let non_exec = bin_dir.join("vim");
+        std::fs::write(&nvim, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&hx, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&non_exec, b"not executable\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&nvim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&hx, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let path_var = std::env::join_paths([&bin_dir]).unwrap();
+        assert_eq!(super::find_in_path("nvim", &path_var), Some(nvim));
+        assert_eq!(super::find_in_path("hx", &path_var), Some(hx));
+        assert_eq!(super::find_in_path("missing-editor", &path_var), None);
+        #[cfg(unix)]
+        assert_eq!(
+            super::find_in_path("vim", &path_var),
+            None,
+            "non-executable files in PATH must be ignored on Unix"
+        );
     }
 }

@@ -135,24 +135,36 @@ fn report(ok: bool) -> i32 {
     if ok { 0 } else { 1 }
 }
 
+/// Wayland MIME targets in Thunar-compatible order. Plain-text targets always
+/// carry raw paths (`p.plain`), never `file:///...` URIs.
+pub(crate) fn wayland_targets(p: &Payloads) -> Vec<(&'static str, &[u8])> {
+    let mut out = Vec::with_capacity(4);
+    if let Some(uris) = &p.uri_list {
+        out.push(("text/uri-list", uris.as_slice()));
+    }
+    out.push(("x-special/gnome-copied-files", p.gnome.as_slice()));
+    out.push(("text/plain;charset=utf-8", p.plain.as_slice()));
+    out.push(("UTF8_STRING", p.plain.as_slice()));
+    out
+}
+
 /// Serves through the data-control protocol. False when it is unavailable
 /// (nothing was announced yet); true once served until the selection was lost.
 fn serve_wayland(p: &Payloads) -> bool {
     use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
-    let src = |bytes: &[u8], mime: MimeType| MimeSource { source: Source::Bytes(bytes.into()), mime_type: mime };
     let mut opts = Options::new();
     opts.foreground(true);
     // wl-clipboard-rs treats `text/uri-list` as text and would otherwise mirror
     // `file:///...` into `text/plain;charset=utf-8`, `UTF8_STRING`, `STRING` and
     // `TEXT`. Advertise the exact Thunar-compatible targets explicitly instead.
     opts.omit_additional_text_mime_types(true);
-    let mut sources = Vec::with_capacity(4);
-    if let Some(uris) = &p.uri_list {
-        sources.push(src(uris, MimeType::Specific("text/uri-list".into())));
-    }
-    sources.push(src(&p.gnome, MimeType::Specific("x-special/gnome-copied-files".into())));
-    sources.push(src(&p.plain, MimeType::Specific("text/plain;charset=utf-8".into())));
-    sources.push(src(&p.plain, MimeType::Specific("UTF8_STRING".into())));
+    let sources: Vec<MimeSource> = wayland_targets(p)
+        .into_iter()
+        .map(|(mime, bytes)| MimeSource {
+            source: Source::Bytes(bytes.into()),
+            mime_type: MimeType::Specific(mime.into()),
+        })
+        .collect();
     let prepared = opts.prepare_copy_multi(sources);
     let Ok(prepared) = prepared else { return false };
     report(true);
@@ -308,5 +320,25 @@ mod tests {
         big.resize(MAX_REQUEST_BYTES + 1, b'a');
         big.push(0);
         assert!(decode_request(&big).is_none());
+    }
+
+    #[test]
+    fn wayland_targets_keep_plain_paths_out_of_uri_list() {
+        let paths = vec![PathBuf::from("/home/user/1 день.pdf")];
+        let p = Payloads::build(&paths, false, true, crate::ops::uri_encode);
+        let targets = wayland_targets(&p);
+        let mimes: Vec<&str> = targets.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            mimes,
+            ["text/uri-list", "x-special/gnome-copied-files", "text/plain;charset=utf-8", "UTF8_STRING"]
+        );
+        for (mime, bytes) in targets {
+            let text = std::str::from_utf8(bytes).unwrap();
+            if matches!(mime, "text/plain;charset=utf-8" | "UTF8_STRING") {
+                assert_eq!(text, "/home/user/1 день.pdf", "{mime} must not contain file:// URI");
+            } else if mime == "text/uri-list" {
+                assert!(text.starts_with("file:///home/user/1%20") && text.ends_with("\r\n"));
+            }
+        }
     }
 }

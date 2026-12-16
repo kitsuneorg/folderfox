@@ -14,6 +14,8 @@ mod about;
 mod parent_columns;
 mod recent_files;
 mod semantic_ui;
+#[cfg(test)]
+mod test_support;
 mod trash;
 #[cfg(target_os = "linux")]
 mod clipboard_serve;

@@ -3267,7 +3267,7 @@ impl Preview {
                             }))
                             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.sheet_drag = None))
                             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.sheet_drag = None))
-                            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                                 if ev.modifiers.shift {
                                     let delta = ev.delta.pixel_delta(crate::ui::s(24.));
                                     let dx = if f32::from(delta.x).abs() > 0.1 { delta.x } else { delta.y };
@@ -3816,5 +3816,49 @@ mod thumb_cache_tests {
             assert!(c.map.is_empty());
             assert_eq!(c.bytes, 0);
         });
+    }
+
+    #[::gpui::test]
+    fn sheet_preview_has_horizontal_scroll_and_accepts_offset(cx: &mut ::gpui::TestAppContext) {
+        use crate::viewers::office::{Doc, Sheet};
+
+        crate::test_support::init_app(cx);
+        let sheet = Sheet {
+            name: "Wide".into(),
+            rows: vec![
+                (0..14).map(|i| format!("Header Column {i} with extra text")).collect(),
+                (0..14).map(|i| format!("Long cell value #{i} — 0123456789abcdef")).collect(),
+                (0..14).map(|i| format!("Row 2 col {i}")).collect(),
+            ],
+            styles: Vec::new(),
+            widths: Vec::new(),
+        };
+
+        let preview_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Preview>>>> = Default::default();
+        let slot = preview_slot.clone();
+        let win = cx.open_window(size(px(400.), px(300.)), move |window, cx| {
+            let preview = cx.new(|cx| {
+                let mut p = Preview::new(cx);
+                p.content = Content::Document {
+                    doc: Doc::Sheets(vec![sheet]),
+                    sheet: 0,
+                };
+                p
+            });
+            *slot.borrow_mut() = Some(preview.clone());
+            gpui_kit::component::Root::new(preview, window, cx)
+        });
+        let preview = preview_slot.borrow().clone().unwrap();
+        let vcx = &mut ::gpui::VisualTestContext::from_window(win.into(), cx);
+        vcx.run_until_parked();
+
+        let (max_x, off_after) = preview.update(vcx, |p, _cx| {
+            let max = p.sheet_scroll.max_offset();
+            p.sheet_scroll.set_offset(point(-px(120.).min(max.x), px(0.)));
+            (max.x, p.sheet_scroll.offset().x)
+        });
+
+        assert!(max_x > px(0.), "wide spreadsheet must overflow horizontally, max_x={max_x:?}");
+        assert!(off_after < px(0.), "sheet_scroll must accept horizontal offset, got {off_after:?}");
     }
 }

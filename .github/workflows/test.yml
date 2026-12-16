@@ -42,11 +42,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - uses: taiki-e/install-action@nextest
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
       # Separate steps, so the step that fails or hangs shows in the run.
       - name: Build tests
-        run: cargo test --workspace --locked --no-run
+        run: cargo nextest run --workspace --locked --no-run
       # The preview tests reuse the exact prebuilt worker binary without nested cargo builds.
       - name: Build preview worker
         id: worker
@@ -62,7 +65,10 @@ jobs:
         timeout-minutes: 30
         env:
           FOLDERFOX_PREBUILT_WORKER: ${{ steps.worker.outputs.path }}
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo nextest run --profile ci --workspace --locked
+      - name: Doc tests
+        timeout-minutes: 10
+        run: cargo test --doc --workspace --locked
       # Verify release-mode compilation (catches #[cfg(not(debug_assertions))] issues on every PR).
       - name: Release check
         run: cargo check --workspace --release --locked
