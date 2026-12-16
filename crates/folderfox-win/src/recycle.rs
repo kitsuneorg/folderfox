@@ -191,8 +191,7 @@ mod tests {
         assert!(valid_restore_dir("C:\\"));
         assert!(valid_restore_dir("C:\\docs"));
         assert!(valid_restore_dir("C:\\docs\\sub"));
-        assert!(valid_restore_dir("C:"));
-        for bad in ["", "C", "C:docs", "C:/docs", "\\server\\share", "C:\\docs\\..\\x", "C:\\docs\\a:b", "C:\\docs\\a "]
+        for bad in ["", "C", "C:", "C:docs", "C:/docs", "\\server\\share", "C:\\docs\\..\\x", "C:\\docs\\a:b", "C:\\docs\\a "]
         {
             assert!(!valid_restore_dir(bad), "{bad:?}");
         }

@@ -508,7 +508,11 @@ pub fn download(p: &CloudProfile, entry: &RemoteEntry, dest: &Path, progress: &d
         .call()
         .map_err(|e| format_immich_err("download", &base, &e))?;
     if !resp.status().is_success() {
-        return Err(format!("Immich download: HTTP {}", resp.status().as_u16()));
+        return Err(format_immich_err(
+            "download",
+            &base,
+            &ureq::Error::StatusCode(resp.status().as_u16()),
+        ));
     }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -534,7 +538,11 @@ pub fn download_thumbnail(p: &CloudProfile, entry: &RemoteEntry, dest: &Path) ->
         .call()
         .map_err(|e| format_immich_err("thumbnail", &base, &e))?;
     if !resp.status().is_success() {
-        return Err(format!("Immich thumbnail: HTTP {}", resp.status().as_u16()));
+        return Err(format_immich_err(
+            "thumbnail",
+            &base,
+            &ureq::Error::StatusCode(resp.status().as_u16()),
+        ));
     }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
