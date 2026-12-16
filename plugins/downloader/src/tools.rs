@@ -290,6 +290,13 @@ pub fn end(child: &mut std::process::Child) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    #[cfg(unix)]
+    {
+        // The process group may still hold grandchildren that ignore TERM.
+        let mut kill = command(Path::new("/bin/kill"));
+        kill.args(["-KILL", "--", &format!("-{id}")]);
+        let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }

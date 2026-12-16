@@ -15,7 +15,7 @@ use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use folderfox_plugin::{
@@ -498,10 +498,30 @@ struct Session {
     serial: u64,
 }
 
-static SESSIONS: Mutex<BTreeMap<String, Session>> = Mutex::new(BTreeMap::new());
+enum Slot {
+    Live(Session),
+    /// The old process is being waited for/terminated; no new one may start
+    /// until `leave()` has finished.
+    Stopping(u64),
+}
+
+static SESSIONS: Mutex<BTreeMap<String, Slot>> = Mutex::new(BTreeMap::new());
+static SESSION_CHANGE: Condvar = Condvar::new();
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 static SEARCH_SEQ: AtomicU64 = AtomicU64::new(1);
 static SEARCH_WAITERS: Mutex<BTreeMap<u64, mpsc::Sender<Result<Vec<SearchHit>, String>>>> = Mutex::new(BTreeMap::new());
+struct SearchWork {
+    plugin_id: String,
+    req_id: u64,
+    query: String,
+    root: Option<PathBuf>,
+    limit: usize,
+    timeout: Duration,
+    reply: futures::channel::oneshot::Sender<Result<Vec<SearchHit>, String>>,
+}
+static SEARCH_PENDING: Mutex<Option<SearchWork>> = Mutex::new(None);
+static SEARCH_WAKE: Condvar = Condvar::new();
+static SEARCH_WORKER: OnceLock<Result<(), String>> = OnceLock::new();
 static EVENTS: OnceLock<futures::channel::mpsc::UnboundedSender<Event>> = OnceLock::new();
 /// What a plugin is told when it starts; kept in step with the settings.
 static SETUP: Mutex<Option<Setup>> = Mutex::new(None);
@@ -542,10 +562,47 @@ pub fn running(id: &str) -> bool {
     lock(&SESSIONS).contains_key(id)
 }
 
+fn finish_stopping(id: &str, serial: u64) {
+    let mut sessions = lock(&SESSIONS);
+    if matches!(sessions.get(id), Some(Slot::Stopping(n)) if *n == serial) {
+        sessions.remove(id);
+        SESSION_CHANGE.notify_all();
+    }
+}
+
+/// Moves a live session to `Stopping`; the caller must call `leave()` and
+/// then `finish_stopping()`.
+fn take_live(id: &str, serial: u64) -> Option<Session> {
+    let mut sessions = lock(&SESSIONS);
+    if !matches!(sessions.get(id), Some(Slot::Live(s)) if s.serial == serial) {
+        return None;
+    }
+    match sessions.insert(id.to_string(), Slot::Stopping(serial)) {
+        Some(Slot::Live(s)) => Some(s),
+        _ => None,
+    }
+}
+
 pub fn stop(id: &str) {
-    let Some(session) = lock(&SESSIONS).remove(id) else { return };
+    let (session, serial) = {
+        let mut sessions = lock(&SESSIONS);
+        loop {
+            let serial = match sessions.get(id) {
+                Some(Slot::Stopping(_)) => {
+                    sessions = SESSION_CHANGE.wait(sessions).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                Some(Slot::Live(s)) => s.serial,
+                None => return,
+            };
+            let previous = sessions.insert(id.to_string(), Slot::Stopping(serial));
+            let Some(Slot::Live(session)) = previous else { unreachable!() };
+            break (session, serial);
+        }
+    };
     drop(session.tx);
     leave(&mut lock(&session.child));
+    finish_stopping(id, serial);
 }
 
 /// Applies the settings: stops what was switched off, tells the others their
@@ -578,7 +635,7 @@ pub fn apply(g: &crate::settings::General) {
 /// Sends to a plugin that is running.
 fn tell(id: &str, msg: ToPlugin) -> bool {
     let sessions = lock(&SESSIONS);
-    let Some(s) = sessions.get(id) else { return false };
+    let Some(Slot::Live(s)) = sessions.get(id) else { return false };
     s.sent.fetch_add(1, Ordering::SeqCst);
     s.tx.send(msg).is_ok()
 }
@@ -632,32 +689,98 @@ pub fn search_plugin_id() -> Option<String> {
         .map(|p| p.manifest.id.clone())
 }
 
-/// Runs a blocking semantic search against the active search plugin. Call off the UI thread.
-pub fn search(query: &str, root: Option<PathBuf>, limit: usize, timeout: Duration) -> Result<Vec<SearchHit>, String> {
+/// Starts a semantic search on the single background worker. A newer request
+/// supersedes the older pending/running one. The result arrives on the
+/// returned channel; waiting in a dedicated worker keeps UI callers free.
+pub fn search_async(
+    query: &str,
+    root: Option<PathBuf>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<futures::channel::oneshot::Receiver<Result<Vec<SearchHit>, String>>, String> {
     let Some(plugin_id) = search_plugin_id() else {
         return Err(tr("Плагин умного поиска не установлен или выключен").into());
     };
-    let req_id = SEARCH_SEQ.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel();
-    lock(&SEARCH_WAITERS).insert(req_id, tx);
-    let send_res = deliver(
-        &plugin_id,
-        ToPlugin::Search { id: req_id, query: query.to_string(), root, limit: limit.clamp(1, 200) },
-    );
-    if let Err(e) = send_res {
-        lock(&SEARCH_WAITERS).remove(&req_id);
-        return Err(e);
+    let started = SEARCH_WORKER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("plugin-search".into())
+            .spawn(search_worker)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = started {
+        return Err(format!("{}: {e}", tr("Плагин не отвечает")));
     }
-    match rx.recv_timeout(timeout) {
+    let req_id = SEARCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let work = SearchWork {
+        plugin_id,
+        req_id,
+        query: query.to_string(),
+        root,
+        limit: limit.clamp(1, 200),
+        timeout,
+        reply: tx,
+    };
+    let old = lock(&SEARCH_PENDING).replace(work);
+    if let Some(old) = old {
+        let _ = old.reply.send(Err(tr("поиск прерван").into()));
+    }
+    SEARCH_WAKE.notify_all();
+    Ok(rx)
+}
+
+/// Runs a blocking semantic search against the active search plugin. Call off the UI thread.
+pub fn search(query: &str, root: Option<PathBuf>, limit: usize, timeout: Duration) -> Result<Vec<SearchHit>, String> {
+    let rx = search_async(query, root, limit, timeout)?;
+    match futures::executor::block_on(rx) {
         Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            lock(&SEARCH_WAITERS).remove(&req_id);
-            Err(tr("Превышено время ожидания поиска").into())
+        Err(_) => Err(tr("поиск прерван").into()),
+    }
+}
+
+fn search_worker() {
+    loop {
+        let work = {
+            let mut pending = lock(&SEARCH_PENDING);
+            loop {
+                if let Some(work) = pending.take() {
+                    break work;
+                }
+                pending = SEARCH_WAKE.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let SearchWork { plugin_id, req_id, query, root, limit, timeout, reply } = work;
+        if lock(&SEARCH_PENDING).is_some() {
+            let _ = reply.send(Err(tr("поиск прерван").into()));
+            continue;
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        let (tx, rx) = mpsc::channel();
+        lock(&SEARCH_WAITERS).insert(req_id, tx);
+        if let Err(e) = deliver(&plugin_id, ToPlugin::Search { id: req_id, query, root, limit }) {
             lock(&SEARCH_WAITERS).remove(&req_id);
-            Err(tr("Плагин не отвечает").into())
+            let _ = reply.send(Err(e));
+            continue;
         }
+        let deadline = Instant::now() + timeout;
+        let result = loop {
+            if lock(&SEARCH_PENDING).is_some() {
+                lock(&SEARCH_WAITERS).remove(&req_id);
+                break Err(tr("поиск прерван").into());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                lock(&SEARCH_WAITERS).remove(&req_id);
+                break Err(tr("Превышено время ожидания поиска").into());
+            }
+            let slice = (deadline - now).min(Duration::from_millis(50));
+            match rx.recv_timeout(slice) {
+                Ok(res) => break res,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Err(tr("Плагин не отвечает").into()),
+            }
+        };
+        let _ = reply.send(result);
     }
 }
 
@@ -688,8 +811,14 @@ fn start(plugin: &Installed) -> Result<(), String> {
         return Err(tr("Эта версия плагина отозвана; обновите плагин").into());
     }
     let mut sessions = lock(&SESSIONS);
-    if sessions.contains_key(&plugin.manifest.id) {
-        return Ok(());
+    loop {
+        match sessions.get(&plugin.manifest.id) {
+            Some(Slot::Live(_)) => return Ok(()),
+            Some(Slot::Stopping(_)) => {
+                sessions = SESSION_CHANGE.wait(sessions).unwrap_or_else(|e| e.into_inner());
+            }
+            None => break,
+        }
     }
     // `held` keeps the files from being replaced until the program runs.
     let (manifest, held) = check_files(&plugin.dir, &crate::updater::plugin_key())?;
@@ -732,10 +861,12 @@ fn start(plugin: &Installed) -> Result<(), String> {
         move || {
             read_loop(&id, stdout, &jobs, &sent, serial);
             gone.store(true, Ordering::Relaxed);
-            let was_running = lock(&SESSIONS).get(&id).is_some_and(|s| s.serial == serial);
-            let ended = if was_running { lock(&SESSIONS).remove(&id) } else { None };
+            let ended = take_live(&id, serial);
+            let was_running = ended.is_some();
             if let Some(s) = ended {
+                drop(s.tx);
                 leave(&mut lock(&s.child));
+                finish_stopping(&id, serial);
             }
             for (_, t) in lock(&jobs).drain() {
                 let why = was_running.then(|| tr("плагин неожиданно завершился").to_string());
@@ -744,7 +875,7 @@ fn start(plugin: &Installed) -> Result<(), String> {
             }
         }
     });
-    sessions.insert(m.id.clone(), Session { tx, sent, child: Arc::new(Mutex::new(child)), serial });
+    sessions.insert(m.id.clone(), Slot::Live(Session { tx, sent, child: Arc::new(Mutex::new(child)), serial }));
     Ok(())
 }
 
@@ -800,13 +931,23 @@ fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, 
                 }
             }
             Ok(FromPlugin::Idle { seen }) => {
-                let mut sessions = lock(&SESSIONS);
-                let idle = sessions.get(id).is_some_and(|s| s.serial == serial) && seen == sent.load(Ordering::SeqCst);
-                let session = if idle { sessions.remove(id) } else { None };
-                drop(sessions);
-                if let Some(s) = session {
+                let ended = {
+                    let mut sessions = lock(&SESSIONS);
+                    let idle = matches!(sessions.get(id), Some(Slot::Live(s)) if s.serial == serial)
+                        && seen == sent.load(Ordering::SeqCst);
+                    if idle {
+                        match sessions.insert(id.to_string(), Slot::Stopping(serial)) {
+                            Some(Slot::Live(s)) => Some(s),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(s) = ended {
                     drop(s.tx);
                     leave(&mut lock(&s.child));
+                    finish_stopping(id, serial);
                     return;
                 }
             }

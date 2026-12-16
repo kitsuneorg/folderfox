@@ -25,10 +25,11 @@ pub use com::*;
 mod com {
     use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use windows::Win32::Foundation::{
         CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOINTERFACE, ERROR_CANCELLED,
-        HWND, S_OK,
+        HWND, S_FALSE, S_OK,
     };
     use windows::Win32::System::Com::{
         BIND_OPTS, CoTaskMemAlloc, CoTaskMemFree, CreateBindCtx, IClassFactory, IClassFactory_Impl,
@@ -172,6 +173,12 @@ mod com {
         }
     }
 
+    /// Live COM objects (dialogs + class factories) and outstanding
+    /// `IClassFactory::LockServer` locks; `DllCanUnloadNow` stays `S_FALSE`
+    /// while either is non-zero.
+    static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
+    static LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
     #[implement(IFileOpenDialog, IFileSaveDialog, IFileDialog2, IFileDialogCustomize, IOleWindow)]
     pub struct Dialog {
         save: bool,
@@ -183,6 +190,7 @@ mod com {
         fn new(save: bool) -> Result<Self> {
             let real = real_dialog(if save { &FileSaveDialog } else { &FileOpenDialog })?;
             let options = unsafe { real.GetOptions() }.unwrap_or_default();
+            LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
             Ok(Self {
                 save,
                 real: Sta(real),
@@ -487,6 +495,25 @@ mod com {
         save: bool,
     }
 
+    impl Factory {
+        fn new(save: bool) -> Self {
+            LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
+            Self { save }
+        }
+    }
+
+    impl Drop for Dialog {
+        fn drop(&mut self) {
+            LIVE_OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Factory {
+        fn drop(&mut self) {
+            LIVE_OBJECTS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     impl IClassFactory_Impl for Factory_Impl {
         fn CreateInstance(
             &self,
@@ -500,7 +527,17 @@ mod com {
             let dlg: IUnknown = Dialog::new(self.save)?.into();
             unsafe { dlg.query(iid, out).ok() }
         }
-        fn LockServer(&self, _: BOOL) -> Result<()> {
+        fn LockServer(&self, f_lock: BOOL) -> Result<()> {
+            if f_lock.as_bool() {
+                LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+            } else {
+                loop {
+                    let n = LOCK_COUNT.load(Ordering::SeqCst);
+                    if n == 0 || LOCK_COUNT.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                        break;
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -537,7 +574,7 @@ mod com {
         } else {
             return CLASS_E_CLASSNOTAVAILABLE;
         };
-        let factory: IUnknown = Factory { save }.into();
+        let factory: IUnknown = Factory::new(save).into();
         let hr = unsafe { factory.query(riid, ppv) };
         if hr.is_err() { E_NOINTERFACE } else { S_OK }
     }
@@ -548,6 +585,13 @@ mod com {
     /// Follows standard Windows COM `DllCanUnloadNow` ABI.
     #[unsafe(no_mangle)]
     pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
-        std::panic::catch_unwind(|| S_OK).unwrap_or(E_FAIL)
+        std::panic::catch_unwind(|| {
+            if LIVE_OBJECTS.load(Ordering::SeqCst) == 0 && LOCK_COUNT.load(Ordering::SeqCst) == 0 {
+                S_OK
+            } else {
+                S_FALSE
+            }
+        })
+        .unwrap_or(E_FAIL)
     }
 }

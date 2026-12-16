@@ -524,11 +524,30 @@ pub fn put(
     }
     if overwrite {
         let tmp_name = folderfox_name_of(&upload_rel);
-        let swap = (|| {
-            let del = json!({ "uris": [file_uri(&target_rel)] });
-            api(p, Method::Delete, "/file", &[], Some(&del))?;
-            let ren = json!({ "uri": file_uri(&upload_rel), "new_name": name });
+        let rename_file = |from_rel: &str, new_name: &str| {
+            let ren = json!({ "uri": file_uri(from_rel), "new_name": new_name });
             api(p, Method::Post, "/file/rename", &[], Some(&ren)).map(|_| ())
+        };
+        let swap = (|| {
+            // Move the old file aside first, so a failed rename can put it back
+            // and the old data is never deleted before the new file is in place.
+            let backup_name = format!(".folderfox-{}-{}.bak", std::process::id(), crate::next_seq());
+            let backup_rel = if dir.is_empty() { backup_name.clone() } else { format!("{dir}/{backup_name}") };
+            let has_old = list(p, dir)?.iter().any(|e| e.name == name);
+            if has_old {
+                rename_file(&target_rel, &backup_name)?;
+            }
+            if let Err(e) = rename_file(&upload_rel, name) {
+                if has_old {
+                    let _ = rename_file(&backup_rel, name);
+                }
+                return Err(e);
+            }
+            if has_old {
+                let del = json!({ "uris": [file_uri(&backup_rel)] });
+                let _ = api(p, Method::Delete, "/file", &[], Some(&del));
+            }
+            Ok(())
         })();
         if let Err(e) = swap {
             return Err(format!("Cloudreve: файл загружен как {tmp_name}, заменить не удалось: {e}"));
@@ -652,7 +671,7 @@ mod tests {
     fn urls_and_uris() {
         assert_eq!(site_base(&prof("cloud.example.com/")), "https://cloud.example.com");
         assert_eq!(site_base(&prof("https://cloud.example.com/api/v4")), "https://cloud.example.com");
-        assert_eq!(api_url(&prof("192.0.2.5:5212"), "/file"), "http://192.0.2.5:5212/api/v4/file");
+        assert_eq!(api_url(&prof("192.168.1.5:5212"), "/file"), "http://192.168.1.5:5212/api/v4/file");
         assert_eq!(file_uri(""), "cloudreve://my");
         assert_eq!(file_uri("/Docs/My file.txt"), "cloudreve://my/Docs/My%20file.txt");
     }

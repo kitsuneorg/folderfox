@@ -89,12 +89,13 @@ pub fn write_plan(
     plan: &[(PathBuf, String)],
     level: u32,
 ) -> Result<(), String> {
-    write_plan_observed(arc, tmp, plain_tmp, comp, plan, level, &crate::NoObserver)
+    write_plan_observed(arc, tmp, plain_tmp, comp, plan, level, &crate::NoObserver).map(|_| ())
 }
 
 /// `write_plan` that reports the bytes and files of `plan` to `obs` and stops
-/// with [`crate::CANCELLED`] when it asks to (the caller removes `tmp`).
-/// Entries already in the archive are copied along without counting.
+/// with [`crate::CANCELLED`] when it asks to. Returns the temp file actually
+/// created (it may carry a suffix when `tmp` was already taken). Entries
+/// already in the archive are copied along without counting.
 pub fn write_plan_observed(
     arc: &Path,
     tmp: &Path,
@@ -103,10 +104,10 @@ pub fn write_plan_observed(
     plan: &[(PathBuf, String)],
     level: u32,
     obs: &dyn crate::Observer,
-) -> Result<(), String> {
-    let plain = if comp == Comp::Plain { tmp } else { plain_tmp };
-    let built = (|| -> Result<(), String> {
-        let out = std::fs::File::create(plain).map_err(|e| e.to_string())?;
+) -> Result<PathBuf, String> {
+    let target = if comp == Comp::Plain { tmp } else { plain_tmp };
+    let (out, actual_plain) = crate::create_new_unique(target).map_err(|e| e.to_string())?;
+    let built = (move || -> Result<(), String> {
         let mut b = tar::Builder::new(io::BufWriter::new(out));
         b.follow_symlinks(false);
         let mut old = if arc.exists() {
@@ -170,23 +171,22 @@ pub fn write_plan_observed(
         out.get_ref().sync_all().map_err(|e| e.to_string())
     })();
     if let Err(e) = built {
-        if plain != tmp {
-            let _ = std::fs::remove_file(plain);
-        }
+        let _ = std::fs::remove_file(&actual_plain);
         return Err(e);
     }
     if comp == Comp::Plain {
-        return Ok(());
+        return Ok(actual_plain);
     }
-    let packed = compress_file(plain, tmp, comp, level);
-    let _ = std::fs::remove_file(plain);
+    let packed = compress_file(&actual_plain, tmp, comp, level);
+    let _ = std::fs::remove_file(&actual_plain);
     packed
 }
 
 /// Rewrites `arc` into the new file `tmp` (compressed with `comp`, via
 /// `plain_tmp` when not `Plain`): every entry goes through `edit` (keep, drop
 /// or rename). Reports the bytes and files of the kept entries to `obs` and
-/// stops with [`crate::CANCELLED`] when it asks to (the caller removes `tmp`).
+/// stops with [`crate::CANCELLED`] when it asks to. Returns the temp file
+/// actually created (it may carry a suffix when `tmp` was already taken).
 pub fn rewrite_observed(
     arc: &Path,
     tmp: &Path,
@@ -195,10 +195,10 @@ pub fn rewrite_observed(
     level: u32,
     edit: &dyn Fn(&str) -> crate::Edit,
     obs: &dyn crate::Observer,
-) -> Result<(), String> {
-    let plain = if comp == Comp::Plain { tmp } else { plain_tmp };
-    let built = (|| -> Result<(), String> {
-        let out = std::fs::File::create(plain).map_err(|e| e.to_string())?;
+) -> Result<PathBuf, String> {
+    let target = if comp == Comp::Plain { tmp } else { plain_tmp };
+    let (out, actual_plain) = crate::create_new_unique(target).map_err(|e| e.to_string())?;
+    let built = (move || -> Result<(), String> {
         let mut b = tar::Builder::new(io::BufWriter::new(out));
         // Entries a `DropExtracted` removal leaves behind (links, specials),
         // and the folders above them, which must stay too.
@@ -255,16 +255,18 @@ pub fn rewrite_observed(
         out.get_ref().sync_all().map_err(|e| e.to_string())
     })();
     if let Err(e) = built {
-        if plain != tmp {
-            let _ = std::fs::remove_file(plain);
-        }
+        let _ = std::fs::remove_file(&actual_plain);
         return Err(e);
     }
     if comp == Comp::Plain {
-        return Ok(());
+        return Ok(actual_plain);
     }
-    let packed = if obs.cancelled() { Err(crate::CANCELLED.to_string()) } else { compress_file(plain, tmp, comp, level) };
-    let _ = std::fs::remove_file(plain);
+    let packed = if obs.cancelled() {
+        Err(crate::CANCELLED.to_string())
+    } else {
+        compress_file(&actual_plain, tmp, comp, level)
+    };
+    let _ = std::fs::remove_file(&actual_plain);
     packed
 }
 
@@ -349,8 +351,9 @@ mod tests {
         assert_eq!(names(&out), ["top.txt", "d/", "d/link"]);
         // Plain Drop (a user delete) still removes everything.
         let edit = |p: &str| if under(p.trim_end_matches('/'), "d") { crate::Edit::Drop } else { crate::Edit::Keep };
-        rewrite_observed(&src, &out, &dir.join("p.tar"), Comp::Plain, 1, &edit, &crate::NoObserver).unwrap();
-        assert!(!names(&out).iter().any(|n| n.starts_with('d')));
+        let out2 = rewrite_observed(&src, &out, &dir.join("p.tar"), Comp::Plain, 1, &edit, &crate::NoObserver).unwrap();
+        assert!(!names(&out2).iter().any(|n| n.starts_with('d')));
+        assert_eq!(out2, dir.join("b (2).tar"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

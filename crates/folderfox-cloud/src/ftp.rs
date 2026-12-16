@@ -326,11 +326,26 @@ pub fn put(
             c.put_file(&temp, &mut reader).map_err(|e| format!("FTP STOR error: {e}"))?;
             if overwrite {
                 let _ = c.rm(&remote);
+            } else {
+                // RNTO replaces on many servers: check the target is free right
+                // before the rename, so the temporary upload never shadows a
+                // file that appeared while it was uploading.
+                let dir = remote_full(p, remote_dir);
+                let taken = c
+                    .list(Some(&dir))
+                    .map_err(|e| format!("FTP LIST error: {e}"))?
+                    .iter()
+                    .any(|l| FtpFile::try_from(l.as_str()).is_ok_and(|f| f.name() == name));
+                if taken {
+                    let _ = c.rm(&temp);
+                    return Err(format!("FTP: «{name}» уже существует"));
+                }
             }
             c.rename(&temp, &remote).map_err(|e| format!("FTP: загружено как {temp}, переименовать не удалось: {e}"))
         })();
-        if matches!(&r, Err(e) if e.starts_with("FTP STOR")) {
-            // The connection may be dead: this is best effort.
+        if matches!(&r, Err(e) if e.starts_with("FTP STOR") || e.starts_with("FTP LIST")) {
+            // The connection may be dead or the upload failed before the rename:
+            // this is best effort.
             let _ = c.rm(&temp);
         }
         r

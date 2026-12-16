@@ -11,7 +11,7 @@
 //! Never join cloud paths with `Path::join` (Windows would insert a
 //! backslash): use [`join`] / [`make`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -611,15 +611,35 @@ fn sync_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Forwards progress while imposing a hard byte limit on a download.
+struct LimitedProgress<'a> {
+    inner: &'a dyn Progress,
+    limit: u64,
+}
+
+impl Progress for LimitedProgress<'_> {
+    fn bytes(&self, n: u64) {
+        self.inner.bytes(n);
+    }
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled()
+    }
+    fn max_bytes(&self) -> Option<u64> {
+        Some(self.limit)
+    }
+}
+
 /// Downloads `entry` to `dest` through an exclusively created temporary file
 /// next to it. When `durable` is true (used by Move), verifies exact size,
 /// fsyncs the file before publication and the parent directory after.
+/// `limit` stops an oversized download as soon as it crosses the limit.
 fn download_to(
     prof: &CloudProfile,
     entry: &RemoteEntry,
     dest: &Path,
     overwrite: bool,
     durable: bool,
+    limit: Option<u64>,
     progress: &dyn Progress,
 ) -> Result<(u64, LocalFileStamp), String> {
     if let Some(dir) = dest.parent() {
@@ -628,6 +648,11 @@ fn download_to(
     let part = dest.with_file_name(part_name());
     // `download_with` creates `part` with `create_new` and cleans it up on error
     // only if it actually created it, so we never delete a pre-existing file.
+    let limited = limit.map(|limit| LimitedProgress { inner: progress, limit });
+    let progress: &dyn Progress = match &limited {
+        Some(l) => l,
+        None => progress,
+    };
     folderfox_cloud::download_with(prof, entry, &part, progress)?;
     let result = (|| {
         let got = std::fs::metadata(&part).map(|m| m.len()).map_err(|e| e.to_string())?;
@@ -751,7 +776,7 @@ pub fn run_fetch(job: &Job, path: &Path) -> Result<PathBuf, String> {
         return Ok(dest);
     }
     prune_cache_once();
-    download_to(&prof, &entry, &dest, true, false, &JobProgress(job)).map_err(|e| describe_err(&e))?;
+    download_to(&prof, &entry, &dest, true, false, None, &JobProgress(job)).map_err(|e| describe_err(&e))?;
     job.done_files.fetch_add(1, Ordering::Relaxed);
     Ok(dest)
 }
@@ -874,7 +899,7 @@ pub fn thumbnail_source(path: &Path) -> Option<PathBuf> {
         return None;
     }
     prune_cache_once();
-    download_to(&prof, &entry, &dest, true, false, &folderfox_cloud::NoProgress).ok()?;
+    download_to(&prof, &entry, &dest, true, false, Some(THUMB_MAX_BYTES), &folderfox_cloud::NoProgress).ok()?;
     Some(dest)
 }
 
@@ -1166,9 +1191,10 @@ fn place_parent_is(src: &Place, dest: &Place) -> bool {
 }
 
 /// Whether uploading `name` into `dest_rel` would hit the very item at
-/// `src_rel` (same account; names compared without case, as servers may).
+/// `src_rel` (same account). Remote paths are compared case-sensitively:
+/// SFTP, S3 and Linux WebDAV treat `Docs/a.txt` and `docs/a.txt` as different.
 fn same_remote(src_acc: &str, src_rel: &str, dest_acc: &str, dest_rel: &str, name: &str) -> bool {
-    src_acc == dest_acc && src_rel.trim_matches('/').eq_ignore_ascii_case(&join_rel(dest_rel, name))
+    src_acc == dest_acc && src_rel.trim_matches('/') == join_rel(dest_rel, name)
 }
 
 enum Src {
@@ -1195,6 +1221,8 @@ struct Ctx<'a> {
     planned_local_dirs: Vec<PathBuf>,
     /// Remote directories planned during `plan_remote` (pre-order, pruned in reverse).
     planned_remote_dirs: Vec<(String, RemoteEntry)>,
+    /// Remote folders already planned, so a link loop cannot plan one twice.
+    visited_remote_dirs: HashSet<(String, String)>,
     /// Reported once when a backend cannot safely prune empty folders (WebDAV/Cloudreve).
     dav_prune_noted: bool,
 }
@@ -1284,9 +1312,30 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    fn plan_remote(&mut self, acc: &str, entry: RemoteEntry, dest: &Place, steps: &mut Vec<Step>) -> Result<(), String> {
+    /// Maximum folder nesting planned from a cloud tree; guards against links
+    /// that point back at an ancestor (SFTP servers can report link loops).
+    const MAX_REMOTE_DEPTH: usize = 64;
+
+    fn plan_remote(
+        &mut self,
+        acc: &str,
+        entry: RemoteEntry,
+        dest: &Place,
+        steps: &mut Vec<Step>,
+        depth: usize,
+    ) -> Result<(), String> {
         if !self.job.proceed() {
             return Err(tr("отменено").into());
+        }
+        if entry.is_dir {
+            let key = (acc.to_string(), entry.rel_path.trim_matches('/').to_string());
+            if depth >= Self::MAX_REMOTE_DEPTH || !self.visited_remote_dirs.insert(key) {
+                if self.notes.len() < 50 {
+                    self.notes.push(trf("{} (пропущено)", &[&entry.name.escape_debug().to_string()]));
+                }
+                self.skipped = true;
+                return Ok(());
+            }
         }
         let Some(name) = self.dest_name(&entry.name, dest) else { return Ok(()) };
         if entry.is_dir {
@@ -1296,7 +1345,7 @@ impl Ctx<'_> {
             let prof = self.prof(acc)?;
             let children = folderfox_cloud::list(&prof, &entry.rel_path).map_err(|e| format!("{}: {}", entry.name, describe_err(&e)))?;
             for child in children {
-                self.plan_remote(acc, child, &sub, steps)?;
+                self.plan_remote(acc, child, &sub, steps, depth + 1)?;
             }
         } else {
             let size = entry.size;
@@ -1413,7 +1462,7 @@ impl Ctx<'_> {
             (Src::Remote { acc, entry }, Place::Local(dir)) => {
                 let prof = self.prof(acc)?;
                 let dest_path = dir.join(&target);
-                let (_got, stamp) = download_to(&prof, entry, &dest_path, overwrite, self.moving, &progress).map_err(fail)?;
+                let (_got, stamp) = download_to(&prof, entry, &dest_path, overwrite, self.moving, None, &progress).map_err(fail)?;
                 if self.moving {
                     published_local = Some((dest_path, stamp));
                 }
@@ -1421,7 +1470,7 @@ impl Ctx<'_> {
             (Src::Remote { acc, entry }, Place::Remote { acc: dacc, rel }) => {
                 let (sprof, dprof) = (self.prof(acc)?, self.prof(dacc)?);
                 let tmp = cache_root().join(".tmp").join(part_name());
-                let res = download_to(&sprof, entry, &tmp, true, false, &progress).and_then(|(got, _)| {
+                let res = download_to(&sprof, entry, &tmp, true, false, None, &progress).and_then(|(got, _)| {
                     folderfox_cloud::put_to(&dprof, &tmp, rel, dest_id(&dprof, rel).as_deref(), &target, overwrite, &progress)?;
                     Ok(got)
                 });
@@ -1567,6 +1616,7 @@ fn transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
         notes: Vec::new(),
         planned_local_dirs: Vec::new(),
         planned_remote_dirs: Vec::new(),
+        visited_remote_dirs: HashSet::new(),
         dav_prune_noted: false,
     };
     let to = Place::of(dest);
@@ -1600,7 +1650,7 @@ fn transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
             Place::Remote { acc, rel } => {
                 let prof = ctx.prof(&acc)?;
                 let entry = resolve_entry(&prof, &rel).map_err(|e| describe_err(&e))?;
-                ctx.plan_remote(&acc, entry, &to, &mut steps)?;
+                ctx.plan_remote(&acc, entry, &to, &mut steps, 0)?;
             }
         }
     }
@@ -1902,8 +1952,10 @@ mod tests {
         // One of several sources already lies in the destination: uploading it
         // "over" itself, then deleting the source, would lose the file.
         assert!(same_remote("a", "Docs/x.txt", "a", "Docs", "x.txt"));
-        assert!(same_remote("a", "/Docs/X.TXT/", "a", "Docs/", "x.txt"), "servers may ignore case");
+        assert!(same_remote("a", "/Docs/x.txt/", "a", "Docs/", "x.txt"));
         assert!(same_remote("a", "x.txt", "a", "", "x.txt"));
+        assert!(!same_remote("a", "Docs/X.TXT", "a", "Docs/", "x.txt"), "remote paths are case-sensitive");
+        assert!(!same_remote("a", "Docs/a.txt", "a", "docs", "a.txt"));
         assert!(!same_remote("a", "Docs/x.txt", "b", "Docs", "x.txt"), "another account");
         assert!(!same_remote("a", "Docs/x.txt", "a", "Other", "x.txt"));
     }

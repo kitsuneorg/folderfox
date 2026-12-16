@@ -32,6 +32,29 @@ pub struct Item {
     raw: crate::linux_ext::TrashItem,
 }
 
+/// True for a single valid Windows path component (no separators, `.`/`..`,
+/// forbidden characters, control characters or trailing space/dot).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn valid_restore_component(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        && !seg.ends_with([' ', '.'])
+}
+
+/// True for an absolute drive path (`X:\...`) that is safe as a restore
+/// target: no `.`/`..` segments, forward slashes or illegal characters.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn valid_windows_restore_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    let rest = &path[3..];
+    !rest.is_empty() && rest.split('\\').all(valid_restore_component)
+}
+
 /// What a `$I` file of the Windows Recycle Bin says: size, time of deletion
 /// (FILETIME) and the full original path.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -46,7 +69,7 @@ fn parse_info(bytes: &[u8]) -> Option<(u64, u64, String)> {
     let chars: Vec<u16> =
         text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
     let path = String::from_utf16_lossy(&chars);
-    (!path.is_empty()).then_some((num(8)?, num(16)?, path))
+    (valid_windows_restore_path(&path)).then_some((num(8)?, num(16)?, path))
 }
 
 #[cfg(windows)]
@@ -259,6 +282,32 @@ mod tests {
         assert_eq!(parse_info(&v2), Some((42, 133_000_000_000_000_000, path.to_string())));
         assert_eq!(parse_info(&v2[..20]), None);
         assert_eq!(parse_info(&[9; 64]), None);
+        // A root-level file is valid too.
+        assert!(valid_windows_restore_path("C:\\a.txt"));
+        // Paths that could escape the restore folder or name an odd file are refused.
+        for bad in [
+            "C:\\docs\\..\\evil.txt",
+            "C:\\docs\\.\\evil.txt",
+            "C:/docs/a.txt",
+            "C:docs\\a.txt",
+            "\\server\\share\\a.txt",
+            "C:\\docs\\a:b",
+            "C:\\docs\\a<.txt",
+            "C:\\docs\\a ",
+            "C:\\docs\\a.",
+            "C:\\docs\\\\a",
+            "C:\\docs\\a\\",
+            "C:\\docs\\a\t",
+        ] {
+            assert!(!valid_windows_restore_path(bad), "{bad:?}");
+            let mut v = Vec::new();
+            v.extend(2u64.to_le_bytes());
+            v.extend(1u64.to_le_bytes());
+            v.extend(2u64.to_le_bytes());
+            v.extend((bad.len() as u32 + 1).to_le_bytes());
+            v.extend(bad.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            assert_eq!(parse_info(&v), None, "{bad:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]

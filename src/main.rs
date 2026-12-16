@@ -185,8 +185,8 @@ fn main() {
     // Linux: file-chooser portal backend and its picker window.
     #[cfg(target_os = "linux")]
     {
-        let mut args = std::env::args().skip(1);
-        match args.next().as_deref() {
+        let mut args = std::env::args_os().skip(1);
+        match args.next().as_deref().and_then(|a| a.to_str()) {
             Some("--portal") => std::process::exit(portal::run()),
             Some("--pick") => std::process::exit(picker::run(&picker::read_request_line())),
             _ => {}
@@ -195,27 +195,27 @@ fn main() {
     // Windows special invocation modes: Open/Save dialog IPC, Photos neighbour helper, background tray.
     #[cfg(windows)]
     {
-        let mut args = std::env::args().skip(1);
-        match args.next().as_deref() {
+        let mut args = std::env::args_os().skip(1);
+        match args.next().as_deref().and_then(|a| a.to_str()) {
             Some("--open-with-folder") => std::process::exit(folderfox_win::neighbours::helper_main()),
             Some("--pick-pipe") => {
                 let pipe = args.next().unwrap_or_default();
-                std::process::exit(picker::run_windows_pipe(&pipe));
+                std::process::exit(picker::run_windows_pipe(&pipe.to_string_lossy()));
             }
             _ => {}
         }
     }
     // Unified local JSON API CLI (`folderfox --api '{"v":1,"cmd":"state"}'` or `folderfox --api -`).
     {
-        let mut args = std::env::args().skip(1);
-        if args.next().as_deref() == Some("--api") {
-            let payload = args.next().unwrap_or_else(|| "-".into());
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref().and_then(|a| a.to_str()) == Some("--api") {
+            let payload = args.next().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "-".into());
             std::process::exit(api::run_cli(&payload));
         }
     }
-    let start_hidden = std::env::args().any(|a| a == "--no-window");
+    let start_hidden = std::env::args_os().any(|a| a.to_str() == Some("--no-window"));
     // Used by the Windows installer: make / stop being the default file manager.
-    match std::env::args().nth(1).as_deref() {
+    match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--set-default") => std::process::exit(exit_code(defaultfm::set())),
         Some("--restore-default") if defaultfm::is_default() => std::process::exit(exit_code(defaultfm::restore())),
         Some("--restore-default") => std::process::exit(0),

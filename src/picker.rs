@@ -20,6 +20,34 @@ use crate::i18n::{tr, trf};
 use crate::portal::{Filter, Mode, PickRequest, PickResult, path_to_uri, safe_file_name};
 use crate::workspace::Workspace;
 
+/// Whether `name` is a single safe file name on Windows: no path separators,
+/// reserved characters or control characters, no trailing dot or space, and
+/// not a DOS device name (including with an extension like `NUL.txt`).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn safe_windows_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    if name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return false;
+    }
+    for prefix in ["COM", "LPT"] {
+        if let Some(suffix) = stem.strip_prefix(prefix)
+            && matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(not(target_os = "linux"))]
 mod types {
     use serde::{Deserialize, Serialize};
@@ -63,7 +91,7 @@ mod types {
         path.to_string_lossy().into_owned()
     }
     pub fn safe_file_name(n: &str) -> bool {
-        !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', '\0'])
+        super::safe_windows_name(n)
     }
 }
 #[cfg(not(target_os = "linux"))]
@@ -864,6 +892,42 @@ mod tests {
         // Unknown MIME types accept everything.
         assert!(filter_accepts(&f(&[(1, "application/x-weird")]), "x.y"));
         assert_eq!(pane_mask(&f(&[(0, "*")])), "");
+    }
+
+    #[test]
+    fn windows_safe_names_reject_reserved_and_bad_chars() {
+        assert!(safe_windows_name("report.pdf"));
+        assert!(safe_windows_name("план 1.txt"));
+        assert!(safe_windows_name(".hidden"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\0b",
+            "a\nb",
+            "trail.",
+            "trail ",
+            "CON",
+            "nul",
+            "Nul.txt",
+            "aux.tar.gz",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.txt",
+            "CONOUT$",
+        ] {
+            assert!(!safe_windows_name(bad), "{bad:?} must be rejected");
+        }
     }
 
     #[cfg(target_os = "linux")]

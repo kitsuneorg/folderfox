@@ -143,6 +143,7 @@ fn build_agent(p: &CloudProfile, global: Option<std::time::Duration>) -> ureq::A
         .disable_verification(p.insecure_tls)
         .build();
     ureq::Agent::config_builder()
+        .max_redirects(0)
         .timeout_global(global)
         .timeout_connect(Some(std::time::Duration::from_secs(15)))
         .tls_config(tls)
@@ -506,6 +507,9 @@ pub fn download(p: &CloudProfile, entry: &RemoteEntry, dest: &Path, progress: &d
     let mut resp = apply_auth_get(agent.get(&url), &auth)
         .call()
         .map_err(|e| format_immich_err("download", &base, &e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Immich download: HTTP {}", resp.status().as_u16()));
+    }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -529,12 +533,18 @@ pub fn download_thumbnail(p: &CloudProfile, entry: &RemoteEntry, dest: &Path) ->
     let mut resp = apply_auth_get(agent.get(url), &auth)
         .call()
         .map_err(|e| format_immich_err("thumbnail", &base, &e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Immich thumbnail: HTTP {}", resp.status().as_u16()));
+    }
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     use std::io::Read as _;
     let (mut out, guard) = crate::ExclusivePart::create(dest)?;
-    std::io::copy(&mut resp.body_mut().as_reader().take(THUMB_MAX), &mut out).map_err(|e| e.to_string())?;
+    let copied = std::io::copy(&mut resp.body_mut().as_reader().take(THUMB_MAX + 1), &mut out).map_err(|e| e.to_string())?;
+    if copied > THUMB_MAX {
+        return Err(crate::TOO_LARGE.into());
+    }
     guard.keep();
     Ok(())
 }
@@ -903,5 +913,37 @@ mod tests {
         assert_eq!(api_base(&prof("192.168.1.50:2283")), "http://192.168.1.50:2283/api");
         assert_eq!(api_base(&prof("localhost:2283")), "http://localhost:2283/api");
         assert_eq!(api_base(&prof("http://imm.local/")), "http://imm.local/api");
+    }
+
+    #[test]
+    fn api_agent_never_follows_redirects_with_the_api_key() {
+        use std::io::{Read as _, Write as _};
+        // First server answers with a cross-origin redirect; the second must
+        // never receive the x-api-key header or even a connection.
+        let leak = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        leak.set_nonblocking(true).unwrap();
+        let leak_addr = leak.local_addr().unwrap();
+        let redirector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirector_addr = redirector.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = redirector.accept().unwrap();
+            let mut head = [0u8; 1024];
+            let n = sock.read(&mut head).unwrap();
+            let head = String::from_utf8_lossy(&head[..n]);
+            assert!(head.to_ascii_lowercase().contains("x-api-key: secret"), "{head}");
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{leak_addr}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(reply.as_bytes());
+        });
+        let p = prof(&format!("http://{redirector_addr}"));
+        let agent = http_agent(&p);
+        let url = format!("http://{redirector_addr}/api/assets/a1/original");
+        let resp = agent.get(&url).header("x-api-key", "secret").call();
+        // With max_redirects(0) the redirect is returned instead of followed.
+        assert!(resp.is_ok(), "{:?}", resp.err());
+        server.join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(leak.accept().is_err(), "redirect target must not be contacted");
     }
 }

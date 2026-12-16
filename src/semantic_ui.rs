@@ -167,11 +167,19 @@ impl SemanticSearchView {
         let root = self.scope_here.then(|| self.root.clone()).filter(|p| p.is_dir());
         self._search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(200)).await;
-            let (tx, rx) = futures::channel::oneshot::channel();
-            std::thread::spawn(move || {
-                let res = crate::plugins::search(&query, root, 40, Duration::from_secs(20));
-                let _ = tx.send(res);
-            });
+            let rx = match crate::plugins::search_async(&query, root, 40, Duration::from_secs(20)) {
+                Ok(rx) => rx,
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.loading = false;
+                        this.hits.clear();
+                        this.error = err;
+                        this.sync_preview(cx);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     this.loading = false;

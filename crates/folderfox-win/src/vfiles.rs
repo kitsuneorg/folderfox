@@ -5,7 +5,7 @@
 //! Windows Explorer zip views, as well as pasting screenshots directly into a folder.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::Com::{
@@ -25,6 +25,7 @@ use windows::core::w;
 const DESCRIPTOR_SIZE: usize = 592;
 const FD_ATTRIBUTES: u32 = 0x4;
 const ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtualItem {
@@ -79,6 +80,113 @@ pub fn safe_rel(name: &str) -> Option<PathBuf> {
         out.push(clean);
     }
     (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.file_type().is_symlink()
+}
+
+/// Walks the components of `rel` below `base`, rejecting any existing
+/// symlink, junction or other reparse point, and creating missing folders one
+/// component at a time.
+fn ensure_safe_dir(base: &Path, rel: &Path) -> Result<PathBuf, String> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(name) = comp else {
+            return Err("bad path".into());
+        };
+        cur.push(name);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_point(&meta) {
+                    return Err(format!("{}: {}", cur.display(), "bad path"));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("{}: {}", cur.display(), "bad path"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&cur).map_err(|e| e.to_string())?;
+                    if is_reparse_point(&meta) || !meta.is_dir() {
+                        return Err(format!("{}: {}", cur.display(), "bad path"));
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            },
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(cur)
+}
+
+/// First free name for `wanted` (`name`, `name (2)`, ...), or `None` when all
+/// candidates are taken. Uses `symlink_metadata` so a dangling link is never
+/// mistaken for a free name.
+fn free_path(wanted: &Path, is_dir: bool) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(wanted).is_err() {
+        return Some(wanted.to_path_buf());
+    }
+    let parent = wanted.parent().unwrap_or(Path::new(""));
+    let name = wanted.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+    for n in 2..10_000u32 {
+        let candidate = parent.join(folderfox_core::transfer::numbered_name(name, is_dir, n));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn create_new_dir_unique(wanted: &Path) -> Result<PathBuf, String> {
+    for _ in 0..128 {
+        let Some(candidate) = free_path(wanted, true) else {
+            return Err("File already exists".into());
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("File already exists".into())
+}
+
+/// Opens a new file exclusively (`create_new`), retrying numbered names on
+/// `AlreadyExists`; never follows or overwrites an existing entry.
+fn create_exclusive_file(wanted: &Path, is_dir: bool) -> Result<(std::fs::File, PathBuf), String> {
+    let parent = wanted.parent().ok_or_else(|| "no parent dir".to_string())?;
+    let name = wanted
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "bad name".to_string())?;
+    let candidates = std::iter::once(wanted.to_path_buf())
+        .chain((2..10_000u32).map(|n| parent.join(folderfox_core::transfer::numbered_name(name, is_dir, n))));
+    for candidate in candidates {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("File already exists".into())
+}
+
+fn write_new_file(wanted: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let (mut file, target) = create_exclusive_file(wanted, false)?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&target);
+        return Err(e.to_string());
+    }
+    Ok(target)
 }
 
 /// True when the clipboard holds virtual files (and NOT plain `CF_HDROP`).
@@ -140,16 +248,25 @@ unsafe fn paste_virtual_inner(dest_dir: &Path) -> Result<(Vec<PathBuf>, Vec<Stri
     let (mut created, mut failed) = (Vec::new(), Vec::new());
     for (idx, item) in items.iter().enumerate() {
         let Some(rel) = safe_rel(&item.name) else { continue };
-        let target = free_path(&dest_dir.join(rel), item.is_dir);
+        let Some(fname) = rel.file_name().and_then(|n| n.to_str()) else {
+            failed.push(format!("{}: bad name", item.name));
+            continue;
+        };
+        let parent_rel = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+        let parent = match ensure_safe_dir(dest_dir, &parent_rel) {
+            Ok(p) => p,
+            Err(e) => {
+                failed.push(format!("{}: {e}", item.name));
+                continue;
+            }
+        };
+        let wanted = parent.join(fname);
         if item.is_dir {
-            match std::fs::create_dir_all(&target) {
-                Ok(()) => created.push(target),
+            match create_new_dir_unique(&wanted) {
+                Ok(target) => created.push(target),
                 Err(e) => failed.push(format!("{}: {e}", item.name)),
             }
             continue;
-        }
-        if let Some(p) = target.parent() {
-            let _ = std::fs::create_dir_all(p);
         }
         let fe_c = FORMATETC {
             cfFormat: fmt_contents as u16,
@@ -165,20 +282,27 @@ unsafe fn paste_virtual_inner(dest_dir: &Path) -> Result<(Vec<PathBuf>, Vec<Stri
                 continue;
             }
         };
-        let wrote = write_medium(&cmed, &target);
+        let wrote = create_exclusive_file(&wanted, false).and_then(|(mut file, target)| {
+            let res = write_medium(&cmed, &mut file);
+            drop(file);
+            match res {
+                Ok(()) => Ok(target),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&target);
+                    Err(e)
+                }
+            }
+        });
         unsafe { ReleaseStgMedium(&mut cmed) };
         match wrote {
-            Ok(()) => created.push(target),
-            Err(e) => {
-                let _ = std::fs::remove_file(&target);
-                failed.push(format!("{}: {e}", item.name));
-            }
+            Ok(target) => created.push(target),
+            Err(e) => failed.push(format!("{}: {e}", item.name)),
         }
     }
     Ok((created, failed))
 }
 
-fn write_medium(med: &STGMEDIUM, target: &Path) -> Result<(), String> {
+fn write_medium(med: &STGMEDIUM, file: &mut std::fs::File) -> Result<(), String> {
     if med.tymed == TYMED_HGLOBAL.0 as u32 {
         let h: HGLOBAL = unsafe { med.u.hGlobal };
         let ptr = unsafe { GlobalLock(h) } as *const u8;
@@ -186,7 +310,8 @@ fn write_medium(med: &STGMEDIUM, target: &Path) -> Result<(), String> {
         if ptr.is_null() {
             return Err("empty HGLOBAL".into());
         }
-        let res = std::fs::write(target, unsafe { std::slice::from_raw_parts(ptr, sz) })
+        let res = file
+            .write_all(unsafe { std::slice::from_raw_parts(ptr, sz) })
             .map_err(|e| e.to_string());
         let _ = unsafe { GlobalUnlock(h) };
         return res;
@@ -197,7 +322,6 @@ fn write_medium(med: &STGMEDIUM, target: &Path) -> Result<(), String> {
             return Err("null IStream".into());
         };
         let _ = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) };
-        let mut f = std::fs::File::create(target).map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let mut got = 0u32;
@@ -208,7 +332,7 @@ fn write_medium(med: &STGMEDIUM, target: &Path) -> Result<(), String> {
             if got == 0 {
                 break;
             }
-            f.write_all(&buf[..got as usize]).map_err(|e| e.to_string())?;
+            file.write_all(&buf[..got as usize]).map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
@@ -259,8 +383,7 @@ pub fn paste_text_or_image_as_file(dest_dir: &Path, image_name: &str, text_name:
                     bmp.extend_from_slice(&offset.to_le_bytes());
                     bmp.extend_from_slice(dib);
                     let _ = GlobalUnlock(hg);
-                    let dst = free_path(&dest_dir.join(format!("{image_name}.bmp")), false);
-                    std::fs::write(&dst, &bmp).map_err(|e| e.to_string())?;
+                    let dst = write_new_file(&dest_dir.join(format!("{image_name}.bmp")), &bmp)?;
                     return Ok(Some(dst));
                 }
                 if !ptr.is_null() {
@@ -279,8 +402,7 @@ pub fn paste_text_or_image_as_file(dest_dir: &Path, image_name: &str, text_name:
                     let text = String::from_utf16_lossy(&slice[..len]);
                     let _ = GlobalUnlock(hg);
                     if !text.is_empty() {
-                        let dst = free_path(&dest_dir.join(format!("{text_name}.txt")), false);
-                        std::fs::write(&dst, text.as_bytes()).map_err(|e| e.to_string())?;
+                        let dst = write_new_file(&dest_dir.join(format!("{text_name}.txt")), text.as_bytes())?;
                         return Ok(Some(dst));
                     }
                 } else if !ptr.is_null() {
@@ -292,21 +414,6 @@ pub fn paste_text_or_image_as_file(dest_dir: &Path, image_name: &str, text_name:
         let _ = CloseClipboard();
         result
     }
-}
-
-fn free_path(wanted: &Path, is_dir: bool) -> PathBuf {
-    if !wanted.exists() {
-        return wanted.to_path_buf();
-    }
-    let parent = wanted.parent().unwrap_or(Path::new(""));
-    let name = wanted.file_name().and_then(|n| n.to_str()).unwrap_or("item");
-    for n in 2..10_000u32 {
-        let candidate = parent.join(folderfox_core::transfer::numbered_name(name, is_dir, n));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    wanted.to_path_buf()
 }
 
 #[cfg(test)]

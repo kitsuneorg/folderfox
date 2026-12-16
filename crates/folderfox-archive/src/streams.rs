@@ -35,42 +35,54 @@ pub fn xz_uncompressed_size(file: std::fs::File) -> u64 {
 }
 
 /// Compresses `plain` into `tmp` using `comp` and `level` (`0` = store, `1..=9`).
-pub fn compress_file(plain: &Path, tmp: &Path, comp: Comp, level: u32) -> Result<(), String> {
+/// Returns the temp file actually created (it may carry a suffix when `tmp`
+/// was already taken).
+pub fn compress_file(plain: &Path, tmp: &Path, comp: Comp, level: u32) -> Result<std::path::PathBuf, String> {
     let mut input = io::BufReader::new(std::fs::File::open(plain).map_err(|e| e.to_string())?);
-    let out = io::BufWriter::new(std::fs::File::create(tmp).map_err(|e| e.to_string())?);
-    let mut out = match comp {
-        Comp::Gz => {
-            let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(level));
-            io::copy(&mut input, &mut enc).map_err(|e| e.to_string())?;
-            enc.finish().map_err(|e| e.to_string())?
+    let (file, actual) = crate::create_new_unique(tmp).map_err(|e| e.to_string())?;
+    let out = io::BufWriter::new(file);
+    let built = (move || -> Result<(), String> {
+        let mut out = match comp {
+            Comp::Gz => {
+                let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(level));
+                io::copy(&mut input, &mut enc).map_err(|e| e.to_string())?;
+                enc.finish().map_err(|e| e.to_string())?
+            }
+            Comp::Bz2 => {
+                // bzip2 has no "stored" level: 1 is the lightest.
+                let mut enc =
+                    bzip2::write::BzEncoder::new(out, bzip2::Compression::new(level.max(1)));
+                io::copy(&mut input, &mut enc).map_err(|e| e.to_string())?;
+                enc.finish().map_err(|e| e.to_string())?
+            }
+            Comp::Xz => {
+                let opts = lzma_rust2::XzOptions::with_preset(level);
+                let mut enc = lzma_rust2::XzWriter::new(out, opts).map_err(|e| e.to_string())?;
+                io::copy(&mut input, &mut enc).map_err(|e| e.to_string())?;
+                enc.finish().map_err(|e| e.to_string())?
+            }
+            Comp::Zst => {
+                let mut out = out;
+                let zl = if level == 0 {
+                    ruzstd::encoding::CompressionLevel::Uncompressed
+                } else {
+                    ruzstd::encoding::CompressionLevel::Fastest
+                };
+                ruzstd::encoding::compress(&mut input, &mut out, zl);
+                out
+            }
+            Comp::Plain => out,
+        };
+        io::Write::flush(&mut out).map_err(|e| e.to_string())?;
+        out.get_ref().sync_all().map_err(|e| e.to_string())
+    })();
+    match built {
+        Ok(()) => Ok(actual),
+        Err(e) => {
+            let _ = std::fs::remove_file(&actual);
+            Err(e)
         }
-        Comp::Bz2 => {
-            // bzip2 has no "stored" level: 1 is the lightest.
-            let mut enc =
-                bzip2::write::BzEncoder::new(out, bzip2::Compression::new(level.max(1)));
-            io::copy(&mut input, &mut enc).map_err(|e| e.to_string())?;
-            enc.finish().map_err(|e| e.to_string())?
-        }
-        Comp::Xz => {
-            let opts = lzma_rust2::XzOptions::with_preset(level);
-            let mut enc = lzma_rust2::XzWriter::new(out, opts).map_err(|e| e.to_string())?;
-            io::copy(&mut input, &mut enc).map_err(|e| e.to_string())?;
-            enc.finish().map_err(|e| e.to_string())?
-        }
-        Comp::Zst => {
-            let mut out = out;
-            let zl = if level == 0 {
-                ruzstd::encoding::CompressionLevel::Uncompressed
-            } else {
-                ruzstd::encoding::CompressionLevel::Fastest
-            };
-            ruzstd::encoding::compress(&mut input, &mut out, zl);
-            out
-        }
-        Comp::Plain => out,
-    };
-    io::Write::flush(&mut out).map_err(|e| e.to_string())?;
-    out.get_ref().sync_all().map_err(|e| e.to_string())
+    }
 }
 
 /// Decompresses gzip bytes with an explicit output byte cap.

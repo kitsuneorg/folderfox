@@ -19,6 +19,47 @@ pub fn parse_ref(value: &str) -> Option<&str> {
     value.strip_prefix(REF_PREFIX).filter(|id| !id.is_empty())
 }
 
+/// Parses `value` only when it is the stored reference of `profile_id`.
+#[allow(dead_code)]
+pub fn ref_for_profile<'a>(value: &'a str, profile_id: &str) -> Option<&'a str> {
+    parse_ref(value).filter(|id| *id == profile_id)
+}
+
+/// Whether `secret` needs to be stored in the keychain (empty = no secret).
+/// Never inspects the value as a reference: a user password may start with
+/// `secret-tool:` literally.
+#[allow(dead_code)]
+fn needs_store(secret: &str) -> bool {
+    !secret.is_empty()
+}
+
+/// Spawned helpers must never hang forever on a locked keyring.
+#[cfg(target_os = "linux")]
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn wait_with_timeout(child: &mut std::process::Child, what: &str) -> Result<std::process::ExitStatus, String> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let msg = format!("{what} timed out after {}s", TIMEOUT.as_secs());
+                return Err(msg);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let msg = format!("{what} wait failed: {e}");
+                return Err(msg);
+            }
+        }
+    }
+}
+
 /// Stores `secret` in the Linux Secret Service under `application=folderfox`, `profile=<id>`
 /// and returns the opaque reference token `secret-tool:<id>`.
 #[cfg(target_os = "linux")]
@@ -26,8 +67,8 @@ pub fn protect_secret(profile_id: &str, secret: &str) -> Result<String, String> 
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    if secret.is_empty() || parse_ref(secret).is_some() {
-        return Ok(secret.to_string());
+    if !needs_store(secret) {
+        return Ok(String::new());
     }
     let label = format!("FolderFox Cloud ({profile_id})");
     let mut child = Command::new("secret-tool")
@@ -45,14 +86,14 @@ pub fn protect_secret(profile_id: &str, secret: &str) -> Result<String, String> 
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("secret-tool unavailable: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(secret.as_bytes())
-            .map_err(|e| format!("secret-tool write failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(secret.as_bytes())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("secret-tool write failed: {e}"));
     }
-    let status = child
-        .wait()
-        .map_err(|e| format!("secret-tool wait failed: {e}"))?;
+    let status = wait_with_timeout(&mut child, "secret-tool store")?;
     if status.success() {
         Ok(format_ref(profile_id))
     } else {
@@ -60,34 +101,57 @@ pub fn protect_secret(profile_id: &str, secret: &str) -> Result<String, String> 
     }
 }
 
-/// Resolves a `secret-tool:<id>` reference from the Linux Secret Service.
-/// Non-prefixed values (legacy plaintext profiles) pass through untouched.
+/// Resolves the `secret-tool:<profile_id>` reference from the Linux Secret
+/// Service. Non-prefixed values (legacy plaintext profiles) pass through
+/// untouched. A reference for another profile is refused.
 #[cfg(target_os = "linux")]
-pub fn unprotect_secret(stored: &str) -> Result<String, String> {
-    use std::process::Command;
+pub fn unprotect_secret(profile_id: &str, stored: &str) -> Result<String, String> {
+    use std::process::{Command, Stdio};
 
-    let Some(profile_id) = parse_ref(stored) else {
+    let Some(id) = parse_ref(stored) else {
         return Ok(stored.to_string());
     };
-    let lookup = |app: &str| {
-        Command::new("secret-tool")
-            .args(["lookup", "application", app, "profile", profile_id])
-            .output()
-            .map_err(|e| format!("secret-tool lookup unavailable: {e}"))
-    };
-    let out = lookup("folderfox")?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    if id != profile_id {
+        let msg = format!("secret reference belongs to profile {id}, not {profile_id}");
+        return Err(msg);
     }
-    Err(format!("secret-tool lookup exited with {}", out.status))
+    let mut child = Command::new("secret-tool")
+        .args(["lookup", "application", "folderfox", "profile", profile_id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("secret-tool lookup unavailable: {e}"))?;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut out) = stdout {
+            let _ = std::io::Read::read_to_end(out, &mut buf);
+        }
+        buf
+    });
+    let waited = wait_with_timeout(&mut child, "secret-tool lookup");
+    let out = reader.join().unwrap_or_default();
+    let status = waited?;
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&out).into_owned());
+    }
+    Err(format!("secret-tool lookup exited with {status}"))
 }
 
 /// Deletes the stored Secret Service entry for `profile_id` when a profile is removed.
 #[cfg(target_os = "linux")]
 pub fn clear_secret(profile_id: &str) {
-    let _ = std::process::Command::new("secret-tool")
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("secret-tool")
         .args(["clear", "application", "folderfox", "profile", profile_id])
-        .status();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let _ = wait_with_timeout(&mut child, "secret-tool clear");
 }
 
 #[cfg(test)]
@@ -102,5 +166,21 @@ mod tests {
         assert_eq!(parse_ref("secret-tool:"), None);
         assert_eq!(parse_ref("dpapi:abc"), None);
         assert_eq!(parse_ref("plaintext"), None);
+        assert_eq!(ref_for_profile(&token, "nextcloud-1"), Some("nextcloud-1"));
+        assert_eq!(ref_for_profile(&token, "nextcloud-2"), None);
+    }
+
+    #[test]
+    fn passwords_that_look_like_references_are_still_stored() {
+        assert!(needs_store("secret-tool:nextcloud-1"));
+        assert!(needs_store("plain-password"));
+        assert!(!needs_store(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mismatched_reference_is_refused_plaintext_passes_through() {
+        assert!(unprotect_secret("mine", "secret-tool:other").is_err());
+        assert_eq!(unprotect_secret("mine", "plain-password").unwrap(), "plain-password");
     }
 }

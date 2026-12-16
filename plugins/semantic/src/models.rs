@@ -1,12 +1,15 @@
 //! Resumable, SHA-256-verified downloader for EmbeddingGemma 2 GGUF weights
 //! and prebuilt official `llama.cpp` server binaries.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::config::{Config, Device};
@@ -145,6 +148,85 @@ fn find_file_recursive(dir: &Path, target: &str) -> Option<PathBuf> {
     None
 }
 
+/// Serializes asset downloads and verification within this process.
+static ASSETS_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DigestStamp {
+    size: u64,
+    #[serde(default)]
+    mtime_ns: u64,
+    sha256: String,
+}
+
+/// Remembers SHA-256 digests already verified, keyed by `(size, mtime)` so
+/// the huge model files are not re-hashed on every start.
+#[derive(Default, Serialize, Deserialize)]
+struct VerifiedCache {
+    #[serde(default)]
+    entries: HashMap<String, DigestStamp>,
+}
+
+impl VerifiedCache {
+    fn load(path: &Path) -> Self {
+        fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) {
+        let Ok(json) = serde_json::to_vec(self) else { return };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    fn matches(&mut self, key: &str, path: &Path, expected_sha256: &str, expected_len: Option<u64>) -> bool {
+        let Ok(meta) = fs::metadata(path) else { return false };
+        if !meta.is_file() || meta.len() == 0 || expected_len.is_some_and(|len| len != meta.len()) {
+            self.entries.remove(key);
+            return false;
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs().saturating_mul(1_000_000_000).saturating_add(u64::from(d.subsec_nanos())))
+            .unwrap_or(0);
+        if let Some(stamp) = self.entries.get(key)
+            && stamp.size == meta.len()
+            && stamp.mtime_ns == mtime_ns
+            && stamp.sha256.eq_ignore_ascii_case(expected_sha256)
+        {
+            return true;
+        }
+        let ok = sha256_file(path).is_ok_and(|sum| sum.eq_ignore_ascii_case(expected_sha256));
+        if ok {
+            self.record(key, path, expected_sha256);
+        } else {
+            self.entries.remove(key);
+        }
+        ok
+    }
+
+    fn record(&mut self, key: &str, path: &Path, sha256: &str) {
+        let Ok(meta) = fs::metadata(path) else { return };
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs().saturating_mul(1_000_000_000).saturating_add(u64::from(d.subsec_nanos())))
+            .unwrap_or(0);
+        self.entries.insert(
+            key.to_string(),
+            DigestStamp { size: meta.len(), mtime_ns, sha256: sha256.to_string() },
+        );
+    }
+}
+
 /// Ensures both the `llama.cpp` server binary and the EmbeddingGemma 2 GGUF
 /// model files exist and match their pinned SHA-256 digests.
 pub fn ensure_assets(
@@ -152,45 +234,72 @@ pub fn ensure_assets(
     ctl: &JobControl,
     mut on_progress: impl FnMut(u64, u64, &str),
 ) -> Result<(), String> {
+    let _one = ASSETS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(cfg.models_dir()).map_err(|e| e.to_string())?;
     fs::create_dir_all(cfg.runtime_dir()).map_err(|e| e.to_string())?;
 
+    // Large downloads may take minutes, but a stalled read fails after 60 s.
     let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(60)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(60)))
         .build()
         .new_agent();
+
+    let cache_path = cfg.data.join("verified.json");
+    let mut cache = VerifiedCache::load(&cache_path);
 
     let need_media = cfg.include_media;
     let total_model_bytes = TEXT_MODEL.bytes + if need_media { MEDIA_MODEL.bytes } else { 0 };
     let mut done_before = 0u64;
 
-    // 1. Download llama.cpp server runtime if missing.
+    // 1. Verify or install the llama.cpp server runtime.
     let asset = runtime_asset(cfg.device);
-    if llama_server_path(cfg, cfg.device).is_none() {
+    let dest_dir = cfg.runtime_dir().join(format!("{LLAMA_TAG}-{}", asset.variant));
+    let server_stamp = dest_dir.join(".server.sha256");
+    let runtime_ok = match (llama_server_path(cfg, cfg.device), fs::read_to_string(&server_stamp).ok()) {
+        (Some(server), Some(expected)) => {
+            let expected = expected.trim();
+            !expected.is_empty() && cache.matches(&format!("runtime:{}", asset.variant), &server, expected, None)
+        }
+        _ => false,
+    };
+    if !runtime_ok {
         let archive_path = cfg.runtime_dir().join(asset.file);
-        on_progress(0, total_model_bytes, cfg.t("Downloading llama.cpp runtime…", "Скачивание движка llama.cpp…"));
-        download_verified(&agent, &asset.url(), &archive_path, asset.sha256, ctl, |done, total| {
-            let note = format!(
-                "{} ({:.1} / {:.1} MB)",
-                cfg.t("Downloading llama.cpp…", "Скачивание llama.cpp…"),
-                done as f64 / 1_048_576.0,
-                total.max(done) as f64 / 1_048_576.0
-            );
-            on_progress(done, total.max(total_model_bytes), &note);
-        })?;
+        let archive_key = format!("archive:{}", asset.file);
+        let archive_ok =
+            archive_path.is_file() && cache.matches(&archive_key, &archive_path, asset.sha256, None);
+        if !archive_ok {
+            on_progress(0, total_model_bytes, cfg.t("Downloading llama.cpp runtime…", "Скачивание движка llama.cpp…"));
+            download_verified(&agent, &asset.url(), &archive_path, asset.sha256, ctl, |done, total| {
+                let note = format!(
+                    "{} ({:.1} / {:.1} MB)",
+                    cfg.t("Downloading llama.cpp…", "Скачивание llama.cpp…"),
+                    done as f64 / 1_048_576.0,
+                    total.max(done) as f64 / 1_048_576.0
+                );
+                on_progress(done, total.max(total_model_bytes), &note);
+            })?;
+            cache.record(&archive_key, &archive_path, asset.sha256);
+        }
         on_progress(0, total_model_bytes, cfg.t("Extracting llama.cpp…", "Распаковка llama.cpp…"));
-        let dest_dir = cfg.runtime_dir().join(format!("{LLAMA_TAG}-{}", asset.variant));
         extract_runtime(&archive_path, &dest_dir, asset.is_zip)?;
         let _ = fs::remove_file(&archive_path);
-        if llama_server_path(cfg, cfg.device).is_none() {
-            return Err("llama-server binary not found inside downloaded archive".into());
-        }
+        cache.entries.remove(&archive_key);
+        let server = llama_server_path(cfg, cfg.device)
+            .ok_or_else(|| "llama-server binary not found inside downloaded archive".to_string())?;
+        let digest = sha256_file(&server)?;
+        fs::write(&server_stamp, &digest).map_err(|e| e.to_string())?;
+        cache.record(&format!("runtime:{}", asset.variant), &server, &digest);
     }
 
-    // 2. Download text model (310 MB).
+    // 2. Verify or download the text model (310 MB).
     let text_dst = text_model_path(cfg);
-    if !text_dst.is_file() {
+    let text_ok = text_dst.is_file()
+        && cache.matches("model:text", &text_dst, TEXT_MODEL.sha256, Some(TEXT_MODEL.bytes));
+    if !text_ok {
+        let _ = fs::remove_file(&text_dst);
         download_verified(&agent, &TEXT_MODEL.url(), &text_dst, TEXT_MODEL.sha256, ctl, |done, _| {
             let note = format!(
                 "{} ({:.0} / {:.0} MB)",
@@ -200,13 +309,17 @@ pub fn ensure_assets(
             );
             on_progress(done_before + done, total_model_bytes, &note);
         })?;
+        cache.record("model:text", &text_dst, TEXT_MODEL.sha256);
     }
     done_before += TEXT_MODEL.bytes;
 
-    // 3. Download multimodal projector (555 MB) if enabled.
+    // 3. Verify or download the multimodal projector (555 MB) if enabled.
     if need_media {
         let media_dst = media_model_path(cfg);
-        if !media_dst.is_file() {
+        let media_ok = media_dst.is_file()
+            && cache.matches("model:media", &media_dst, MEDIA_MODEL.sha256, Some(MEDIA_MODEL.bytes));
+        if !media_ok {
+            let _ = fs::remove_file(&media_dst);
             download_verified(&agent, &MEDIA_MODEL.url(), &media_dst, MEDIA_MODEL.sha256, ctl, |done, _| {
                 let note = format!(
                     "{} ({:.0} / {:.0} MB)",
@@ -216,11 +329,37 @@ pub fn ensure_assets(
                 );
                 on_progress(done_before + done, total_model_bytes, &note);
             })?;
+            cache.record("model:media", &media_dst, MEDIA_MODEL.sha256);
         }
     }
 
+    cache.save(&cache_path);
     on_progress(total_model_bytes, total_model_bytes, cfg.t("Ready", "Готово"));
     Ok(())
+}
+
+/// Parses `bytes 100-199/1000` or `bytes 100-199/*`.
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse().ok()?),
+    };
+    let (start, end) = range.split_once('-')?;
+    let start = start.trim().parse().ok()?;
+    let end = match end.trim() {
+        "" => None,
+        e => Some(e.parse().ok()?),
+    };
+    Some((start, end, total))
+}
+
+fn promote_part(part: &Path, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(part, dest).map_err(|e| e.to_string())
 }
 
 /// Downloads `url` to `dest` with `.part` resume and SHA-256 verification.
@@ -239,18 +378,76 @@ pub fn download_verified(
     ));
     let mut existing = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
 
-    let mut req = agent.get(url);
-    if existing > 0 {
-        req = req.header("Range", &format!("bytes={existing}-"));
-    }
-    let resp = req.call().map_err(|e| format!("download failed: {e}"))?;
-    let status = resp.status().as_u16();
-    if status == 200 {
-        // Server ignored Range; restart from 0.
-        existing = 0;
-    } else if status != 206 {
-        return Err(format!("unexpected HTTP status {status}"));
-    }
+    let mut range_total_hint = None;
+    let mut restarted = false;
+    let resp = loop {
+        let mut req = agent.get(url);
+        if existing > 0 {
+            req = req.header("Range", &format!("bytes={existing}-"));
+        }
+        let resp = req.call().map_err(|e| format!("download failed: {e}"))?;
+        let status = resp.status().as_u16();
+        match status {
+            200 => {
+                // Server ignored Range; restart from 0.
+                existing = 0;
+                break resp;
+            }
+            206 => {
+                let range_header = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let Some((start, end, total)) = parse_content_range(range_header) else {
+                    return Err(format!("invalid Content-Range from server: {range_header:?}"));
+                };
+                if start != existing {
+                    return Err(format!(
+                        "server sent a wrong range: expected start {existing}, got {range_header:?}"
+                    ));
+                }
+                let content_len = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if let Some(end) = end
+                    && content_len > 0
+                    && end.checked_sub(start).and_then(|d| d.checked_add(1)) != Some(content_len)
+                {
+                    return Err(format!("Content-Range does not match Content-Length: {range_header:?}"));
+                }
+                if let Some(total) = total
+                    && content_len > 0
+                    && existing.checked_add(content_len) != Some(total)
+                {
+                    return Err(format!("Content-Range total does not match: {range_header:?}"));
+                }
+                range_total_hint = total;
+                break resp;
+            }
+            416 => {
+                if existing > 0 && !restarted {
+                    // The `.part` may already be the complete file.
+                    if let Ok(actual) = sha256_file(&part)
+                        && actual.eq_ignore_ascii_case(expected_sha256)
+                    {
+                        promote_part(&part, dest)?;
+                        on_progress(existing, existing);
+                        return Ok(());
+                    }
+                    let _ = fs::remove_file(&part);
+                    existing = 0;
+                    restarted = true;
+                    continue;
+                }
+                return Err(format!("unexpected HTTP status {status}"));
+            }
+            _ => return Err(format!("unexpected HTTP status {status}")),
+        }
+    };
 
     let content_len = resp
         .headers()
@@ -258,7 +455,11 @@ pub fn download_verified(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    let total = existing.saturating_add(content_len);
+    let total = if content_len > 0 {
+        existing.saturating_add(content_len)
+    } else {
+        range_total_hint.unwrap_or(existing)
+    };
 
     let mut file = if existing > 0 {
         OpenOptions::new().append(true).open(&part).map_err(|e| e.to_string())?
@@ -297,10 +498,7 @@ pub fn download_verified(
             dest.file_name().and_then(|n| n.to_str()).unwrap_or("file")
         ));
     }
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
-    fs::rename(&part, dest).map_err(|e| e.to_string())?;
+    promote_part(&part, dest)?;
     Ok(())
 }
 
@@ -330,7 +528,12 @@ fn is_safe_rel_path(p: &Path) -> bool {
 }
 
 fn extract_runtime(archive: &Path, dest: &Path, is_zip: bool) -> Result<(), String> {
-    let staging = dest.with_extension("staging");
+    let staging = dest.with_file_name(format!(
+        ".{}.staging-{}-{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("runtime"),
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
 
@@ -344,7 +547,11 @@ fn extract_runtime(archive: &Path, dest: &Path, is_zip: bool) -> Result<(), Stri
         return Err(e);
     }
     let _ = fs::remove_dir_all(dest);
-    fs::rename(&staging, dest).map_err(|e| e.to_string())
+    if let Err(e) = fs::rename(&staging, dest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
@@ -417,5 +624,31 @@ mod tests {
     fn model_urls_point_to_pinned_revision() {
         assert!(TEXT_MODEL.url().contains(MODEL_REVISION));
         assert!(MEDIA_MODEL.url().contains(MODEL_REVISION));
+    }
+
+    #[test]
+    fn parses_content_ranges() {
+        assert_eq!(parse_content_range("bytes 100-199/1000"), Some((100, Some(199), Some(1000))));
+        assert_eq!(parse_content_range("bytes 5-/*"), Some((5, None, None)));
+        assert_eq!(parse_content_range("bytes */1000"), None);
+        assert_eq!(parse_content_range("items 1-2/3"), None);
+    }
+
+    #[test]
+    fn verified_cache_rechecks_changed_files() {
+        let dir = std::env::temp_dir().join(format!("ff-sem-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        fs::write(&file, b"hello").unwrap();
+        let sha = sha256_file(&file).unwrap();
+        let mut cache = VerifiedCache::default();
+        assert!(cache.matches("k", &file, &sha, Some(5)));
+        // Same size and mtime: served from the cache.
+        assert!(cache.matches("k", &file, &sha, Some(5)));
+        // Wrong pinned digest is rejected and dropped from the cache.
+        assert!(!cache.matches("k", &file, &"0".repeat(64), Some(5)));
+        assert!(cache.entries.get("k").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

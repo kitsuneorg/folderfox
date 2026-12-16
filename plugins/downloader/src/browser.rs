@@ -340,14 +340,21 @@ fn is_stream_link(url: &str) -> bool {
 
 /// Takes the links left in the inbox.
 pub fn inbox(data: &Path, cookies: bool) -> Vec<Item> {
+    static INBOX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = lock(&INBOX_LOCK);
     let mut out = Vec::new();
     for entry in std::fs::read_dir(data.join("inbox")).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
-        let text = std::fs::read(&path);
-        let _ = std::fs::remove_file(&path);
+        // Claim atomically so a concurrent poller or Wake cannot take it too.
+        let claimed = path.with_extension(format!("processing-{}", torrent::random()));
+        if std::fs::rename(&path, &claimed).is_err() {
+            continue;
+        }
+        let text = std::fs::read(&claimed);
+        let _ = std::fs::remove_file(&claimed);
         let links: Vec<Sent> = text.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let clean = |s: String| if s.chars().any(char::is_control) || s.len() > 4096 { String::new() } else { s };
         out.extend(links.into_iter().filter(|l| takes(&l.url) && is_link(&l.url)).map(|l| Item {

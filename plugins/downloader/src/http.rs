@@ -153,7 +153,9 @@ pub fn client(proxy: &str) -> Result<ureq::Agent, String> {
         .max_redirects(0)
         .max_redirects_will_error(false)
         .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_recv_response(Some(Duration::from_secs(60)));
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        // Stalled reader threads must not stay blocked forever.
+        .timeout_per_read(Some(STALL));
     if !proxy.trim().is_empty() {
         config = config.proxy(Some(ureq::Proxy::new(proxy.trim()).map_err(|e| e.to_string())?));
     }

@@ -4,7 +4,9 @@
 //! Windows, macOS, and Linux on the same Wi-Fi/LAN.
 
 use crate::ui::CenteredDialog as _;
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
@@ -88,48 +90,82 @@ fn take_unshown() -> Option<PendingOffer> {
     })
 }
 
+/// Answers an offer once and drops it from `PENDING` right away, so a
+/// dismissed dialog cannot leave the sender waiting for the timeout.
+fn answer_offer(id: u64, reply: &mpsc::Sender<bool>, accept: bool) {
+    let _ = reply.send(accept);
+    let mut g = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().is_some_and(|p| p.id == id) {
+        *g = None;
+    }
+}
+
 /// Shows the Accept/Decline dialog in the active (or first) window.
 fn show_offer(p: PendingOffer, cx: &mut App) {
-    let reply = p.reply.clone();
+    let PendingOffer { id, alias, files, bytes, reply, .. } = p;
     let Some(handle) = cx.active_window().or_else(|| cx.windows().first().copied()) else {
-        let _ = reply.send(false);
+        answer_offer(id, &reply, false);
         return;
     };
     let msg = trf(
         "{} хочет отправить вам файлов: {} ({}). Принять в папку Загрузки?",
-        &[&p.alias, &p.files, &crate::fs::format_size(p.bytes)],
+        &[&alias, &files, &crate::fs::format_size(bytes)],
     );
-    let tx = p.reply;
+    let tx = reply.clone();
+    let settled = Rc::new(Cell::new(false));
+    let settled_handle = settled.clone();
     let shown = handle.update(cx, move |_, window, cx| {
         window.activate_window();
         window.open_centered(cx, move |dialog, _, _| {
-            let (tx_ok, tx_no) = (tx.clone(), tx.clone());
-            dialog.title(tr("Входящая передача LocalSend")).w(crate::ui::s(460.)).child(
-                v_flex()
-                    .gap_3()
-                    .child(div().text_sm().child(msg.clone()))
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(Button::new("ls-decline").small().label(tr("Отклонить")).on_click(
-                                move |_, window, cx| {
-                                    let _ = tx_no.send(false);
-                                    window.close_dialog(cx);
-                                },
-                            ))
-                            .child(Button::new("ls-accept").small().primary().label(tr("Принять")).on_click(
-                                move |_, window, cx| {
-                                    let _ = tx_ok.send(true);
-                                    window.close_dialog(cx);
-                                },
-                            )),
-                    ),
-            )
+            let (tx_ok, tx_no, tx_cancel, tx_close) = (tx.clone(), tx.clone(), tx.clone(), tx.clone());
+            let (ok_settled, no_settled, cancel_settled, close_settled) =
+                (settled_handle.clone(), settled_handle.clone(), settled_handle.clone(), settled_handle.clone());
+            dialog
+                .title(tr("Входящая передача LocalSend"))
+                .w(crate::ui::s(460.))
+                .on_cancel(move |_, _, _| {
+                    if !cancel_settled.replace(true) {
+                        answer_offer(id, &tx_cancel, false);
+                    }
+                    true
+                })
+                .on_close(move |_, _, _| {
+                    if !close_settled.replace(true) {
+                        answer_offer(id, &tx_close, false);
+                    }
+                })
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(div().text_sm().child(msg.clone()))
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(Button::new("ls-decline").small().label(tr("Отклонить")).on_click(
+                                    move |_, window, cx| {
+                                        if !no_settled.replace(true) {
+                                            answer_offer(id, &tx_no, false);
+                                        }
+                                        window.close_dialog(cx);
+                                    },
+                                ))
+                                .child(Button::new("ls-accept").small().primary().label(tr("Принять")).on_click(
+                                    move |_, window, cx| {
+                                        if !ok_settled.replace(true) {
+                                            answer_offer(id, &tx_ok, true);
+                                        }
+                                        window.close_dialog(cx);
+                                    },
+                                )),
+                        ),
+                )
         });
     });
     if shown.is_err() {
-        let _ = reply.send(false);
+        if !settled.replace(true) {
+            answer_offer(id, &reply, false);
+        }
     }
 }
 

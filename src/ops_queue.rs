@@ -1051,47 +1051,58 @@ impl Done {
     }
 }
 
-/// Creates `dir` and any missing ancestors via `create_dir`, refusing to
-/// traverse symlinks or junctions, and records only newly created dirs.
-fn ensure_dir_no_symlink(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// Creates `dir` (which must be `base` or below it) and any missing ancestors
+/// via `create_dir`, refusing to traverse symlinks or junctions *inside*
+/// `base`. `base` itself and its ancestors may be symlinks (for example a
+/// destination folder that links to another drive). Records only newly
+/// created dirs.
+fn ensure_dir_no_symlink(base: &Path, dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
     use std::io::ErrorKind;
-    if dir.as_os_str().is_empty() {
+    if dir.as_os_str().is_empty() || dir == base {
         return Ok(());
     }
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) => {
-            if m.file_type().is_symlink() || !m.is_dir() {
-                return Err(std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!("{}: существует не папка", dir.display()),
-                ));
+    let rel = dir.strip_prefix(base).map_err(|_| {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing to create directory outside destination: {}", dir.display()),
+        )
+    })?;
+    std::fs::create_dir_all(base).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", base.display())))?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("unsafe path component in {}", dir.display()),
+            ));
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        format!("{}: существует не папка", cur.display()),
+                    ));
+                }
             }
-            return Ok(());
+            Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::create_dir(&cur) {
+                Ok(()) => created.push(cur.clone()),
+                Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
+                    let m = std::fs::symlink_metadata(&cur)?;
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            format!("{}: существует не папка", cur.display()),
+                        ));
+                    }
+                }
+                Err(ce) => return Err(ce),
+            },
+            Err(e) => return Err(e),
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
     }
-    if let Some(parent) = dir.parent() {
-        ensure_dir_no_symlink(parent, created)?;
-    }
-    match std::fs::create_dir(dir) {
-        Ok(()) => {
-            created.push(dir.to_owned());
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            let m = std::fs::symlink_metadata(dir)?;
-            if m.file_type().is_symlink() || !m.is_dir() {
-                Err(std::io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!("{}: существует не папка", dir.display()),
-                ))
-            } else {
-                Ok(())
-            }
-        }
-        Err(e) => Err(e),
-    }
+    Ok(())
 }
 
 /// Runs the job; returns what undo should reverse.
@@ -1261,7 +1272,7 @@ fn run_planned_job(
             return Err(tr("отменено").into());
         }
         let target_vec = if job.op == FileOp::Copy { &mut done.copied_dirs } else { &mut done.moved_dirs };
-        ensure_dir_no_symlink(d, target_vec).map_err(|e| format!("{}: {e}", d.display()))?;
+        ensure_dir_no_symlink(dest, d, target_vec).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     #[allow(unused_mut)]
     for (from, mut to) in links {
@@ -2167,6 +2178,25 @@ mod task_job_tests {
         assert!(!dir.join("dst").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_device_move_does_not_follow_symlink_at_target() {
+        let dir = scratch("mvlink");
+        tree(&dir.join("src"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let dst = dir.join("dst");
+        std::os::unix::fs::symlink(&victim, &dst).unwrap();
+        let job = new_job(FileOp::Move, &[], dir.clone());
+        crate::linux_ext::move_across_devices(&dir.join("src"), &dst, &job).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep", "victim was overwritten");
+        assert!(std::fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(dir.join("dst (2)/a/2")).unwrap(), "22");
+        assert!(!dir.join("src").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A same-disk move renames without counting bytes: after a cancel the
@@ -2286,5 +2316,43 @@ mod locked_replace_tests {
         assert_eq!(kept, b"old");
         assert!(still_ro, "target must stay read-only");
         assert_eq!(names.len(), 2, "{names:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod symlink_dest_tests {
+    use super::*;
+
+    #[test]
+    fn copy_folder_into_symlinked_destination() {
+        let d = std::env::temp_dir().join(format!(
+            "folderfox-symlink-dest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let real = d.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = d.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let src = d.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), "A").unwrap();
+        std::fs::write(src.join("sub/b.txt"), "B").unwrap();
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&src), link.clone());
+        run_job(&job, std::slice::from_ref(&src), &link).unwrap();
+        assert_eq!(std::fs::read_to_string(real.join("src/sub/b.txt")).unwrap(), "B");
+
+        // A symlink inside the destination is still refused.
+        let outside = d.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("inner")).unwrap();
+        let mut created = Vec::new();
+        let err = ensure_dir_no_symlink(&link, &link.join("inner/nested"), &mut created).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!outside.join("nested").exists());
+        // Direct nested creation through the symlinked destination itself works.
+        ensure_dir_no_symlink(&link, &link.join("fresh/deep"), &mut created).unwrap();
+        assert!(real.join("fresh/deep").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

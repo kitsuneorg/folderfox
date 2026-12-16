@@ -201,8 +201,26 @@ pub fn unpack(
                 let written_total = &written_total;
                 let first_err = &first_err;
                 s.spawn(move || {
-                    let Ok(f) = crate::volume::open_source(arc) else { return };
-                    let Ok(mut z) = zip::ZipArchive::new(f) else { return };
+                    let f = match crate::volume::open_source(arc) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(e.to_string());
+                            }
+                            return;
+                        }
+                    };
+                    let mut z = match zip::ZipArchive::new(f) {
+                        Ok(z) => z,
+                        Err(e) => {
+                            let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.is_none() {
+                                *g = Some(e.to_string());
+                            }
+                            return;
+                        }
+                    };
                     loop {
                         if first_err.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                             break;
@@ -291,6 +309,18 @@ fn zip_time(t: SystemTime) -> Option<zip::DateTime> {
     .ok()
 }
 
+/// True when the existing ZIP archive contains at least one encrypted entry.
+pub fn has_encrypted_entries(arc: &Path) -> Result<bool, String> {
+    let file = crate::volume::open_source(arc).map_err(|e| e.to_string())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    for i in 0..zip.len() {
+        if zip.by_index_raw(i).map_err(|e| e.to_string())?.encrypted() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Creates or appends to a ZIP archive at `tmp` (copying `arc` first if it exists).
 /// `level == 0` uses Stored; `1..=9` uses Deflated.
 /// With `password`, file entries are encrypted with AES-256 (folders are not).
@@ -301,11 +331,12 @@ pub fn write_plan(
     level: u32,
     password: Option<&str>,
 ) -> Result<(), String> {
-    write_plan_observed(arc, tmp, plan, level, password, &crate::NoObserver)
+    write_plan_observed(arc, tmp, plan, level, password, &crate::NoObserver).map(|_| ())
 }
 
 /// `write_plan` that reports bytes and files to `obs` and stops with
-/// [`crate::CANCELLED`] when it asks to (the caller removes `tmp`).
+/// [`crate::CANCELLED`] when it asks to. Returns the temp file actually
+/// created (it may carry a suffix when `tmp` was already taken).
 pub fn write_plan_observed(
     arc: &Path,
     tmp: &Path,
@@ -313,95 +344,116 @@ pub fn write_plan_observed(
     level: u32,
     password: Option<&str>,
     obs: &dyn crate::Observer,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     if obs.cancelled() {
         return Err(crate::CANCELLED.into());
     }
-    let mut w = if arc.exists() {
-        std::fs::copy(arc, tmp).map_err(|e| e.to_string())?;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(tmp)
-            .map_err(|e| e.to_string())?;
-        zip::ZipWriter::new_append(file).map_err(|e| e.to_string())?
-    } else {
-        zip::ZipWriter::new(std::fs::File::create(tmp).map_err(|e| e.to_string())?)
-    };
-    for (src, name) in plan {
-        if obs.cancelled() {
-            return Err(crate::CANCELLED.into());
-        }
-        let meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
-        let mut opts = if level == 0 {
-            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+    if arc.exists() && password.is_none() && has_encrypted_entries(arc)? {
+        // Appending plaintext entries to an encrypted archive would silently
+        // leak the new files.
+        return Err("Архив защищён паролем".into());
+    }
+    let (mut copied, actual) = crate::create_new_unique_rw(tmp).map_err(|e| e.to_string())?;
+    let built = (move || -> Result<(), String> {
+        let mut w = if arc.exists() {
+            let mut src = std::fs::File::open(arc).map_err(|e| e.to_string())?;
+            io::copy(&mut src, &mut copied).map_err(|e| e.to_string())?;
+            zip::ZipWriter::new_append(copied).map_err(|e| e.to_string())?
         } else {
-            zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated)
-                .compression_level(Some(i64::from(level)))
+            zip::ZipWriter::new(copied)
         };
-        if let Some(t) = meta.modified().ok().and_then(zip_time) {
-            opts = opts.last_modified_time(t);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            opts = opts.unix_permissions(meta.permissions().mode() & 0o7777);
-        }
-        if let Some(dir) = name.strip_suffix('/') {
-            w.add_directory(dir, opts).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(pw) = password {
-                opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
+        for (src, name) in plan {
+            if obs.cancelled() {
+                return Err(crate::CANCELLED.into());
             }
-            opts = opts.large_file(meta.len() >= u32::MAX as u64);
-            w.start_file(name.as_str(), opts).map_err(|e| e.to_string())?;
-            let mut f = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            obs.begin_file(name);
-            crate::copy_observed(&mut f, &mut w, obs).map_err(|e| e.to_string())?;
-            obs.file_done();
+            let meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+            let mut opts = if level == 0 {
+                zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
+            } else {
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated)
+                    .compression_level(Some(i64::from(level)))
+            };
+            if let Some(t) = meta.modified().ok().and_then(zip_time) {
+                opts = opts.last_modified_time(t);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                opts = opts.unix_permissions(meta.permissions().mode() & 0o7777);
+            }
+            if let Some(dir) = name.strip_suffix('/') {
+                w.add_directory(dir, opts).map_err(|e| e.to_string())?;
+            } else {
+                if let Some(pw) = password {
+                    opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
+                }
+                opts = opts.large_file(meta.len() >= u32::MAX as u64);
+                w.start_file(name.as_str(), opts).map_err(|e| e.to_string())?;
+                let mut f = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+                obs.begin_file(name);
+                crate::copy_observed(&mut f, &mut w, obs).map_err(|e| e.to_string())?;
+                obs.file_done();
+            }
+        }
+        let mut file = w.finish().map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())
+    })();
+    match built {
+        Ok(()) => Ok(actual),
+        Err(e) => {
+            let _ = std::fs::remove_file(&actual);
+            Err(e)
         }
     }
-    let mut file = w.finish().map_err(|e| e.to_string())?;
-    file.flush().map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())
 }
 
 /// Rewrites `arc` into the new file `tmp`: every entry goes through `edit`
 /// (keep, drop or rename). Kept entries are copied raw, without
 /// recompression. Reports each kept entry (its size and one file) to `obs`
-/// and stops with [`crate::CANCELLED`] when it asks to (the caller removes `tmp`).
+/// and stops with [`crate::CANCELLED`] when it asks to. Returns the temp file
+/// actually created (it may carry a suffix when `tmp` was already taken).
 pub fn rewrite_observed(
     arc: &Path,
     tmp: &Path,
     edit: &dyn Fn(&str) -> crate::Edit,
     obs: &dyn Observer,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let file = std::fs::File::open(arc).map_err(|e| e.to_string())?;
     let mut src = zip::ZipArchive::new(io::BufReader::new(file)).map_err(|e| e.to_string())?;
-    let out = std::fs::File::create(tmp).map_err(|e| e.to_string())?;
-    let mut w = zip::ZipWriter::new(io::BufWriter::new(out));
-    w.set_raw_comment(src.comment().to_vec().into_boxed_slice()).map_err(|e| e.to_string())?;
-    for i in 0..src.len() {
-        if obs.cancelled() {
-            return Err(crate::CANCELLED.into());
+    let (out, actual) = crate::create_new_unique(tmp).map_err(|e| e.to_string())?;
+    let built = (move || -> Result<(), String> {
+        let mut w = zip::ZipWriter::new(io::BufWriter::new(out));
+        w.set_raw_comment(src.comment().to_vec().into_boxed_slice()).map_err(|e| e.to_string())?;
+        for i in 0..src.len() {
+            if obs.cancelled() {
+                return Err(crate::CANCELLED.into());
+            }
+            let entry = src.by_index_raw(i).map_err(|e| e.to_string())?;
+            let (size, is_dir) = (entry.size(), entry.is_dir());
+            match edit(&entry_name(&entry)) {
+                // Every zip entry is extracted (a link as a file holding its target).
+                crate::Edit::Drop | crate::Edit::DropExtracted => continue,
+                crate::Edit::Keep => w.raw_copy_file(entry).map_err(|e| e.to_string())?,
+                crate::Edit::Rename(name) => w.raw_copy_file_rename(entry, name).map_err(|e| e.to_string())?,
+            }
+            if !is_dir {
+                obs.bytes(size);
+                obs.file_done();
+            }
         }
-        let entry = src.by_index_raw(i).map_err(|e| e.to_string())?;
-        let (size, is_dir) = (entry.size(), entry.is_dir());
-        match edit(&entry_name(&entry)) {
-            // Every zip entry is extracted (a link as a file holding its target).
-            crate::Edit::Drop | crate::Edit::DropExtracted => continue,
-            crate::Edit::Keep => w.raw_copy_file(entry).map_err(|e| e.to_string())?,
-            crate::Edit::Rename(name) => w.raw_copy_file_rename(entry, name).map_err(|e| e.to_string())?,
-        }
-        if !is_dir {
-            obs.bytes(size);
-            obs.file_done();
+        let mut out = w.finish().map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+        out.get_ref().sync_all().map_err(|e| e.to_string())
+    })();
+    match built {
+        Ok(()) => Ok(actual),
+        Err(e) => {
+            let _ = std::fs::remove_file(&actual);
+            Err(e)
         }
     }
-    let mut out = w.finish().map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
-    out.get_ref().sync_all().map_err(|e| e.to_string())
 }
 
 /// Writes an in-memory set of entries to a new ZIP file (names ending in `/` become directories).
@@ -708,6 +760,55 @@ mod tests {
         write_plan(&plain, &d.join("plain.part"), &plan, 6, None).unwrap();
         std::fs::rename(d.join("plain.part"), &plain).unwrap();
         assert!(list(&plain).unwrap().iter().all(|i| !i.encrypted));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refuses_plaintext_add_to_encrypted_zip_without_password() {
+        let d = tmp("enc-add");
+        let arc = d.join("secret.zip");
+        write_aes256_entry(&arc, "secret.txt", b"hidden", "pw-1").unwrap();
+        let before = std::fs::read(&arc).unwrap();
+        let src = d.join("public.txt");
+        std::fs::write(&src, "public").unwrap();
+        let plan = vec![(src, "public.txt".to_string())];
+        let err = write_plan_observed(&arc, &d.join("part"), &plan, 6, None, &crate::NoObserver).unwrap_err();
+        assert!(err.to_lowercase().contains("парол"), "{err}");
+        assert_eq!(std::fs::read(&arc).unwrap(), before);
+        assert!(!d.join("part").exists());
+        // With the password the new entry is encrypted too.
+        let part = write_plan_observed(&arc, &d.join("part"), &plan, 6, Some("pw-1"), &crate::NoObserver).unwrap();
+        std::fs::rename(part, &arc).unwrap();
+        let items = list(&arc).unwrap();
+        assert!(items.iter().filter(|i| !i.is_dir).all(|i| i.encrypted));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_worker_open_error_is_reported() {
+        struct RemoveOnFirstCheck<'a> {
+            path: &'a Path,
+            done: std::sync::atomic::AtomicBool,
+        }
+        impl Observer for RemoveOnFirstCheck<'_> {
+            fn cancelled(&self) -> bool {
+                if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(self.path);
+                }
+                false
+            }
+        }
+        let d = tmp("worker-open");
+        let arc = d.join("many.zip");
+        let owned: Vec<(String, Vec<u8>)> = (0..12).map(|i| (format!("f{i}.txt"), vec![b'x'; 32])).collect();
+        let refs: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        write_memory_entries(&arc, &refs).unwrap();
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let obs = RemoveOnFirstCheck { path: &arc, done: std::sync::atomic::AtomicBool::new(false) };
+        let res = unpack_obs(&arc, &out, &obs);
+        assert!(res.is_err(), "a worker that failed to open the archive must fail the unpack");
         let _ = std::fs::remove_dir_all(&d);
     }
 

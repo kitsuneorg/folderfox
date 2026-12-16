@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::fs::{self, Category, Entry};
 use crate::pane::DraggedFiles;
 use crate::settings::PreviewSettings;
+use crate::ui::CenteredDialog as _;
 use crate::viewers::{self, Bgra, Info};
 
 #[path = "preview_kinds.rs"]
@@ -1156,17 +1157,17 @@ impl Preview {
                 let thumb = path.clone();
                 self.load(
                     true,
-                    move || decode_image(&path),
+                    move || match decode_image(&path) {
+                        Ok(found) => Ok(found),
+                        Err(_) => Err(image_info(&path)),
+                    },
                     move |this, loaded, cx| match loaded {
                         Ok((bgra, info, sharp)) => {
                             this.info = info;
                             this.set_content(to_image(bgra).map(Content::Picture).unwrap_or(Content::None));
                             this.sharp = sharp;
                         }
-                        Err(_) => {
-                            let info = image_info(&thumb);
-                            this.load_thumb(thumb, info, cx);
-                        }
+                        Err(info) => this.load_thumb(thumb, info, cx),
                     },
                     cx,
                 )
@@ -1223,14 +1224,17 @@ impl Preview {
                 let file = path.clone();
                 self.load(
                 true,
-                move || viewers::audio::load(&path),
+                move || {
+                    let (info, cover) = viewers::audio::load(&path)?;
+                    let (cover, sharp) = match cover.map(split_picture) {
+                        Some((c, s)) => (Some(c), s),
+                        None => (None, None),
+                    };
+                    Ok::<_, String>((info, cover, sharp))
+                },
                 move |this, loaded, cx| match loaded {
-                    Ok((info, cover)) => {
+                    Ok((info, cover, sharp)) => {
                         this.info = info;
-                        let (cover, sharp) = match cover.map(split_picture) {
-                            Some((c, s)) => (Some(c), s),
-                            None => (None, None),
-                        };
                         let cover = cover.and_then(to_image);
                         if play {
                             match crate::player::Player::open(&file, last_volume(), false) {
@@ -1364,10 +1368,14 @@ impl Preview {
     ) {
         self.load(
             true,
-            load,
-            |this, loaded, _| match loaded {
-                Ok((bgra, info)) => {
+            move || {
+                load().map(|(bgra, info)| {
                     let (bgra, own) = split_picture(bgra);
+                    (bgra, info, own)
+                })
+            },
+            move |this, loaded, _| match loaded {
+                Ok((bgra, info, own)) => {
                     this.info = info;
                     this.set_content(to_image(bgra).map(Content::Picture).unwrap_or(Content::None));
                     this.sharp = sharp.or(own);
@@ -1387,10 +1395,14 @@ impl Preview {
     ) {
         self.load(
             true,
-            load,
-            move |this, loaded, cx| match loaded {
-                Ok((bgra, info)) => {
+            move || {
+                load().map(|(bgra, info)| {
                     let (bgra, sharp) = split_picture(bgra);
+                    (bgra, info, sharp)
+                })
+            },
+            move |this, loaded, cx| match loaded {
+                Ok((bgra, info, sharp)) => {
                     this.info = info;
                     this.set_content(to_image(bgra).map(Content::Picture).unwrap_or(Content::None));
                     this.sharp = sharp;
@@ -3639,11 +3651,13 @@ fn checkerboard(image: (f32, f32), loupe: Loupe, cx: &App) -> AnyElement {
 
 fn is_safe_web_url(url: &str) -> bool {
     let trimmed = url.trim();
-    (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
-        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+    let bytes = trimmed.as_bytes();
+    bytes.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || bytes.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
 }
 
 fn open_markdown_link(raw_url: &str, window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::dialog::DialogId;
     let url = raw_url.trim().to_string();
     if url.is_empty() {
         return;
@@ -3658,10 +3672,23 @@ fn open_markdown_link(raw_url: &str, window: &mut Window, cx: &mut App) {
     } else {
         url.clone()
     };
-    window.open_dialog(cx, move |d, _, cx| {
+    let dialog_id: Rc<std::cell::Cell<Option<DialogId>>> = Rc::new(std::cell::Cell::new(None));
+    let id_slot = dialog_id.clone();
+    let opened = window.open_centered(cx, move |d, _, cx| {
         let target = url.clone();
+        let target_btn = url.clone();
         let shown = display.clone();
         let muted = cx.theme().muted_foreground;
+        let id_ok = id_slot.clone();
+        let id_open = id_slot.clone();
+        let id_cancel = id_slot.clone();
+        let close = move |window: &mut Window, cx: &mut App, slot: &Rc<std::cell::Cell<Option<DialogId>>>| match slot.get() {
+            Some(id) => window.close_dialog_by_id(id, cx),
+            None => window.close_dialog(cx),
+        };
+        let close_ok = close.clone();
+        let close_open = close.clone();
+        let close_cancel = close;
         d.title(tr("Открыть внешнюю ссылку?"))
             .child(
                 v_flex()
@@ -3669,6 +3696,11 @@ fn open_markdown_link(raw_url: &str, window: &mut Window, cx: &mut App) {
                     .child(div().text_sm().child(tr("Эта ссылка не является веб-страницей (http/https). Открывайте её только если доверяете файлу:")))
                     .child(div().text_xs().text_color(muted).child(shown)),
             )
+            .on_ok(move |_, window, cx| {
+                cx.open_url(&target);
+                close_ok(window, cx, &id_ok);
+                false
+            })
             .footer(
                 h_flex()
                     .justify_end()
@@ -3676,19 +3708,20 @@ fn open_markdown_link(raw_url: &str, window: &mut Window, cx: &mut App) {
                     .child(
                         Button::new("md-link-cancel")
                             .label(tr("Отмена"))
-                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                            .on_click(move |_, w, cx| close_cancel(w, cx, &id_cancel)),
                     )
                     .child(
                         Button::new("md-link-open")
                             .primary()
                             .label(tr("Открыть"))
                             .on_click(move |_, w, cx| {
-                                cx.open_url(&target);
-                                w.close_dialog(cx);
+                                cx.open_url(&target_btn);
+                                close_open(w, cx, &id_open);
                             }),
                     ),
             )
     });
+    dialog_id.set(Some(opened));
 }
 
 #[cfg(test)]
@@ -3705,6 +3738,8 @@ mod tests {
         assert!(!is_safe_web_url("C:\\Windows\\System32\\cmd.exe"));
         assert!(!is_safe_web_url("javascript:alert(1)"));
         assert!(!is_safe_web_url(""));
+        assert!(!is_safe_web_url("привет"));
+        assert!(!is_safe_web_url("приветhttps://example.com"));
     }
 
     #[test]

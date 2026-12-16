@@ -57,6 +57,7 @@ struct ImagePair {
 
 enum CompareBody {
     Loading,
+    Closed,
     Error(String),
     Images(ImagePair),
     Text {
@@ -87,16 +88,21 @@ pub struct CompareFilesModal {
     image_mode: ImageMode,
     curtain_pct: u8,
     scroll: UniformListScrollHandle,
+    closed: bool,
     _task: Option<Task<()>>,
 }
 
 pub fn open(left: PathBuf, right: PathBuf, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| CompareFilesModal::new(left, right, cx));
     window.open_centered(cx, move |dialog, _, _| {
+        let view_close = view.clone();
         dialog
             .title(tr("Сравнение файлов"))
             .w(crate::ui::s(880.))
             .child(view.clone())
+            .on_close(move |_, _, cx| {
+                let _ = view_close.update(cx, |v, cx| v.release_images(cx));
+            })
     });
 }
 
@@ -160,12 +166,7 @@ fn decode_image_rgba(path: &Path) -> Result<(image::RgbaImage, (u32, u32)), Stri
         let dims = (rgba.width(), rgba.height());
         return Ok((rgba, dims));
     }
-    let dyn_img = image::ImageReader::open(path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| e.to_string())?;
+    let (dyn_img, _) = crate::viewers::util::decode_image_path(path)?;
     let orig = (dyn_img.width(), dyn_img.height());
     let resized = if orig.0 > MAX_IMAGE_SIDE || orig.1 > MAX_IMAGE_SIDE {
         dyn_img.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, image::imageops::FilterType::Triangle)
@@ -420,6 +421,14 @@ fn run_compare(left_path: &Path, right_path: &Path) -> CompareResult {
     CompareResult { left, right, identical, body: CompareBody::Binary }
 }
 
+fn drop_body_images(body: CompareBody, cx: &mut App) {
+    if let CompareBody::Images(pair) = body {
+        cx.drop_image(pair.left_img, None);
+        cx.drop_image(pair.right_img, None);
+        cx.drop_image(pair.diff_img, None);
+    }
+}
+
 impl CompareFilesModal {
     fn new(left_path: PathBuf, right_path: PathBuf, cx: &mut Context<Self>) -> Self {
         let l = left_path.clone();
@@ -427,10 +436,15 @@ impl CompareFilesModal {
         let task = cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { run_compare(&l, &r) }).await;
             let _ = this.update(cx, |view, cx| {
+                if view.closed {
+                    drop_body_images(res.body, cx);
+                    return;
+                }
                 view.left_meta = Some(res.left);
                 view.right_meta = Some(res.right);
                 view.identical = res.identical;
-                view.body = res.body;
+                let old = std::mem::replace(&mut view.body, res.body);
+                drop_body_images(old, cx);
                 view.rebuild_visible_lines();
                 cx.notify();
             });
@@ -447,8 +461,15 @@ impl CompareFilesModal {
             image_mode: ImageMode::SideBySide,
             curtain_pct: 50,
             scroll: UniformListScrollHandle::new(),
+            closed: false,
             _task: Some(task),
         }
+    }
+
+    fn release_images(&mut self, cx: &mut Context<Self>) {
+        self.closed = true;
+        let old = std::mem::replace(&mut self.body, CompareBody::Closed);
+        drop_body_images(old, cx);
     }
 
     fn rebuild_visible_lines(&mut self) {
@@ -539,6 +560,7 @@ impl Render for CompareFilesModal {
                 .text_color(muted)
                 .child(tr("Загрузка и сравнение файлов…"))
                 .into_any_element(),
+            CompareBody::Closed => div().into_any_element(),
             CompareBody::Error(err) => div()
                 .p_4()
                 .text_sm()
@@ -669,7 +691,10 @@ impl Render for CompareFilesModal {
                                             .border_color(theme.primary)
                                             .child(
                                                 div()
-                                                    .w(crate::ui::s(832.))
+                                                    // The clipped wrapper is `frac` of the stage; the
+                                                    // reciprocal makes the layer itself stage-wide, so
+                                                    // the left picture stays aligned with the right one.
+                                                    .w(relative(if frac > 0. { 1. / frac } else { 1. }))
                                                     .h_full()
                                                     .flex()
                                                     .items_center()
@@ -856,7 +881,10 @@ impl Render for CompareFilesModal {
                     .child(
                         Button::new("cmp-files-close")
                             .label(tr("Закрыть"))
-                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.release_images(cx);
+                                window.close_dialog(cx);
+                            })),
                     ),
             )
     }

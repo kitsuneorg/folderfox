@@ -5,19 +5,22 @@
 
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::config::{Config, Device};
 use crate::models::{self, VECTOR_DIM};
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub struct EmbedRuntime {
     child: Option<Child>,
     port: u16,
+    api_key: String,
     with_media: bool,
     last_used: Instant,
     agent: ureq::Agent,
@@ -27,12 +30,14 @@ impl EmbedRuntime {
     pub fn new() -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
-            .timeout_recv_body(Some(Duration::from_secs(60)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(120)))
             .build()
             .new_agent();
         Self {
             child: None,
             port: 0,
+            api_key: String::new(),
             with_media: false,
             last_used: Instant::now(),
             agent,
@@ -45,6 +50,7 @@ impl EmbedRuntime {
             let _ = c.wait();
         }
         self.port = 0;
+        self.api_key.clear();
         self.with_media = false;
     }
 
@@ -112,7 +118,41 @@ impl EmbedRuntime {
         with_media: bool,
         gpu_layers: u32,
     ) -> Result<(), String> {
-        let port = pick_free_port()?;
+        let mut last_err = String::new();
+        for _ in 0..3 {
+            let port = pick_free_port()?;
+            let api_key = random_api_key();
+            match self.spawn_on_port(exe, cfg, with_media, gpu_layers, port, &api_key) {
+                Ok(child) => {
+                    self.child = Some(child);
+                    self.port = port;
+                    self.api_key = api_key;
+                    self.with_media = with_media;
+                    return Ok(());
+                }
+                Err(e) => {
+                    let retry = e.contains("exited early");
+                    last_err = e;
+                    // A port taken between choosing and binding makes the
+                    // server exit at once; try another one.
+                    if !retry {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn spawn_on_port(
+        &self,
+        exe: &std::path::Path,
+        cfg: &Config,
+        with_media: bool,
+        gpu_layers: u32,
+        port: u16,
+        api_key: &str,
+    ) -> Result<Child, String> {
         let mut cmd = Command::new(exe);
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
@@ -131,6 +171,8 @@ impl EmbedRuntime {
             "127.0.0.1",
             "--port",
             &port.to_string(),
+            "--api-key",
+            api_key,
             "--embeddings",
             "--pooling",
             "mean",
@@ -165,17 +207,15 @@ impl EmbedRuntime {
 
         let deadline = Instant::now() + Duration::from_secs(45);
         let health_url = format!("http://127.0.0.1:{port}/health");
+        let auth = format!("Bearer {api_key}");
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(format!("llama-server exited early ({status})"));
             }
-            if let Ok(resp) = self.agent.get(&health_url).call() {
-                if resp.status().as_u16() == 200 {
-                    self.child = Some(child);
-                    self.port = port;
-                    self.with_media = with_media;
-                    return Ok(());
-                }
+            if let Ok(resp) = self.agent.get(&health_url).header("Authorization", &auth).call()
+                && resp.status().as_u16() == 200
+            {
+                return Ok(child);
             }
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -222,6 +262,7 @@ impl EmbedRuntime {
         let resp = self
             .agent
             .post(&url)
+            .header("Authorization", &format!("Bearer {}", self.api_key))
             .send_json(&body)
             .map_err(|e| format!("embedding request failed: {e}"))?;
         let val: Value = resp
@@ -241,6 +282,42 @@ impl Drop for EmbedRuntime {
 fn pick_free_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     listener.local_addr().map(|a| a.port()).map_err(|e| e.to_string())
+}
+
+/// Random per-launch API key so other local programs cannot drive the server.
+fn random_api_key() -> String {
+    let mut bytes = [0u8; 32];
+    let mut got = false;
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            got = f.read_exact(&mut bytes).is_ok();
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn SystemFunction036(out: *mut u8, len: u32) -> u8;
+        }
+        got = unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) } != 0;
+    }
+    if !got {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        h.update(now.to_le_bytes());
+        h.update(SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        bytes.copy_from_slice(&h.finalize()[..32]);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
 /// Parses llama.cpp `/embedding` response (handles both `[{"embedding": [[...]]}]`,

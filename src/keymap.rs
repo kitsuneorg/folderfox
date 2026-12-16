@@ -79,7 +79,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("CreateArchive", "Создать архив", "Файлы", PANE, ["alt-f5"], CreateArchive),
         def!("ExtractHere", "Распаковать сюда", "Файлы", PANE, [], ExtractHere),
         def!("ExtractToFolder", "Распаковать в папку", "Файлы", PANE, ["alt-f9"], ExtractToFolder),
-        def!("QuickConvert", "Быстрая конвертация (колесо)", "Файлы", PANE, ["ctrl-alt-c"], QuickConvert),
+        def!("QuickConvert", "Быстрая конвертация (колесо)", "Файлы", PANE, ["ctrl-alt-q"], QuickConvert),
         def!("ShowProperties", "Свойства", "Файлы", PANE, ["alt-enter"], ShowProperties),
         def!("DeleteToTrash", "Удалить в корзину", "Файлы", PANE, ["delete"], DeleteToTrash),
         def!("DeletePermanently", "Удалить навсегда", "Файлы", PANE, ["shift-delete"], DeletePermanently),
@@ -122,7 +122,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("RenameTab", "Переименовать вкладку", "Вкладки и панели", WS, [], RenameTab),
         def!("CloseDuplicateTabs", "Закрыть дубликаты вкладок", "Вкладки и панели", WS, [], CloseDuplicateTabs),
         def!("SplitHorizontal", "Разделить по горизонтали", "Вкладки и панели", WS, ["ctrl-shift-\\"], SplitHorizontal),
-        def!("SplitVertical", "Разделить по вертикали", "Вкладки и панели", WS, ["ctrl-alt-s"], SplitVertical),
+        def!("SplitVertical", "Разделить по вертикали", "Вкладки и панели", WS, ["ctrl-alt-v"], SplitVertical),
         def!("CloseSplitPane", "Закрыть панель сплита", "Вкладки и панели", WS, [], CloseSplitPane),
         def!("NextTab", "Следующая вкладка", "Вкладки и панели", WS, ["ctrl-tab"], NextTab),
         def!("PrevTab", "Предыдущая вкладка", "Вкладки и панели", WS, ["ctrl-shift-tab"], PrevTab),
@@ -182,6 +182,21 @@ fn file() -> Option<PathBuf> {
     crate::util::config_dir().map(|dir| dir.join("keymap.json"))
 }
 
+fn clean_overrides(
+    defs: &[ActionDef],
+    overrides: &mut BTreeMap<String, Vec<String>>,
+    mut is_valid: impl FnMut(&ActionDef, &str) -> bool,
+) {
+    overrides.retain(|id, keys| {
+        let Some(def) = defs.iter().find(|d| d.id == id) else { return false };
+        let was_non_empty = !keys.is_empty();
+        keys.retain(|k| is_valid(def, k));
+        // A stale hand-edited key list that becomes empty is not an explicit
+        // unbind: drop it so the defaults come back. Explicit `[]` stays.
+        !was_non_empty || !keys.is_empty()
+    });
+}
+
 /// Call after `gpui_kit::init`, so the library's bindings are in the snapshot.
 pub fn init(cx: &mut App) {
     let base: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect();
@@ -190,14 +205,9 @@ pub fn init(cx: &mut App) {
         .and_then(|f| std::fs::read_to_string(f).ok())
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    overrides.retain(|id, keys| {
-        if let Some(def) = defs.iter().find(|d| d.id == id) {
-            let ctx = KeyBindingContextPredicate::parse(def.context).ok().map(Rc::new);
-            keys.retain(|k| KeyBinding::load(k, (def.make)(), ctx.clone(), false, None, cx).is_ok());
-            true
-        } else {
-            false
-        }
+    clean_overrides(&defs, &mut overrides, |def, key| {
+        let ctx = KeyBindingContextPredicate::parse(def.context).ok().map(Rc::new);
+        KeyBinding::load(key, (def.make)(), ctx, false, None, cx).is_ok()
     });
     cx.set_global(Keymap { defs, base, overrides });
     apply(cx);
@@ -483,7 +493,58 @@ pub fn display(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{display, layout_aliases, split_key};
+    use super::{ActionDef, clean_overrides, display, layout_aliases, split_key};
+
+    fn contexts_overlap(a: &str, b: &str) -> bool {
+        let tokens = |s: &str| -> Vec<String> { s.split("&&").map(|t| t.trim().to_string()).collect() };
+        let (ta, tb) = (tokens(a), tokens(b));
+        for t in ta.iter().filter_map(|t| t.strip_prefix('!')) {
+            if tb.iter().any(|u| u == t) {
+                return false;
+            }
+        }
+        for t in tb.iter().filter_map(|t| t.strip_prefix('!')) {
+            if ta.iter().any(|u| u == t) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn default_shortcuts_do_not_collide_in_overlapping_contexts() {
+        let defs = super::actions();
+        let mut seen: Vec<(String, &'static str, &'static str)> = Vec::new();
+        for def in &defs {
+            for key in def.defaults {
+                let key = key.to_ascii_lowercase();
+                for (prev_key, prev_id, prev_ctx) in &seen {
+                    assert!(
+                        *prev_key != key || !contexts_overlap(def.context, prev_ctx),
+                        "{key} is bound to both {prev_id} ({prev_ctx}) and {} ({})",
+                        def.id,
+                        def.context
+                    );
+                }
+                seen.push((key, def.id, def.context));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_override_keys_do_not_turn_into_unbind() {
+        let defs = super::actions();
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("Refresh".to_string(), vec!["bogus".to_string()]);
+        overrides.insert("ToggleHidden".to_string(), Vec::new());
+        overrides.insert("Rename".to_string(), vec!["f2".to_string(), "bogus".to_string()]);
+        overrides.insert("Missing".to_string(), vec!["f9".to_string()]);
+        clean_overrides(&defs, &mut overrides, |_: &ActionDef, key| key != "bogus");
+        assert!(!overrides.contains_key("Refresh"));
+        assert!(overrides.get("ToggleHidden").is_some_and(Vec::is_empty));
+        assert_eq!(overrides.get("Rename").map(Vec::as_slice), Some(&["f2".to_string()][..]));
+        assert!(!overrides.contains_key("Missing"));
+    }
 
     #[test]
     fn punctuation_keys_get_layout_spellings() {

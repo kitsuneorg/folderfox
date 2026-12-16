@@ -165,28 +165,74 @@ impl SoaIndex {
     }
 
     fn refresh_dir(&mut self, dir_id: u32, dir_path: &Path) {
-        // Mark existing direct children of `dir_id` as removed; re-add current ones.
+        // Match current entries against the live direct children: an existing
+        // folder keeps its node id, so its already-indexed grandchildren stay
+        // reachable instead of becoming orphaned under a duplicate node.
+        let mut existing: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         for i in 1..self.parent.len() {
-            if self.parent[i] == dir_id {
-                self.flags[i] |= FLAG_REMOVED;
+            if self.parent[i] == dir_id && self.flags[i] & FLAG_REMOVED == 0 {
+                if let Ok(name) = std::str::from_utf8(self.names.get(self.name_id[i])) {
+                    existing.entry(name.to_lowercase()).or_default().push((i as u32, self.name_id[i]));
+                } else {
+                    self.flags[i] |= FLAG_REMOVED;
+                }
             }
         }
         let Ok(rd) = std::fs::read_dir(dir_path) else {
+            for nodes in existing.into_values() {
+                for (node_id, _) in nodes {
+                    self.flags[node_id as usize] |= FLAG_REMOVED;
+                }
+            }
             return;
         };
         for entry in rd.flatten() {
             let fname = entry.file_name();
             let Some(name) = fname.to_str() else { continue };
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink());
-            let nid = self.names.intern(name);
-            let node_id = self.parent.len() as u32;
-            self.parent.push(dir_id);
-            self.name_id.push(nid);
-            self.flags.push(if is_dir { FLAG_DIR } else { 0 });
-            if is_dir
-                && let Some(fid) = usn::file_id(&dir_path.join(name))
-            {
-                self.frn_to_dir.insert(fid, node_id);
+            let key = name.to_lowercase();
+            let reused = existing.get_mut(&key).and_then(|v| (!v.is_empty()).then(|| v.remove(0)));
+            if let Some((node_id, old_name_id)) = reused {
+                let idx = node_id as usize;
+                let was_dir = self.flags[idx] & FLAG_DIR != 0;
+                if is_dir {
+                    self.flags[idx] |= FLAG_DIR;
+                } else {
+                    self.flags[idx] &= !FLAG_DIR;
+                }
+                if was_dir && !is_dir {
+                    // A folder replaced by a file: hide its former children too.
+                    for j in 1..self.parent.len() {
+                        if self.parent[j] == node_id && self.flags[j] & FLAG_REMOVED == 0 {
+                            self.flags[j] |= FLAG_REMOVED;
+                        }
+                    }
+                }
+                let nid = self.names.intern(name);
+                if nid != old_name_id {
+                    self.name_id[idx] = nid;
+                }
+                if is_dir
+                    && let Some(fid) = usn::file_id(&dir_path.join(name))
+                {
+                    self.frn_to_dir.insert(fid, node_id);
+                }
+            } else {
+                let nid = self.names.intern(name);
+                let node_id = self.parent.len() as u32;
+                self.parent.push(dir_id);
+                self.name_id.push(nid);
+                self.flags.push(if is_dir { FLAG_DIR } else { 0 });
+                if is_dir
+                    && let Some(fid) = usn::file_id(&dir_path.join(name))
+                {
+                    self.frn_to_dir.insert(fid, node_id);
+                }
+            }
+        }
+        for nodes in existing.into_values() {
+            for (node_id, _) in nodes {
+                self.flags[node_id as usize] |= FLAG_REMOVED;
             }
         }
     }
@@ -295,6 +341,26 @@ mod tests {
             let hits2 = idx.search("brand_new", 10);
             assert_eq!(hits2.len(), 1);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_dir_keeps_existing_subdirectory_nodes() {
+        let dir = std::env::temp_dir().join(format!("folderfox-soa-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/grandchild.txt"), b"1").unwrap();
+        let mut idx = SoaIndex::build(dir.clone(), &[], 32 << 20);
+        let before = idx.len();
+        assert_eq!(idx.search("grandchild", 10).len(), 1);
+
+        std::fs::write(dir.join("new.txt"), b"2").unwrap();
+        idx.refresh_dir(0, &dir);
+        let hits = idx.search("grandchild", 10);
+        assert_eq!(hits.len(), 1, "grandchild under the reused sub folder must stay searchable");
+        assert!(hits[0].0.ends_with(Path::new("sub").join("grandchild.txt")));
+        assert_eq!(idx.search("new.txt", 10).len(), 1);
+        assert_eq!(idx.len(), before + 1, "existing folder must not be duplicated");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

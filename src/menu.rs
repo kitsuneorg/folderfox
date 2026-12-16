@@ -60,6 +60,12 @@ pub struct Spec {
     pub trash: bool,
     /// One file inside a git repository.
     pub git: bool,
+    /// Selected items that are folders (probed off the UI thread).
+    pub selection_dirs: usize,
+    /// Whether the first selected item is a link or shortcut.
+    pub first_is_link: bool,
+    /// Whether the first selected item is a regular file.
+    pub first_is_file: bool,
 }
 
 /// A menu row of an application: its icon and name.
@@ -582,7 +588,7 @@ fn runnable(p: &std::path::Path) -> bool {
 }
 
 /// A shortcut (.lnk on Windows) or a symbolic link.
-fn is_link(p: &std::path::Path) -> bool {
+pub fn is_link(p: &std::path::Path) -> bool {
     (cfg!(windows) && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")))
         || std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
@@ -600,7 +606,7 @@ fn selection_menu(
     let ui = &g.ui;
     let files = spec.selection.clone();
     let single = files.len() == 1;
-    let any_dir = files.iter().any(|p| p.is_dir());
+    let any_dir = spec.selection_dirs > 0;
 
     // Everyday commands.
     let menu = if filter.is_empty() {
@@ -639,7 +645,7 @@ fn selection_menu(
             p.shell_verb(file.clone(), "runas", w, cx)
         });
     }
-    if single && (spec.in_search || is_link(&files[0])) {
+    if single && (spec.in_search || spec.first_is_link) {
         let file = files[0].clone();
         rows.pane("location", tr("Расположение файла"), Lucide::FolderSearch, pane, move |p, w, cx| {
             p.open_location(file.clone(), w, cx)
@@ -709,10 +715,9 @@ fn selection_menu(
     if ui.feat_localsend {
         rows.action("localsend", "Отправить через LocalSend…", Lucide::Send, OpenLocalSend);
     }
-    let pinnable = |p: &PathBuf| {
-        p.is_dir() || p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk"))
-    };
-    if cfg!(windows) && single && pinnable(&files[0]) {
+    let pinnable = any_dir
+        || files[0].extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk"));
+    if cfg!(windows) && single && pinnable {
         let file = files[0].clone();
         rows.pane("pin-start", tr("Закрепить в меню «Пуск»"), Lucide::Pin, pane, move |p, w, cx| {
             p.shell_verb(file.clone(), "pintostartscreen", w, cx)
@@ -724,10 +729,9 @@ fn selection_menu(
 
     // Only what a program can open: no archives' insides, no cloud.
     if spec.pack {
-        let dirs = files.iter().filter(|p| p.is_dir()).count();
-        if dirs == 0 {
+        if spec.selection_dirs == 0 {
             plugin_rows(&mut rows, g, folderfox_plugin::Place::Files, &spec.here, &files);
-        } else if dirs == files.len() {
+        } else if spec.selection_dirs == files.len() {
             plugin_rows(&mut rows, g, folderfox_plugin::Place::Folders, &spec.here, &files);
         }
     }
@@ -745,7 +749,7 @@ fn selection_menu(
 /// "Open with": programs of the file type, editors, any other program.
 fn open_with_row(rows: &mut Rows, spec: &Spec, pane: &WeakEntity<FilePane>) {
     let files = spec.selection.clone();
-    let win_pick = cfg!(windows) && files.len() == 1 && files[0].is_file();
+    let win_pick = cfg!(windows) && files.len() == 1 && spec.first_is_file;
     if spec.apps.is_empty() && spec.editors.is_empty() && spec.all_apps.is_empty() {
         if win_pick {
             let file = files[0].clone();

@@ -233,10 +233,7 @@ impl SettingsView {
             .when_some(self.i18n_note.clone(), |d, n| d.child(div().text_xs().text_color(muted).child(n)));
 
         let layouts_path = crate::util::config_dir().map(|d| d.join("layouts.json"));
-        let date_groups_on = layouts_path
-            .as_ref()
-            .map(|p| crate::util::load_json_resilient::<folderfox_core::layouts::LayoutStore>(p).auto_group_downloads)
-            .unwrap_or(true);
+        let date_groups_on = self.layouts_auto_group;
 
         let list_body = v_flex()
             .child(self.switch(
@@ -313,10 +310,12 @@ impl SettingsView {
                 date_groups_on,
                 "Группировать «Загрузки» по дате",
                 Some("Разделы «Сегодня», «Вчера», «На прошлой неделе». Выключение убирает группировку по дате во всех папках."),
-                move |_, cx| {
+                move |this, cx| {
+                    let next = !this.layouts_auto_group;
+                    this.layouts_auto_group = next;
                     if let Some(path) = layouts_path.clone() {
                         let mut store: folderfox_core::layouts::LayoutStore = crate::util::load_json_resilient(&path);
-                        store.set_date_grouping(!date_groups_on);
+                        store.set_date_grouping(next);
                         let _ = crate::util::write_json_atomic(&path, &store, false);
                     }
                     crate::pane::reload_layouts(cx);

@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 const MAX_TEXT_FILE: u64 = 2 * 1024 * 1024;
 const MAX_OFFICE_FILE: u64 = 25 * 1024 * 1024;
 const MAX_IMAGE_FILE: u64 = 40 * 1024 * 1024;
+const PDF_TEXT_BUDGET: u64 = 2 * 1024 * 1024;
 const CHUNK_CHARS: usize = 1000;
 const CHUNK_OVERLAP: usize = 150;
 const MAX_CHUNKS_PER_FILE: usize = 24;
@@ -296,15 +297,29 @@ fn strip_xml_tags_into(xml: &str, out: &mut String) {
 fn extract_pdf_text(path: &Path) -> Option<String> {
     let mut cmd = Command::new("pdftotext");
     cmd.arg("-q").arg("-enc").arg("UTF-8").arg(path).arg("-");
-    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(0x0800_0000);
     }
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if let Ok(mut child) = cmd.spawn() {
+        let mut raw = Vec::new();
+        let mut failed = false;
+        if let Some(stdout) = child.stdout.take() {
+            if stdout.take(PDF_TEXT_BUDGET + 1).read_to_end(&mut raw).is_err() {
+                failed = true;
+            }
+        } else {
+            failed = true;
+        }
+        let over = raw.len() as u64 > PDF_TEXT_BUDGET;
+        if over || failed {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        if !over && !failed && status.is_ok_and(|s| s.success()) {
+            let text = String::from_utf8_lossy(&raw).into_owned();
             if !text.trim().is_empty() {
                 return Some(text);
             }

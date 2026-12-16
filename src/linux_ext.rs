@@ -216,19 +216,77 @@ pub fn restore_trash_item(item: &TrashItem) -> Result<(), String> {
     Ok(())
 }
 
-/// Copies `src` to the missing `dst` with progress, then removes `src`. A
-/// failed or cancelled copy removes the partial `dst` and keeps `src`.
+/// Copies `src` to the missing `dst` with progress, then removes `src`. The
+/// copy is staged in a private sibling temp directory and published with
+/// `rename_no_replace`, so a racing file or symlink at `dst` is never
+/// overwritten or followed. A failed or cancelled copy removes only the
+/// staging directory and keeps `src`.
 pub(crate) fn move_across_devices(src: &Path, dst: &Path, job: &crate::ops::Job) -> Result<(), String> {
     use std::sync::atomic::Ordering::Relaxed;
     let (bytes, files) = tree_totals(src, &|| !job.proceed());
     job.total_bytes.store(bytes, Relaxed);
     job.total_files.store(files, Relaxed);
-    let copied = copy_tree_progress(src, dst, job);
+    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let stage_root = create_stage_dir(parent)?;
+    let staged = stage_root.join("item");
+    let copied = copy_tree_progress(src, &staged, job);
     if let Err(e) = copied {
-        let _ = remove_any(dst);
+        let _ = std::fs::remove_dir_all(&stage_root);
         return Err(e);
     }
+    let published = publish_no_replace(&staged, dst, meta.is_dir());
+    if published.is_ok() {
+        let _ = std::fs::remove_dir(&stage_root);
+    } else {
+        let _ = std::fs::remove_dir_all(&stage_root);
+    }
+    published?;
     remove_any(src).map_err(|e| format!("{}: {e}", src.display()))
+}
+
+static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Creates a fresh private (0700 on Unix) staging directory next to `dst`.
+fn create_stage_dir(parent: &Path) -> Result<PathBuf, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    for _ in 0..1000 {
+        let seq = STAGE_SEQ.fetch_add(1, Relaxed);
+        let cand = parent.join(format!(".folderfox-restore-{}-{seq}", std::process::id()));
+        match std::fs::create_dir(&cand) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&cand, std::fs::Permissions::from_mode(0o700));
+                }
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", cand.display())),
+        }
+    }
+    let msg = format!("{}: no free staging directory", parent.display());
+    Err(msg)
+}
+
+/// Publishes `staged` at `dst` without replacing anything; on `AlreadyExists`
+/// tries numbered sibling names.
+fn publish_no_replace(staged: &Path, dst: &Path, is_dir: bool) -> Result<(), String> {
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut target = dst.to_path_buf();
+    let mut n = 2u32;
+    loop {
+        match folderfox_core::fsmove::rename_no_replace(staged, &target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
+                target = parent.join(folderfox_core::transfer::numbered_name(&name, is_dir, n));
+                n += 1;
+            }
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        }
+    }
 }
 
 fn remove_any(p: &Path) -> std::io::Result<()> {
@@ -264,9 +322,11 @@ fn tree_totals(root: &Path, stop: &dyn Fn() -> bool) -> (u64, u64) {
 }
 
 /// Recursive copy that bumps the job's byte/file counters and honours
-/// pause/cancel between 1 MiB chunks. Keeps permissions, copies symlinks as links.
+/// pause/cancel between 1 MiB chunks. Keeps permissions, copies symlinks as
+/// links, and creates every file exclusively without following symlinks.
 fn copy_tree_progress(src: &Path, dst: &Path, job: &crate::ops::Job) -> Result<(), String> {
     use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
     use std::sync::atomic::Ordering::Relaxed;
     if !job.proceed() {
         return Err("Отменено".into());
@@ -278,7 +338,7 @@ fn copy_tree_progress(src: &Path, dst: &Path, job: &crate::ops::Job) -> Result<(
         std::os::unix::fs::symlink(link, dst).map_err(|e| err(dst, e))?;
         job.done_files.fetch_add(1, Relaxed);
     } else if meta.is_dir() {
-        std::fs::create_dir_all(dst).map_err(|e| err(dst, e))?;
+        std::fs::create_dir(dst).map_err(|e| err(dst, e))?;
         for entry in std::fs::read_dir(src).map_err(|e| err(src, e))? {
             let entry = entry.map_err(|e| err(src, e))?;
             copy_tree_progress(&entry.path(), &dst.join(entry.file_name()), job)?;
@@ -287,8 +347,12 @@ fn copy_tree_progress(src: &Path, dst: &Path, job: &crate::ops::Job) -> Result<(
     } else if meta.is_file() {
         *job.current.lock().unwrap_or_else(|e| e.into_inner()) =
             src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut r = std::fs::File::open(src).map_err(|e| err(src, e))?;
-        let mut w = std::fs::File::create(dst).map_err(|e| err(dst, e))?;
+        let mut r_opts = std::fs::OpenOptions::new();
+        r_opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        let mut r = r_opts.open(src).map_err(|e| err(src, e))?;
+        let mut w_opts = std::fs::OpenOptions::new();
+        w_opts.write(true).create_new(true).custom_flags(libc::O_NOFOLLOW);
+        let mut w = w_opts.open(dst).map_err(|e| err(dst, e))?;
         let mut buf = vec![0u8; 1 << 20];
         loop {
             if !job.proceed() {
@@ -321,24 +385,48 @@ pub fn empty_trash_job(job: &crate::ops::Job) -> Result<(), String> {
     Ok(())
 }
 
-/// Deletes everything in `<root>/files` and `<root>/info` (the trash folder
-/// itself and its layout stay).
+/// Deletes everything in `<root>/files` first and then only those
+/// `<root>/info/*.trashinfo` entries whose payload in `files/` is gone (the
+/// trash folder itself and its layout stay).
 pub(crate) fn empty_trash_at(
     root: &Path,
     stop: &(dyn Fn() -> bool + Sync),
     total: Option<&std::sync::atomic::AtomicU64>,
     done: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<(), String> {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    // Files first, so a cancelled run leaves the info of what remains.
-    for sub in ["files", "info"] {
-        if let Ok(rd) = std::fs::read_dir(root.join(sub)) {
-            entries.extend(rd.flatten().map(|e| e.path()));
+    let files_dir = root.join("files");
+    let info_dir = root.join("info");
+    let mut payloads: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&files_dir) {
+        payloads.extend(rd.flatten().map(|e| e.path()));
+    }
+    // Stop on cancel or error before touching the info files.
+    fast_delete_progress(&payloads, stop, total, done)?;
+    let mut infos: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&info_dir) {
+        for entry in rd.flatten() {
+            let info_path = entry.path();
+            let Some(base) = payload_name_of_info(&entry.file_name()) else { continue };
+            let payload = files_dir.join(base);
+            let gone = std::fs::symlink_metadata(&payload)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if gone {
+                infos.push(info_path);
+            }
         }
     }
-    fast_delete_progress(&entries, stop, total, done)?;
+    if !infos.is_empty() {
+        fast_delete_progress(&infos, stop, total, done)?;
+    }
     let _ = std::fs::remove_file(root.join("directorysizes"));
     Ok(())
+}
+
+/// Payload file name for an `info/<name>.trashinfo` entry.
+fn payload_name_of_info(info_name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let base = info_name.as_bytes().strip_suffix(b".trashinfo")?;
+    Some(std::ffi::OsString::from_vec(base.to_vec()))
 }
 
 // ----------------------------------------------------------------- "Who holds file" (/proc)
@@ -751,6 +839,17 @@ mod trash_job_tests {
         assert!(res.is_err());
         assert!(root.join("files").exists());
         assert!(done.load(Ordering::Relaxed) < 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancelled_empty_keeps_info_files() {
+        let root = scratch("stop-info");
+        fake_trash(&root);
+        let res = empty_trash_at(&root, &|| true, None, None);
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_dir(root.join("info")).unwrap().count(), 2);
+        assert!(root.join("files/one.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

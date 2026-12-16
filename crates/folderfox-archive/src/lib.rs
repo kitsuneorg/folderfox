@@ -237,18 +237,22 @@ impl<R: std::io::Read> std::io::Read for ObservedReader<'_, R> {
 pub const MAX_ARCHIVE_DEPTH: usize = 64;
 
 /// Returns `true` if `seg` is a safe single path component for archive extraction:
-/// rejects empty segments, `.`/`..`, NUL bytes, colons (Windows drive letters & NTFS ADS),
-/// and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+/// rejects empty segments, `.`/`..` (also with trailing spaces/dots that Windows
+/// strips), NUL bytes, colons (Windows drive letters & NTFS ADS), trailing dots
+/// or spaces on Windows, and Windows reserved device names (`CON`, `PRN`, `AUX`,
+/// `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
 pub fn is_safe_component(seg: &str) -> bool {
-    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') || seg.contains(':') {
+    if seg.is_empty() || seg.contains('\0') || seg.contains(':') {
         return false;
     }
-    let stem = seg
-        .trim_end_matches([' ', '.'])
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
+    let trimmed = seg.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return false;
+    }
+    if cfg!(windows) && seg.ends_with([' ', '.']) {
+        return false;
+    }
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
@@ -372,19 +376,61 @@ pub fn create_dir_all_no_symlink(root: &Path, dir: &Path) -> std::io::Result<()>
     Ok(())
 }
 
-/// Creates `path` exclusively (never truncates, never follows a symlink at
-/// `path`). If the name is taken, `name (2).ext`, `name (3).ext`... is tried.
-/// Returns the open file and the path actually created.
-pub fn create_new_unique(path: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = if cfg!(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "arm", target_arch = "aarch64")
+)) {
+    0o100000
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
+    0o400000
+} else if cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)) {
+    0x0100
+} else {
+    0
+};
+
+fn open_new_exclusive(path: &Path, read: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(read).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn create_unique_with(path: &Path, read: bool) -> std::io::Result<(std::fs::File, PathBuf)> {
     let mut candidate = path.to_path_buf();
     for n in 2..10_000u32 {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match open_new_exclusive(&candidate, read) {
             Ok(f) => return Ok((f, candidate)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => candidate = numbered_path(path, n),
             Err(e) => return Err(e),
         }
     }
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free file name"))
+}
+
+/// Creates `path` exclusively (never truncates, never follows a symlink at
+/// `path`). If the name is taken, `name (2).ext`, `name (3).ext`... is tried.
+/// Returns the open file and the path actually created.
+pub fn create_new_unique(path: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    create_unique_with(path, false)
+}
+
+/// Like [`create_new_unique`], but also opens the file for reading (needed to
+/// append to a copied ZIP archive).
+pub fn create_new_unique_rw(path: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    create_unique_with(path, true)
 }
 
 #[cfg(test)]
@@ -477,5 +523,25 @@ mod tests {
         assert_eq!(safe_rel("dir/COM1"), None);
         let deep = vec!["a"; MAX_ARCHIVE_DEPTH + 1].join("/");
         assert_eq!(safe_rel(&deep), None);
+    }
+
+    #[test]
+    fn safe_rel_rejects_windows_trailing_dots_and_spaces() {
+        // Windows strips trailing spaces/dots, so ".. " and "..." must never pass.
+        for bad in [".. ", " . ", "...", "a/.. ", "a/ . /b", "a/..."] {
+            assert_eq!(safe_rel(bad), None, "{bad:?}");
+        }
+        for seg in ["..", ".", "", " ", ". ", ".. "] {
+            assert!(!is_safe_component(seg), "{seg:?}");
+        }
+        if cfg!(windows) {
+            for bad in ["a.", "a ", "a.. ", "foo.txt."] {
+                assert_eq!(safe_rel(bad), None, "{bad:?}");
+            }
+        } else {
+            assert_eq!(safe_rel("a."), Some(PathBuf::from("a.")));
+            assert_eq!(safe_rel("..foo"), Some(PathBuf::from("..foo")));
+        }
+        assert_eq!(safe_rel("a/.hidden"), Some(PathBuf::from("a/.hidden")));
     }
 }

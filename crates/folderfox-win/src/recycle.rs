@@ -102,10 +102,31 @@ pub fn list_items() -> Result<Vec<BinItem>, String> {
     .map_err(|e| format!("STA error: {e:?}"))?
 }
 
+fn valid_restore_component(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        && !seg.ends_with([' ', '.'])
+}
+
+fn valid_restore_dir(dir: &str) -> bool {
+    let b = dir.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return false;
+    }
+    let rest = &dir[3..];
+    if rest.is_empty() {
+        return true;
+    }
+    let rest = rest.strip_suffix('\\').unwrap_or(rest);
+    !rest.is_empty() && !rest.ends_with('\\') && rest.split('\\').all(valid_restore_component)
+}
+
 /// Restores a single Recycle Bin item back to its original location by moving
 /// it out of `$Recycle.Bin` and cleaning its `$I` metadata file.
 pub fn restore_item(item: &BinItem) -> Result<(), String> {
-    if item.original_dir.is_empty() || item.name.is_empty() {
+    if !valid_restore_dir(&item.original_dir) || !valid_restore_component(&item.name) {
         return Err("Неизвестный исходный путь элемента".into());
     }
     let dest_dir = PathBuf::from(&item.original_dir);
@@ -158,5 +179,27 @@ unsafe fn display_name(folder: &IShellFolder, child: *const ITEMIDLIST, flags: u
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_paths_are_validated() {
+        assert!(valid_restore_dir("C:\\"));
+        assert!(valid_restore_dir("C:\\docs"));
+        assert!(valid_restore_dir("C:\\docs\\sub"));
+        assert!(valid_restore_dir("C:"));
+        for bad in ["", "C", "C:docs", "C:/docs", "\\server\\share", "C:\\docs\\..\\x", "C:\\docs\\a:b", "C:\\docs\\a "]
+        {
+            assert!(!valid_restore_dir(bad), "{bad:?}");
+        }
+        assert!(valid_restore_component("a.txt"));
+        for bad in ["", ".", "..", "a/b", "a\\b", "a:b", "a\0b", "a "]
+        {
+            assert!(!valid_restore_component(bad), "{bad:?}");
+        }
     }
 }

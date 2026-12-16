@@ -11,7 +11,7 @@ use folderfox_cloud::{CloudKind, CloudProfile, CloudProfiles};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -187,7 +187,7 @@ pub fn load_profiles() -> CloudProfiles {
     }
     #[cfg(target_os = "linux")]
     for p in &mut profiles.profiles {
-        match crate::linux_vault::unprotect_secret(&p.secret) {
+        match crate::linux_vault::unprotect_secret(&p.id, &p.secret) {
             Ok(plain) => {
                 p.secret = plain;
                 set_locked(&p.id, false);
@@ -267,20 +267,9 @@ pub fn ask_remove(name: &str, window: &mut Window, cx: &mut App, go: impl Fn(&mu
     });
 }
 
-/// Removes the account after a question; a failure is told in `window`.
-pub fn remove_asking(id: String, name: &str, window: &mut Window, cx: &mut App) {
-    ask_remove(name, window, cx, move |window, cx| {
-        if let Err(e) = remove_profile(&id, cx) {
-            window.push_notification(
-                trf("Не удалось сохранить список облаков: {}", &[&crate::i18n::say(&e)]),
-                cx,
-            );
-        }
-    });
-}
-
-/// Removes a saved cloud/FTP profile and refreshes all FolderFox windows (sidebar + home).
-pub fn remove_profile(id: &str, cx: &mut App) -> Result<(), String> {
+/// Removes a saved cloud/FTP profile and its stored secret. Blocks (keychain +
+/// disk); call from a background worker.
+fn remove_profile_blocking(id: &str) -> Result<(), String> {
     let mut profiles = load_profiles();
     if profiles.remove(id) {
         // The list goes first: the keychain entry is dropped only once the
@@ -289,9 +278,29 @@ pub fn remove_profile(id: &str, cx: &mut App) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         crate::linux_vault::clear_secret(id);
         session_secret_clear(id);
-        cx.refresh_windows();
     }
     Ok(())
+}
+
+/// Removes the account after a question; a failure is told in `window`.
+pub fn remove_asking(id: String, name: &str, window: &mut Window, cx: &mut App) {
+    ask_remove(name, window, cx, move |window, cx| {
+        let id = id.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let result = cx.background_executor().spawn(async move { remove_profile_blocking(&id) }).await;
+                match result {
+                    Ok(()) => {
+                        let _ = cx.update(|_, cx| cx.refresh_windows());
+                    }
+                    Err(e) => {
+                        let msg = trf("Не удалось сохранить список облаков: {}", &[&crate::i18n::say(&e)]);
+                        let _ = cx.update(|window, cx| window.push_notification(msg, cx));
+                    }
+                }
+            })
+            .detach();
+    });
 }
 
 /// Called with the start of an account to show it in the file pane.
@@ -312,6 +321,10 @@ pub fn open(on_open: OpenAccount, window: &mut Window, cx: &mut App) {
 struct CloudModal {
     on_open: OpenAccount,
     profiles: CloudProfiles,
+    /// Full profiles (with secrets) are still loading in the background.
+    loaded: bool,
+    /// A save is running in the background.
+    saving: bool,
     error: Option<String>,
     new_kind: CloudKind,
     new_insecure_tls: bool,
@@ -330,9 +343,24 @@ impl CloudModal {
         let user_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Логин или email")));
         let secret_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Пароль / API-ключ")).masked(true));
         let key_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("SFTP: файл приватного ключа (необязательно)")));
+        // Show the account list immediately, then unlock secrets off the UI thread.
+        let light = load_profiles_light();
+        cx.spawn(async move |this, cx| {
+            let full = cx.background_executor().spawn(async { load_profiles() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if !this.loaded {
+                    this.profiles = full;
+                    this.loaded = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         Self {
             on_open,
-            profiles: load_profiles(),
+            profiles: light,
+            loaded: false,
+            saving: false,
             error: None,
             new_kind: CloudKind::Nextcloud,
             new_insecure_tls: false,
@@ -346,17 +374,41 @@ impl CloudModal {
     }
 
     fn disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.loaded || self.saving {
+            return;
+        }
         if self.profiles.remove(id) {
-            match save_profiles(&self.profiles) {
-                Ok(_) => {
-                    #[cfg(target_os = "linux")]
-                    crate::linux_vault::clear_secret(id);
-                    session_secret_clear(id);
-                }
-                Err(e) => self.error = Some(trf("Не удалось сохранить список облаков: {}", &[&crate::i18n::say(&e)])),
-            }
-            cx.refresh_windows();
+            let profiles = self.profiles.clone();
+            let id = id.to_string();
+            self.saving = true;
             cx.notify();
+            cx.spawn(async move |this, cx| {
+                let id_bg = id.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let saved = save_profiles(&profiles);
+                        if saved.is_ok() {
+                            #[cfg(target_os = "linux")]
+                            crate::linux_vault::clear_secret(&id_bg);
+                            session_secret_clear(&id_bg);
+                        }
+                        saved
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.saving = false;
+                    if let Err(e) = result {
+                        this.error = Some(trf(
+                            "Не удалось сохранить список облаков: {}",
+                            &[&crate::i18n::say(&e)],
+                        ));
+                    }
+                    cx.refresh_windows();
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 }
@@ -427,6 +479,7 @@ impl Render for CloudModal {
                             .xsmall()
                             .icon(IconName::Close)
                             .tooltip(tr("Отключить"))
+                            .disabled(!self.loaded || self.saving)
                             .on_click(cx.listener(move |_, _, window, cx| {
                                 cx.stop_propagation();
                                 let (me, id) = (cx.entity().downgrade(), id_del.clone());
@@ -458,7 +511,11 @@ impl Render for CloudModal {
                         Button::new("cadd")
                             .primary()
                             .label(tr("Добавить"))
+                            .disabled(!self.loaded || self.saving)
                             .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.loaded || this.saving {
+                                    return;
+                                }
                                 let name = this.name_in.read(cx).value().trim().to_string();
                                 let endpoint = this.url_in.read(cx).value().trim().to_string();
                                 if name.is_empty() || endpoint.is_empty() {
@@ -485,27 +542,45 @@ impl Render for CloudModal {
                                     key_file: if this.new_kind == CloudKind::Sftp { this.key_in.read(cx).value().trim().to_string() } else { String::new() },
                                     jumps: Vec::new(),
                                 });
-                                match save_profiles(&this.profiles) {
-                                    Ok(unsaved) if unsaved.is_empty() => {}
-                                    Ok(_) => window.push_notification(
-                                        tr("Пароль/ключ не сохранён: системное хранилище секретов недоступно. Он действует только до закрытия FolderFox."),
-                                        cx,
-                                    ),
-                                    Err(e) => {
-                                        this.profiles.remove(&new_id);
-                                        this.error = Some(trf("Не удалось сохранить список облаков: {}", &[&crate::i18n::say(&e)]));
-                                        cx.notify();
-                                        return;
-                                    }
-                                }
-                                this.new_insecure_tls = false;
-                                this.name_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.url_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.user_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.secret_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.key_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                cx.refresh_windows();
+                                this.saving = true;
                                 cx.notify();
+                                let profiles = this.profiles.clone();
+                                let new_id_bg = new_id.clone();
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move { save_profiles(&profiles) })
+                                        .await;
+                                    let _ = this.update_in(cx, |this, window, cx| {
+                                        this.saving = false;
+                                        match result {
+                                            Ok(unsaved) => {
+                                                if !unsaved.is_empty() {
+                                                    window.push_notification(
+                                                        tr("Пароль/ключ не сохранён: системное хранилище секретов недоступно. Он действует только до закрытия FolderFox."),
+                                                        cx,
+                                                    );
+                                                }
+                                                this.new_insecure_tls = false;
+                                                this.name_in.update(cx, |i, cx| i.set_value("", window, cx));
+                                                this.url_in.update(cx, |i, cx| i.set_value("", window, cx));
+                                                this.user_in.update(cx, |i, cx| i.set_value("", window, cx));
+                                                this.secret_in.update(cx, |i, cx| i.set_value("", window, cx));
+                                                this.key_in.update(cx, |i, cx| i.set_value("", window, cx));
+                                                cx.refresh_windows();
+                                            }
+                                            Err(e) => {
+                                                this.profiles.remove(&new_id_bg);
+                                                this.error = Some(trf(
+                                                    "Не удалось сохранить список облаков: {}",
+                                                    &[&crate::i18n::say(&e)],
+                                                ));
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
                             })),
                     ),
             )

@@ -45,6 +45,7 @@ struct ExtractState<'a> {
     error: Mutex<Option<String>>,
     obs: &'a dyn Observer,
     written: std::sync::atomic::AtomicU64,
+    limit: u64,
 }
 
 struct Sink<'a> {
@@ -102,15 +103,15 @@ impl rarchive::Sink for Sink<'_> {
     }
 
     fn data(&mut self, b: &[u8]) -> io::Result<()> {
-        const MAX_RAR_EXTRACT_BYTES: u64 = 50u64 * 1024 * 1024 * 1024;
         self.check_cancel()?;
-        let prev = self.st.written.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        if prev.saturating_add(b.len() as u64) > MAX_RAR_EXTRACT_BYTES {
-            return Err(io::Error::other("archive extraction byte limit exceeded"));
+        let len = b.len() as u64;
+        let prev = self.st.written.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        if len > self.st.limit.saturating_sub(prev) {
+            return Err(io::Error::other("распакованный файл больше допустимого"));
         }
         if let Some((w, _, _)) = &mut self.open {
             w.write_all(b)?;
-            self.st.obs.bytes(b.len() as u64);
+            self.st.obs.bytes(len);
         }
         Ok(())
     }
@@ -152,11 +153,13 @@ impl Drop for Sink<'_> {
 }
 
 /// Extracts `inner` (empty = whole archive, or single file / folder prefix) into `dest`.
+/// Fails once more than `limit` bytes would be written.
 pub fn extract(
     path: &Path,
     inner: &str,
     dest: &Path,
     password: Option<&str>,
+    limit: u64,
     obs: &dyn Observer,
 ) -> Result<PathBuf, String> {
     let a = rarchive::Archive::open_with_password(path, password).map_err(map_err)?;
@@ -184,6 +187,7 @@ pub fn extract(
         error: Mutex::new(None),
         obs,
         written: std::sync::atomic::AtomicU64::new(0),
+        limit,
     };
     if let Err(e) = a.extract_parallel(rarchive::threads(), || Sink { st: &st, open: None }) {
         if let Some(err) = st.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -226,7 +230,7 @@ mod collision_tests {
         drop(writer.finish().unwrap());
         let observer = CancelAfterBegin(AtomicBool::new(false));
         let obs: &dyn Observer = if cancel { &observer } else { &crate::NoObserver };
-        let result = extract(&archive, inner, &out, None, obs);
+        let result = extract(&archive, inner, &out, None, u64::MAX, obs);
         let kept = std::fs::read(&old).ok();
         let created = std::fs::read(&copy).ok();
         let count = std::fs::read_dir(&out).unwrap().count();
@@ -255,5 +259,21 @@ mod collision_tests {
     #[test]
     fn single_member_returns_actual_file() {
         check("report.txt", false);
+    }
+
+    #[test]
+    fn byte_limit_is_enforced() {
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let archive = d.path().join("fixture.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&archive).unwrap());
+        writer.start_file("report.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(&vec![b'x'; 256]).unwrap();
+        drop(writer.finish().unwrap());
+        let result = extract(&archive, "", &out, None, 10, &crate::NoObserver);
+        assert!(result.is_err(), "limit must fail the extraction");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "partial file must be removed");
+        d.close().unwrap();
     }
 }

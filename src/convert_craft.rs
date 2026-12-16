@@ -172,11 +172,62 @@ impl Drop for TempGuard {
     }
 }
 
-fn tmp_path(dst: &Path) -> PathBuf {
-    // Short on purpose: a long source name plus a suffix would overflow the
-    // 255-byte file name limit.
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    dst.with_file_name(format!(".folderfox-conv-{}-t{n}.tmp", std::process::id()))
+/// Removes a private temp directory and everything in it.
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_new_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Creates the temp file next to `dst` exclusively without following symlinks.
+fn create_temp_file(dst: &Path) -> std::io::Result<(File, PathBuf)> {
+    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    for _ in 0..1000 {
+        // Short on purpose: a long source name plus a suffix would overflow the
+        // 255-byte file name limit.
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".folderfox-conv-{}-t{n}.tmp", std::process::id()));
+        match open_new_nofollow(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free temp file"))
+}
+
+/// Creates a fresh private (0700 on Unix) temp directory under `parent`.
+fn create_temp_dir(parent: &Path) -> std::io::Result<PathBuf> {
+    for _ in 0..1000 {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".folderfox-tmp-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free temp directory"))
 }
 
 fn cancelled() -> String {
@@ -219,12 +270,12 @@ fn run(src: &Path, dst: &Path, photo: Option<&Photo>, ffmpeg: Option<&Path>, can
     if !again && !targets(&src_ext).iter().any(|t| t.ext == dst_ext) {
         return Err(trf("Конвертация «{}» → «{}» не поддерживается", &[&src_ext, &dst_ext]));
     }
-    let tmp = tmp_path(dst);
+    let (tmp_file, tmp) = create_temp_file(dst).map_err(|e| format!("{}: {e}", tr("Не удалось записать файл")))?;
     let mut guard = TempGuard { path: tmp.clone(), armed: true };
-    let result = catch_unwind(AssertUnwindSafe(|| match kind {
-        Kind::Text => convert_text(src, &src_ext, &tmp, &dst_ext, cancel),
-        Kind::Sheet => convert_sheet(src, &src_ext, &tmp, &dst_ext, cancel),
-        Kind::Image => convert_image(src, &src_ext, &tmp, &dst_ext, photo, ffmpeg, cancel),
+    let result = catch_unwind(AssertUnwindSafe(move || match kind {
+        Kind::Text => convert_text(src, &src_ext, tmp_file, &dst_ext, cancel),
+        Kind::Sheet => convert_sheet(src, &src_ext, tmp_file, &dst_ext, cancel),
+        Kind::Image => convert_image(src, &src_ext, tmp_file, &dst_ext, photo, ffmpeg, cancel),
     }));
     match result {
         Ok(r) => r?,
@@ -256,8 +307,7 @@ fn read_limited(src: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(src).map_err(|e| format!("{}: {e}", tr("Не удалось прочитать файл")))
 }
 
-fn write_all(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut f = File::create(path).map_err(|e| format!("{}: {e}", tr("Не удалось записать файл")))?;
+fn write_all(mut f: File, bytes: &[u8]) -> Result<(), String> {
     f.write_all(bytes).and_then(|_| f.flush()).map_err(|e| format!("{}: {e}", tr("Не удалось записать файл")))
 }
 
@@ -265,7 +315,7 @@ fn write_all(path: &Path, bytes: &[u8]) -> Result<(), String> {
 // Text documents
 // ---------------------------------------------------------------------------------------------
 
-fn convert_text(src: &Path, src_ext: &str, tmp: &Path, dst_ext: &str, cancel: &AtomicBool) -> Result<(), String> {
+fn convert_text(src: &Path, src_ext: &str, tmp: File, dst_ext: &str, cancel: &AtomicBool) -> Result<(), String> {
     let bytes = read_limited(src)?;
     check_cancel(cancel)?;
     let doc = read_text_doc(&bytes, src_ext)?;
@@ -349,7 +399,7 @@ struct Sheet {
     cells: BTreeMap<(u32, u32), Value>,
 }
 
-fn convert_sheet(src: &Path, src_ext: &str, tmp: &Path, dst_ext: &str, cancel: &AtomicBool) -> Result<(), String> {
+fn convert_sheet(src: &Path, src_ext: &str, tmp: File, dst_ext: &str, cancel: &AtomicBool) -> Result<(), String> {
     let bytes = read_limited(src)?;
     check_cancel(cancel)?;
     let sheets = read_sheets(&bytes, src_ext)?;
@@ -714,7 +764,7 @@ impl From<image::DynamicImage> for Picture {
 fn convert_image(
     src: &Path,
     src_ext: &str,
-    tmp: &Path,
+    tmp: File,
     dst_ext: &str,
     photo: Option<&Photo>,
     ffmpeg: Option<&Path>,
@@ -833,12 +883,12 @@ fn describe(encoder: &mut impl image::ImageEncoder, icc: Option<Vec<u8>>, exif: 
 
 /// Lossy JPEG XL through ffmpeg: there is no free encoder to build in.
 fn jxl_by_ffmpeg(ffmpeg: &Path, img: &image::DynamicImage, quality: u8, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!("folderfox-jxl-{}-{n}", std::process::id()));
-    let (png, jxl) = (TempGuard { path: base.with_extension("png"), armed: true }, TempGuard { path: base.with_extension("jxl"), armed: true });
-    // A new file only: the folder may be shared with other users.
-    let file = std::fs::File::create_new(&png.path).map_err(|e| e.to_string())?;
-    let mut file = std::io::BufWriter::new(file);
+    let dir = create_temp_dir(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let guard = TempDirGuard(dir.clone());
+    let png = dir.join("in.png");
+    let jxl = dir.join("out.jxl");
+    let file = open_new_nofollow(&png).map_err(|e| e.to_string())?;
+    let mut file = BufWriter::new(file);
     img.write_to(&mut file, image::ImageFormat::Png).map_err(|e| e.to_string())?;
     file.into_inner().map_err(|e| e.to_string())?;
     // The scale of libjxl's own tools.
@@ -849,13 +899,15 @@ fn jxl_by_ffmpeg(ffmpeg: &Path, img: &image::DynamicImage, quality: u8, cancel: 
         args: ["-c:v", "libjxl", "-distance", &format!("{distance:.2}"), "-frames:v", "1"].map(String::from).to_vec(),
         length_ms: None,
     };
-    crate::convert::run_ffmpeg(ffmpeg, &png.path, &jxl.path, &recipe, cancel, |_| {})?;
-    std::fs::read(&jxl.path).map_err(|e| e.to_string())
+    crate::convert::run_ffmpeg(ffmpeg, &png, &jxl, &recipe, cancel, |_| {})?;
+    let bytes = std::fs::read(&jxl).map_err(|e| e.to_string())?;
+    drop(guard);
+    Ok(bytes)
 }
 
 fn encode_image(
     pic: Picture,
-    tmp: &Path,
+    file: File,
     dst_ext: &str,
     photo: Option<&Photo>,
     ffmpeg: Option<&Path>,
@@ -867,7 +919,6 @@ fn encode_image(
     use image::{ColorType, DynamicImage, ExtendedColorType};
 
     let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", tr("Не удалось сохранить изображение"));
-    let file = File::create(tmp).map_err(|e| format!("{}: {e}", tr("Не удалось записать файл")))?;
     let mut w = BufWriter::new(file);
     let Picture { mut img, mut icc, exif } = pic;
     // These cannot carry a profile here.

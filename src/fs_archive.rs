@@ -394,7 +394,7 @@ fn extract_limited_observed(
         return Err(folderfox_archive::CANCELLED.into());
     }
     match kind_of(arc) {
-        Kind::Rar => return folderfox_archive::rar::extract(arc, inner, dest, None, obs),
+        Kind::Rar => return folderfox_archive::rar::extract(arc, inner, dest, None, limit, obs),
         Kind::Iso => return folderfox_archive::iso::extract_limited(arc, inner, dest, limit),
         _ => {}
     }
@@ -538,7 +538,7 @@ pub fn extract_all_observed(
         Kind::Rar => {
             let target = if subfolder { free_name(dest.join(stem(arc))) } else { dest.to_path_buf() };
             std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            if let Err(e) = folderfox_archive::rar::extract(arc, "", &target, password, obs) {
+            if let Err(e) = folderfox_archive::rar::extract(arc, "", &target, password, MAX_EXTRACT_BYTES, obs) {
                 drop_if_password_error(&e, &target);
                 return Err(e);
             }
@@ -846,6 +846,13 @@ fn add_with(
     // A link to the archive is followed: the real file is rewritten, the link stays.
     let arc = &resolve_archive(arc);
     let _lock = lock_archive(arc, obs)?;
+    if kind == Kind::Zip
+        && password.is_none()
+        && arc.exists()
+        && folderfox_archive::zip_arc::has_encrypted_entries(arc)?
+    {
+        return Err(tr("архив защищён паролем").into());
+    }
     if sources.iter().any(|s| crate::util::path_starts_with(arc, s)) {
         return Err(tr("нельзя добавить архив в самого себя").into());
     }
@@ -859,7 +866,7 @@ fn add_with(
         Kind::Tar(comp) => add_tar(arc, &tmp, comp, &plan, level, obs),
         _ => unreachable!(),
     };
-    replace_archive(arc, &tmp, result)
+    replace_archive(arc, result)
 }
 
 /// The real file behind an archive path that may be a symlink.
@@ -894,18 +901,20 @@ fn lock_archive(arc: &Path, obs: &dyn Observer) -> Result<ArchiveLock, String> {
     Ok(ArchiveLock(arc.to_path_buf()))
 }
 
-/// Atomically replaces `arc` with the finished `tmp` when `result` is Ok
+/// Atomically replaces `arc` with the finished temp file when `result` is Ok
 /// (retrying the rename on Windows, where an antivirus or indexer may hold
-/// the file for a moment); on any error `tmp` is removed and `arc` stays as it was.
-fn replace_archive(arc: &Path, tmp: &Path, result: Result<(), String>) -> Result<(), String> {
-    let renamed = result.and_then(|()| {
-        // The new file keeps the mode of the one it replaces.
-        if let Ok(m) = std::fs::metadata(arc) {
-            let _ = std::fs::set_permissions(tmp, m.permissions());
-        }
+/// the file for a moment); on any error the temp file is removed and `arc`
+/// stays as it was.
+fn replace_archive(arc: &Path, result: Result<PathBuf, String>) -> Result<(), String> {
+    let tmp = result?;
+    // The new file keeps the mode of the one it replaces.
+    if let Ok(m) = std::fs::metadata(arc) {
+        let _ = std::fs::set_permissions(&tmp, m.permissions());
+    }
+    let renamed = (|| -> Result<(), String> {
         let mut last = None;
         for attempt in 0..8u32 {
-            match std::fs::rename(tmp, arc) {
+            match std::fs::rename(&tmp, arc) {
                 Ok(()) => return Ok(()),
                 Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && attempt < 7 => {
                     last = Some(e);
@@ -915,7 +924,7 @@ fn replace_archive(arc: &Path, tmp: &Path, result: Result<(), String>) -> Result
             }
         }
         Err(last.map(|e| e.to_string()).unwrap_or_else(|| "rename".into()))
-    });
+    })();
     match renamed {
         Ok(()) => {
             CACHE
@@ -925,7 +934,7 @@ fn replace_archive(arc: &Path, tmp: &Path, result: Result<(), String>) -> Result
             Ok(())
         }
         Err(e) => {
-            let _ = std::fs::remove_file(tmp);
+            let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
     }
@@ -985,7 +994,7 @@ fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn
         }
         _ => unreachable!(),
     };
-    replace_archive(arc, &tmp, result)
+    replace_archive(arc, result)
 }
 
 /// Removes the entries `inners` (files, and folders with everything in them)
@@ -1287,7 +1296,7 @@ pub fn create_with(arc: &Path, sources: &[PathBuf], how: &Packing, obs: &dyn Obs
             password: how.password(),
         };
         let result = folderfox_archive::sevenz::create_observed(&tmp, &plan, packing, obs);
-        replace_archive(arc, &tmp, result)?;
+        replace_archive(arc, result)?;
     } else {
         add_with(arc, "", sources, how.level, how.password(), obs)?;
     }
@@ -1297,12 +1306,14 @@ pub fn create_with(arc: &Path, sources: &[PathBuf], how: &Packing, obs: &dyn Obs
     }
 }
 
-/// "archive.zip" → ".archive.zip.<pid>.<seq>.<tag>" next to it.
+/// "archive.zip" → ".archive.zip.<pid>.<seq>.<nanos>.<tag>.tmp" next to it.
+/// The archive writers create it exclusively and add a suffix on collision.
 fn part_of(arc: &Path, tag: &str) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
+    let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let name = arc.file_name().and_then(|n| n.to_str()).unwrap_or("arc");
-    arc.with_file_name(format!(".{name}.{pid}.{seq}.{tag}.tmp"))
+    arc.with_file_name(format!(".{name}.{pid}.{seq}.{nanos}.{tag}.tmp"))
 }
 
 /// `base/name`, or `base/stem (копия)ext`, `(копия 2)`... when taken.
@@ -1360,7 +1371,7 @@ fn add_zip(
     level: Level,
     password: Option<&str>,
     obs: &dyn Observer,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     folderfox_archive::zip_arc::write_plan_observed(arc, tmp, plan, level.number(), password, obs)
 }
 
@@ -1371,7 +1382,7 @@ fn add_tar(
     plan: &[(PathBuf, String)],
     level: Level,
     obs: &dyn Observer,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let plain = part_of(arc, "tar");
     folderfox_archive::tar_arc::write_plan_observed(arc, tmp, &plain, comp, plan, level.number(), obs)
 }
@@ -1687,6 +1698,21 @@ mod tests {
         assert!(create_with(&tgz, &sources, &secret, &NoObserver).is_err());
         assert!(!tgz.exists());
         assert!(supports_password("a.ZIP") && !supports_password("a.tar.gz"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_to_encrypted_zip_without_password_is_refused() {
+        let dir = scratch("zip-add-enc");
+        let arc = dir.join("enc.zip");
+        folderfox_archive::zip_arc::write_aes256_entry(&arc, "secret.txt", b"hidden", "pw").unwrap();
+        let before = std::fs::read(&arc).unwrap();
+        let src = dir.join("public.txt");
+        std::fs::write(&src, "plain").unwrap();
+        let err = add(&arc, "", &[src]).unwrap_err();
+        assert!(is_password_error(&err), "{err}");
+        assert_eq!(std::fs::read(&arc).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

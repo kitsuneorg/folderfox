@@ -194,85 +194,97 @@ fn entry_of(src: &Path, name: &str) -> sevenz_rust2::ArchiveEntry {
 
 /// Writes the new archive `dest` from `plan` (file on disk, name inside; names
 /// of folders end in '/'). Files are packed in solid blocks by type. Stops with
-/// [`crate::CANCELLED`] when `obs` asks to; the caller removes `dest` on failure.
+/// [`crate::CANCELLED`] when `obs` asks to. Returns the temp file actually
+/// created (it may carry a suffix when `dest` was already taken); on failure
+/// that temp file is removed.
 pub fn create_observed(
     dest: &Path,
     plan: &[(PathBuf, String)],
     how: Packing<'_>,
     obs: &dyn Observer,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
     use sevenz_rust2::{ArchiveWriter, EncoderConfiguration, EncoderMethod};
 
-    let fail = |e: sevenz_rust2::Error| {
-        if obs.cancelled() { crate::CANCELLED.to_string() } else { e.to_string() }
-    };
-    let mut files: Vec<(&Path, &str, u64)> = Vec::new();
-    let mut w = ArchiveWriter::create(dest).map_err(fail)?;
-    // With the names encrypted too, the archive could not even be listed
-    // without the password.
-    w.set_encrypt_header(false);
-    for (src, name) in plan {
-        if obs.cancelled() {
-            return Err(crate::CANCELLED.into());
-        }
-        let len = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.len();
-        if name.ends_with('/') || len == 0 {
-            w.push_archive_entry::<io::Empty>(entry_of(src, name), None).map_err(fail)?;
-            if !name.ends_with('/') {
-                obs.file_done();
+    let (file, actual) = crate::create_new_unique(dest).map_err(|e| e.to_string())?;
+    let built = (move || -> Result<(), String> {
+        let fail = |e: sevenz_rust2::Error| {
+            if obs.cancelled() { crate::CANCELLED.to_string() } else { e.to_string() }
+        };
+        let mut files: Vec<(&Path, &str, u64)> = Vec::new();
+        let mut w = ArchiveWriter::new(file).map_err(fail)?;
+        // With the names encrypted too, the archive could not even be listed
+        // without the password.
+        w.set_encrypt_header(false);
+        for (src, name) in plan {
+            if obs.cancelled() {
+                return Err(crate::CANCELLED.into());
             }
+            let len = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.len();
+            if name.ends_with('/') || len == 0 {
+                w.push_archive_entry::<io::Empty>(entry_of(src, name), None).map_err(fail)?;
+                if !name.ends_with('/') {
+                    obs.file_done();
+                }
+            } else {
+                files.push((src, name, len));
+            }
+        }
+        let total: u64 = files.iter().map(|f| f.2).sum();
+        let wanted = how.dict.unwrap_or_else(|| level_dict(how.level));
+        // A dictionary larger than the data only costs memory.
+        let dict = u64::from(wanted).min(total.max(1 << 16).next_power_of_two()) as u32;
+
+        let mut methods: Vec<EncoderConfiguration> = Vec::new();
+        if let Some(pw) = how.password.filter(|p| !p.is_empty()) {
+            let mut aes = AesEncoderOptions::new(sevenz_rust2::Password::from(pw));
+            // 2^19 rounds, as 7-Zip does; the library's 2^8 is quick to guess.
+            aes.num_cycles_power = 19;
+            methods.push(aes.into());
+        }
+        if how.level == 0 {
+            methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
         } else {
-            files.push((src, name, len));
+            let mut lzma = match threads_for(u64::from(dict)) {
+                1 => Lzma2Options::from_level(how.level),
+                n => Lzma2Options::from_level_mt(how.level, n, chunk_of(u64::from(dict))),
+            };
+            lzma.set_dictionary_size(dict);
+            methods.push(lzma.into());
+        }
+        w.set_content_methods(methods);
+
+        // Files of one type next to each other compress better.
+        let ext = |n: &str| n.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        files.sort_by_cached_key(|(_, name, _)| (ext(name), name.to_string()));
+        // One file is read by unpacking its block up to it: blocks stay small
+        // enough to open a file from the archive quickly.
+        let block = (u64::from(dict) * 4).max(64 << 20);
+        let mut rest = files.as_slice();
+        while !rest.is_empty() {
+            let mut size = 0u64;
+            let full = |f: &(&Path, &str, u64)| {
+                size = size.saturating_add(f.2);
+                size >= block
+            };
+            let n = rest.iter().position(full).map_or(rest.len(), |i| i + 1);
+            let (now, later) = rest.split_at(n);
+            rest = later;
+            let entries = now.iter().map(|(src, name, _)| entry_of(src, name)).collect();
+            let readers = now
+                .iter()
+                .map(|&(path, name, _)| LazyFile { path, name, file: None, done: false, obs }.into())
+                .collect::<Vec<sevenz_rust2::SourceReader<_>>>();
+            w.push_archive_entries(entries, readers).map_err(fail)?;
+        }
+        let file = w.finish().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())
+    })();
+    match built {
+        Ok(()) => Ok(actual),
+        Err(e) => {
+            let _ = std::fs::remove_file(&actual);
+            Err(e)
         }
     }
-    let total: u64 = files.iter().map(|f| f.2).sum();
-    let wanted = how.dict.unwrap_or_else(|| level_dict(how.level));
-    // A dictionary larger than the data only costs memory.
-    let dict = u64::from(wanted).min(total.max(1 << 16).next_power_of_two()) as u32;
-
-    let mut methods: Vec<EncoderConfiguration> = Vec::new();
-    if let Some(pw) = how.password.filter(|p| !p.is_empty()) {
-        let mut aes = AesEncoderOptions::new(sevenz_rust2::Password::from(pw));
-        // 2^19 rounds, as 7-Zip does; the library's 2^8 is quick to guess.
-        aes.num_cycles_power = 19;
-        methods.push(aes.into());
-    }
-    if how.level == 0 {
-        methods.push(EncoderConfiguration::new(EncoderMethod::COPY));
-    } else {
-        let mut lzma = match threads_for(u64::from(dict)) {
-            1 => Lzma2Options::from_level(how.level),
-            n => Lzma2Options::from_level_mt(how.level, n, chunk_of(u64::from(dict))),
-        };
-        lzma.set_dictionary_size(dict);
-        methods.push(lzma.into());
-    }
-    w.set_content_methods(methods);
-
-    // Files of one type next to each other compress better.
-    let ext = |n: &str| n.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
-    files.sort_by_cached_key(|(_, name, _)| (ext(name), name.to_string()));
-    // One file is read by unpacking its block up to it: blocks stay small
-    // enough to open a file from the archive quickly.
-    let block = (u64::from(dict) * 4).max(64 << 20);
-    let mut rest = files.as_slice();
-    while !rest.is_empty() {
-        let mut size = 0u64;
-        let full = |f: &(&Path, &str, u64)| {
-            size = size.saturating_add(f.2);
-            size >= block
-        };
-        let n = rest.iter().position(full).map_or(rest.len(), |i| i + 1);
-        let (now, later) = rest.split_at(n);
-        rest = later;
-        let entries = now.iter().map(|(src, name, _)| entry_of(src, name)).collect();
-        let readers = now
-            .iter()
-            .map(|&(path, name, _)| LazyFile { path, name, file: None, done: false, obs }.into())
-            .collect::<Vec<sevenz_rust2::SourceReader<_>>>();
-        w.push_archive_entries(entries, readers).map_err(fail)?;
-    }
-    let file = w.finish().map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())
 }

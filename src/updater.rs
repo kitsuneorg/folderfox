@@ -65,6 +65,10 @@ pub enum CheckOutcome {
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct UpdateState {
+    /// Identity of the installation this state belongs to: canonical target
+    /// path plus package kind. Empty in files written by older builds.
+    #[serde(default)]
+    install: String,
     /// "idle" | "staged" | "pending_verify" | "rolled_back"
     #[serde(default)]
     stage: String,
@@ -85,6 +89,43 @@ fn state_file() -> Option<PathBuf> {
     dirs::data_local_dir()
         .or_else(dirs::cache_dir)
         .map(|d| d.join("FolderFox").join("update_state.json"))
+}
+
+/// Identifies the installation for the shared `update_state.json`: two copies
+/// of FolderFox on one machine must not apply or roll back each other's update.
+fn install_key(kind: PackageKind, target: &Path) -> String {
+    let kind = match kind {
+        PackageKind::WindowsZip => "windows-zip",
+        PackageKind::LinuxTar => "linux-tar",
+        PackageKind::AppImage => "appimage",
+    };
+    let resolved = match std::fs::canonicalize(target) {
+        Ok(path) => path,
+        Err(_) => {
+            let dir = target
+                .parent()
+                .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+                .unwrap_or_default();
+            dir.join(target.file_name().unwrap_or_default())
+        }
+    };
+    format!("{kind}|{}", resolved.display())
+}
+
+/// A file without an identity was written by an older build: the first
+/// installation that reads it may claim it.
+fn state_belongs_to(state: &UpdateState, key: &str) -> bool {
+    state.install.is_empty() || state.install == key
+}
+
+fn current_install_key() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let (kind, target) = install_target(&exe);
+    Some(install_key(kind, &target))
+}
+
+fn my_state_owned(state: &UpdateState, mine: Option<&str>) -> bool {
+    mine.is_none_or(|key| state_belongs_to(state, key))
 }
 
 fn load_state() -> UpdateState {
@@ -119,15 +160,20 @@ pub fn status_notice() -> Option<String> {
 ///   rolls every file back if the new exe does not start.
 /// - If we are booting right after a successful swap (`pending_verify`), cleans up `<exe>.bak`.
 pub fn startup_guard() {
-    if std::env::args().nth(1).as_deref() == Some("--verify-update") {
+    if std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) == Some("--verify-update") {
         std::process::exit(0);
     }
     let Ok(exe) = std::env::current_exe() else { return };
     let (kind, target) = install_target(&exe);
+    let mine = install_key(kind, &target);
     let mut state = load_state();
+    let owned = state_belongs_to(&state, &mine);
     let bak = sidecar_path(&target, "bak");
 
     if state.stage == "pending_verify" {
+        if !owned {
+            return;
+        }
         // The updated binary started cleanly: drop the backups.
         if let Some(dir) = target.parent() {
             // Never touch bare names next to an AppImage: that folder is not ours.
@@ -139,6 +185,7 @@ pub fn startup_guard() {
         let _ = std::fs::remove_file(&bak);
         let ver = state.to_version.clone();
         state.stage = "idle".into();
+        state.install = mine.clone();
         state.rollback_reason = None;
         save_state(&state);
         if !ver.is_empty() {
@@ -148,10 +195,14 @@ pub fn startup_guard() {
     }
 
     if state.stage == "staged" {
+        if !owned {
+            return;
+        }
         let result = apply_staged_package(kind, &target, &state.to_version);
         match result {
             Ok(()) => {
                 state.stage = "pending_verify".into();
+                state.install = mine.clone();
                 save_state(&state);
                 // Hand off execution to the new binary with the original arguments.
                 let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -197,6 +248,7 @@ pub fn startup_guard() {
                         &[&restore_errs.join("; ")],
                     ));
                 }
+                state.install = mine.clone();
                 save_state(&state);
                 set_status_banner(state.rollback_reason);
             }
@@ -213,6 +265,7 @@ pub fn startup_guard() {
                 } else {
                     trf("Обновление не установлено, выполнен откат: {}", &[&crate::i18n::say(clean)])
                 });
+                state.install = mine.clone();
                 save_state(&state);
                 set_status_banner(state.rollback_reason);
             }
@@ -220,7 +273,7 @@ pub fn startup_guard() {
         return;
     }
 
-    if state.stage == "rolled_back" || state.stage == "rollback_failed" {
+    if (state.stage == "rolled_back" || state.stage == "rollback_failed") && owned {
         set_status_banner(state.rollback_reason);
     }
 }
@@ -694,15 +747,27 @@ fn unix_now() -> u64 {
 
 /// Looks for an update once a day, 30 s after the start at the earliest.
 pub fn start_background(cx: &mut App) {
-    let seen = load_state().seen_version;
+    let mine = current_install_key();
+    let state = load_state();
+    let seen = if my_state_owned(&state, mine.as_deref()) { state.seen_version } else { String::new() };
     if !seen.is_empty() && is_newer_version(CURRENT_VERSION, &seen) {
         set_offer(Some(Offer::Page(seen)));
     }
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_secs(30)).await;
+        let mut last_local_check = 0u64;
         loop {
             let wanted = cx.update(|cx| crate::settings::General::get(cx).auto_update);
-            if wanted && unix_now().saturating_sub(load_state().last_check_unix) >= 24 * 3600 {
+            let last = {
+                let state = load_state();
+                if my_state_owned(&state, mine.as_deref()) {
+                    state.last_check_unix.max(last_local_check)
+                } else {
+                    last_local_check
+                }
+            };
+            if wanted && unix_now().saturating_sub(last) >= 24 * 3600 {
+                last_local_check = unix_now();
                 cx.update(|cx| check(false, cx));
             }
             // The program can stay in the tray for weeks.
@@ -782,14 +847,20 @@ fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     let outcome = look_and_stage(mirror, force);
     // Put off, not done: asked again within the hour.
     if !matches!(outcome, CheckOutcome::SkippedBusy | CheckOutcome::SkippedMetered) {
+        let mine = current_install_key();
         let mut state = load_state();
-        state.last_check_unix = unix_now();
-        state.seen_version = match &outcome {
-            CheckOutcome::AvailableUnsigned { version, .. } | CheckOutcome::Manual { version, .. } => version.clone(),
-            CheckOutcome::Error(_) => state.seen_version,
-            _ => String::new(),
-        };
-        save_state(&state);
+        if my_state_owned(&state, mine.as_deref()) {
+            if let Some(key) = mine.as_deref() {
+                state.install = key.to_string();
+            }
+            state.last_check_unix = unix_now();
+            state.seen_version = match &outcome {
+                CheckOutcome::AvailableUnsigned { version, .. } | CheckOutcome::Manual { version, .. } => version.clone(),
+                CheckOutcome::Error(_) => state.seen_version,
+                _ => String::new(),
+            };
+            save_state(&state);
+        }
     }
     outcome
 }
@@ -854,9 +925,23 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
         return CheckOutcome::Error("cannot locate install folder".into());
     };
     let stage = dir.join(STAGE_DIR);
+    let mine = install_key(kind, &target);
     let mut state = load_state();
+    if !state_belongs_to(&state, &mine) {
+        if matches!(state.stage.as_str(), "staged" | "pending_verify" | "rollback_failed") {
+            return CheckOutcome::Error(
+                "another FolderFox installation has an active pending update".into(),
+            );
+        }
+        // Another installation's idle state: start fresh without touching its files.
+        state = UpdateState::default();
+    }
     // Loaded before and waiting for the restart (checked again then).
     if state.stage == "staged" && state.to_version == remote_ver && stage.join(&package).is_file() {
+        if state.install.is_empty() {
+            state.install = mine;
+            save_state(&state);
+        }
         return CheckOutcome::Staged { version: remote_ver.to_string() };
     }
 
@@ -881,6 +966,7 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     }
     if state.stage == "staged" {
         state.stage = "idle".into();
+        state.install = mine.clone();
         save_state(&state);
         set_offer(None);
     }
@@ -902,6 +988,7 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     state.from_version = CURRENT_VERSION.into();
     state.to_version = remote_ver.to_string();
     state.rollback_reason = None;
+    state.install = mine;
     save_state(&state);
 
     CheckOutcome::Staged { version: remote_ver.to_string() }
@@ -1124,6 +1211,20 @@ pub fn is_metered_connection() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_state_identity_separates_installations() {
+        let a = install_key(PackageKind::LinuxTar, Path::new("/tmp/folderfox-a/folderfox"));
+        let b = install_key(PackageKind::LinuxTar, Path::new("/tmp/folderfox-b/folderfox"));
+        let appimage = install_key(PackageKind::AppImage, Path::new("/tmp/folderfox-a/folderfox"));
+        assert_ne!(a, b);
+        assert_ne!(a, appimage);
+        let mut state = UpdateState::default();
+        assert!(state_belongs_to(&state, &a), "legacy state without identity is claimable");
+        state.install = a.clone();
+        assert!(state_belongs_to(&state, &a));
+        assert!(!state_belongs_to(&state, &b));
+    }
 
     #[test]
     fn semver_ordering_handles_dev_and_stable() {

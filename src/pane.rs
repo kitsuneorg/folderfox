@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -4340,7 +4341,6 @@ impl FilePane {
     ) {
         let pane_weak = cx.weak_entity();
         let pw_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Пароль архива")).masked(true));
-        pw_input.update(cx, |s, cx| s.focus(window, cx));
         let label = match archives.as_slice() {
             [one] => fs::display_name(one),
             many => trf("архивов: {}", &[&many.len()]),
@@ -4350,12 +4350,37 @@ impl FilePane {
         } else {
             tr("Архив зашифрован. Введите пароль для распаковки:")
         };
-        window.open_centered(cx, move |dialog, _, _| {
-            let (p_ok, in_ok, arc_ok) = (pane_weak.clone(), pw_input.clone(), archives.clone());
-            let (p_sub, in_sub, arc_sub) = (pane_weak.clone(), pw_input.clone(), archives.clone());
+        let submitted = Rc::new(Cell::new(false));
+        let submit = {
+            let pane = pane_weak.clone();
+            let input = pw_input.clone();
+            let archives = archives.clone();
+            let submitted = submitted.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                if submitted.replace(true) {
+                    return;
+                }
+                let pwd = input.read(cx).value().to_string();
+                window.close_dialog(cx);
+                let _ = pane.update(cx, |p, cx| {
+                    p.unpack_with_password(archives.clone(), subfolder, Some(pwd), window, cx);
+                });
+            })
+        };
+        let first_render = Cell::new(true);
+        window.open_centered(cx, move |dialog, window, cx| {
+            if first_render.replace(false) {
+                pw_input.update(cx, |s, cx| s.focus(window, cx));
+            }
+            let input_key = pw_input.clone();
+            let (submit_key, submit_ok, submit_btn) = (submit.clone(), submit.clone(), submit.clone());
             dialog
                 .title(trf("Пароль: {}", &[&label]))
                 .w(crate::ui::s(420.))
+                .on_ok(move |_, window, cx| {
+                    submit_ok(window, cx);
+                    false
+                })
                 .child(
                     v_flex()
                         .gap_2()
@@ -4364,14 +4389,10 @@ impl FilePane {
                             div()
                                 .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                                     if ev.keystroke.key == "enter" {
-                                        let pwd = in_sub.read(cx).value().to_string();
-                                        window.close_dialog(cx);
-                                        let _ = p_sub.update(cx, |p, cx| {
-                                            p.unpack_with_password(arc_sub.clone(), subfolder, Some(pwd), window, cx);
-                                        });
+                                        submit_key(window, cx);
                                     }
                                 })
-                                .child(Input::new(&pw_input).mask_toggle()),
+                                .child(Input::new(&input_key).mask_toggle()),
                         ),
                 )
                 .footer(
@@ -4387,11 +4408,7 @@ impl FilePane {
                                 .primary()
                                 .label(tr("Распаковать"))
                                 .on_click(move |_, window, cx| {
-                                    let pwd = in_ok.read(cx).value().to_string();
-                                    window.close_dialog(cx);
-                                    let _ = p_ok.update(cx, |p, cx| {
-                                        p.unpack_with_password(arc_ok.clone(), subfolder, Some(pwd), window, cx);
-                                    });
+                                    submit_btn(window, cx);
                                 }),
                         ),
                 )
@@ -4863,11 +4880,15 @@ impl FilePane {
                     // Remembered for "Convert to", which is built on the UI thread.
                     crate::convert::ffmpeg_path(&general.convert);
                 }
+                // Metadata goes here, so rebuilding the filtered menu stays pure.
+                let selection_dirs = selection.iter().filter(|p| p.is_dir()).count();
+                let first_is_link = selection.first().is_some_and(|p| menu::is_link(p));
+                let first_is_file = selection.first().is_some_and(|p| p.is_file());
                 let (mut app_list, mut all_apps, mut links) = (Vec::new(), Vec::new(), Vec::new());
                 if ok {
                     // One list of apps, only when the files share an extension.
                     let ext = |p: &PathBuf| p.extension().map(|e| e.to_ascii_lowercase());
-                    if selection.iter().all(|p| ext(p) == ext(&selection[0])) && selection.iter().all(|p| !p.is_dir())
+                    if selection.iter().all(|p| ext(p) == ext(&selection[0])) && selection_dirs == 0
                         && open_with {
                             app_list = apps::apps_for(&selection[0]);
                             all_apps = apps::all_apps();
@@ -4898,9 +4919,32 @@ impl FilePane {
                 // Background menu in a folder on disk: files can be created here.
                 let new_files = selection.is_empty() && on_disk(&dir) && !fs::is_home(&dir);
                 let templates = if new_files { crate::new_file::templates() } else { Vec::new() };
-                let git = ok && in_git && matches!(&selection[..], [p] if p.is_file() && crate::gitcmd::repo_root(p).is_some());
+                let git = ok
+                    && in_git
+                    && selection.len() == 1
+                    && first_is_file
+                    && selection.first().is_some_and(|p| crate::gitcmd::repo_root(p).is_some());
                 let here = on_disk(&dir).then_some(dir).filter(|d| !fs::is_home(d));
-                menu::Spec { here, selection, apps: app_list, all_apps, app_icons, editors, links, show_hidden, pack: ok, archives, new_files, templates, in_search, trash: false, git }
+                menu::Spec {
+                    here,
+                    selection,
+                    apps: app_list,
+                    all_apps,
+                    app_icons,
+                    editors,
+                    links,
+                    show_hidden,
+                    pack: ok,
+                    archives,
+                    new_files,
+                    templates,
+                    in_search,
+                    trash: false,
+                    git,
+                    selection_dirs,
+                    first_is_link,
+                    first_is_file,
+                }
             });
             let spec = work.await;
             let _ = this.update_in(cx, |this, window, cx| this.open_own_menu(spec, at, window, cx));

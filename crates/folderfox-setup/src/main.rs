@@ -62,6 +62,12 @@ fn run_install(cli: &Cli) -> i32 {
 
 fn run_uninstall(cli: &Cli, raw_args: &[String]) -> i32 {
     if cli.silent {
+        // From the install folder: continue from a temporary copy so the
+        // uninstaller (and the elevated all-users helper) can remove the whole
+        // install folder, this exe included.
+        if !cli.from_copy && !cli.elevated_child && win::relaunch_uninstaller_from_copy(raw_args).unwrap_or(false) {
+            return 0;
+        }
         let target_dir = flow::uninstall_target(cli).map(|(d, _)| d);
         let running_from_install = target_dir.as_deref().is_some_and(|d| {
             std::env::current_exe()

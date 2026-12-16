@@ -198,6 +198,11 @@ pub struct SettingsView {
     pack_preview: std::collections::HashMap<String, Vec<Option<Arc<RenderImage>>>>,
     pack_preview_pending: std::collections::HashSet<String>,
     pack_preview_gen: u64,
+    /// Folder packs in the config themes folder, cached while the dialog is
+    /// open and refreshed on open and on "Обновить список".
+    icon_packs: Vec<String>,
+    /// Cached `layouts.json` date grouping switch; updated when toggled.
+    layouts_auto_group: bool,
     /// The pack button under the mouse (its preview is shown instead of the selected one's).
     pack_hover: Option<String>,
     /// Redraws the index status while a build runs.
@@ -323,11 +328,24 @@ impl SettingsView {
                     let _ = view.update(cx, |v, cx| v.on_captured(keystroke, cx));
                 }
             }),
+            // Leaving the window cancels key capture instead of leaving it armed.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() && this.capture.take().is_some() {
+                    cx.notify();
+                }
+            }),
         ];
         // User themes and languages are re-read whenever the settings open.
         let mut scan_errors = crate::themes::scan_user();
         let (langs, lang_errors) = crate::i18n::user_languages();
         scan_errors.extend(lang_errors);
+        let icon_packs = crate::icon_theme::list_packs();
+        let layouts_auto_group = crate::util::config_dir()
+            .map(|d| {
+                crate::util::load_json_resilient::<folderfox_core::layouts::LayoutStore>(&d.join("layouts.json"))
+                    .auto_group_downloads
+            })
+            .unwrap_or(true);
         let theme_name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Название темы")));
         // xdg-mime / reg take a moment: ask in the background.
         cx.spawn(async move |this, cx| {
@@ -398,6 +416,8 @@ impl SettingsView {
             pack_preview: Default::default(),
             pack_preview_pending: Default::default(),
             pack_preview_gen: 0,
+            icon_packs,
+            layouts_auto_group,
             pack_hover: None,
             fonts: None,
             _index_poll: None,
@@ -573,13 +593,22 @@ impl Render for SettingsView {
             (tr(self.tab.title()), self.render_page(self.tab, window, cx))
         };
 
+        let view = cx.entity().downgrade();
         h_flex()
             .size_full()
             .bg(bg)
             .text_color(fg)
             // A click anywhere first takes the focus out of the text fields;
-            // a click into a field focuses it again right after.
-            .capture_any_mouse_down(|_, window, cx| window.blur(cx))
+            // a click into a field focuses it again right after. Clicking away
+            // from a capture chip also cancels key capture.
+            .capture_any_mouse_down(move |_, window, cx| {
+                window.blur(cx);
+                let _ = view.update(cx, |this, cx| {
+                    if this.capture.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            })
             .child(nav)
             .child(
                 div().relative().flex_1().min_w_0().h_full().child(self.smooth.layer(&scroll)).child(crate::motion::fade(
@@ -1127,8 +1156,8 @@ impl SettingsView {
                     choices.push((format!("theme:{}", t.id), t.name));
                 }
             }
-            for pack in crate::icon_theme::list_packs() {
-                choices.push((pack.clone(), pack));
+            for pack in &self.icon_packs {
+                choices.push((pack.clone(), pack.clone()));
             }
             for (i, (value, label)) in choices.into_iter().enumerate() {
                 let selected = current == value;
@@ -1180,8 +1209,9 @@ impl SettingsView {
                     .small()
                     .ghost()
                     .label(tr("Обновить список"))
-                    .on_click(cx.listener(|_, _, _, cx| {
+                    .on_click(cx.listener(|this, _, _, cx| {
                         crate::icon_theme::rescan();
+                        this.icon_packs = crate::icon_theme::list_packs();
                         crate::icons::IconCache::global(cx).update(cx, |c, cx| {
                             c.clear_cache(cx);
                             cx.notify();
@@ -1640,12 +1670,43 @@ impl SettingsView {
         use crate::ui::CenteredDialog as _;
         use gpui_kit::component::WindowExt as _;
         let view = cx.entity().downgrade();
-        let incoming = Rc::new(incoming);
+        let incoming = Arc::new(incoming);
+        let submitted = Rc::new(std::cell::Cell::new(false));
+        let submit: Rc<dyn Fn(&mut Window, &mut App)> = {
+            let (view, incoming, submitted) = (view.clone(), incoming.clone(), submitted.clone());
+            Rc::new(move |window, cx| {
+                if submitted.replace(true) {
+                    return;
+                }
+                let (view, taken) = (view.clone(), incoming.clone());
+                window.close_dialog(cx);
+                cx.spawn(async move |cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { crate::settings_file::stage(&taken) })
+                        .await;
+                    let _ = view.update(cx, |this, cx| {
+                        this.import_ready = result.is_ok();
+                        this.transfer_note = Some(match &result {
+                            Ok(()) => tr("Готово: применится при следующем запуске.").into(),
+                            Err(e) => e.clone().into(),
+                        });
+                        cx.notify();
+                    });
+                })
+                .detach();
+            })
+        };
         window.open_centered(cx, move |dialog, _, _| {
-            let (view, taken) = (view.clone(), incoming.clone());
+            let submit_ok = submit.clone();
+            let submit_btn = submit.clone();
             dialog
                 .title(tr("Заменить настройки?"))
                 .w(crate::ui::s(460.))
+                .on_ok(move |_, window, cx| {
+                    submit_ok(window, cx);
+                    false
+                })
                 .child(
                     v_flex()
                         .gap_2()
@@ -1669,16 +1730,7 @@ impl SettingsView {
                         )
                         .child(Button::new("import-yes").small().primary().label(tr("Заменить")).on_click(
                             move |_, window, cx| {
-                                let result = crate::settings_file::stage(&taken);
-                                let _ = view.update(cx, |this, cx| {
-                                    this.import_ready = result.is_ok();
-                                    this.transfer_note = Some(match &result {
-                                        Ok(()) => tr("Готово: применится при следующем запуске.").into(),
-                                        Err(e) => e.clone().into(),
-                                    });
-                                    cx.notify();
-                                });
-                                window.close_dialog(cx);
+                                submit_btn(window, cx);
                             },
                         )),
                 )

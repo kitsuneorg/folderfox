@@ -646,16 +646,38 @@ pub fn run_ffmpeg(
     cancel: &AtomicBool,
     mut progress: impl FnMut(u32),
 ) -> Result<(), String> {
-    if dst.exists() {
+    if dst.symlink_metadata().is_ok() {
         return Err(tr("Файл с таким именем уже есть").to_string());
     }
     let ext = dst.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-    // ffmpeg picks the container by extension, so the temp file keeps it. The
-    // name is short (long source names would overflow 255 bytes) and unique
-    // per run (two jobs may target the same free name).
+    // ffmpeg picks the container by extension, so the output keeps it. It
+    // writes into a freshly created private directory next to dst (same
+    // filesystem for the final rename), so it cannot follow a planted symlink.
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dst.with_file_name(format!(".folderfox-conv-{}-{seq}.{ext}", std::process::id()));
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let tmp_dir = {
+        let mut chosen = None;
+        for _ in 0..1000 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let cand = parent.join(format!(".folderfox-conv-{}-{seq}", std::process::id()));
+            match std::fs::create_dir(&cand) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let _ = std::fs::set_permissions(&cand, std::fs::Permissions::from_mode(0o700));
+                    }
+                    chosen = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        chosen.ok_or_else(|| tr("Не удалось запустить ffmpeg").to_string())?
+    };
+    let tmp_name = if ext.is_empty() { "out".to_string() } else { format!("out.{ext}") };
+    let tmp = tmp_dir.join(tmp_name);
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-nostdin", "-y"])
         .args(&recipe.pre)
@@ -672,7 +694,10 @@ pub fn run_ffmpeg(
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", tr("Не удалось запустить ffmpeg")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        format!("{}: {e}", tr("Не удалось запустить ffmpeg"))
+    })?;
     // A trimmed run knows its length up front; otherwise the banner tells.
     let duration = std::sync::Arc::new(AtomicU64::new(recipe.length_ms.unwrap_or(0)));
     let fixed_length = recipe.length_ms.is_some();
@@ -742,7 +767,7 @@ pub fn run_ffmpeg(
     }
     let tail = err_reader.join().unwrap_or_default();
     let fail = |msg: String| {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         Err(msg)
     };
     if cancelled || cancel.load(Ordering::Relaxed) {
@@ -763,6 +788,7 @@ pub fn run_ffmpeg(
             e.to_string()
         });
     }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     progress(100);
     Ok(())
 }

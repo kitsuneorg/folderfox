@@ -1858,12 +1858,15 @@ impl Workspace {
         let ws = cx.weak_entity();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial).placeholder(tr("Оставьте пустым для имени папки")));
         let input_focus = input.clone();
+        let first_render = Cell::new(true);
         window.open_centered(cx, move |d, window, cx| {
             let ws_ok = ws.clone();
             let input_ok = input.clone();
             let input_enter = input.clone();
             let ws_enter = ws.clone();
-            input_focus.update(cx, |s, cx| s.focus(window, cx));
+            if first_render.replace(false) {
+                input_focus.update(cx, |s, cx| s.focus(window, cx));
+            }
             d.title(tr("Переименовать вкладку"))
                 .w(crate::ui::s(400.))
                 .child(
@@ -1939,114 +1942,23 @@ impl Workspace {
             })
             .collect();
         let ws = cx.weak_entity();
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск по открытым и закрытым вкладкам…")));
-        let q_focus = query.clone();
+        let view = cx.new(|cx| TabSearchView::new(open_items, closed_items, ws, window, cx));
+        let input = view.read(cx).input.clone();
+        let first_render = Cell::new(true);
         window.open_centered(cx, move |d, window, cx| {
-            q_focus.update(cx, |s, cx| s.focus(window, cx));
-            let needle = query.read(cx).value().trim().to_lowercase();
-            let theme = cx.theme();
-            let fg = theme.foreground;
-            let muted = theme.muted_foreground;
-            let hover = theme.list_hover;
-            let primary = theme.primary;
-            let border = theme.border;
-            let matches = |title: &str, path: &str| {
-                needle.is_empty()
-                    || title.to_lowercase().contains(&needle)
-                    || path.to_lowercase().contains(&needle)
-            };
-            let mut list = v_flex().id("tab-search-list").gap_1().max_h(crate::ui::s(380.)).overflow_y_scroll();
-            for (ix, title, path, pinned) in &open_items {
-                if !matches(title, path) {
-                    continue;
-                }
-                let ws_pick = ws.clone();
-                let ix = *ix;
-                let pinned = *pinned;
-                list = list.child(
-                    h_flex()
-                        .id(("tab-search-open", ix))
-                        .px_2()
-                        .py_1p5()
-                        .gap_2()
-                        .rounded_md()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(move |_, w, cx| {
-                            let _ = ws_pick.update(cx, |this, cx| {
-                                this.settings_view = None;
-                                this.activate(ix, w, cx);
-                            });
-                            w.close_dialog(cx);
-                        })
-                        .child(
-                            Icon::new(if pinned { Lucide::Pin } else { Lucide::Folder })
-                                .size_3p5()
-                                .text_color(if pinned { primary } else { muted }),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).truncate().child(title.clone()))
-                                .child(div().text_xs().text_color(muted).truncate().child(path.clone())),
-                        ),
-                );
+            if first_render.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
             }
-            if !closed_items.is_empty() {
-                let any_closed = closed_items.iter().any(|(_, t, p)| matches(t, p));
-                if any_closed {
-                    list = list.child(
-                        div()
-                            .pt_2()
-                            .mt_1()
-                            .border_t_1()
-                            .border_color(border)
-                            .text_xs()
-                            .text_color(muted)
-                            .child(tr("Недавно закрытые")),
-                    );
-                    for (ix, title, path) in &closed_items {
-                        if !matches(title, path) {
-                            continue;
-                        }
-                        let ws_pick = ws.clone();
-                        let ix = *ix;
-                        list = list.child(
-                            h_flex()
-                                .id(("tab-search-closed", ix))
-                                .px_2()
-                                .py_1p5()
-                                .gap_2()
-                                .rounded_md()
-                                .items_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover))
-                                .on_click(move |_, w, cx| {
-                                    let _ = ws_pick.update(cx, |this, cx| {
-                                        if ix < this.closed_tabs.len() {
-                                            let spec = this.closed_tabs.remove(ix);
-                                            this.open_spec(spec, w, cx);
-                                        }
-                                    });
-                                    w.close_dialog(cx);
-                                })
-                                .child(Icon::new(Lucide::Clock).size_3p5().text_color(muted))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(div().text_xs().text_color(fg).truncate().child(title.clone()))
-                                        .child(div().text_xs().text_color(muted).truncate().child(path.clone())),
-                                ),
-                        );
-                    }
-                }
-            }
+            let view_ok = view.clone();
             d.title(tr("Поиск по вкладкам"))
                 .w(crate::ui::s(480.))
-                .child(v_flex().gap_2().child(Input::new(&query)).child(list))
+                .child(view.clone())
+                .on_ok(move |_, window, cx| {
+                    let _ = view_ok.update(cx, |v, cx| {
+                        v.accept_top(window, cx);
+                    });
+                    false
+                })
         });
     }
 
@@ -5433,6 +5345,177 @@ struct JumpRow {
     kind: String,
     snippet: String,
     location: String,
+}
+
+/// The body of the tab search dialog: filters open and closed tabs as the
+/// query changes and opens the first match on Enter.
+struct TabSearchView {
+    input: Entity<InputState>,
+    open_items: Vec<(usize, String, String, bool)>,
+    closed_items: Vec<(usize, String, String)>,
+    workspace: WeakEntity<Workspace>,
+    accepted: bool,
+    _subs: Vec<Subscription>,
+}
+
+impl TabSearchView {
+    fn new(
+        open_items: Vec<(usize, String, String, bool)>,
+        closed_items: Vec<(usize, String, String)>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск по открытым и закрытым вкладкам…")));
+        let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => {
+                this.accept_top(window, cx);
+            }
+            _ => {}
+        })];
+        Self { input, open_items, closed_items, workspace, accepted: false, _subs: subs }
+    }
+
+    fn accept_top(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.accepted {
+            return false;
+        }
+        let needle = self.input.read(cx).value().trim().to_lowercase();
+        let matches = |title: &str, path: &str| {
+            needle.is_empty() || title.to_lowercase().contains(&needle) || path.to_lowercase().contains(&needle)
+        };
+        let open = self.open_items.iter().find(|(_, title, path, _)| matches(title, path)).map(|(ix, ..)| *ix);
+        if let Some(ix) = open {
+            self.accepted = true;
+            let ws = self.workspace.clone();
+            let _ = ws.update(cx, |this, cx| {
+                this.settings_view = None;
+                this.activate(ix, window, cx);
+            });
+            window.close_dialog(cx);
+            return true;
+        }
+        let closed = self.closed_items.iter().find(|(_, title, path)| matches(title, path)).map(|(ix, ..)| *ix);
+        if let Some(ix) = closed {
+            self.accepted = true;
+            let ws = self.workspace.clone();
+            let _ = ws.update(cx, |this, cx| {
+                if ix < this.closed_tabs.len() {
+                    let spec = this.closed_tabs.remove(ix);
+                    this.open_spec(spec, window, cx);
+                }
+            });
+            window.close_dialog(cx);
+            return true;
+        }
+        false
+    }
+}
+
+impl Render for TabSearchView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let needle = self.input.read(cx).value().trim().to_lowercase();
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let hover = theme.list_hover;
+        let primary = theme.primary;
+        let border = theme.border;
+        let matches = |title: &str, path: &str| {
+            needle.is_empty() || title.to_lowercase().contains(&needle) || path.to_lowercase().contains(&needle)
+        };
+        let mut list = v_flex().id("tab-search-list").gap_1().max_h(crate::ui::s(380.)).overflow_y_scroll();
+        for (ix, title, path, pinned) in &self.open_items {
+            if !matches(title, path) {
+                continue;
+            }
+            let ws_pick = self.workspace.clone();
+            let ix = *ix;
+            let pinned = *pinned;
+            list = list.child(
+                h_flex()
+                    .id(("tab-search-open", ix))
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .rounded_md()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(move |_, window, cx| {
+                        let _ = ws_pick.update(cx, |this, cx| {
+                            this.settings_view = None;
+                            this.activate(ix, window, cx);
+                        });
+                        window.close_dialog(cx);
+                    })
+                    .child(
+                        Icon::new(if pinned { Lucide::Pin } else { Lucide::Folder })
+                            .size_3p5()
+                            .text_color(if pinned { primary } else { muted }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).truncate().child(title.clone()))
+                            .child(div().text_xs().text_color(muted).truncate().child(path.clone())),
+                    ),
+            );
+        }
+        if !self.closed_items.is_empty() {
+            let any_closed = self.closed_items.iter().any(|(_, t, p)| matches(t, p));
+            if any_closed {
+                list = list.child(
+                    div()
+                        .pt_2()
+                        .mt_1()
+                        .border_t_1()
+                        .border_color(border)
+                        .text_xs()
+                        .text_color(muted)
+                        .child(tr("Недавно закрытые")),
+                );
+                for (ix, title, path) in &self.closed_items {
+                    if !matches(title, path) {
+                        continue;
+                    }
+                    let ws_pick = self.workspace.clone();
+                    let ix = *ix;
+                    list = list.child(
+                        h_flex()
+                            .id(("tab-search-closed", ix))
+                            .px_2()
+                            .py_1p5()
+                            .gap_2()
+                            .rounded_md()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_pick.update(cx, |this, cx| {
+                                    if ix < this.closed_tabs.len() {
+                                        let spec = this.closed_tabs.remove(ix);
+                                        this.open_spec(spec, window, cx);
+                                    }
+                                });
+                                window.close_dialog(cx);
+                            })
+                            .child(Icon::new(Lucide::Clock).size_3p5().text_color(muted))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_xs().text_color(fg).truncate().child(title.clone()))
+                                    .child(div().text_xs().text_color(muted).truncate().child(path.clone())),
+                            ),
+                    );
+                }
+            }
+        }
+        v_flex().gap_2().child(Input::new(&self.input)).child(list)
+    }
 }
 
 /// Ctrl+P: universal fuzzy jump to known folders AND indexed files, plus optional

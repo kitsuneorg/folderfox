@@ -24,7 +24,7 @@ use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::known_hosts::{self, HostKeyState};
-use crate::{CANCELLED, CloudProfile, Progress, RemoteEntry};
+use crate::{CANCELLED, CloudProfile, Progress, RemoteEntry, TOO_LARGE};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Whole handshake incl. the host-key question; must outlast the 120 s the
@@ -473,11 +473,13 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
             let mut meta = it.metadata();
             let mut is_dir = it.file_type().is_dir();
             if it.file_type().is_symlink() {
-                // Show a link as what it points at; a dangling one as a file.
+                // Show a link with the size/date of its target, but never as a
+                // folder: walking folders must not follow links (a link loop
+                // would recurse forever).
                 if let Ok(m) = s.metadata(it.path()).await {
-                    is_dir = m.is_dir();
                     meta = m;
                 }
+                is_dir = false;
             }
             let modified = meta
                 .modified()
@@ -515,19 +517,32 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
         let _ = std::fs::create_dir_all(parent);
     }
     let (mut out, guard) = crate::ExclusivePart::create(dest)?;
+    let limit = progress.max_bytes();
     let res = run(p, |s| async move {
         let mut f = s.open(remote.as_str()).await.map_err(|e| err("RETR", e))?;
         let mut buf = vec![0u8; CHUNK];
+        let mut total = 0u64;
         loop {
             if progress.cancelled() {
                 return Err(CANCELLED.into());
             }
-            let n = timed(f.read(&mut buf), "RETR").await?;
+            // Never ask for more than limit + 1 bytes in total.
+            let want = match limit {
+                Some(limit) => limit.saturating_add(1).saturating_sub(total).min(buf.len() as u64) as usize,
+                None => buf.len(),
+            };
+            let n = timed(f.read(&mut buf[..want]), "RETR").await?;
             if n == 0 {
                 return Ok(());
             }
+            if let Some(limit) = limit
+                && total.saturating_add(n as u64) > limit
+            {
+                return Err(TOO_LARGE.into());
+            }
             std::io::Write::write_all(&mut out, &buf[..n]).map_err(|e| e.to_string())?;
             progress.bytes(n as u64);
+            total += n as u64;
         }
     });
     if res.is_ok() {

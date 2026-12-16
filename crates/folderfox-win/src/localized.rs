@@ -69,9 +69,18 @@ pub fn folder_label(dir: &Path) -> Option<String> {
     label
 }
 
+/// A localized-name config is tiny; never read an arbitrarily huge file.
+const MAX_DESKTOP_INI_BYTES: u64 = 64 * 1024;
+
 fn read_desktop_ini(dir: &Path) -> Option<String> {
+    use std::io::Read as _;
     let ini = dir.join("desktop.ini");
-    let bytes = std::fs::read(&ini).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&ini)
+        .ok()?
+        .take(MAX_DESKTOP_INI_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
     let text = if bytes.starts_with(&[0xFF, 0xFE]) {
         let words: Vec<u16> = bytes[2..]
             .as_chunks::<2>().0.iter()

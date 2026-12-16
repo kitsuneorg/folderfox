@@ -153,6 +153,10 @@ pub trait Progress {
     fn cancelled(&self) -> bool {
         false
     }
+    /// Optional hard limit on the number of bytes a single download may write.
+    fn max_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A [`Progress`] that ignores everything.
@@ -168,6 +172,9 @@ pub(crate) fn next_seq() -> u64 {
 
 /// Error text of a transfer stopped by [`Progress::cancelled`].
 pub const CANCELLED: &str = "cancelled";
+
+/// Error text of a download that would exceed [`Progress::max_bytes`].
+pub const TOO_LARGE: &str = "too large";
 
 /// True for the error of a cancelled transfer.
 pub fn is_cancelled(err: &str) -> bool {
@@ -198,13 +205,39 @@ impl<R: std::io::Read> std::io::Read for ProgressReader<'_, R> {
     }
 }
 
+/// Reads at most a fixed number of bytes from another reader.
+struct LimitedReader<'a, R: ?Sized> {
+    inner: &'a mut R,
+    remaining: u64,
+}
+
+impl<R: std::io::Read + ?Sized> std::io::Read for LimitedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let max = self.remaining.min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..max])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 /// Copies `reader` into `out` in chunks, reporting progress; stops with
-/// [`CANCELLED`] once cancelled.
+/// [`CANCELLED`] once cancelled or [`TOO_LARGE`] past [`Progress::max_bytes`].
 pub(crate) fn copy_with(
     reader: &mut dyn std::io::Read,
     out: &mut dyn std::io::Write,
     progress: &dyn Progress,
 ) -> Result<u64, String> {
+    let limit = progress.max_bytes();
+    // Read at most one byte past the limit, so an oversized body stops
+    // immediately instead of being drained to EOF.
+    let mut limited = limit.map(|limit| LimitedReader { inner: &mut *reader, remaining: limit.saturating_add(1) });
+    let reader: &mut dyn std::io::Read = match &mut limited {
+        Some(r) => r,
+        None => reader,
+    };
     let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     loop {
@@ -214,6 +247,11 @@ pub(crate) fn copy_with(
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             return Ok(total);
+        }
+        if let Some(limit) = limit
+            && total.saturating_add(n as u64) > limit
+        {
+            return Err(TOO_LARGE.into());
         }
         out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         progress.bytes(n as u64);
@@ -533,23 +571,71 @@ pub fn is_unsupported(err: &str) -> bool {
     err == UNSUPPORTED
 }
 
-/// Adds a scheme to a user-typed endpoint. Domains default to `https://` so a
-/// redirect never strips auth headers; IPs, `localhost` and explicit `:port`
-/// addresses default to `http://`.
+/// Adds a scheme to a user-typed endpoint. Public domains default to `https://`
+/// so a redirect never strips auth headers; exact `localhost`, `*.local` and
+/// loopback/private IP literals default to `http://`.
 pub(crate) fn with_scheme(raw: &str) -> String {
     let raw = raw.trim().trim_end_matches('/');
-    if raw.starts_with("http://") || raw.starts_with("https://") {
+    if raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        || raw.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
         return raw.to_string();
     }
-    let host = raw.split('/').next().unwrap_or(raw);
-    let is_local = host.starts_with("localhost")
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with('[')
-        || host.contains(':')
-        || host.split('.').all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()));
-    if is_local { format!("http://{raw}") } else { format!("https://{raw}") }
+    let authority = raw.split(['/', '?', '#']).next().unwrap_or(raw);
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        // `[ipv6]` or `[ipv6]:port`
+        rest.split_once(']').map_or(hostport, |(inside, tail)| {
+            if tail.is_empty() || tail.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+                inside
+            } else {
+                hostport
+            }
+        })
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !h.contains(':') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => hostport,
+        }
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if is_local_host(&host) { format!("http://{raw}") } else { format!("https://{raw}") }
+}
+
+fn is_local_v4(v4: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || (a == 100 && (64..128).contains(&b)) // 100.64.0.0/10 (CGNAT)
+}
+
+fn is_local_host(host: &str) -> bool {
+    if host == "localhost" || (host.ends_with(".local") && host.len() > ".local".len()) {
+        return true;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return is_local_v4(v4);
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        let s = v6.segments();
+        let unique_local = (s[0] & 0xfe00) == 0xfc00;
+        let link_local = (s[0] & 0xffc0) == 0xfe80;
+        let mapped_v4 = s[..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff;
+        return v6.is_loopback()
+            || v6.is_unspecified()
+            || unique_local
+            || link_local
+            || (mapped_v4
+                && is_local_v4(std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                )));
+    }
+    false
 }
 
 /// Percent-encodes one path segment (RFC 3986 unreserved characters kept).
@@ -612,7 +698,8 @@ pub(crate) fn parse_http_date(s: &str) -> Option<i64> {
     let year: i64 = it.next()?.parse().ok()?;
     let time = it.next()?;
     const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-    let m = MONTHS.iter().position(|n| mon.len() >= 3 && mon[..3].eq_ignore_ascii_case(n))? as i64 + 1;
+    let prefix = mon.get(..3)?;
+    let m = MONTHS.iter().position(|n| prefix.eq_ignore_ascii_case(n))? as i64 + 1;
     let iso = format!("{year:04}-{m:02}-{day:02}T{time}Z");
     parse_rfc3339(&iso)
 }
@@ -656,7 +743,47 @@ mod tests {
         assert_eq!(parse_rfc3339("garbage"), None);
         assert_eq!(pct_encode("a b/ф"), "a%20b%2F%D1%84");
         assert_eq!(with_scheme("cloud.example.com/"), "https://cloud.example.com");
-        assert_eq!(with_scheme("192.0.2.5:5212"), "http://192.0.2.5:5212");
+        assert_eq!(with_scheme("192.168.1.5:5212"), "http://192.168.1.5:5212");
+    }
+
+    #[test]
+    fn scheme_defaults_follow_the_exact_host_not_a_prefix() {
+        for local in [
+            "localhost",
+            "localhost:2283",
+            "LOCALHOST.",
+            "nas.local",
+            "nas.local:8443",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "10.0.0.5",
+            "10.0.0.5:8443",
+            "172.16.1.2:5212",
+            "192.168.1.50:2283",
+            "169.254.1.1",
+            "100.64.0.1",
+            "[::1]:8443",
+            "[fd00::1]",
+            "[fe80::1]:8080",
+        ] {
+            assert_eq!(with_scheme(local), format!("http://{local}"), "{local}");
+        }
+        for public in [
+            "cloud.example.com",
+            "cloud.example.com:8443",
+            "cloud.example.com:443",
+            "localhost.evil.com",
+            "localhost.evil.com:8443",
+            "10.example.com",
+            "192.168.backup.example.com",
+            "127.example.com",
+            "example.com/path",
+            "8.8.8.8",
+            "[2001:db8::1]:443",
+        ] {
+            assert_eq!(with_scheme(public), format!("https://{public}"), "{public}");
+        }
+        assert_eq!(with_scheme("HTTP://nas.local/"), "HTTP://nas.local");
     }
 
     #[test]
@@ -672,6 +799,7 @@ mod tests {
     fn http_dates_and_rel_split() {
         assert_eq!(parse_http_date("Wed, 01 May 2024 12:34:56 GMT"), Some(1714566896));
         assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("1 май 2024 12:00:00 GMT"), None);
         assert_eq!(parse_http_date("nonsense"), None);
         assert_eq!(split_rel("a/b/c.txt"), ("a/b", "c.txt"));
         assert_eq!(split_rel("/c.txt/"), ("", "c.txt"));
@@ -714,6 +842,30 @@ mod tests {
         assert_eq!(copy_with(&mut &data[..], &mut Vec::new(), &c), Err(CANCELLED.to_string()));
         let mut r = ProgressReader::new(&data[..], &c);
         assert!(std::io::Read::read(&mut r, &mut [0u8; 8]).is_err());
+
+        struct Limited(u64);
+        impl Progress for Limited {
+            fn max_bytes(&self) -> Option<u64> {
+                Some(self.0)
+            }
+        }
+        let data = vec![1u8; 100];
+        assert_eq!(copy_with(&mut &data[..], &mut Vec::new(), &Limited(100)), Ok(100));
+        assert_eq!(copy_with(&mut &data[..], &mut Vec::new(), &Limited(99)), Err(TOO_LARGE.to_string()));
+        // A huge body is abandoned right after limit + 1 bytes are read.
+        struct Count<'a>(&'a [u8], usize);
+        impl std::io::Read for Count<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let cap = buf.len().min(4096);
+                let n = self.0.read(&mut buf[..cap])?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let huge = vec![2u8; 100_000];
+        let mut c = Count(&huge, 0);
+        assert_eq!(copy_with(&mut c, &mut Vec::new(), &Limited(10)), Err(TOO_LARGE.to_string()));
+        assert_eq!(c.1, 11);
     }
 
     #[test]

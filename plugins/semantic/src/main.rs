@@ -14,8 +14,8 @@ mod store;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use folderfox_plugin::{FromPlugin, Job, Phase, ToPlugin, receive, send};
@@ -29,107 +29,195 @@ use crate::store::{IndexedFile, VectorStore};
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
+struct SearchRequest {
+    id: u64,
+    query: String,
+    root: Option<PathBuf>,
+    limit: usize,
+}
+
 struct State {
     cfg: RwLock<Config>,
     store: RwLock<VectorStore>,
     runtime: Mutex<EmbedRuntime>,
     jobs: Mutex<HashMap<String, Arc<JobControl>>>,
+    /// Only one indexing job works on the store at a time.
+    index_lock: Mutex<()>,
+    /// Last time the plugin received work or finished a unit of it.
+    last_activity: Mutex<Instant>,
+    search_pending: Mutex<Option<SearchRequest>>,
+    search_wake: Condvar,
+    search_busy: AtomicBool,
+    /// Number of `ToPlugin` messages read so far, reported with `Idle`.
+    seen: Arc<AtomicU64>,
+}
+
+fn touch(st: &State) {
+    *st.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 }
 
 fn main() {
     let mut state: Option<Arc<State>> = None;
+    let seen = Arc::new(AtomicU64::new(0));
 
-    receive(|msg| match msg {
-        ToPlugin::Hello { lang, data, ffmpeg, settings, .. } => {
-            let cfg = Config::from_hello(lang, data, ffmpeg, &settings);
-            let store = VectorStore::load(&cfg.index_path());
-            let st = Arc::new(State {
-                cfg: RwLock::new(cfg),
-                store: RwLock::new(store),
-                runtime: Mutex::new(EmbedRuntime::new()),
-                jobs: Mutex::new(HashMap::new()),
-            });
-            let idle_st = Arc::downgrade(&st);
-            std::thread::spawn(move || {
-                while let Some(st) = idle_st.upgrade() {
-                    std::thread::sleep(Duration::from_secs(30));
-                    if let Ok(mut rt) = st.runtime.try_lock() {
-                        rt.stop_if_idle();
+    receive(|msg| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        if let Some(st) = &state {
+            touch(st);
+        }
+        match msg {
+            ToPlugin::Hello { lang, data, ffmpeg, settings, .. } => {
+                let cfg = Config::from_hello(lang, data, ffmpeg, &settings);
+                let store = VectorStore::load(&cfg.index_path());
+                let st = Arc::new(State {
+                    cfg: RwLock::new(cfg),
+                    store: RwLock::new(store),
+                    runtime: Mutex::new(EmbedRuntime::new()),
+                    jobs: Mutex::new(HashMap::new()),
+                    index_lock: Mutex::new(()),
+                    last_activity: Mutex::new(Instant::now()),
+                    search_pending: Mutex::new(None),
+                    search_wake: Condvar::new(),
+                    search_busy: AtomicBool::new(false),
+                    seen: seen.clone(),
+                });
+                let idle_st = Arc::downgrade(&st);
+                std::thread::spawn(move || {
+                    while let Some(st) = idle_st.upgrade() {
+                        std::thread::sleep(Duration::from_secs(30));
+                        if let Ok(mut rt) = st.runtime.try_lock() {
+                            rt.stop_if_idle();
+                        }
+                    }
+                });
+                let search_st = Arc::downgrade(&st);
+                std::thread::spawn(move || search_worker(search_st));
+                let notify_st = Arc::downgrade(&st);
+                std::thread::spawn(move || idle_notify(notify_st));
+                state = Some(st);
+            }
+            ToPlugin::Settings { settings } => {
+                if let Some(st) = &state {
+                    st.cfg.write().unwrap().apply(&settings);
+                }
+            }
+            ToPlugin::Pause { job, on } => {
+                if let Some(st) = &state {
+                    if let Some(ctl) = st.jobs.lock().unwrap().get(&job) {
+                        ctl.paused.store(on, Ordering::Relaxed);
                     }
                 }
-            });
-            state = Some(st);
-        }
-        ToPlugin::Settings { settings } => {
-            if let Some(st) = &state {
-                st.cfg.write().unwrap().apply(&settings);
             }
-        }
-        ToPlugin::Pause { job, on } => {
-            if let Some(st) = &state {
-                if let Some(ctl) = st.jobs.lock().unwrap().get(&job) {
-                    ctl.paused.store(on, Ordering::Relaxed);
-                }
-            }
-        }
-        ToPlugin::Cancel { job } => {
-            if let Some(st) = &state {
-                if let Some(ctl) = st.jobs.lock().unwrap().get(&job) {
-                    ctl.cancelled.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-        ToPlugin::Run { action, dir, paths, .. } => {
-            let Some(st) = state.clone() else { return };
-            match action.as_str() {
-                "download-model" => spawn_download(st),
-                "index-folder" => {
-                    let targets = collect_targets(dir, paths);
-                    if !targets.is_empty() {
-                        save_extra_folders(&st.cfg.read().unwrap(), &targets);
-                        spawn_index(st, targets);
+            ToPlugin::Cancel { job } => {
+                if let Some(st) = &state {
+                    if let Some(ctl) = st.jobs.lock().unwrap().get(&job) {
+                        ctl.cancelled.store(true, Ordering::Relaxed);
                     }
                 }
-                "reindex-all" => {
-                    let targets = all_configured_folders(&st.cfg.read().unwrap());
-                    if targets.is_empty() {
-                        let cfg = st.cfg.read().unwrap();
+            }
+            ToPlugin::Run { action, dir, paths, .. } => {
+                let Some(st) = state.clone() else { return };
+                match action.as_str() {
+                    "download-model" => spawn_download(st),
+                    "index-folder" => {
+                        let targets = collect_targets(dir, paths);
+                        if !targets.is_empty() {
+                            save_extra_folders(&st.cfg.read().unwrap(), &targets);
+                            spawn_index(st, targets);
+                        }
+                    }
+                    "reindex-all" => {
+                        let targets = all_configured_folders(&st.cfg.read().unwrap());
+                        if targets.is_empty() {
+                            let cfg = st.cfg.read().unwrap();
+                            send(&FromPlugin::Say {
+                                text: cfg
+                                    .t(
+                                        "No folders configured yet. Right-click a folder and choose \"Index this folder\" or add paths in plugin settings.",
+                                        "Папки для индексации не выбраны. Нажмите ПКМ на папке → «Индексировать папку» или укажите пути в настройках плагина.",
+                                    )
+                                    .into(),
+                            });
+                        } else {
+                            spawn_index(st, targets);
+                        }
+                    }
+                    "clear-index" => {
+                        let cfg = st.cfg.read().unwrap().clone();
+                        let mut store = st.store.write().unwrap();
+                        store.clear();
+                        let _ = fs::remove_file(cfg.index_path());
                         send(&FromPlugin::Say {
-                            text: cfg
-                                .t(
-                                    "No folders configured yet. Right-click a folder and choose \"Index this folder\" or add paths in plugin settings.",
-                                    "Папки для индексации не выбраны. Нажмите ПКМ на папке → «Индексировать папку» или укажите пути в настройках плагина.",
-                                )
-                                .into(),
+                            text: cfg.t("Semantic index cleared.", "Индекс умного поиска очищен.").into(),
                         });
-                    } else {
-                        spawn_index(st, targets);
                     }
+                    _ => {}
                 }
-                "clear-index" => {
-                    let cfg = st.cfg.read().unwrap().clone();
-                    let mut store = st.store.write().unwrap();
-                    store.clear();
-                    let _ = fs::remove_file(cfg.index_path());
-                    send(&FromPlugin::Say {
-                        text: cfg.t("Semantic index cleared.", "Индекс умного поиска очищен.").into(),
-                    });
-                }
-                _ => {}
             }
+            ToPlugin::Search { id, query, root, limit } => {
+                let Some(st) = state.clone() else {
+                    send(&FromPlugin::SearchResults { id, items: Vec::new(), error: "plugin not initialized".into() });
+                    return;
+                };
+                touch(&st);
+                {
+                    let mut pending = st.search_pending.lock().unwrap_or_else(|e| e.into_inner());
+                    *pending = Some(SearchRequest { id, query, root, limit });
+                }
+                st.search_wake.notify_one();
+            }
+            ToPlugin::Again { .. } | ToPlugin::Forget { .. } | ToPlugin::Wake => {}
         }
-        ToPlugin::Search { id, query, root, limit } => {
-            let Some(st) = state.clone() else {
-                send(&FromPlugin::SearchResults { id, items: Vec::new(), error: "plugin not initialized".into() });
-                return;
-            };
-            std::thread::spawn(move || handle_search(st, id, query, root, limit));
-        }
-        ToPlugin::Again { .. } | ToPlugin::Forget { .. } | ToPlugin::Wake => {}
     });
 
     if let Some(st) = state {
         st.runtime.lock().unwrap().stop();
+    }
+}
+
+/// Runs searches one at a time; newer queries replace a pending older one.
+fn search_worker(st: Weak<State>) {
+    loop {
+        let Some(st) = st.upgrade() else { return };
+        let req = {
+            let mut pending = st.search_pending.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(req) = pending.take() {
+                    break req;
+                }
+                pending = st.search_wake.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        st.search_busy.store(true, Ordering::SeqCst);
+        touch(&st);
+        handle_search(st.clone(), req.id, req.query, req.root, req.limit);
+        touch(&st);
+        st.search_busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Tells the host when the plugin has had nothing to do for a while, so it
+/// can stop the process (and update the plugin while it is not running).
+fn idle_notify(st: Weak<State>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(15));
+        let Some(st) = st.upgrade() else { return };
+        let quiet = st.last_activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+        if quiet < runtime::IDLE_TIMEOUT {
+            continue;
+        }
+        let busy = !st.jobs.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || st.search_busy.load(Ordering::SeqCst)
+            || st.search_pending.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if busy {
+            continue;
+        }
+        let seen = st.seen.load(Ordering::SeqCst);
+        if !send(&FromPlugin::Idle { seen }) {
+            return;
+        }
+        // If the host kept us because a message raced in, try again later.
+        std::thread::sleep(Duration::from_secs(5));
     }
 }
 
@@ -172,6 +260,7 @@ fn spawn_download(st: Arc<State>) {
     let job_id = format!("sem-dl-{}", JOB_SEQ.fetch_add(1, Ordering::Relaxed));
     let ctl = Arc::new(JobControl::default());
     st.jobs.lock().unwrap().insert(job_id.clone(), ctl.clone());
+    touch(&st);
     std::thread::spawn(move || {
         let cfg = st.cfg.read().unwrap().clone();
         let title = cfg.t("Downloading EmbeddingGemma 2 + llama.cpp", "Загрузка EmbeddingGemma 2 + llama.cpp").to_string();
@@ -190,10 +279,13 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
     let job_id = format!("sem-idx-{}", JOB_SEQ.fetch_add(1, Ordering::Relaxed));
     let ctl = Arc::new(JobControl::default());
     st.jobs.lock().unwrap().insert(job_id.clone(), ctl.clone());
+    touch(&st);
     std::thread::spawn(move || {
         let cfg = st.cfg.read().unwrap().clone();
         let dest = targets.first().cloned().unwrap_or_else(|| cfg.data.clone());
         let title = cfg.t("Semantic indexing", "Индексация умного поиска").to_string();
+        // Only one indexing job at a time; others wait here.
+        let _index_one = st.index_lock.lock().unwrap_or_else(|e| e.into_inner());
         report_job(&job_id, &title, &dest, Phase::Running, 0, 0, cfg.t("Checking model…", "Проверка модели…"), "");
 
         // 1. Ensure model & runtime exist (downloads automatically if missing).
@@ -273,7 +365,29 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             report_job(&job_id, &title, &dest, Phase::Running, done, total, name, "");
 
-            let Some(extracted) = extract::extract_file(path, *size, cfg.include_media, cfg.ffmpeg.as_deref()) else {
+            let extracted = extract::extract_file(path, *size, cfg.include_media, cfg.ffmpeg.as_deref())
+                .filter(|e| !e.items.is_empty());
+            let Some(extracted) = extracted else {
+                // The changed file now yields nothing: drop stale chunks but
+                // remember its new (size, mtime) so it is not scanned forever.
+                let kind = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .and_then(|e| extract::classify_extension(&e.to_ascii_lowercase()))
+                    .unwrap_or("text");
+                st.store.write().unwrap().upsert_file(
+                    IndexedFile {
+                        path: path.clone(),
+                        size: *size,
+                        mtime_secs: *mtime,
+                        kind: kind.to_string(),
+                    },
+                    Vec::new(),
+                );
+                if last_save.elapsed() >= Duration::from_secs(15) {
+                    let _ = st.store.read().unwrap().save(&cfg.index_path());
+                    last_save = Instant::now();
+                }
                 continue;
             };
             let mut embedded_chunks = Vec::new();
@@ -351,6 +465,7 @@ fn report_job(id: &str, title: &str, dest: &Path, phase: Phase, done: u64, total
 
 fn finish_job(st: &State, id: &str, title: &str, dest: &Path, ctl: &JobControl, res: Result<(), String>) {
     st.jobs.lock().unwrap().remove(id);
+    touch(st);
     match res {
         Ok(()) => report_job(id, title, dest, Phase::Done, 1, 1, "", ""),
         Err(_) if ctl.cancelled.load(Ordering::Relaxed) => report_job(id, title, dest, Phase::Cancelled, 0, 0, "", ""),
