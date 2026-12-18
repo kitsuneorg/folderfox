@@ -2,7 +2,7 @@
 //! action asks before it runs, and the actions offered for a place.
 
 use crate::ui::CenteredDialog as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -11,7 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -288,6 +288,8 @@ pub struct Page {
     note: Option<(bool, SharedString)>,
     /// Options by plugin id.
     fields: HashMap<String, Entity<Fields>>,
+    /// Plugin ids whose cards are open; every plugin starts folded.
+    expanded: HashSet<String>,
 }
 
 fn permission_text(p: Permission) -> &'static str {
@@ -301,7 +303,7 @@ fn permission_text(p: Permission) -> &'static str {
 
 impl Page {
     pub fn new() -> Self {
-        Self { busy: None, note: None, fields: HashMap::new() }
+        Self { busy: None, note: None, fields: HashMap::new(), expanded: HashSet::new() }
     }
 
     fn work(
@@ -408,10 +410,9 @@ impl Page {
             .border_color(cx.theme().border)
     }
 
-    /// Name, what it is and what it is allowed to do.
-    fn heading(name: String, version: Option<&str>, about: String, permissions: &[Permission], cx: &App) -> Div {
+    /// Name, version and what it is.
+    fn heading(name: String, version: Option<&str>, about: String, cx: &App) -> Div {
         let muted = cx.theme().muted_foreground;
-        let can = permissions.iter().map(|p| permission_text(*p)).collect::<Vec<_>>().join(", ");
         v_flex()
             .flex_1()
             .min_w_0()
@@ -424,7 +425,37 @@ impl Page {
                     .children(version.map(|v| div().text_xs().text_color(muted).child(v.to_string()))),
             )
             .child(div().text_sm().child(about))
-            .when(!can.is_empty(), |d| d.child(div().text_xs().text_color(muted).child(trf("Плагин {}.", &[&can]))))
+    }
+
+    /// What a plugin is allowed to do.
+    fn permissions(permissions: &[Permission], cx: &App) -> Option<Div> {
+        let can = permissions.iter().map(|p| permission_text(*p)).collect::<Vec<_>>().join(", ");
+        if can.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(trf("Плагин {}.", &[&can])),
+        )
+    }
+
+    /// The chevron button that opens or folds a plugin card.
+    fn fold_button(&self, id: &str, cx: &mut Context<Self>) -> Button {
+        let open = self.expanded.contains(id);
+        let key = id.to_string();
+        Button::new(SharedString::from(format!("plugin-fold-{id}")))
+            .small()
+            .ghost()
+            .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+            .label(if open { tr("Свернуть") } else { tr("Развернуть") })
+            .on_click(cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                if !this.expanded.remove(&key) {
+                    this.expanded.insert(key.clone());
+                }
+                cx.notify();
+            }))
     }
 
     fn installed(&mut self, p: &Installed, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -438,11 +469,18 @@ impl Page {
         let newer = if sound { crate::plugin_updates::available(&id, &m.version) } else { None };
         let revoked = sound && p.revoked();
         let outdated = offer.is_some() && (!sound || newer.is_some() || revoked);
-        let heading = match offer {
+        let open = self.expanded.contains(&id);
+        let (heading, permissions) = match offer {
             // Files that are not ours do not describe themselves.
-            Some(o) if !sound => Self::heading(tr(o.name).into(), None, tr(o.about).into(), o.permissions, cx),
-            None if !sound => Self::heading(id.clone(), None, String::new(), &[], cx),
-            _ => Self::heading(m.name.get(&lang).into(), Some(&m.version), m.about.get(&lang).into(), &m.permissions, cx),
+            Some(o) if !sound => (
+                Self::heading(tr(o.name).into(), None, tr(o.about).into(), cx),
+                Self::permissions(o.permissions, cx),
+            ),
+            None if !sound => (Self::heading(id.clone(), None, String::new(), cx), None),
+            _ => (
+                Self::heading(m.name.get(&lang).into(), Some(&m.version), m.about.get(&lang).into(), cx),
+                Self::permissions(&m.permissions, cx),
+            ),
         };
         let name = |what: &str| SharedString::from(format!("plugin-{what}-{id}"));
         let mut buttons = h_flex().gap_2().flex_wrap();
@@ -502,23 +540,41 @@ impl Page {
                 }
                 set_general(g, cx);
             });
-        let fields = (on && usable && !m.settings.is_empty()).then(|| self.fields_of(p, window, cx));
-        self.card(cx)
-            .child(h_flex().gap_3().items_start().child(heading).children(sound.then_some(switch)))
-            .when(!usable, |d| {
-                let text = if !sound {
-                    tr("Файлы плагина изменены или не подписаны, поэтому он не запускается.").to_string()
-                } else if revoked {
-                    tr("В этой версии плагина нашлась уязвимость, она не запускается. Обновите плагин.").to_string()
-                } else if m.api == folderfox_plugin::API {
-                    trf("Плагину нужна FolderFox {} или новее.", &[&m.min_app])
-                } else {
-                    tr("Плагин сделан для другой версии FolderFox").to_string()
-                };
-                d.child(div().text_sm().text_color(cx.theme().danger).child(text))
-            })
-            .children(fields)
-            .child(buttons)
+        let fields = (open && on && usable && !m.settings.is_empty()).then(|| self.fields_of(p, window, cx));
+        let fold = self.fold_button(&id, cx);
+        let mut card = self.card(cx).child(
+            h_flex()
+                .gap_3()
+                .items_start()
+                .child(heading)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .items_center()
+                        .children(sound.then_some(switch))
+                        .child(fold),
+                ),
+        );
+        if open {
+            card = card
+                .children(permissions)
+                .when(!usable, |d| {
+                    let text = if !sound {
+                        tr("Файлы плагина изменены или не подписаны, поэтому он не запускается.").to_string()
+                    } else if revoked {
+                        tr("В этой версии плагина нашлась уязвимость, она не запускается. Обновите плагин.").to_string()
+                    } else if m.api == folderfox_plugin::API {
+                        trf("Плагину нужна FolderFox {} или новее.", &[&m.min_app])
+                    } else {
+                        tr("Плагин сделан для другой версии FolderFox").to_string()
+                    };
+                    d.child(div().text_sm().text_color(cx.theme().danger).child(text))
+                })
+                .children(fields)
+                .child(buttons);
+        }
+        card
     }
 }
 
@@ -535,23 +591,39 @@ impl Render for Page {
         }
         for o in CATALOG.iter().filter(|o| !list.iter().any(|p| p.manifest.id == o.id)) {
             let installing = self.busy.as_deref() == Some(o.id);
-            let heading = Self::heading(tr(o.name).into(), None, tr(o.about).into(), o.permissions, cx);
+            let open = self.expanded.contains(o.id);
+            let heading = Self::heading(tr(o.name).into(), None, tr(o.about).into(), cx);
+            let permissions = Self::permissions(o.permissions, cx);
             let get = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 let mirror = General::get(cx).update_mirror;
                 this.work(o.id, tr("Плагин установлен"), move || plugins::install_offer(o.id, &mirror), cx)
             });
-            out = out.child(
-                self.card(cx).child(
-                    h_flex().gap_3().items_start().child(heading).child(
-                        Button::new(SharedString::from(format!("plugin-get-{}", o.id)))
-                            .small()
-                            .primary()
-                            .label(if installing { tr("Установка…") } else { tr("Установить") })
-                            .disabled(self.busy.is_some())
-                            .on_click(get),
+            let fold = self.fold_button(o.id, cx);
+            let mut card = self.card(cx).child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(heading)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!("plugin-get-{}", o.id)))
+                                    .small()
+                                    .primary()
+                                    .label(if installing { tr("Установка…") } else { tr("Установить") })
+                                    .disabled(self.busy.is_some())
+                                    .on_click(get),
+                            )
+                            .child(fold),
                     ),
-                ),
             );
+            if open {
+                card = card.children(permissions);
+            }
+            out = out.child(card);
         }
         out.children(
             self.note

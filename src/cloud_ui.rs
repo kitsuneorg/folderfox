@@ -2,7 +2,7 @@
 //! account store (`clouds.json` + keychain) and the dialog that adds and
 //! removes accounts. Browsing happens in the file pane (`cloud_vfs`).
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -310,10 +310,9 @@ pub type OpenAccount = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 /// calls `on_open` with the account's `cloud://` location.
 pub fn open(on_open: OpenAccount, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| CloudModal::new(on_open, window, cx));
-    window.open_centered(cx, move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(700., 500., 520., 320.), move |dialog, _, _| {
         dialog
             .title(tr("Облака и серверы"))
-            .w(crate::ui::s(700.))
             .child(view.clone())
     });
 }
@@ -491,7 +490,9 @@ impl Render for CloudModal {
             );
         }
 
-        v_flex()
+        let form = v_flex()
+            .w_full()
+            .min_w_0()
             .gap_2()
             .child(kind_row)
             // Name + address on one line, login + secret + Add on the next:
@@ -658,7 +659,12 @@ impl Render for CloudModal {
             } else {
                 tr("Нажмите на облако, чтобы открыть его в панели.")
             }))
-            .when(!self.profiles.profiles.is_empty(), |d| d.child(prof_row))
+            .when(!self.profiles.profiles.is_empty(), |d| d.child(prof_row));
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .gap_2()
+            .child(div().id("cloud-form-scroll").flex_1().min_h_0().overflow_y_scroll().child(form))
             .child(
                 h_flex().justify_end().child(
                     Button::new("cclose")

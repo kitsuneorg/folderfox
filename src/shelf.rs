@@ -1,7 +1,7 @@
 //! The Shelf: collect files and folders from any directories, then copy or move
 //! them all into the active folder in one click.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -102,8 +102,8 @@ pub struct ShelfModal {
 
 pub fn open(target_dir: PathBuf, window: &mut Window, cx: &mut App) {
     let view = cx.new(|_| ShelfModal { target_dir });
-    window.open_centered(cx, move |dialog, _, _| {
-        dialog.title(tr("Полка (накопитель файлов)")).w(crate::ui::s(560.)).child(view.clone())
+    window.open_resizable_centered(cx, ResizableSpec::design(560., 480., 420., 320.), move |dialog, _, _| {
+        dialog.title(tr("Полка (накопитель файлов)")).child(view.clone())
     });
 }
 
@@ -115,7 +115,8 @@ impl Render for ShelfModal {
 
         let mut list = v_flex()
             .id("shelf-list")
-            .max_h(crate::ui::s(320.))
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .border_1()
             .border_color(border)
@@ -164,6 +165,8 @@ impl Render for ShelfModal {
         let target_move = self.target_dir.clone();
 
         v_flex()
+            .size_full()
+            .min_h_0()
             .gap_3()
             .child(div().text_xs().text_color(muted).child(trf(
                 "Текущая папка назначения: {}",

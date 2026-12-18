@@ -2,7 +2,7 @@
 //! items, in a dialog. Facts are read off the UI thread; folder sizes are
 //! counted live by the same walk as the folder preview.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,7 +64,9 @@ pub fn open(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
         many => trf("Свойства: объектов {}", &[&many.len()]).into(),
     };
     let view = cx.new(|cx| Props::new(paths, window, cx));
-    window.open_centered(cx, move |dialog, _, _| dialog.title(title.clone()).w(crate::ui::s(580.)).child(view.clone()));
+    window.open_resizable_centered(cx, ResizableSpec::design(580., 560., 420., 320.), move |dialog, _, _| {
+        dialog.title(title.clone()).child(view.clone())
+    });
 }
 
 impl Props {
@@ -248,11 +250,14 @@ impl Render for Props {
 
         let paths = self.paths.clone();
         v_flex()
+            .size_full()
+            .min_h_0()
             .gap_3()
             .child(
                 v_flex()
                     .id("props-scroll")
-                    .max_h(crate::ui::s(480.))
+                    .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .gap_3()
                     .child(list)

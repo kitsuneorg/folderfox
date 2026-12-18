@@ -1,6 +1,6 @@
 //! Rule-based Folder Organizer UI with safe Dry-Run preview and Apply.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -39,10 +39,9 @@ fn save_rules(s: &RulesStore) {
 
 pub fn open(dir: PathBuf, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| OrganizerModal::new(dir, window, cx));
-    window.open_centered(cx, move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(680., 560., 460., 340.), move |dialog, _, _| {
         dialog
             .title(tr("Автоорганизатор папки (правила)"))
-            .w(crate::ui::s(680.))
             .child(view.clone())
     });
 }
@@ -260,7 +259,8 @@ impl Render for OrganizerModal {
 
         let mut rules_box = v_flex()
             .gap_1()
-            .max_h(crate::ui::s(160.))
+            .flex_1()
+            .min_h_0()
             .id("org-rules")
             .overflow_y_scroll()
             .border_1()
@@ -296,7 +296,8 @@ impl Render for OrganizerModal {
 
         let mut preview_box = v_flex()
             .id("org-preview")
-            .max_h(crate::ui::s(170.))
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .border_1()
             .border_color(border)
@@ -314,6 +315,8 @@ impl Render for OrganizerModal {
         }
 
         v_flex()
+            .size_full()
+            .min_h_0()
             .gap_3()
             .child(div().text_xs().text_color(muted).child(trf("Папка: {}", &[&self.dir.display()])))
             .child(

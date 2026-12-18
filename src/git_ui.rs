@@ -1,7 +1,7 @@
 //! Built-in Git UI: status/staging, inline colored diff, commit, history log,
 //! branch management, stash, fetch/pull/push, and `git init`.
 
-use crate::ui::{ButtonA11y as _, CenteredDialog as _};
+use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -431,9 +431,12 @@ pub fn open_file(path: &Path, blame: bool, window: &mut Window, cx: &mut App) {
 pub fn debug_open(dir: PathBuf, tab: String, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| GitModal::new(dir, window, cx));
     let shown = view.clone();
-    window.open_centered(cx, move |dialog, _, _| {
-        dialog.title(tr("Git-репозиторий")).w(crate::ui::s(960.)).child(shown.clone())
-    });
+    let initial_h = (window.viewport_size().height - crate::ui::s(110.)).max(crate::ui::s(420.));
+    window.open_resizable_centered(
+        cx,
+        ResizableSpec::new(size(crate::ui::s(960.), initial_h), size(crate::ui::s(640.), crate::ui::s(420.))),
+        move |dialog, _, _| dialog.title(tr("Git-репозиторий")).child(shown.clone()),
+    );
     cx.spawn(async move |cx| {
         for step in 0..2 {
             cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
@@ -453,9 +456,12 @@ fn open_at(dir: PathBuf, file: Option<(String, bool)>, window: &mut Window, cx: 
         }
         view
     });
-    window.open_centered(cx, move |dialog, _, _| {
-        dialog.title(tr("Git-репозиторий")).w(crate::ui::s(960.)).child(view.clone())
-    });
+    let initial_h = (window.viewport_size().height - crate::ui::s(110.)).max(crate::ui::s(420.));
+    window.open_resizable_centered(
+        cx,
+        ResizableSpec::new(size(crate::ui::s(960.), initial_h), size(crate::ui::s(640.), crate::ui::s(420.))),
+        move |dialog, _, _| dialog.title(tr("Git-репозиторий")).child(view.clone()),
+    );
 }
 
 struct GitModal {
@@ -1564,6 +1570,8 @@ impl Render for GitModal {
         };
 
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap_3()
             .child(header_bar)
             .children(trust_banner)

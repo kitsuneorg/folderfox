@@ -2,7 +2,7 @@
 //! size, frame rate, sound, trim) for the selected audio/video files. The
 //! choices are remembered in `general.json` (`convert.advanced`).
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -164,7 +164,7 @@ impl Render for ConvertForm {
         let encodes_audio = !acodecs.is_empty() && a.acodec != "copy" && a.acodec != "none";
 
         let mut body =
-            v_flex().gap_2().child(chips("cv-container", tr("Формат").into(), containers, &a.container, |a, v| a.container = v, cx));
+            v_flex().w_full().min_w_0().gap_2().child(chips("cv-container", tr("Формат").into(), containers, &a.container, |a, v| a.container = v, cx));
         if !vcodecs.is_empty() {
             body = body.child(chips(
                 "cv-vcodec",
@@ -327,11 +327,10 @@ pub fn open(files: Vec<PathBuf>, pane: WeakEntity<FilePane>, window: &mut Window
         ConvertForm { video_source, adv, start, end, out_dir: None, _subs: subs }
     });
     let count = files.len();
-    window.open_centered(cx, move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(720., 620., 520., 360.), move |dialog, _, _| {
         let (form_go, files_go, pane_go) = (form.clone(), files.clone(), pane.clone());
         dialog
             .title(if count == 1 { tr("Конвертировать").to_string() } else { trf("Конвертировать файлы: {}", &[&count]) })
-            .w(crate::ui::s(720.))
             .child(form.clone())
             .footer(
                 h_flex()

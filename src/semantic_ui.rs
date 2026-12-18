@@ -15,7 +15,7 @@ use gpui_kit::*;
 use crate::fs;
 use crate::i18n::{tr, trf};
 use crate::preview::Preview;
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use crate::workspace::Workspace;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,13 +65,12 @@ pub fn open(root: PathBuf, workspace: WeakEntity<Workspace>, window: &mut Window
     let view = cx.new(|cx| SemanticSearchView::new(root, workspace, window, cx));
     let input = view.read(cx).input.clone();
     let first = std::cell::Cell::new(true);
-    window.open_centered(cx, move |dialog, window, cx| {
+    window.open_resizable_centered(cx, ResizableSpec::design(980., 680., 600., 380.), move |dialog, window, cx| {
         if first.replace(false) {
             input.update(cx, |st, cx| st.focus(window, cx));
         }
         dialog
             .title(tr("Умный поиск"))
-            .w(crate::ui::s(980.))
             .on_ok(|_, _, _| false)
             .child(view.clone())
     });
@@ -292,7 +291,8 @@ impl Render for SemanticSearchView {
         let active_filter = self.filter;
 
         v_flex()
-            .h(crate::ui::s(600.))
+            .size_full()
+            .min_h_0()
             .gap_2()
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 match ev.keystroke.key.as_str() {

@@ -3,7 +3,7 @@
 //! Interoperates directly with official LocalSend apps on Android, iOS,
 //! Windows, macOS, and Linux on the same Wi-Fi/LAN.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -224,10 +224,9 @@ pub fn ensure_started(cx: &mut App) -> Result<Arc<LocalSendNode>, String> {
 
 pub fn open(files_to_send: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| LocalSendModal::new(files_to_send, window, cx));
-    window.open_centered(cx, move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(560., 520., 420., 340.), move |dialog, _, _| {
         dialog
             .title(tr("LocalSend — обмен файлами в локальной сети"))
-            .w(crate::ui::s(560.))
             .child(view.clone())
     });
 }
@@ -311,7 +310,8 @@ impl Render for LocalSendModal {
 
         let mut list = v_flex()
             .id("ls-peers")
-            .h(crate::ui::s(210.))
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .border_1()
             .border_color(border)
@@ -357,6 +357,8 @@ impl Render for LocalSendModal {
         }
 
         v_flex()
+            .size_full()
+            .min_h_0()
             .gap_3()
             .child(div().text_xs().text_color(muted).child(header))
             .when_some(recv_pin, |d, pin| {

@@ -2,7 +2,7 @@
 //! `folderfox_core::compare::compare_sets`, clearly separating metadata-only
 //! matches (`UnverifiedSameSizeMtime`) from SHA-256 `VerifiedEqual`.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -71,10 +71,9 @@ impl Drop for QuickCompareModal {
 
 pub fn open(left_dir: PathBuf, right_dir: PathBuf, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| QuickCompareModal::new(left_dir, right_dir, cx));
-    window.open_centered(cx, move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(720., 600., 480., 320.), move |dialog, _, _| {
         dialog
             .title(tr("Быстрое сравнение папок"))
-            .w(crate::ui::s(720.))
             .child(view.clone())
     });
 }
@@ -456,6 +455,8 @@ impl Render for QuickCompareModal {
         let total_count = self.rows.len();
 
         v_flex()
+            .size_full()
+            .min_h_0()
             .gap_2()
             .p_2()
             .child(
@@ -549,7 +550,8 @@ impl Render for QuickCompareModal {
             )
             .child(
                 div()
-                    .h(crate::ui::s(360.))
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
                     .border_1()
                     .border_color(border)

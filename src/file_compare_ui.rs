@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::tr;
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIFF_LINES: usize = 4_000;
@@ -94,11 +94,10 @@ pub struct CompareFilesModal {
 
 pub fn open(left: PathBuf, right: PathBuf, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| CompareFilesModal::new(left, right, cx));
-    window.open_centered(cx, move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(880., 660., 560., 400.), move |dialog, _, _| {
         let view_close = view.clone();
         dialog
             .title(tr("Сравнение файлов"))
-            .w(crate::ui::s(880.))
             .child(view.clone())
             .on_close(move |_, _, cx| {
                 let _ = view_close.update(cx, |v, cx| v.release_images(cx));
@@ -552,7 +551,7 @@ impl Render for CompareFilesModal {
 
         let content: AnyElement = match &self.body {
             CompareBody::Loading => div()
-                .h(crate::ui::s(320.))
+                .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -626,7 +625,8 @@ impl Render for CompareFilesModal {
                 let stage: AnyElement = match mode {
                     ImageMode::SideBySide => h_flex()
                         .gap_2()
-                        .h(crate::ui::s(420.))
+                        .flex_1()
+                        .min_h_0()
                         .child(
                             div()
                                 .flex_1()
@@ -659,12 +659,15 @@ impl Render for CompareFilesModal {
                     ImageMode::Curtain => {
                         let frac = f32::from(pct) / 100.0;
                         v_flex()
+                            .flex_1()
+                            .min_h_0()
                             .gap_2()
                             .child(
                                 div()
                                     .relative()
                                     .w_full()
-                                    .h(crate::ui::s(380.))
+                                    .flex_1()
+                                    .min_h_0()
                                     .rounded_md()
                                     .bg(secondary.opacity(0.35))
                                     .border_1()
@@ -722,7 +725,8 @@ impl Render for CompareFilesModal {
                             .into_any_element()
                     }
                     ImageMode::Diff => div()
-                        .h(crate::ui::s(420.))
+                        .flex_1()
+                        .min_h_0()
                         .rounded_md()
                         .bg(secondary.opacity(0.35))
                         .border_1()
@@ -735,7 +739,7 @@ impl Render for CompareFilesModal {
                         .into_any_element(),
                 };
 
-                v_flex().gap_2().child(toolbar).child(stage).into_any_element()
+                v_flex().size_full().min_h_0().gap_2().child(toolbar).child(stage).into_any_element()
             }
             CompareBody::Text { added, removed, truncated, .. } => {
                 let added = *added;
@@ -809,15 +813,20 @@ impl Render for CompareFilesModal {
                             .collect()
                     }),
                 )
-                .h(crate::ui::s(420.))
+                .size_full()
                 .w_full()
                 .track_scroll(&self.scroll);
 
                 v_flex()
+                    .size_full()
+                    .min_h_0()
                     .gap_2()
                     .child(toolbar)
                     .child(
                         div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
                             .rounded_md()
                             .border_1()
                             .border_color(border)
@@ -871,10 +880,12 @@ impl Render for CompareFilesModal {
         };
 
         v_flex()
+            .size_full()
+            .min_h_0()
             .gap_3()
             .w_full()
             .child(header)
-            .child(content)
+            .child(div().flex_1().min_h_0().min_w_0().flex().flex_col().child(content))
             .child(
                 h_flex()
                     .justify_end()

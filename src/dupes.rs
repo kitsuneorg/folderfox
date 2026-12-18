@@ -1,6 +1,6 @@
 //! 3-stage Duplicate File Finder modal: groups by size, head+tail hash, and full SHA-256.
 
-use crate::ui::CenteredDialog as _;
+use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -160,8 +160,8 @@ pub fn open(
     cx: &mut App,
 ) {
     let view = cx.new(|cx| DupesView::new(dir, reveal, on_changed, cx));
-    window.open_centered(cx, move |dialog, _, _| {
-        dialog.title(tr("Поиск дубликатов")).w(crate::ui::s(680.)).child(view.clone())
+    window.open_resizable_centered(cx, ResizableSpec::design(680., 600., 460., 340.), move |dialog, _, _| {
+        dialog.title(tr("Поиск дубликатов")).child(view.clone())
     });
 }
 
@@ -324,6 +324,8 @@ impl Render for DupesView {
         let dir = self.dir.clone();
 
         v_flex()
+            .size_full()
+            .min_h_0()
             .gap_3()
             .w_full()
             .child(
@@ -357,7 +359,8 @@ impl Render for DupesView {
             .child(
                 v_flex()
                     .id("dupes-list")
-                    .max_h(crate::ui::s(460.))
+                    .flex_1()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .gap_2()

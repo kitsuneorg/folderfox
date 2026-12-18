@@ -3140,7 +3140,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         prof_scope!("tabs render");
         let _part = crate::perf::part("tabs");
         let theme = cx.theme();
@@ -3158,12 +3158,15 @@ impl Workspace {
         let pills = crate::settings::General::get(cx).ui.tab_style == "pills";
         let chrome = chrome_bg(toolbar_bg);
         let sheet = crate::glass::tab(cx);
+        let (strip_max_w, tab_w) = tab_strip_layout(window.viewport_size().width, self.tabs.len(), pills);
+        let compact_tab = tab_w < crate::ui::s(84.);
         // The settings page opens inside the current tab, so it stays marked.
         let active_ix = Some(self.active);
         let mut row = h_flex()
             .id("tabs")
             .flex_1()
             .min_w_0()
+            .max_w(strip_max_w)
             .h_full()
             .when(pills, |d| d.items_center().gap_1())
             .when(!pills, |d| d.items_end())
@@ -3198,10 +3201,9 @@ impl Workspace {
                     // a tab can never be dragged out into a new one.
                     .occlude()
                     .flex_shrink_0()
-                    .pl_3()
-                    .pr_1p5()
-                    .min_w(crate::ui::s(120.))
-                    .max_w(crate::ui::s(220.))
+                    .when(compact_tab, |d| d.px_2())
+                    .when(!compact_tab, |d| d.pl_3().pr_1p5())
+                    .w(tab_w)
                     .map(|d| {
                         if pills {
                             d.h(crate::ui::s(28.))
@@ -3238,7 +3240,8 @@ impl Workspace {
                                 })
                         }
                     })
-                    .gap_2()
+                    .when(compact_tab, |d| d.gap_1())
+                    .when(!compact_tab, |d| d.gap_2())
                     .items_center()
                     .cursor_pointer()
                     .text_xs()
@@ -3311,7 +3314,7 @@ impl Workspace {
                     .when(is_pinned, |d| {
                         d.child(Icon::new(Lucide::Pin).size_3().text_color(if active { primary } else { muted }))
                     })
-                    .when(!is_pinned, |d| {
+                    .when(!is_pinned && (!compact_tab || active), |d| {
                         d.child(
                             h_flex()
                                 .id(("close-tab", ix))
@@ -3341,11 +3344,11 @@ impl Workspace {
                     .with_animation(
                         ("tab-in", tab.left.entity_id()),
                         Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease),
-                        |d, t| {
+                        move |d, t| {
                             if t >= 1. {
                                 return d;
                             }
-                            d.min_w(crate::ui::s(120.) * t).max_w(crate::ui::s(220.) * t).opacity(t)
+                            d.w(tab_w * t).opacity(t)
                         },
                     ),
             );
@@ -4903,7 +4906,7 @@ impl Render for Workspace {
                 if self.per_pane {
                     bar.child(div().px_2().text_sm().text_color(muted).child("FolderFox"))
                 } else {
-                    bar.child(self.render_tabs(cx))
+                    bar.child(self.render_tabs(window, cx))
                 }
             }))
             .map(|root| {
@@ -6704,9 +6707,54 @@ fn compact_crumbs(crumbs: &[(String, PathBuf)], max_visible: usize) -> Vec<(Stri
     out
 }
 
+/// Computes `(strip_max_w, tab_w)` for the title-bar tab strip so tabs shrink
+/// smoothly as the window narrows and never push system window controls off-screen.
+fn tab_strip_layout(viewport_w: Pixels, tab_count: usize, pills: bool) -> (Pixels, Pixels) {
+    // Reserve room for system window controls (3 buttons + title-bar padding + drag handle).
+    let controls_reserve = px(148.);
+    let strip_max_w = (viewport_w - controls_reserve).max(crate::ui::s(80.));
+    let tab_max_w = crate::ui::s(220.);
+    let tab_min_w = crate::ui::s(48.);
+    if tab_count == 0 {
+        return (strip_max_w, tab_max_w);
+    }
+    let new_tab_w = crate::ui::s(32.);
+    let per_gap = if pills { px(4.) } else { px(1.) };
+    let gaps = per_gap * tab_count.saturating_sub(1) as f32;
+    let avail = (strip_max_w - new_tab_w - px(8.) - gaps).max(px(0.));
+    let per_tab = px(f32::from(avail) / tab_count as f32);
+    let tab_w = px(f32::from(per_tab).clamp(f32::from(tab_min_w), f32::from(tab_max_w)));
+    (strip_max_w, tab_w)
+}
+
 /// The title-bar colour behind browser-style tabs: a step darker than the
 /// toolbar (`bg`) on dark themes, a touch darker on light ones.
 fn chrome_bg(bg: Hsla) -> Hsla {
     let l = if bg.l < 0.5 { bg.l * 0.62 } else { (bg.l - 0.07).max(0.) };
     hsla(bg.h, bg.s, l, bg.a)
+}
+
+#[cfg(test)]
+mod tab_strip_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn tab_strip_shrinks_tabs_and_preserves_window_controls() {
+        // Wide window with 2 tabs: tabs stay at full max width.
+        let (strip, tab) = tab_strip_layout(px(1200.), 2, false);
+        assert!(strip <= px(1200.) - px(148.));
+        assert_eq!(tab, crate::ui::s(220.));
+
+        // Narrow window with 6 tabs: tabs shrink well below 120px to fit beside window controls.
+        let (strip, tab) = tab_strip_layout(px(640.), 6, false);
+        assert!(strip <= px(640.) - px(148.));
+        assert!(tab < crate::ui::s(100.), "expected tabs to shrink, got {tab:?}");
+        assert!(tab >= crate::ui::s(48.));
+
+        // Very crowded strip clamps at minimum tab width while keeping strip capped.
+        let (strip, tab) = tab_strip_layout(px(420.), 20, true);
+        assert!(strip <= px(420.) - px(148.));
+        assert_eq!(tab, crate::ui::s(48.));
+    }
 }

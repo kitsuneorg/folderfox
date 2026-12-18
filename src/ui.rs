@@ -244,13 +244,306 @@ pub fn kbd(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.into())
 }
 
-/// Dialogs of FolderFox sit in the middle of the window over a dimmed
-/// background (gpui-kit puts them a tenth from the top by default).
+/// Initial and minimum surface size of a resizable modal dialog.
+#[derive(Clone, Copy, Debug)]
+pub struct ResizableSpec {
+    pub initial: Size<Pixels>,
+    pub min: Size<Pixels>,
+}
+
+impl ResizableSpec {
+    pub fn new(initial: Size<Pixels>, min: Size<Pixels>) -> Self {
+        Self { initial, min }
+    }
+
+    /// Sizes are in design pixels, scaled by the current UI scale (`s`).
+    pub fn design(initial_width: f32, initial_height: f32, min_width: f32, min_height: f32) -> Self {
+        Self::new(
+            size(s(initial_width), s(initial_height)),
+            size(s(min_width), s(min_height)),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl ResizeEdge {
+    fn cursor(self) -> CursorStyle {
+        match self {
+            Self::Left | Self::Right => CursorStyle::ResizeLeftRight,
+            Self::Top | Self::Bottom => CursorStyle::ResizeUpDown,
+            Self::TopLeft | Self::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+            Self::TopRight | Self::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+
+    fn is_corner(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight | Self::BottomLeft | Self::BottomRight)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResizeDrag {
+    edge: ResizeEdge,
+    start_x: f32,
+    start_y: f32,
+    start_size: Size<Pixels>,
+}
+
+struct ResizeState {
+    id: u64,
+    spec: ResizableSpec,
+    current: Cell<Size<Pixels>>,
+    /// The size the surface actually had on the last frame (after viewport
+    /// caps); a drag starts from this so the first mouse move cannot jump.
+    displayed: Cell<Size<Pixels>>,
+    drag: std::cell::RefCell<Option<ResizeDrag>>,
+}
+
+impl ResizeState {
+    fn new(spec: ResizableSpec) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            spec,
+            current: Cell::new(spec.initial),
+            displayed: Cell::new(spec.initial),
+            drag: std::cell::RefCell::new(None),
+        }
+    }
+}
+
+fn clamp_axis(value: Pixels, min: Pixels, max: Pixels) -> Pixels {
+    let (v, lo, hi) = (f32::from(value), f32::from(min), f32::from(max).max(f32::from(min)));
+    if !v.is_finite() {
+        return min;
+    }
+    px(v.clamp(lo, hi))
+}
+
+/// Keeps a modal surface readable and inside the viewport margins.
+fn clamp_resizable_size(requested: Size<Pixels>, min: Size<Pixels>, max: Size<Pixels>) -> Size<Pixels> {
+    size(
+        clamp_axis(requested.width, min.width, max.width),
+        clamp_axis(requested.height, min.height, max.height),
+    )
+}
+
+/// Largest surface size allowed for a viewport: a 48 px horizontal and a 96 px
+/// vertical reserve keeps the dialog clear of the window edges.
+fn max_resizable_size(viewport: Size<Pixels>, min: Size<Pixels>) -> Size<Pixels> {
+    size(
+        (viewport.width - s(48.)).max(min.width),
+        (viewport.height - s(96.)).max(min.height),
+    )
+}
+
+/// Applies a mouse drag to a centered dialog. A centered surface moves each
+/// edge by half of a size change, so doubling the signed pointer delta keeps
+/// the dragged edge locked under the cursor.
+fn resized_size(
+    edge: ResizeEdge,
+    start: Size<Pixels>,
+    delta: Point<Pixels>,
+    min: Size<Pixels>,
+    max: Size<Pixels>,
+) -> Size<Pixels> {
+    let mut w = f32::from(start.width);
+    let mut h = f32::from(start.height);
+    match edge {
+        ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight => w += f32::from(delta.x) * 2.,
+        ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft => w -= f32::from(delta.x) * 2.,
+        ResizeEdge::Top | ResizeEdge::Bottom => {}
+    }
+    match edge {
+        ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight => h += f32::from(delta.y) * 2.,
+        ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight => h -= f32::from(delta.y) * 2.,
+        ResizeEdge::Left | ResizeEdge::Right => {}
+    }
+    clamp_resizable_size(size(px(w), px(h)), min, max)
+}
+
 pub trait CenteredDialog {
     /// Its id closes exactly this dialog later, whatever opened above it.
     fn open_centered<F>(&mut self, cx: &mut App, build: F) -> gpui_kit::component::dialog::DialogId
     where
         F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static;
+
+    /// Like [`Self::open_centered`], but the surface can be resized from its
+    /// right/bottom edges and bottom-right grip. Double-clicking the grip
+    /// restores the initial size.
+    fn open_resizable_centered<F>(&mut self, cx: &mut App, spec: ResizableSpec, build: F) -> gpui_kit::component::dialog::DialogId
+    where
+        F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static;
+}
+
+fn resize_dialog_overlay(
+    state: Rc<ResizeState>,
+    viewport: Size<Pixels>,
+    surface: Bounds<Pixels>,
+) -> impl IntoElement {
+    let left = surface.origin.x;
+    let top = surface.origin.y;
+    let right = left + surface.size.width;
+    let bottom = top + surface.size.height;
+    let width = surface.size.width;
+    let height = surface.size.height;
+    let drag_edge = state.drag.borrow().as_ref().map(|d| d.edge);
+
+    let mut root = div()
+        .relative()
+        .w(viewport.width)
+        .h(viewport.height);
+
+    if drag_edge.is_none() {
+        let handle_down = |state: Rc<ResizeState>, edge: ResizeEdge| {
+            move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                if edge.is_corner() && ev.click_count == 2 {
+                    state.current.set(state.spec.initial);
+                    state.drag.borrow_mut().take();
+                    window.refresh();
+                    return;
+                }
+                let start = state.displayed.get();
+                state.drag.replace(Some(ResizeDrag {
+                    edge,
+                    start_x: f32::from(ev.position.x),
+                    start_y: f32::from(ev.position.y),
+                    start_size: start,
+                }));
+                window.refresh();
+            }
+        };
+        // Invisible native-window hit zones straddling all four borders and corners.
+        const EDGE: f32 = 8.;
+        const HALF_EDGE: f32 = EDGE / 2.;
+        const CORNER: f32 = 12.;
+        const HALF_CORNER: f32 = CORNER / 2.;
+
+        let horiz_w = (width - s(CORNER)).max(px(0.));
+        let vert_h = (height - s(CORNER)).max(px(0.));
+
+        let zone = |id: &'static str, edge: ResizeEdge, x: Pixels, y: Pixels, w: Pixels, h: Pixels| {
+            div()
+                .id((id, state.id))
+                .absolute()
+                .left(x)
+                .top(y)
+                .w(w)
+                .h(h)
+                .cursor(edge.cursor())
+                .on_mouse_down(MouseButton::Left, handle_down(state.clone(), edge))
+        };
+
+        root = root
+            // Four edges (invisible, cursor-only).
+            .child(zone("modal-resize-left", ResizeEdge::Left, left - s(HALF_EDGE), top + s(HALF_CORNER), s(EDGE), vert_h))
+            .child(zone("modal-resize-right", ResizeEdge::Right, right - s(HALF_EDGE), top + s(HALF_CORNER), s(EDGE), vert_h))
+            .child(zone("modal-resize-top", ResizeEdge::Top, left + s(HALF_CORNER), top - s(HALF_EDGE), horiz_w, s(EDGE)))
+            .child(zone("modal-resize-bottom", ResizeEdge::Bottom, left + s(HALF_CORNER), bottom - s(HALF_EDGE), horiz_w, s(EDGE)))
+            // Four corners (invisible, cursor-only; double-click resets size).
+            .child(zone("modal-resize-tl", ResizeEdge::TopLeft, left - s(HALF_CORNER), top - s(HALF_CORNER), s(CORNER), s(CORNER)))
+            .child(zone("modal-resize-tr", ResizeEdge::TopRight, right - s(HALF_CORNER), top - s(HALF_CORNER), s(CORNER), s(CORNER)))
+            .child(zone("modal-resize-bl", ResizeEdge::BottomLeft, left - s(HALF_CORNER), bottom - s(HALF_CORNER), s(CORNER), s(CORNER)))
+            .child(zone("modal-resize-br", ResizeEdge::BottomRight, right - s(HALF_CORNER), bottom - s(HALF_CORNER), s(CORNER), s(CORNER)));
+    }
+
+    if let Some(edge) = drag_edge {
+        let move_state = state.clone();
+        let up_state = state.clone();
+        let up_out_state = state.clone();
+        root = root.child(
+            div()
+                .id(("modal-resize-shield", state.id))
+                .absolute()
+                .inset_0()
+                .occlude()
+                .cursor(edge.cursor())
+                .on_mouse_move(move |ev: &MouseMoveEvent, window: &mut Window, _cx: &mut App| {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        move_state.drag.borrow_mut().take();
+                        window.refresh();
+                        return;
+                    }
+                    let Some(drag) = move_state.drag.borrow().as_ref().copied() else {
+                        return;
+                    };
+                    let max = max_resizable_size(window.viewport_size(), move_state.spec.min);
+                    let delta = point(
+                        px(f32::from(ev.position.x) - drag.start_x),
+                        px(f32::from(ev.position.y) - drag.start_y),
+                    );
+                    let next = resized_size(drag.edge, drag.start_size, delta, move_state.spec.min, max);
+                    move_state.current.set(next);
+                    window.refresh();
+                })
+                .on_mouse_up(MouseButton::Left, move |_, window: &mut Window, _cx: &mut App| {
+                    if up_state.drag.borrow_mut().take().is_some() {
+                        window.refresh();
+                    }
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, window: &mut Window, _cx: &mut App| {
+                    if up_out_state.drag.borrow_mut().take().is_some() {
+                        window.refresh();
+                    }
+                }),
+        );
+    }
+
+    root
+}
+
+fn decorate_resizable_dialog(
+    dialog: gpui_kit::component::dialog::Dialog,
+    state: Rc<ResizeState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::component::dialog::Dialog {
+    use gpui_kit::component::ActiveTheme as _;
+    let viewport = window.viewport_size();
+    let paddings = gpui_kit::component::window_paddings(window);
+    let view_size = size(
+        (viewport.width - paddings.left - paddings.right).max(px(0.)),
+        (viewport.height - paddings.top - paddings.bottom).max(px(0.)),
+    );
+    let max = max_resizable_size(viewport, state.spec.min);
+    let clamped = clamp_resizable_size(state.current.get(), state.spec.min, max);
+    // Match the dialog component's own viewport clamp so hit handles sit on
+    // the surface's real right/bottom border.
+    let margin = cx.theme().spacing_tokens().lg;
+    let max_w = (view_size.width - margin * 2.).max(px(0.));
+    let max_h = (view_size.height - margin * 2.).max(px(0.));
+    let width = clamped.width.min(max_w);
+    let height = clamped.height.min(max_h);
+    state.displayed.set(size(width, height));
+    let left = paddings.left + (view_size.width - width) / 2.;
+    let top = paddings.top + view_size.height / 2. - height / 2.;
+    let surface = Bounds::new(point(left, top), size(width, height));
+
+    let priority = if state.drag.borrow().is_some() {
+        gpui_kit::base::POPUP_PRIORITY + 1
+    } else {
+        50
+    };
+    let overlay = resize_dialog_overlay(state.clone(), viewport, surface);
+
+    dialog
+        .w(width)
+        .h(height)
+        .child(
+            deferred(anchored().position(point(px(0.), px(0.))).child(overlay)).with_priority(priority),
+        )
 }
 
 impl CenteredDialog for Window {
@@ -260,5 +553,182 @@ impl CenteredDialog for Window {
     {
         use gpui_kit::component::WindowExt as _;
         self.open_dialog(cx, move |dialog, window, cx| build(dialog, window, cx).centered())
+    }
+
+    fn open_resizable_centered<F>(
+        &mut self,
+        cx: &mut App,
+        spec: ResizableSpec,
+        build: F,
+    ) -> gpui_kit::component::dialog::DialogId
+    where
+        F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static,
+    {
+        use gpui_kit::component::WindowExt as _;
+        let state = Rc::new(ResizeState::new(spec));
+        self.open_dialog(cx, move |dialog, window, cx| {
+            let dialog = build(dialog, window, cx);
+            decorate_resizable_dialog(dialog, state.clone(), window, cx).centered()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn centered_edge_drag_doubles_delta_and_clamps() {
+        let start = size(px(980.), px(680.));
+        let min = size(px(600.), px(380.));
+        let max = size(px(1400.), px(900.));
+        assert_eq!(resized_size(ResizeEdge::Right, start, point(px(40.), px(200.)), min, max), size(px(1060.), px(680.)));
+        assert_eq!(resized_size(ResizeEdge::Left, start, point(px(-40.), px(200.)), min, max), size(px(1060.), px(680.)));
+        assert_eq!(resized_size(ResizeEdge::Bottom, start, point(px(100.), px(-30.)), min, max), size(px(980.), px(620.)));
+        assert_eq!(resized_size(ResizeEdge::Top, start, point(px(100.), px(-30.)), min, max), size(px(980.), px(740.)));
+        assert_eq!(resized_size(ResizeEdge::BottomRight, start, point(px(10.), px(20.)), min, max), size(px(1000.), px(720.)));
+        assert_eq!(resized_size(ResizeEdge::TopLeft, start, point(px(-10.), px(-20.)), min, max), size(px(1000.), px(720.)));
+        assert_eq!(resized_size(ResizeEdge::TopRight, start, point(px(10.), px(-20.)), min, max), size(px(1000.), px(720.)));
+        assert_eq!(resized_size(ResizeEdge::BottomLeft, start, point(px(-10.), px(20.)), min, max), size(px(1000.), px(720.)));
+        assert_eq!(resized_size(ResizeEdge::BottomRight, start, point(px(500.), px(500.)), min, max), max);
+    }
+
+    #[test]
+    fn viewport_cap_leaves_room_for_edges() {
+        let min = size(px(300.), px(200.));
+        let max = max_resizable_size(size(px(1600.), px(1000.)), min);
+        assert!(max.width < px(1600.) && max.height < px(1000.));
+        assert_eq!(max, size(px(1600.) - s(48.), px(1000.) - s(96.)));
+        // A tiny viewport never pushes the cap below the readable minimum.
+        let tiny = max_resizable_size(size(px(100.), px(100.)), min);
+        assert_eq!(tiny, min);
+    }
+
+    #[test]
+    fn resize_cannot_collapse_below_minimum() {
+        let start = size(px(700.), px(500.));
+        let min = size(px(480.), px(320.));
+        let max = size(px(1600.), px(1000.));
+        let shrunk = resized_size(ResizeEdge::BottomRight, start, point(px(-900.), px(-900.)), min, max);
+        assert_eq!(shrunk, min);
+        assert_eq!(clamp_resizable_size(size(px(10.), px(10.)), min, size(px(100.), px(100.))), min);
+    }
+
+    struct DialogHost;
+    impl Render for DialogHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[::gpui::test]
+    fn dragging_the_right_edge_resizes_the_surface_around_its_center(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| DialogHost);
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.open_resizable_centered(
+                cx,
+                ResizableSpec::new(size(px(600.), px(500.)), size(px(400.), px(300.))),
+                |dialog, _, _| {
+                    dialog.title("Resize test").child(
+                        div()
+                            .size_full()
+                            .min_h_0()
+                            .debug_selector(|| "resize-test-body".into()),
+                    )
+                },
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let before = cx.debug_bounds("dialog-0").expect("dialog surface is drawn");
+        assert_eq!(before.size, size(px(600.), px(500.)));
+        let body = cx.debug_bounds("resize-test-body").expect("dialog body is drawn");
+        assert!(body.size.width > px(500.) && body.size.height > px(350.), "body: {body:?}");
+
+        let start = point(before.right(), before.center().y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_move(
+            point(start.x + px(40.), start.y),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let after = cx.debug_bounds("dialog-0").expect("dialog surface is still drawn");
+        assert_eq!(after.size.width, px(680.));
+        assert_eq!(after.size.height, px(500.));
+        assert_eq!(after.origin.x, before.origin.x - px(40.));
+
+        cx.simulate_mouse_up(
+            point(start.x + px(40.), start.y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Left edge also resizes width outward when dragged left.
+        let left_start = point(after.left(), after.center().y);
+        cx.simulate_mouse_down(left_start, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_move(
+            point(left_start.x - px(20.), left_start.y),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let after_left = cx.debug_bounds("dialog-0").expect("dialog surface after left drag");
+        assert_eq!(after_left.size.width, px(720.));
+        assert_eq!(after_left.size.height, px(500.));
+        cx.simulate_mouse_up(
+            point(left_start.x - px(20.), left_start.y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Bottom-right corner resizes both axes around the center; double-click resets.
+        let grip = point(after_left.right(), after_left.bottom());
+        cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_move(
+            point(grip.x + px(30.), grip.y + px(20.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let corner = cx.debug_bounds("dialog-0").expect("dialog surface after corner drag");
+        assert_eq!(corner.size, size(px(780.), px(540.)));
+        cx.simulate_mouse_up(
+            point(grip.x + px(30.), grip.y + px(20.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let reset_at = point(corner.right(), corner.bottom());
+        cx.simulate_event(MouseDownEvent {
+            position: reset_at,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(reset_at, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let reset = cx.debug_bounds("dialog-0").expect("dialog surface after reset");
+        assert_eq!(reset.size, size(px(600.), px(500.)));
+        assert_eq!(reset.origin, before.origin);
     }
 }
