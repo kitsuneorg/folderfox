@@ -68,7 +68,18 @@ impl LookWindow {
                 return;
             }
             match ks.key.as_str() {
-                "escape" | "space" => {
+                "escape" => {
+                    cx.stop_propagation();
+                    let dismissed = weak
+                        .update(cx, |this, cx| {
+                            this.preview.update(cx, |p, cx| p.dismiss_find(window, cx))
+                        })
+                        .unwrap_or(false);
+                    if !dismissed {
+                        cx.quit();
+                    }
+                }
+                "space" => {
                     cx.stop_propagation();
                     cx.quit();
                 }

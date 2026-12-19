@@ -27,9 +27,8 @@ impl AliasMap {
     /// Resolves `@name` or `@name/sub/path` or `@name\sub\path`.
     pub fn resolve(&self, input: &str) -> Option<PathBuf> {
         let rest = input.trim().strip_prefix('@')?;
-        let sep = rest.find(['/', '\\']);
-        let (alias, tail) = match sep {
-            Some(i) => (&rest[..i], Some(rest[i + 1..].trim_start_matches(['/', '\\']))),
+        let (alias, tail) = match rest.split_once(['/', '\\']) {
+            Some((alias, tail)) => (alias, Some(tail.trim_start_matches(['/', '\\']))),
             None => (rest, None),
         };
         let base = self.aliases.get(&normalize_name(alias))?;

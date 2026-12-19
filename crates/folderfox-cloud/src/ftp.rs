@@ -24,9 +24,9 @@ fn parse_target(endpoint: &str) -> Target {
     let e = endpoint.trim();
     let lower = e.to_ascii_lowercase();
     let (tls, rest) = if lower.starts_with("ftps://") {
-        (true, &e[7..])
+        (true, e.get(7..).unwrap_or(e))
     } else if lower.starts_with("ftp://") {
-        (false, &e[6..])
+        (false, e.get(6..).unwrap_or(e))
     } else {
         (false, e)
     };

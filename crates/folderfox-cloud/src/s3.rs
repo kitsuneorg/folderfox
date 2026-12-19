@@ -178,8 +178,10 @@ fn agent() -> &'static ureq::Agent {
 
 /// Text of the first element named `tag`.
 fn xml_text(xml: &str, tag: &str) -> Option<String> {
-    let rest = &xml[xml.find(&format!("<{tag}>"))? + tag.len() + 2..];
-    let text = &rest[..rest.find(&format!("</{tag}>"))?];
+    let open = format!("<{tag}>");
+    let rest = xml.split_once(&open)?.1;
+    let close = format!("</{tag}>");
+    let text = rest.split_once(&close)?.0;
     Some(quick_xml::escape::unescape(text).map_or_else(|_| text.to_string(), |t| t.into_owned()))
 }
 
@@ -757,7 +759,10 @@ pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str)
     if items.iter().any(|o| o.size > MAX_COPY) {
         return Err(UNSUPPORTED.into());
     }
-    let new_key = |o: &Object| format!("{to}{}", &o.key[from.len()..]);
+    let new_key = |o: &Object| {
+        let rest = o.key.strip_prefix(&from).unwrap_or(&o.key);
+        format!("{to}{rest}")
+    };
     let created: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let copied = for_all(&items, |o| {
         let source = format!("/{}/{}", pct_encode(&from_bucket), encode_key(&o.key));
@@ -876,10 +881,12 @@ mod tests {
                     let prefix = q("prefix").unwrap();
                     let mut rows: Vec<(String, String)> = Vec::new();
                     for (k, v) in s.iter().filter(|(k, _)| k.starts_with(&prefix) && !k.starts_with('\0')) {
-                        let cut = k[prefix.len()..].find('/').filter(|_| q("delimiter").is_some());
+                        let suffix = k.strip_prefix(&prefix).unwrap_or(k);
+                        let cut = suffix.find('/').filter(|_| q("delimiter").is_some());
                         let (name, row) = match cut {
                             Some(i) => {
-                                let dir = &k[..prefix.len() + i + 1];
+                                let end = prefix.len() + i + 1;
+                                let dir = k.get(..end).unwrap_or(k);
                                 (dir, format!("<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", encode_key(dir)))
                             }
                             None => {

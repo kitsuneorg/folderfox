@@ -738,9 +738,32 @@ fn unpack_with_password(
 
 // ------------------------------------------------------------- writing
 
-/// Files can be added to zip and tar archives (plain or gz/bz2/xz/zst).
+/// Files can be added to zip, 7z and tar archives (plain or gz/bz2/xz/zst).
 pub fn writable(arc: &Path) -> bool {
+    matches!(kind_of(arc), Kind::Zip | Kind::SevenZ | Kind::Tar(_))
+        && !is_split_name(&arc.to_string_lossy().to_lowercase())
+}
+
+/// Existing entries can be removed or renamed in zip and tar archives only.
+pub fn rewritable(arc: &Path) -> bool {
     matches!(kind_of(arc), Kind::Zip | Kind::Tar(_)) && !is_split_name(&arc.to_string_lossy().to_lowercase())
+}
+
+/// Suffix check for a writable archive name (zip, 7z or tar), with no
+/// filesystem access: used on render paths to mark drop targets.
+pub fn writable_name(lower: &str) -> bool {
+    !is_split_name(lower)
+        && (lower.ends_with(".zip") || lower.ends_with(".7z") || stream_of(lower).is_some_and(|(_, _, tar)| tar))
+}
+
+/// True when `path` is an existing archive file that files can be dropped onto
+/// to add them (zip, 7z or tar).
+pub fn accepts_file_drop(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let lower = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    writable_name(&lower) && !is_inside(path) && writable(path)
 }
 
 /// Adds `sources` (files or folders on disk) into the folder `inner_dir`
@@ -856,6 +879,9 @@ fn add_with(
     if sources.iter().any(|s| crate::util::path_starts_with(arc, s)) {
         return Err(tr("нельзя добавить архив в самого себя").into());
     }
+    if kind == Kind::SevenZ {
+        return add_sevenz(arc, inner_dir, sources, level, password, obs);
+    }
     // A missing archive is a new, empty one (see `create`).
     let mut taken: BTreeSet<String> =
         if arc.exists() { index(arc)?.iter().map(|i| i.path.clone()).collect() } else { BTreeSet::new() };
@@ -867,6 +893,157 @@ fn add_with(
         _ => unreachable!(),
     };
     replace_archive(arc, result)
+}
+
+/// Observer of a re-created 7z that forwards progress for the newly added
+/// entries only; unpacking and re-packing the existing members is not progress
+/// of the user's add.
+struct AddProgress<'a> {
+    inner: &'a dyn Observer,
+    new_names: std::collections::HashSet<String>,
+    /// Whether each zero-length file callback belongs to a new entry, in the
+    /// order `create_observed` emits them (before any non-empty file).
+    zero_new: Vec<bool>,
+    zero_seen: std::sync::atomic::AtomicUsize,
+    zero_started: std::sync::atomic::AtomicBool,
+    current_new: std::sync::atomic::AtomicBool,
+}
+
+impl Observer for AddProgress<'_> {
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled()
+    }
+    fn set_total(&self, bytes: u64, files: u64) {
+        self.inner.set_total(bytes, files);
+    }
+    fn begin_file(&self, name: &str) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.zero_started.store(true, Relaxed);
+        let is_new = self.new_names.contains(name);
+        self.current_new.store(is_new, Relaxed);
+        if is_new {
+            self.inner.begin_file(name);
+        }
+    }
+    fn bytes(&self, n: u64) {
+        if self.current_new.load(std::sync::atomic::Ordering::Relaxed) {
+            self.inner.bytes(n);
+        }
+    }
+    fn file_done(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.zero_started.load(Relaxed) {
+            if self.current_new.swap(false, Relaxed) {
+                self.inner.file_done();
+            }
+        } else {
+            let i = self.zero_seen.fetch_add(1, Relaxed);
+            if self.zero_new.get(i).copied().unwrap_or(false) {
+                self.inner.file_done();
+            }
+        }
+    }
+}
+
+/// Observer for work whose progress is not reported (unpacking the old
+/// members of a 7z before re-packing them); only cancel/pause are honoured.
+struct CancelOnly<'a>(&'a dyn Observer);
+impl Observer for CancelOnly<'_> {
+    fn cancelled(&self) -> bool {
+        self.0.cancelled()
+    }
+}
+
+/// Adds files into a 7z by unpacking the existing members to a hidden folder
+/// next to the archive and writing a fresh archive with both old and new
+/// entries. 7z has no append operation; the finish goes through
+/// `replace_archive`, so a failure or cancel leaves the old archive untouched.
+fn add_sevenz(
+    arc: &Path,
+    inner_dir: &str,
+    sources: &[PathBuf],
+    level: Level,
+    password: Option<&str>,
+    obs: &dyn Observer,
+) -> Result<(), String> {
+    if obs.cancelled() {
+        return Err(folderfox_archive::CANCELLED.into());
+    }
+    let existing = if arc.exists() {
+        Some(index(arc).map_err(|e| {
+            if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e }
+        })?)
+    } else {
+        None
+    };
+    let staging = part_of(arc, "sevenzadd");
+    let result = (|| -> Result<(), String> {
+        let mut taken: BTreeSet<String> = existing
+            .as_ref()
+            .map(|items| items.iter().map(|i| i.path.trim_end_matches('/').to_string()).collect())
+            .unwrap_or_default();
+        let new_plan = plan_of(&mut taken, &clean(inner_dir), sources)?;
+        let new_names: std::collections::HashSet<String> =
+            new_plan.iter().filter(|(_, n)| !n.ends_with('/')).map(|(_, n)| n.clone()).collect();
+        let mut plan: Vec<(PathBuf, String)> = Vec::new();
+        if let Some(items) = &existing {
+            std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+            if obs.cancelled() {
+                return Err(folderfox_archive::CANCELLED.into());
+            }
+            let wanted = |p: &str| {
+                let c = clean(p);
+                safe_archive_rel(&c).is_some().then_some(c)
+            };
+            let place = |p: &str| safe_rel(p).map(|r| staging.join(r));
+            unpack_with_password(
+                arc,
+                &staging,
+                &wanted,
+                &place,
+                MAX_EXTRACT_BYTES,
+                password,
+                &CancelOnly(obs),
+            )
+            .map_err(|e| if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e })?;
+            for item in items.iter() {
+                let rel = item.path.trim_end_matches('/');
+                let Some(rel_path) = safe_rel(rel) else { continue };
+                let staged = staging.join(rel_path);
+                if item.is_dir {
+                    let _ = std::fs::create_dir_all(&staged);
+                    plan.push((staged, format!("{rel}/")));
+                } else if staged.is_file() {
+                    plan.push((staged, rel.to_string()));
+                }
+            }
+        }
+        plan.extend(new_plan);
+        let mut zero_new = Vec::new();
+        for (src, name) in &plan {
+            if name.ends_with('/') {
+                continue;
+            }
+            let len = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.len();
+            if len == 0 {
+                zero_new.push(new_names.contains(name));
+            }
+        }
+        let progress = AddProgress {
+            inner: obs,
+            new_names,
+            zero_new,
+            zero_seen: std::sync::atomic::AtomicUsize::new(0),
+            zero_started: std::sync::atomic::AtomicBool::new(false),
+            current_new: std::sync::atomic::AtomicBool::new(false),
+        };
+        let tmp = part_of(arc, "part");
+        let packing = folderfox_archive::sevenz::Packing { level: level.number(), dict: None, password };
+        let created = folderfox_archive::sevenz::create_observed(&tmp, &plan, packing, &progress);
+        replace_archive(arc, created)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result
 }
 
 /// The real file behind an archive path that may be a symlink.
@@ -977,7 +1154,7 @@ pub fn remove_totals(arc: &Path, inners: &[String]) -> (u64, u64) {
 /// archive untouched and removes the temp file.
 fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn Observer) -> Result<(), String> {
     let kind = kind_of(arc);
-    if !writable(arc) {
+    if !rewritable(arc) {
         return Err(read_only_error());
     }
     if obs.cancelled() {
@@ -1005,7 +1182,7 @@ pub fn remove_observed(arc: &Path, inners: &[String], obs: &dyn Observer) -> Res
 }
 
 fn remove_with(arc: &Path, inners: &[String], obs: &dyn Observer, drop: folderfox_archive::Edit) -> Result<(), String> {
-    if !writable(arc) {
+    if !rewritable(arc) {
         return Err(read_only_error());
     }
     let inners = clean_inners(inners)?;
@@ -1030,7 +1207,7 @@ fn remove_with(arc: &Path, inners: &[String], obs: &dyn Observer, drop: folderfo
 /// Renames the entry `inner` (a file, or a folder with everything in it) to
 /// `new_name` within its folder. Returns the new path inside the archive.
 pub fn rename_inner(arc: &Path, inner: &str, new_name: &str, obs: &dyn Observer) -> Result<String, String> {
-    if !writable(arc) {
+    if !rewritable(arc) {
         return Err(read_only_error());
     }
     let from = clean(inner);
@@ -1457,7 +1634,29 @@ mod tests {
         let names: Vec<String> = index(&tgz).unwrap().iter().map(|i| i.path.clone()).collect();
         assert!(names.contains(&"keep.txt".to_string()) && names.contains(&"sub/b.txt".to_string()));
         assert!(!part_of(&tgz, "folderfox-tar").exists() && !part_of(&tgz, "folderfox-part").exists());
-        assert!(add(&dir.join("t.7z"), "", &[]).is_err() || !writable(&dir.join("t.7z")));
+        // 7z is writable too now (adding re-packs the archive; see `adds_into_7z_and_accepts_drops`).
+        assert!(writable(&dir.join("t.7z")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adds_into_7z_and_accepts_drops() {
+        let dir = std::env::temp_dir().join(format!("folderfox-arc-add7z-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "A").unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), "B").unwrap();
+        let arc = dir.join("t.7z");
+        create(&arc, &[dir.join("src/a.txt")], Level::Fast).unwrap();
+        assert!(accepts_file_drop(&arc));
+        add(&arc, "x", &[dir.join("src/a.txt"), dir.join("src/sub")]).unwrap();
+        let names: Vec<String> = index(&arc).unwrap().iter().map(|i| i.path.clone()).collect();
+        assert!(names.contains(&"a.txt".to_string()), "{names:?}");
+        assert!(names.contains(&"x/sub/b.txt".to_string()), "{names:?}");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let got = extract(&arc, "x/sub/b.txt", &out).unwrap();
+        assert_eq!(std::fs::read_to_string(got).unwrap(), "B");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

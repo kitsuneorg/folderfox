@@ -59,7 +59,10 @@ pub fn numbered_name(name: &str, is_dir: bool, n: u32) -> String {
         return format!("{name} ({n})");
     }
     match name.rfind('.') {
-        Some(dot) if dot > 0 => format!("{} ({n}){}", &name[..dot], &name[dot..]),
+        Some(dot) if dot > 0 => {
+            let (stem, ext) = name.split_at(dot);
+            format!("{stem} ({n}){ext}")
+        }
         _ => format!("{name} ({n})"),
     }
 }

@@ -487,6 +487,47 @@ fn plugin_rows(rows: &mut Rows, g: &General, at: folderfox_plugin::Place, here: 
     }
 }
 
+/// User-defined custom actions matching the selection.
+fn custom_action_rows(rows: &mut Rows, files: &[PathBuf], selection_dirs: usize) {
+    if files.is_empty() {
+        return;
+    }
+    let any_dirs = selection_dirs > 0;
+    let all_dirs = selection_dirs >= files.len();
+    let items: Vec<(PathBuf, bool)> = files
+        .iter()
+        .map(|p| {
+            let is_dir = if !any_dirs {
+                false
+            } else if all_dirs {
+                true
+            } else {
+                p.is_dir()
+            };
+            (p.clone(), is_dir)
+        })
+        .collect();
+    let entries = crate::custom_actions_ui::matching_entries(&items);
+    if entries.is_empty() {
+        return;
+    }
+    rows.group();
+    for entry in entries {
+        let id = entry.label.clone();
+        let targets = files.to_vec();
+        rows.put(id, move |menu, _, _| {
+            let (entry, targets) = (entry.clone(), targets.clone());
+            let label = entry.label.clone();
+            menu.item(PopupMenuItem::new(label).icon(Lucide::Terminal).on_click(move |_, window, cx| {
+                let (entry, targets) = (entry.clone(), targets.clone());
+                window.defer(cx, move |window, cx| {
+                    crate::custom_actions_ui::run_entry(&entry, targets, window, cx);
+                });
+            }))
+        });
+    }
+}
+
 /// "Open in <editor>" with the editor of the settings.
 fn editor_row(rows: &mut Rows, g: &General, targets: Vec<PathBuf>) {
     if g.editor.trim().is_empty() || targets.is_empty() {
@@ -650,6 +691,9 @@ fn selection_menu(
         rows.pane("location", tr("Расположение файла"), Lucide::FolderSearch, pane, move |p, w, cx| {
             p.open_location(file.clone(), w, cx)
         });
+    }
+    if spec.pack {
+        custom_action_rows(&mut rows, &files, spec.selection_dirs);
     }
 
     if spec.git && single {

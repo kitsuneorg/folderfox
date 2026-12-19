@@ -410,8 +410,8 @@ fn dedupe(name: &str, seen: &mut HashMap<String, u32>) -> String {
     }
     let count = *n;
     let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (&name[..], ""),
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name.as_str(), ""),
     };
     let fresh = format!("{stem} ({count}){ext}");
     seen.insert(fresh.clone(), 1);

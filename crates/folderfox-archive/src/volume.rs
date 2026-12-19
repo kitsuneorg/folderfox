@@ -11,8 +11,9 @@ impl<T: Read + Seek> ReadSeek for T {}
 /// If `name` ends with `.NNN` (3+ ASCII digits), returns `(base, number)`.
 pub fn split_number(name: &str) -> Option<(&str, u32)> {
     let dot = name.rfind('.')?;
-    let (base, digits) = (&name[..dot], &name[dot + 1..]);
-    if dot == 0 || digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let (base, rest) = name.split_at(dot);
+    let digits = rest.strip_prefix('.')?;
+    if base.is_empty() || digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Some((base, digits.parse().ok()?))

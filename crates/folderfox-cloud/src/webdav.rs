@@ -155,11 +155,15 @@ fn decode_percent(s: &str) -> String {
 
 /// The decoded path of a URL or href without scheme, host and edge slashes.
 fn url_path(u: &str) -> String {
-    let rest = match u.find("://") {
-        Some(i) => &u[i + 3..],
-        None => u,
+    let (rest, has_scheme) = match u.split_once("://") {
+        Some((_, rest)) => (rest, true),
+        None => (u, false),
     };
-    let path = if u.contains("://") { rest.find('/').map_or("", |j| &rest[j..]) } else { rest };
+    let path = if has_scheme {
+        rest.find('/').map_or("", |j| rest.split_at(j).1)
+    } else {
+        rest
+    };
     decode_percent(path.split(['?', '#']).next().unwrap_or("")).trim_matches('/').to_string()
 }
 

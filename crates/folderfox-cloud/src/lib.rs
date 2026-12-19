@@ -668,7 +668,8 @@ pub(crate) fn parse_rfc3339(s: &str) -> Option<i64> {
     } else if let Some(i) = rest.rfind(['+', '-']) {
         let (t, o) = rest.split_at(i);
         let sign = if o.starts_with('-') { -1 } else { 1 };
-        let (oh, om) = o[1..].split_once(':').unwrap_or((&o[1..], "0"));
+        let o = o.strip_prefix(['+', '-']).unwrap_or(o);
+        let (oh, om) = o.split_once(':').unwrap_or((o, "0"));
         (t, sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60))
     } else {
         (rest, 0)

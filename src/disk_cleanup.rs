@@ -1,11 +1,19 @@
 //! Snapshot a bounded selection before confirmation and recheck it on the worker.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_PLAN_ITEMS: usize = 2_000;
+/// Files at least this large are suggested by the "Large files" scanner.
+pub const BIG_FILE_MIN: u64 = 50 << 20;
+/// How many largest files that scanner returns.
+pub const BIG_FILE_LIMIT: usize = 200;
+/// Upper bound for the other category scanners, keeping the list light in the UI.
+pub const MAX_SCAN_ITEMS: usize = 500;
+const MAX_SCAN_DEPTH: usize = 128;
 
 pub struct CleanupItem {
     pub path: PathBuf,
@@ -230,6 +238,610 @@ fn append_log(config: Option<&Path>, plan: &CleanupPlan, out: &CleanupOutcome, p
     Ok(path)
 }
 
+// --------------------------------------------------------------- category scanners
+
+/// Suggested cleanup categories shown as tabs of the disk analyzer.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Category {
+    /// Largest files at or above [`BIG_FILE_MIN`].
+    Big,
+    /// Directories whose whole subtree contains no files, links or entries.
+    Empty,
+    /// Safe temporary and cache files/folders.
+    Junk,
+    /// App data/cache folders in the user profile with no installed app match.
+    Leftovers,
+}
+
+impl Category {
+    pub const ALL: [Category; 4] = [Category::Big, Category::Empty, Category::Junk, Category::Leftovers];
+}
+
+/// One scan result. Read-only until the user selects it and confirms cleanup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanupEntry {
+    pub path: PathBuf,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+/// Scans `root` for one category off the UI thread. `cancel` stops long walks.
+pub fn scan_category(root: &Path, category: Category, cancel: &AtomicBool) -> Vec<CleanupEntry> {
+    if cancel.load(Ordering::Relaxed) || is_protected_system_dir(root) {
+        return Vec::new();
+    }
+    let mut out = match category {
+        Category::Big => scan_big(root, BIG_FILE_MIN, BIG_FILE_LIMIT, cancel),
+        Category::Empty => scan_empty(root, cancel),
+        Category::Junk => scan_junk(root, cancel),
+        Category::Leftovers => scan_leftovers(root, cancel),
+    };
+    // Final defensive fence: never offer protected targets or links.
+    out.retain(|entry| {
+        !crate::ops::is_protected_delete_target(&entry.path)
+            && fs::symlink_metadata(&entry.path).is_ok_and(|meta| !is_link(&meta))
+    });
+    out
+}
+
+fn is_vcs_metadata(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), ".git" | ".hg" | ".svn")
+}
+
+/// OS directories a cleanup scanner never descends into or suggests.
+fn is_protected_system_dir(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_ref());
+        let norm = stripped.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+        let parts: Vec<&str> = norm.split('\\').filter(|s| !s.is_empty()).collect();
+        if parts.iter().any(|p| matches!(*p, "$recycle.bin" | "system volume information")) {
+            return true;
+        }
+        parts.len() >= 2
+            && matches!(
+                parts[1],
+                "windows" | "program files" | "program files (x86)" | "programdata" | "recovery" | "perflogs" | "boot"
+            )
+    }
+    #[cfg(not(windows))]
+    {
+        const PROTECTED: &[&str] = &[
+            "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/proc", "/root",
+            "/run", "/sbin", "/srv", "/sys", "/usr", "/var",
+        ];
+        PROTECTED.iter().any(|p| path.starts_with(p))
+    }
+}
+
+fn tree_size(root: &Path, cancel: &AtomicBool) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return total;
+        }
+        if depth > MAX_SCAN_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return total;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                if !is_protected_system_dir(&path) {
+                    stack.push((path, depth + 1));
+                }
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn scan_big(root: &Path, min_size: u64, limit: usize, cancel: &AtomicBool) -> Vec<CleanupEntry> {
+    let mut found: Vec<(PathBuf, u64)> = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if depth > MAX_SCAN_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                if !is_protected_system_dir(&path) {
+                    stack.push((path, depth + 1));
+                }
+            } else if meta.is_file() && meta.len() >= min_size {
+                found.push((path, meta.len()));
+            }
+        }
+    }
+    found.retain(|(path, _)| !crate::ops::is_protected_delete_target(path));
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    found.truncate(limit);
+    found
+        .into_iter()
+        .map(|(path, size)| CleanupEntry { path, size, is_dir: false })
+        .collect()
+}
+
+fn scan_empty(root: &Path, cancel: &AtomicBool) -> Vec<CleanupEntry> {
+    let mut out = Vec::new();
+    if root.file_name().and_then(|n| n.to_str()).is_some_and(is_vcs_metadata) {
+        return out;
+    }
+    collect_empty(root, true, 0, cancel, &mut out);
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.truncate(MAX_SCAN_ITEMS);
+    out
+}
+
+/// Returns whether the whole subtree of `dir` can be removed as empty. Empty
+/// subtrees are reported only at their topmost safe directory, so a selected
+/// parent never overlaps a selected child.
+fn collect_empty(
+    dir: &Path,
+    is_root: bool,
+    depth: usize,
+    cancel: &AtomicBool,
+    out: &mut Vec<CleanupEntry>,
+) -> bool {
+    if cancel.load(Ordering::Relaxed) || depth > MAX_SCAN_DEPTH {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    let mut all_empty = true;
+    let mut empty_children = Vec::new();
+    for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            all_empty = false;
+            continue;
+        };
+        if is_link(&meta) {
+            all_empty = false;
+            continue;
+        }
+        if meta.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_vcs_metadata(name) || is_protected_system_dir(&path) {
+                all_empty = false;
+                continue;
+            }
+            if collect_empty(&path, false, depth + 1, cancel, out) {
+                empty_children.push(path);
+            } else {
+                all_empty = false;
+            }
+        } else {
+            all_empty = false;
+        }
+    }
+    let mut report = |path: PathBuf| {
+        if out.len() < MAX_SCAN_ITEMS && !crate::ops::is_protected_delete_target(&path) {
+            out.push(CleanupEntry { path, size: 0, is_dir: true });
+        }
+    };
+    if all_empty {
+        if is_root {
+            for path in empty_children {
+                report(path);
+            }
+        }
+        // A non-root empty directory is reported by its parent, unless its
+        // parent is empty too (then the parent replaces it as the topmost).
+        return !is_root;
+    }
+    for path in empty_children {
+        report(path);
+    }
+    false
+}
+
+fn is_excluded_junk_file(lower: &str) -> bool {
+    matches!(lower, "thumbs.db" | "desktop.ini")
+}
+
+fn is_junk_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if is_excluded_junk_file(&lower) {
+        return false;
+    }
+    if lower == ".ds_store" {
+        return true;
+    }
+    matches!(lower.rsplit_once('.').map(|(_, ext)| ext), Some("tmp" | "bak" | "dmp"))
+}
+
+fn is_temp_dir(path: &Path, lower: &str) -> bool {
+    if lower != "temp" {
+        return false;
+    }
+    let parent = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_ascii_lowercase);
+    if matches!(parent.as_deref(), Some("local" | "windows")) {
+        return true;
+    }
+    let Ok(tmp) = fs::canonicalize(std::env::temp_dir()) else { return false };
+    fs::canonicalize(path).is_ok_and(|p| p == tmp) && !crate::ops::is_protected_delete_target(path)
+}
+
+fn has_browser_ancestor(path: &Path) -> bool {
+    const MARKERS: &[&str] = &[
+        "google-chrome", "chromium", "chrome", "msedge", "microsoft-edge", "firefox", "mozilla", "opera", "brave",
+        "vivaldi", "yandex", "user data", "profiles", "temporary internet files",
+    ];
+    path.ancestors().skip(1).filter_map(|p| p.as_os_str().to_str()).any(|part| {
+        let lower = part.to_ascii_lowercase();
+        MARKERS.iter().any(|marker| lower.contains(marker))
+    })
+}
+
+fn is_cache_dir(path: &Path, lower: &str) -> bool {
+    if lower == "__pycache__"
+        || matches!(
+            lower,
+            "code cache" | "gpucache" | "shadercache" | "dawncache" | "dxcache" | "inetcache" | "grshader cache"
+        )
+    {
+        return true;
+    }
+    if lower == "thumbnails" {
+        let parent = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_ascii_lowercase);
+        if parent.as_deref() == Some(".cache") {
+            return true;
+        }
+    }
+    if matches!(lower, "cache" | "cache2" | "service worker") {
+        return has_browser_ancestor(path);
+    }
+    false
+}
+
+fn scan_junk(root: &Path, cancel: &AtomicBool) -> Vec<CleanupEntry> {
+    let mut out = Vec::new();
+    if root.file_name().and_then(|n| n.to_str()).is_some_and(is_vcs_metadata) {
+        return out;
+    }
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    'walk: while let Some((dir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if depth > MAX_SCAN_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            if out.len() >= MAX_SCAN_ITEMS {
+                break 'walk;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if is_link(&meta) {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let lower = name.to_ascii_lowercase();
+            if meta.is_dir() {
+                if is_vcs_metadata(name) || is_protected_system_dir(&path) {
+                    continue;
+                }
+                if is_temp_dir(&path, &lower) || is_cache_dir(&path, &lower) {
+                    if crate::ops::is_protected_delete_target(&path) {
+                        continue;
+                    }
+                    let size = tree_size(&path, cancel);
+                    if cancel.load(Ordering::Relaxed) {
+                        return Vec::new();
+                    }
+                    out.push(CleanupEntry { path, size, is_dir: true });
+                    continue;
+                }
+                stack.push((path, depth + 1));
+            } else if meta.is_file() && is_junk_file(name) && !crate::ops::is_protected_delete_target(&path) {
+                out.push(CleanupEntry { path, size: meta.len(), is_dir: false });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    out.truncate(MAX_SCAN_ITEMS);
+    out
+}
+
+fn leftover_bases() -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(d) = dirs::config_dir() {
+            bases.push(d);
+        }
+        if let Some(d) = dirs::data_local_dir() {
+            bases.push(d);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(d) = dirs::cache_dir() {
+            bases.push(d);
+        }
+        if let Some(d) = dirs::data_dir() {
+            bases.push(d);
+        }
+    }
+    bases
+}
+
+fn normalize_app_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+fn insert_app_name(names: &mut HashSet<String>, raw: &str) {
+    let norm = normalize_app_name(raw);
+    if norm.len() >= 3 {
+        names.insert(norm);
+    }
+}
+
+#[cfg(not(windows))]
+fn collect_installed_unix(cancel: &AtomicBool) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    ];
+    if let Some(data) = dirs::data_dir() {
+        dirs.push(data.join("applications"));
+        dirs.push(data.join("flatpak/exports/share/applications"));
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return names;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("desktop")) {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
+                insert_app_name(&mut names, stem);
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                for line in text.lines() {
+                    if let Some(exec) = line.strip_prefix("Exec=") {
+                        if let Some(prog) = exec.split_whitespace().next() {
+                            let base = prog.trim_matches('"').rsplit('/').next().unwrap_or(prog);
+                            insert_app_name(&mut names, base);
+                        }
+                    } else if let Some(display) = line.strip_prefix("Name=") {
+                        insert_app_name(&mut names, display);
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+#[cfg(windows)]
+fn collect_installed_windows(cancel: &AtomicBool) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(p) = std::env::var_os(var) {
+            dirs.push(PathBuf::from(p));
+        }
+    }
+    if let Some(local) = dirs::data_local_dir() {
+        dirs.push(local.join("Programs"));
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return names;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                insert_app_name(&mut names, name);
+            }
+        }
+    }
+    let mut menu_dirs = Vec::new();
+    if let Some(appdata) = dirs::config_dir() {
+        menu_dirs.push(appdata.join("Microsoft/Windows/Start Menu/Programs"));
+    }
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        menu_dirs.push(PathBuf::from(program_data).join("Microsoft/Windows/Start Menu/Programs"));
+    }
+    let mut visited = 0usize;
+    while let Some(dir) = menu_dirs.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return names;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 4_000 {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                menu_dirs.push(path);
+            } else if let Some(stem) = path.file_stem().and_then(|n| n.to_str()) {
+                insert_app_name(&mut names, stem);
+            }
+        }
+    }
+    names
+}
+
+fn installed_app_names(cancel: &AtomicBool) -> HashSet<String> {
+    #[cfg(windows)]
+    {
+        collect_installed_windows(cancel)
+    }
+    #[cfg(not(windows))]
+    {
+        collect_installed_unix(cancel)
+    }
+}
+
+fn is_leftover_skipped_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "microsoft"
+            | "windows"
+            | "packages"
+            | "programs"
+            | "connecteddevicesplatform"
+            | "comms"
+            | "publishers"
+            | "temp"
+            | "crashdumps"
+            | "d3dscache"
+            | "nvidia"
+            | "amd"
+            | "intel"
+            | "placeholdertilelogofolder"
+            | "virtualstore"
+            | "thumbnails"
+            | "fontconfig"
+            | "mesa_shader_cache"
+            | "dconf"
+            | "gvfs"
+            | "dbus"
+            | "systemd"
+            | "tracker3"
+            | "pip"
+            | "uv"
+            | "applications"
+            | "trash"
+            | "flatpak"
+            | "containers"
+            | "mime"
+            | "icons"
+            | "themes"
+            | "fonts"
+            | "keyrings"
+            | "pki"
+            | "gvfs-metadata"
+            | "nautilus"
+            | "evolution"
+            | "recently-used.xbel"
+            | "sounds"
+            | "backgrounds"
+            | "icc"
+            | "go-build"
+            | "gstreamer-1.0"
+            | "gstreamer-0.10"
+    ) || lower.starts_with('.')
+}
+
+fn name_looks_installed(name: &str, installed: &HashSet<String>) -> bool {
+    let norm = normalize_app_name(name);
+    installed.iter().any(|known| {
+        known.len() >= 4
+            && (norm == *known
+                || (norm.len() >= 4 && (norm.contains(known.as_str()) || known.contains(norm.as_str()))))
+    })
+}
+
+fn scan_leftovers(root: &Path, cancel: &AtomicBool) -> Vec<CleanupEntry> {
+    let bases: Vec<PathBuf> = leftover_bases()
+        .into_iter()
+        .filter(|base| base.starts_with(root) && !is_protected_system_dir(base))
+        .collect();
+    if bases.is_empty() {
+        return Vec::new();
+    }
+    let installed = installed_app_names(cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    scan_leftover_bases(&bases, &installed, cancel)
+}
+
+fn scan_leftover_bases(bases: &[PathBuf], installed: &HashSet<String>, cancel: &AtomicBool) -> Vec<CleanupEntry> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for base in bases {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Ok(meta) = fs::symlink_metadata(base) else { continue };
+        if !meta.is_dir() || is_link(&meta) || is_protected_system_dir(base) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(base) else { continue };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            if out.len() >= MAX_SCAN_ITEMS {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_dir() || is_link(&meta) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if is_vcs_metadata(name) || is_protected_system_dir(&path) || is_leftover_skipped_name(name) {
+                continue;
+            }
+            if name_looks_installed(name, installed) || crate::ops::is_protected_delete_target(&path) {
+                continue;
+            }
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let size = tree_size(&path, cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            out.push(CleanupEntry { path, size, is_dir: true });
+        }
+    }
+    out.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    out.truncate(MAX_SCAN_ITEMS);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +1028,152 @@ mod tests {
         assert_eq!(lines[0]["free_before"], 42);
         assert_eq!(lines[0]["free_after"], serde_json::json!(result.free_after));
         assert_eq!(lines[1]["skipped"], 1);
+    }
+
+    #[test]
+    fn big_scanner_sorts_and_caps_largest_files() {
+        let dir = Sandbox::new();
+        let root = dir.0.path();
+        fs::create_dir_all(root.join("nested/deep")).unwrap();
+        let write_len = |rel: &str, len: u64| {
+            let path = root.join(rel);
+            fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path
+        };
+        let small = write_len("tiny.txt", 10);
+        let third = write_len("nested/a.bin", 100);
+        let first = write_len("top.bin", 300);
+        let second = write_len("nested/deep/b.bin", 200);
+        let cancel = AtomicBool::new(false);
+        let items = scan_big(root, 100, BIG_FILE_LIMIT, &cancel);
+        assert_eq!(items.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![first, second, third]);
+        assert!(items.iter().all(|e| !e.is_dir && e.path != small));
+        // Limit keeps the largest ones only.
+        let capped = scan_big(root, 100, 2, &cancel);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped[0].size, 300);
+        assert_eq!(capped[1].size, 200);
+        // Cancelled scans return nothing.
+        let stopped = AtomicBool::new(true);
+        assert!(scan_category(root, Category::Big, &stopped).is_empty());
+    }
+
+    #[test]
+    fn empty_scanner_skips_vcs_symlinks_and_non_empty_dirs() {
+        let dir = Sandbox::new();
+        let root = dir.0.path();
+        // Only empty directories down the chain: report the topmost one.
+        fs::create_dir_all(root.join("chain/inner")).unwrap();
+        // A non-empty parent with an empty child: report the child.
+        fs::create_dir_all(root.join("data/empty_child")).unwrap();
+        fs::write(root.join("data/keep.txt"), b"keep").unwrap();
+        // VCS metadata is never traversed or suggested.
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join("project/.hg/store")).unwrap();
+        fs::write(root.join("project/file.txt"), b"x").unwrap();
+        fs::create_dir_all(root.join(".svn/tmp")).unwrap();
+        // A directory that only contains a link is not empty.
+        fs::create_dir_all(root.join("linked")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("data"), root.join("linked/to_data")).unwrap();
+        #[cfg(not(unix))]
+        let _ = fs::write(root.join("linked/file"), b"x");
+
+        let cancel = AtomicBool::new(false);
+        let items = scan_category(root, Category::Empty, &cancel);
+        let rels: Vec<PathBuf> = items
+            .iter()
+            .map(|entry| entry.path.strip_prefix(root).unwrap().to_path_buf())
+            .collect();
+        assert!(rels.contains(&PathBuf::from("chain")));
+        assert!(!rels.contains(&PathBuf::from("chain/inner")));
+        assert!(rels.contains(&PathBuf::from("data/empty_child")));
+        assert!(!rels.contains(&PathBuf::from("data")));
+        assert!(!rels.contains(&PathBuf::from("linked")));
+        assert!(!rels.iter().any(|p| {
+            let s = p.to_string_lossy();
+            s.starts_with(".git") || s.starts_with("project/.hg") || s.starts_with(".svn")
+        }));
+        assert!(!items.iter().any(|e| e.path == root));
+        assert!(items.iter().all(|e| e.is_dir && e.size == 0));
+    }
+
+    #[test]
+    fn junk_scanner_finds_safe_temp_files_and_cache_dirs() {
+        let dir = Sandbox::new();
+        let root = dir.0.path();
+
+        let temp_file = root.join("work/draft.tmp");
+        fs::create_dir_all(temp_file.parent().unwrap()).unwrap();
+        fs::write(&temp_file, b"tmp").unwrap();
+        let backup = root.join("old.BAK");
+        fs::write(&backup, b"backup").unwrap();
+        let crash = root.join("crash.dmp");
+        fs::write(&crash, b"dump").unwrap();
+        let ds = root.join(".DS_Store");
+        fs::write(&ds, b"x").unwrap();
+        fs::write(root.join("Thumbs.db"), b"x").unwrap();
+        fs::write(root.join("Desktop.ini"), b"x").unwrap();
+        fs::write(root.join("keep.txt"), b"keep").unwrap();
+
+        // VCS metadata is never scanned for junk.
+        fs::create_dir_all(root.join("work/.git")).unwrap();
+        fs::write(root.join("work/.git/ignored.tmp"), b"x").unwrap();
+
+        let thumbs = root.join(".cache/thumbnails");
+        fs::create_dir_all(&thumbs).unwrap();
+        fs::write(thumbs.join("thumb.png"), b"12345").unwrap();
+
+        let temp_dir = root.join("AppData/Local/Temp");
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("session.tmp"), b"1234567").unwrap();
+
+        let browser_cache = root.join("Google/Chrome/User Data/Default/Cache");
+        fs::create_dir_all(&browser_cache).unwrap();
+        fs::write(browser_cache.join("data_0"), b"123").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let items = scan_category(root, Category::Junk, &cancel);
+        let paths: Vec<&PathBuf> = items.iter().map(|e| &e.path).collect();
+        assert!(paths.contains(&&temp_file));
+        assert!(paths.contains(&&backup));
+        assert!(paths.contains(&&crash));
+        assert!(paths.contains(&&ds));
+        assert!(paths.contains(&&thumbs));
+        assert!(paths.contains(&&temp_dir));
+        assert!(paths.contains(&&browser_cache));
+        assert!(!paths.iter().any(|p| {
+            let s = p.to_string_lossy();
+            s.ends_with("Thumbs.db")
+                || s.ends_with("Desktop.ini")
+                || s.ends_with("keep.txt")
+                || s.ends_with("ignored.tmp")
+        }));
+        assert!(!paths.iter().any(|p| p.starts_with(root.join(".git"))));
+        // Matched directories are reported as a whole with their size.
+        let thumbs_entry = items.iter().find(|e| e.path == thumbs).unwrap();
+        assert!(thumbs_entry.is_dir);
+        assert_eq!(thumbs_entry.size, 5);
+        let temp_entry = items.iter().find(|e| e.path == temp_dir).unwrap();
+        assert!(temp_entry.is_dir);
+        assert_eq!(temp_entry.size, 7);
+    }
+
+    #[test]
+    fn leftover_scanner_skips_system_and_installed_names() {
+        let dir = Sandbox::new();
+        let base = dir.0.path().join("cache");
+        for name in ["orphan-app", "microsoft", "my-installed-app", ".hidden"] {
+            fs::create_dir_all(base.join(name)).unwrap();
+            fs::write(base.join(name).join("data.bin"), b"1234").unwrap();
+        }
+        let mut installed = HashSet::new();
+        insert_app_name(&mut installed, "My Installed App");
+        let cancel = AtomicBool::new(false);
+        let items = scan_leftover_bases(&[base], &installed, &cancel);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path.file_name().and_then(|n| n.to_str()), Some("orphan-app"));
+        assert!(items[0].is_dir);
+        assert_eq!(items[0].size, 4);
     }
 }

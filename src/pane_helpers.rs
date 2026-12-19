@@ -189,13 +189,17 @@ pub(super) fn run_batch_rename(todo: &[(PathBuf, String)]) -> RenameOutcome {
     out
 }
 
-/// Batch rename (F2 with several items selected): a name pattern, find and
-/// replace (optionally regex), case, with a live preview.
+/// Batch rename (F2 with several items selected): a name pattern or a rename
+/// by example, find and replace (optionally regex), case, with a live preview.
 pub struct BatchRename {
     items: Vec<(PathBuf, Option<std::time::SystemTime>)>,
     pattern: Entity<InputState>,
     find: Entity<InputState>,
     replace: Entity<InputState>,
+    example_0: Entity<InputState>,
+    example_1: Entity<InputState>,
+    /// True when renaming by example instead of a name template.
+    example_mode: bool,
     regex: bool,
     /// 0 as is, 1 lower, 2 upper.
     case: u8,
@@ -260,30 +264,37 @@ pub(super) fn build_rename_plan(
         };
         out.push((path.clone(), new));
     }
+    let error = validate_rename_targets(&out);
+    (out, error)
+}
+
+/// Checks a planned list of new names for empty/invalid names, duplicates in a
+/// folder, and clashes with existing items that are not renamed in this batch.
+fn validate_rename_targets(out: &[(PathBuf, String)]) -> Option<String> {
     let mut seen_by_dir: HashMap<Option<&Path>, HashSet<String>> = HashMap::new();
     let mut renamed_by_dir: HashMap<Option<&Path>, HashSet<String>> = HashMap::new();
-    for (p, _) in &out {
+    for (p, _) in out {
         renamed_by_dir
             .entry(p.parent())
             .or_default()
             .insert(crate::util::name_key(&fs::display_name(p)));
     }
-    for (path, new) in &out {
+    for (path, new) in out {
         if !valid_item_name(new) {
-            return (out.clone(), Some(trf("недопустимое имя: «{}»", &[&new])));
+            return Some(trf("недопустимое имя: «{}»", &[&new]));
         }
         let dir = path.parent();
         let key = crate::util::name_key(new);
         if !seen_by_dir.entry(dir).or_default().insert(key.clone()) {
-            return (out.clone(), Some(trf("повторяется имя «{}»", &[&new])));
+            return Some(trf("повторяется имя «{}»", &[&new]));
         }
         let target = path.with_file_name(new);
         let is_source = renamed_by_dir.get(&dir).is_some_and(|s| s.contains(&key));
         if !is_source && std::fs::symlink_metadata(&target).is_ok() {
-            return (out.clone(), Some(trf("«{}» уже существует", &[&new])));
+            return Some(trf("«{}» уже существует", &[&new]));
         }
     }
-    (out, None)
+    None
 }
 
 impl BatchRename {
@@ -296,27 +307,94 @@ impl BatchRename {
         let pattern = cx.new(|cx| InputState::new(window, cx).default_value("{name}{ext}"));
         let find = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Найти")));
         let replace = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Заменить на")));
-        let subs = [&pattern, &find, &replace]
+        let example_0 = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Новое имя")));
+        let example_1 =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("Второй пример (необязательно)")));
+        let subs = [&pattern, &find, &replace, &example_0, &example_1]
             .into_iter()
             .map(|i| cx.subscribe(i, |_, _, _: &InputEvent, cx| cx.notify()))
             .collect();
-        Self { items, pattern, find, replace, regex: false, case: 0, pane, _subs: subs }
+        Self {
+            items,
+            pattern,
+            find,
+            replace,
+            example_0,
+            example_1,
+            example_mode: false,
+            regex: false,
+            case: 0,
+            pane,
+            _subs: subs,
+        }
+    }
+
+    /// Names inferred from the examples, or `None` while no first example is typed.
+    fn example_predictions(
+        &self,
+        cx: &App,
+    ) -> Option<Vec<folderfox_core::batch_rename::ExamplePrediction>> {
+        let first = self.example_0.read(cx).value().to_string();
+        if first.trim().is_empty() {
+            return None;
+        }
+        let second = self.example_1.read(cx).value().to_string();
+        let second = (!second.trim().is_empty()).then_some(second);
+        let names: Vec<String> = self.items.iter().map(|(p, _)| fs::display_name(p)).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        Some(folderfox_core::batch_rename::infer_from_example(
+            &refs,
+            &first,
+            second.as_deref(),
+        ))
+    }
+
+    /// Names, first error and (in example mode) per-row confidence flags.
+    fn computed_plan(
+        &self,
+        cx: &App,
+    ) -> (Vec<(PathBuf, String)>, Option<String>, Option<Vec<bool>>) {
+        if !self.example_mode {
+            let (plan, error) = build_rename_plan(
+                &self.items,
+                &self.pattern.read(cx).value(),
+                &self.find.read(cx).value(),
+                &self.replace.read(cx).value(),
+                self.regex,
+                self.case,
+            );
+            return (plan, error, None);
+        }
+        let Some(predictions) = self.example_predictions(cx) else {
+            let plan = self
+                .items
+                .iter()
+                .map(|(path, _)| (path.clone(), fs::display_name(path)))
+                .collect();
+            return (plan, None, None);
+        };
+        let plan: Vec<(PathBuf, String)> = self
+            .items
+            .iter()
+            .zip(&predictions)
+            .map(|((path, _), prediction)| (path.clone(), prediction.new_name.clone()))
+            .collect();
+        let error = validate_rename_targets(&plan);
+        let confidence = Some(predictions.into_iter().map(|p| p.confident).collect());
+        (plan, error, confidence)
     }
 
     /// New names, or an error describing the first problem.
     fn plan(&self, cx: &App) -> (Vec<(PathBuf, String)>, Option<String>) {
-        build_rename_plan(
-            &self.items,
-            &self.pattern.read(cx).value(),
-            &self.find.read(cx).value(),
-            &self.replace.read(cx).value(),
-            self.regex,
-            self.case,
-        )
+        let (plan, error, _) = self.computed_plan(cx);
+        (plan, error)
     }
 
     /// Renames in two passes through temporary names, so swaps (a↔b) work.
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.example_mode && self.example_0.read(cx).value().trim().is_empty() {
+            return;
+        }
         let (plan, error) = self.plan(cx);
         if let Some(e) = error {
             window.push_notification(crate::i18n::say(&e), cx);
@@ -350,35 +428,116 @@ impl BatchRename {
 
 impl Render for BatchRename {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (plan, error) = self.plan(cx);
+        let (plan, error, confidence) = self.computed_plan(cx);
         let theme = cx.theme();
-        let (muted, danger) = (theme.muted_foreground, theme.danger);
+        let (muted, danger, success, warning) = (
+            theme.muted_foreground,
+            theme.danger,
+            theme.success,
+            theme.warning,
+        );
         let toggle = |id: &'static str, label: &'static str, on: bool| {
             Button::new(id).xsmall().label(label).selected(on).when(!on, |b| b.ghost())
         };
+        let first_name = self.items.first().map(|(path, _)| fs::display_name(path));
+        let second_name = if self.items.len() >= 2 {
+            self.items.get(1).map(|(path, _)| fs::display_name(path))
+        } else {
+            None
+        };
+        let no_example = self.example_mode && self.example_0.read(cx).value().trim().is_empty();
         v_flex()
             .gap_2()
-            .child(div().text_xs().text_color(muted).child(
-                tr("Шаблон: {name} имя, {ext} расширение, {n} или {n:3} номер, {date} дата, {parent} папка"),
-            ))
-            .child(Input::new(&self.pattern))
-            .child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.find))).child(div().flex_1().child(Input::new(&self.replace))))
             .child(
                 h_flex()
                     .gap_1()
-                    .child(toggle("regex", "regex", self.regex).on_click(cx.listener(|this, _, _, cx| {
-                        this.regex = !this.regex;
-                        cx.notify();
-                    })))
-                    .children([tr("Как есть"), tr("строчные"), tr("ПРОПИСНЫЕ")].into_iter().enumerate().map(|(i, label)| {
-                        toggle(["case0", "case1", "case2"][i], label, self.case == i as u8).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.case = i as u8;
+                    .child(
+                        toggle("rn-mode-pattern", tr("Шаблон"), !self.example_mode).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.example_mode = false;
                                 cx.notify();
-                            },
-                        ))
-                    })),
+                            }),
+                        ),
+                    )
+                    .child(
+                        toggle("rn-mode-example", tr("По примеру"), self.example_mode).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.example_mode = true;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
+            .when(!self.example_mode, |d| {
+                d.child(div().text_xs().text_color(muted).child(
+                    tr("Шаблон: {name} имя, {ext} расширение, {n} или {n:3} номер, {date} дата, {parent} папка"),
+                ))
+                .child(Input::new(&self.pattern))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&self.find)))
+                        .child(div().flex_1().child(Input::new(&self.replace))),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(toggle("regex", "regex", self.regex).on_click(cx.listener(|this, _, _, cx| {
+                            this.regex = !this.regex;
+                            cx.notify();
+                        })))
+                        .children([tr("Как есть"), tr("строчные"), tr("ПРОПИСНЫЕ")].into_iter().enumerate().map(|(i, label)| {
+                            toggle(["case0", "case1", "case2"][i], label, self.case == i as u8).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.case = i as u8;
+                                    cx.notify();
+                                },
+                            ))
+                        })),
+                )
+            })
+            .when(self.example_mode, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(tr("Новое имя для первого файла (второй пример уточняет нумерацию)")),
+                )
+                .when_some(first_name, |d, name| {
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(relative(0.5))
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(name),
+                            )
+                            .child(div().text_xs().text_color(muted).child("→"))
+                            .child(div().flex_1().child(Input::new(&self.example_0))),
+                    )
+                })
+                .when_some(second_name, |d, name| {
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(relative(0.5))
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(name),
+                            )
+                            .child(div().text_xs().text_color(muted).child("→"))
+                            .child(div().flex_1().child(Input::new(&self.example_1))),
+                    )
+                })
+            })
             .children(error.clone().map(|e| div().text_xs().text_color(danger).child(crate::i18n::say(&e))))
             .child(
                 v_flex()
@@ -387,13 +546,62 @@ impl Render for BatchRename {
                     .overflow_y_scroll()
                     .gap_0p5()
                     .children(plan.iter().take(300).enumerate().map(|(i, (path, new))| {
+                        let old = fs::display_name(path);
+                        let low_confidence = confidence
+                            .as_ref()
+                            .and_then(|flags| flags.get(i).copied())
+                            == Some(false);
+                        let target: AnyElement = if self.example_mode {
+                            let spans = folderfox_core::batch_rename::diff_name(&old, new)
+                                .into_iter()
+                                .map(|span| match span {
+                                    folderfox_core::batch_rename::DiffSpan::Same(text) => {
+                                        div().flex_none().child(text).into_any_element()
+                                    }
+                                    folderfox_core::batch_rename::DiffSpan::Removed(text) => div()
+                                        .flex_none()
+                                        .rounded(crate::ui::s(2.))
+                                        .bg(danger.opacity(0.14))
+                                        .text_color(danger.opacity(0.85))
+                                        .child(text)
+                                        .into_any_element(),
+                                    folderfox_core::batch_rename::DiffSpan::Added(text) => div()
+                                        .flex_none()
+                                        .rounded(crate::ui::s(2.))
+                                        .bg(success.opacity(0.14))
+                                        .text_color(success)
+                                        .child(text)
+                                        .into_any_element(),
+                                })
+                                .collect::<Vec<_>>();
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .children(spans)
+                                .into_any_element()
+                        } else {
+                            div().flex_1().truncate().child(new.clone()).into_any_element()
+                        };
                         h_flex()
                             .id(("rn", i))
                             .gap_2()
+                            .items_center()
                             .text_xs()
-                            .child(div().w(relative(0.5)).truncate().text_color(muted).child(fs::display_name(path)))
+                            .child(div().w(relative(0.5)).truncate().text_color(muted).child(old))
                             .child(div().child("→"))
-                            .child(div().flex_1().truncate().child(new.clone()))
+                            .child(target)
+                            .when(low_confidence, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(crate::ui::s(3.))
+                                        .rounded(crate::ui::s(4.))
+                                        .bg(warning.opacity(0.16))
+                                        .text_color(warning)
+                                        .child("?"),
+                                )
+                            })
                     })),
             )
             .child(
@@ -405,7 +613,7 @@ impl Render for BatchRename {
                         Button::new("rn-ok")
                             .primary()
                             .label(trf("Переименовать ({})", &[&plan.len()]))
-                            .disabled(error.is_some())
+                            .disabled(error.is_some() || no_example)
                             .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
                     ),
             )

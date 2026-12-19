@@ -44,7 +44,7 @@ impl Drop for StopOnDrop {
 
 /// 3-stage duplicate scan under `root`:
 /// 1) exact size (> 0, skipping symlinks)
-/// 2) head+tail quick hash
+/// 2) fast 4 KiB head + 4 KiB tail pre-hash for large files (> 8 KiB)
 /// 3) full SHA-256 verification
 pub fn scan_dupes(
     root: &Path,
@@ -459,5 +459,44 @@ mod tests {
         assert_eq!(groups[0].size, 4096);
         assert_eq!(groups[0].files.len(), 2);
         assert!(groups[0].files.iter().all(|p| !p.ends_with("c_diff_mid.bin")));
+    }
+
+    #[test]
+    fn large_files_use_head_tail_prehash_and_full_hash() {
+        let dir = std::env::temp_dir().join(format!("folderfox-dupes-large-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        const SIZE: usize = 64 * 1024;
+        let base = vec![b'Q'; SIZE];
+        let mut tail_diff = base.clone();
+        tail_diff[SIZE - 100] = b'Z'; // inside the last 4 KiB -> rejected by stage 2
+        let mut middle_diff = base.clone();
+        middle_diff[SIZE / 2] = b'Z'; // outside head/tail -> rejected only by full SHA-256
+
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        let tail = dir.join("tail_diff.bin");
+        let middle = dir.join("middle_diff.bin");
+        std::fs::write(&a, &base).unwrap();
+        std::fs::write(&b, &base).unwrap();
+        std::fs::write(&tail, &tail_diff).unwrap();
+        std::fs::write(&middle, &middle_diff).unwrap();
+
+        // Stage 2 fingerprint: equal head and tail survive, tail diff is rejected.
+        let ha = hash::head_tail_hash(&a, SIZE as u64).unwrap();
+        assert_eq!(ha, hash::head_tail_hash(&b, SIZE as u64).unwrap());
+        assert_eq!(ha, hash::head_tail_hash(&middle, SIZE as u64).unwrap());
+        assert_ne!(ha, hash::head_tail_hash(&tail, SIZE as u64).unwrap());
+
+        let cancel = AtomicBool::new(false);
+        let groups = scan_dupes(&dir, &cancel, |_, _, _, _, _| {});
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].size, SIZE as u64);
+        let mut files = groups[0].files.clone();
+        files.sort();
+        assert_eq!(files, vec![a, b]);
     }
 }

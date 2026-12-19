@@ -302,7 +302,10 @@ pub fn is_extra_archive(lower: &str) -> bool {
 pub fn numbered_path(path: &Path, n: u32) -> PathBuf {
     let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
     let numbered = match name.rfind('.') {
-        Some(dot) if dot > 0 => format!("{} ({n}){}", &name[..dot], &name[dot..]),
+        Some(dot) if dot > 0 => {
+            let (stem, ext) = name.split_at(dot);
+            format!("{stem} ({n}){ext}")
+        }
         _ => format!("{name} ({n})"),
     };
     path.with_file_name(numbered)

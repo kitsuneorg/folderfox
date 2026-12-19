@@ -107,8 +107,10 @@ impl TagStore {
         }
         for k in children {
             if let Some(v) = self.files.remove(&k) {
-                self.files.insert(format!("{new_prefix}{}", &k[prefix.len()..]), v);
-                changed = true;
+                if let Some(rest) = k.strip_prefix(&prefix) {
+                    self.files.insert(format!("{new_prefix}{rest}"), v);
+                    changed = true;
+                }
             }
         }
         changed

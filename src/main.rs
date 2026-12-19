@@ -33,9 +33,10 @@ mod convert_craft;
 mod convert_photo_ui;
 mod convert_ui;
 mod compare_ui;
+mod content_search;
 mod file_compare_ui;
-#[cfg(feature = "dev")]
 mod custom_actions_ui;
+mod time_machine_ui;
 mod defaultfm;
 mod deps;
 mod design;

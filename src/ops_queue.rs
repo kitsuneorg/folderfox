@@ -2000,6 +2000,28 @@ mod archive_job_tests {
     }
 
     #[test]
+    fn copy_into_7z_adds_and_counts_new_files() {
+        let dir = scratch("in7z");
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "AAAA").unwrap();
+        std::fs::write(dir.join("src/sub/b.txt"), "BB").unwrap();
+        std::fs::write(dir.join("keep.txt"), "k").unwrap();
+        let arc = dir.join("t.7z");
+        crate::fs::archive::create(&arc, &[dir.join("keep.txt")], crate::fs::archive::Level::Fast).unwrap();
+        let src = vec![dir.join("src/a.txt"), dir.join("src/sub")];
+        let dest = arc.join("in");
+        let job = new_job(FileOp::Copy, &src, dest.clone());
+        run_archive_job(&job, &src, &dest).unwrap();
+        assert_eq!(totals(&job), (6, 6, 2, 2));
+        let names: Vec<String> =
+            crate::fs::archive::list(&arc, "in").unwrap().into_iter().map(|e| e.name).collect();
+        assert!(names.contains(&"a.txt".to_string()) && names.contains(&"sub".to_string()), "{names:?}");
+        assert!(crate::fs::archive::list(&arc, "in/sub").unwrap().iter().any(|e| e.name == "b.txt"));
+        assert!(crate::fs::archive::list(&arc, "").unwrap().iter().any(|e| e.name == "keep.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn archive_to_archive_counts_both_phases() {
         let dir = scratch("both");
         let from = dir.join("from.zip");

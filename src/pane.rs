@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
@@ -81,6 +82,7 @@ gpui_kit::actions!(
         RotateImageCw,
         RotateImageCcw,
         QuickConvert,
+        ToggleFreezeOrder,
     ]
 );
 
@@ -520,7 +522,7 @@ impl Listing {
     }
 
     /// Everything a rebuild needs, owned (it may run on another thread).
-    fn input(&self) -> RebuildInput {
+    fn input(&self, freeze: bool) -> RebuildInput {
         RebuildInput {
             entries: self.entries.clone(),
             filter: self.filter.clone(),
@@ -532,6 +534,7 @@ impl Listing {
             show_system: self.show_system,
             sort_col: self.sort_col,
             sort_desc: self.sort_desc,
+            freeze,
         }
     }
 
@@ -546,7 +549,12 @@ impl Listing {
     }
 
     fn rebuild(&mut self) {
-        let out = compute_rows(self.input());
+        self.rebuild_with(false);
+    }
+
+    /// Rebuilds rows from `entries`, keeping their current order when frozen.
+    fn rebuild_with(&mut self, freeze: bool) {
+        let out = compute_rows(self.input(freeze));
         self.apply(out);
     }
 
@@ -579,6 +587,8 @@ struct RebuildInput {
     show_system: bool,
     sort_col: usize,
     sort_desc: bool,
+    /// Keep the entries' existing order instead of sorting.
+    freeze: bool,
 }
 
 struct RebuildOutput {
@@ -611,22 +621,24 @@ fn compute_rows(input: RebuildInput) -> RebuildOutput {
 
     let (col, desc) = (input.sort_col, input.sort_desc);
     let dir_sizes = &input.dir_sizes;
-    rows.sort_by(|&a, &b| {
-        let (x, y) = (&entries[a], &entries[b]);
-        // Folders always come first, as in Explorer.
-        y.is_dir.cmp(&x.is_dir).then_with(|| {
-            let size = |e: &Entry| if e.is_dir { dir_sizes.get(&e.key()).copied().unwrap_or(e.size) } else { e.size };
-            let ord = match col {
-                COL_MODIFIED => x.modified.cmp(&y.modified),
-                // The folder where the column shows one (search, Recycle Bin).
-                COL_TYPE => x.dir().cmp(&y.dir()).then_with(|| x.ext.cmp(&y.ext)),
-                COL_SIZE => size(x).cmp(&size(y)),
-                _ => Ordering::Equal,
-            }
-            .then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()));
-            if desc { ord.reverse() } else { ord }
-        })
-    });
+    if !input.freeze {
+        rows.sort_by(|&a, &b| {
+            let (x, y) = (&entries[a], &entries[b]);
+            // Folders always come first, as in Explorer.
+            y.is_dir.cmp(&x.is_dir).then_with(|| {
+                let size = |e: &Entry| if e.is_dir { dir_sizes.get(&e.key()).copied().unwrap_or(e.size) } else { e.size };
+                let ord = match col {
+                    COL_MODIFIED => x.modified.cmp(&y.modified),
+                    // The folder where the column shows one (search, Recycle Bin).
+                    COL_TYPE => x.dir().cmp(&y.dir()).then_with(|| x.ext.cmp(&y.ext)),
+                    COL_SIZE => size(x).cmp(&size(y)),
+                    _ => Ordering::Equal,
+                }
+                .then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()));
+                if desc { ord.reverse() } else { ord }
+            })
+        });
+    }
 
     // Characters of the longest name, for the width of the name column.
     let longest = rows.iter().map(|&i| entries[i].shown(true).chars().count()).max().unwrap_or(0);
@@ -640,7 +652,9 @@ fn compute_rows(input: RebuildInput) -> RebuildOutput {
     // Stable sort by group keeps the column order inside each group.
     let group = input.group;
     let mut keyed: Vec<((u32, String), usize)> = rows.into_iter().map(|i| (group.key(&entries[i]), i)).collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    if !input.freeze {
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    }
     let (mut out_rows, mut row_disp) = (Vec::new(), Vec::new());
     let mut last: Option<(u32, String)> = None;
     for (key, i) in keyed {
@@ -824,6 +838,13 @@ pub fn confirm_bulk(
 
 /// Copies or moves dropped files into `dest`, following Explorer's rules.
 pub fn drop_files(paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &mut App) {
+    // A drop changes the destination folder (or archive listing).
+    read_ahead_invalidate_with_children(&dest);
+    for p in &paths {
+        if let Some(parent) = p.parent() {
+            read_ahead_invalidate(parent);
+        }
+    }
     // Dropped on the Recycle Bin.
     if crate::trash::is_trash(&dest) && !paths.is_empty() {
         if paths.iter().all(|p| on_disk(p)) {
@@ -944,6 +965,134 @@ impl Pending {
 const WATCH_RETRY: Duration = Duration::from_secs(10);
 /// A network folder is read again this often: shares may not tell.
 const WATCH_POLL: Duration = Duration::from_secs(30);
+
+/// How long a watcher-changed entry counts as "changing now".
+const CHANGING_NOW_TTL: Duration = Duration::from_secs(5);
+/// The "changing now" badge tracks at most this many names.
+const CHANGING_NOW_MAX: usize = 32;
+
+#[derive(Clone, Debug)]
+struct ChangingEntry {
+    name: String,
+    at: Instant,
+}
+
+/// Records a watcher change for the "changing now" badge (one entry per name,
+/// newest last, capped).
+fn note_changing_now(entries: &mut Vec<ChangingEntry>, name: String, at: Instant) {
+    let key = crate::util::name_key(&name);
+    entries.retain(|e| crate::util::name_key(&e.name) != key);
+    entries.push(ChangingEntry { name, at });
+    if entries.len() > CHANGING_NOW_MAX {
+        let excess = entries.len() - CHANGING_NOW_MAX;
+        entries.drain(..excess);
+    }
+}
+
+/// Names still considered changing at `now`.
+fn active_changing_names_at(entries: &[ChangingEntry], now: Instant) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| now.saturating_duration_since(e.at) < CHANGING_NOW_TTL)
+        .map(|e| e.name.clone())
+        .collect()
+}
+
+/// Drops expired "changing now" entries; true when something was removed.
+fn prune_changing_now(entries: &mut Vec<ChangingEntry>, now: Instant) -> bool {
+    let before = entries.len();
+    entries.retain(|e| now.saturating_duration_since(e.at) < CHANGING_NOW_TTL);
+    entries.len() != before
+}
+
+/// Read-ahead cache of folder listings: small LRU with a short TTL so a
+/// folder opened right after resting on it appears immediately while a quiet
+/// refresh still reads the disk again.
+const READ_AHEAD_MAX: usize = 12;
+const READ_AHEAD_TTL: Duration = Duration::from_secs(15);
+const READ_AHEAD_DELAY: Duration = Duration::from_millis(100);
+
+struct ReadAheadEntry {
+    key: String,
+    entries: Arc<Vec<Entry>>,
+    stored: Instant,
+    used: u64,
+}
+
+struct ReadAheadCache {
+    entries: Vec<ReadAheadEntry>,
+    clock: u64,
+}
+
+static READ_AHEAD: std::sync::Mutex<ReadAheadCache> =
+    std::sync::Mutex::new(ReadAheadCache { entries: Vec::new(), clock: 0 });
+
+fn read_ahead_key(path: &Path) -> String {
+    crate::util::name_key(&path.to_string_lossy())
+}
+
+fn read_ahead_get_at(path: &Path, now: Instant) -> Option<Arc<Vec<Entry>>> {
+    let key = read_ahead_key(path);
+    let mut cache = READ_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = cache.entries.iter().position(|e| e.key == key)?;
+    if now.saturating_duration_since(cache.entries[pos].stored) >= READ_AHEAD_TTL {
+        cache.entries.remove(pos);
+        return None;
+    }
+    let used = cache.clock;
+    cache.clock = used.wrapping_add(1);
+    let entry = &mut cache.entries[pos];
+    entry.used = used;
+    Some(entry.entries.clone())
+}
+
+fn read_ahead_put_at(path: &Path, entries: Arc<Vec<Entry>>, now: Instant) {
+    let key = read_ahead_key(path);
+    let mut cache = READ_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    cache.entries.retain(|e| e.key != key);
+    let used = cache.clock;
+    cache.clock = used.wrapping_add(1);
+    cache.entries.push(ReadAheadEntry { key, entries, stored: now, used });
+    while cache.entries.len() > READ_AHEAD_MAX {
+        let Some((oldest, _)) = cache.entries.iter().enumerate().min_by_key(|(_, e)| e.used) else { break };
+        cache.entries.remove(oldest);
+    }
+}
+
+fn read_ahead_peek(path: &Path) -> bool {
+    read_ahead_get_at(path, Instant::now()).is_some()
+}
+
+fn read_ahead_put(path: &Path, entries: Vec<Entry>) {
+    read_ahead_put_at(path, Arc::new(entries), Instant::now());
+}
+
+fn read_ahead_take(path: &Path) -> Option<Arc<Vec<Entry>>> {
+    let key = read_ahead_key(path);
+    let now = Instant::now();
+    let mut cache = READ_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = cache.entries.iter().position(|e| e.key == key)?;
+    let entry = cache.entries.remove(pos);
+    (now.saturating_duration_since(entry.stored) < READ_AHEAD_TTL).then_some(entry.entries)
+}
+
+fn read_ahead_invalidate(path: &Path) {
+    let key = read_ahead_key(path);
+    READ_AHEAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .retain(|e| e.key != key);
+}
+
+/// Forgets cached listings under `path` (a changed folder or file operation).
+fn read_ahead_invalidate_with_children(path: &Path) {
+    read_ahead_invalidate(path);
+    let mut cache = READ_AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    let prefix = crate::util::name_key(&path.to_string_lossy());
+    let slash = format!("{prefix}{}", std::path::MAIN_SEPARATOR);
+    cache.entries.retain(|e| !e.key.starts_with(&slash));
+}
 
 /// Turns a notify event on `dir` into listing changes. Access events (open,
 /// close without writing) change nothing and are dropped.
@@ -1190,6 +1339,14 @@ pub struct FilePane {
     loading: bool,
     /// Everything query whose results are shown instead of the folder.
     search: Option<String>,
+    /// Search looks inside file contents (`text:` prefix or the toggle).
+    search_content: bool,
+    /// Matched line number and snippet by result path, for content search.
+    search_snippets: HashMap<PathBuf, (usize, String)>,
+    /// Generation of the active search: stale streamed hits are dropped.
+    search_gen: u64,
+    /// Cancellation flag of an in-flight content search.
+    search_cancel: Option<Arc<AtomicBool>>,
     watched: Option<PathBuf>,
     dirty_watch: bool,
     /// True while a large-directory watcher patch runs off the UI thread.
@@ -1201,6 +1358,20 @@ pub struct FilePane {
     /// Background task for large-directory watcher patches (separate from `_rebuild_task`
     /// so changing filter/sort never cancels an in-flight watcher patch).
     _patch_task: Option<Task<()>>,
+    /// Keep the current visual row order on watcher updates and append new
+    /// entries at the end instead of sorting under the cursor (Alt+F).
+    freeze_order: bool,
+    /// The pane shows a plain local folder (not home, trash, cloud, archive):
+    /// writable archive files in it accept dropped files.
+    archive_drops_enabled: bool,
+    /// Names changed by watcher events in the last few seconds, newest last.
+    changing_now: Vec<ChangingEntry>,
+    /// Prunes `changing_now` and repaints once the entries expire.
+    _changing_task: Option<Task<()>>,
+    /// Subdirectory hovering/keyboard selection is about to pre-read.
+    read_ahead_target: Option<PathBuf>,
+    /// Debounced background pre-read of `read_ahead_target`.
+    _read_ahead_task: Option<Task<()>>,
     _watcher: Option<notify::RecommendedWatcher>,
     _watch_task: Option<Task<()>>,
     /// The folder read again every WATCH_POLL when it is on a network share
@@ -1356,12 +1527,22 @@ impl FilePane {
             reveal: true,
             loading: false,
             search: None,
+            search_content: false,
+            search_snippets: HashMap::new(),
+            search_gen: 0,
+            search_cancel: None,
             watched: None,
             dirty_watch: false,
             patch_busy: false,
             patch_gen: 0,
             pending_watch_patch: Vec::new(),
             _patch_task: None,
+            freeze_order: false,
+            archive_drops_enabled: false,
+            changing_now: Vec::new(),
+            _changing_task: None,
+            read_ahead_target: None,
+            _read_ahead_task: None,
             _watcher: None,
             _watch_task: None,
             polled: None,
@@ -1861,7 +2042,11 @@ impl FilePane {
 
     pub fn title(&self) -> String {
         match &self.search {
-            Some(q) => trf("Поиск: {}", &[&q]),
+            Some(q) => {
+                let (prefixed, stripped) = crate::content_search::parse_query(q);
+                let shown = if prefixed { stripped.as_str() } else { q.as_str() };
+                trf("Поиск: {}", &[&shown])
+            }
             None => fs::shown_name(&self.path),
         }
     }
@@ -1870,7 +2055,8 @@ impl FilePane {
     /// query returns to the folder.
     pub fn search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         let query = query.trim().to_string();
-        if query.is_empty() {
+        let (prefixed, stripped) = crate::content_search::parse_query(&query);
+        if query.is_empty() || (prefixed && stripped.is_empty()) {
             self.leave_search(cx);
         } else {
             let already_searching = self.search.is_some();
@@ -1896,14 +2082,78 @@ impl FilePane {
         self.focus(window, cx);
     }
 
+    fn cancel_content_search(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Whether the active search looks inside file contents.
+    fn content_search_active(&self) -> bool {
+        match &self.search {
+            Some(q) => {
+                let (prefixed, _) = crate::content_search::parse_query(q);
+                prefixed || self.search_content
+            }
+            None => self.search_content,
+        }
+    }
+
+    /// Toggles "search inside files" for the active query, re-running it.
+    fn toggle_content_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.search.clone() else {
+            return;
+        };
+        let (prefixed, stripped) = crate::content_search::parse_query(&current);
+        if prefixed {
+            // Dropping the `text:` prefix switches back to a name search.
+            self.search_content = false;
+            self.search = Some(stripped);
+        } else {
+            self.search_content = !self.search_content;
+        }
+        if self.search.as_deref().is_none_or(|q| q.trim().is_empty()) {
+            self.leave_search(cx);
+        } else if let Some(query) = self.search.clone() {
+            self.run_search(query, true, cx);
+        }
+        self.focus(window, cx);
+    }
+
+    /// Clears the list and shows a search error (keeps the pane focused).
+    fn fail_search(&mut self, message: String, fresh: bool, cx: &mut Context<Self>) {
+        self.cancel_content_search();
+        self.search_snippets.clear();
+        self.loading = false;
+        self.error = Some(message);
+        self.listing.entries = Arc::new(Vec::new());
+        self.invalidate_lines();
+        self.after_rebuild(None, None, fresh, fresh, fresh, cx);
+        cx.emit(PaneEvent::Listed);
+        cx.notify();
+    }
+
     fn run_search(&mut self, query: String, fresh: bool, cx: &mut Context<Self>) {
         self.loading = true;
         self.fresh = fresh;
         self.reveal = fresh;
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.cancel_content_search();
+        let generation = self.search_gen;
+        let (prefixed, stripped) = crate::content_search::parse_query(&query);
+        if prefixed || self.search_content {
+            let content_query = if prefixed { stripped } else { query };
+            self.run_content_search(content_query, generation, fresh, cx);
+            return;
+        }
+        self.search_snippets.clear();
         let reply = everything::search(query, self.path.clone(), crate::settings::General::get(cx).search_engine());
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let result = reply.await.unwrap_or_else(|_| Err(tr("поиск прерван").into()));
             let _ = this.update(cx, |this, cx| {
+                if this.search_gen != generation {
+                    return;
+                }
                 let result = result.map_err(|e| std::io::Error::other(trf("Поиск: {}", &[&crate::i18n::say(&e)])));
                 this.apply_listing(result.map(|e| (e, None)), cx);
             });
@@ -1912,7 +2162,155 @@ impl FilePane {
         cx.notify();
     }
 
+    /// Streams content-search hits into the listing, keeping a snippet per
+    /// matched file for the rows.
+    fn run_content_search(&mut self, query: String, generation: u64, fresh: bool, cx: &mut Context<Self>) {
+        let root = match fs::local_folder(&self.path) {
+            Some(root) => root,
+            None => {
+                let msg = tr("Поиск по содержимому работает только в обычных папках");
+                self.fail_search(trf("Поиск: {}", &[&msg]), fresh, cx);
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = Some(cancel.clone());
+        let options = crate::content_search::SearchOptions::default();
+        let rx = match crate::content_search::spawn(root, query, options, cancel.clone()) {
+            Ok(rx) => rx,
+            Err(e) => {
+                self.fail_search(trf("Поиск: {}", &[&e]), fresh, cx);
+                return;
+            }
+        };
+        // Streaming results replace the previous list right away.
+        self.search_snippets.clear();
+        self.error = None;
+        let keep = self.cursor_entry().map(|e| e.key());
+        self.listing.entries = Arc::new(Vec::new());
+        self.after_rebuild(keep, None, false, false, false, cx);
+        self.invalidate_lines();
+        cx.emit(PaneEvent::Changed);
+        cx.notify();
+
+        self._load_task = Some(cx.spawn(async move |this, cx| {
+            use futures::StreamExt as _;
+            let mut rx = rx;
+            let mut batch: Vec<crate::content_search::ContentHit> = Vec::new();
+            let mut first = true;
+            let mut last_flush = Instant::now();
+            loop {
+                let next = rx.next().await;
+                let done = next.is_none();
+                if let Some(hit) = next {
+                    batch.push(hit);
+                }
+                if !done {
+                    while batch.len() < 128 {
+                        match rx.try_recv() {
+                            Ok(hit) => batch.push(hit),
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let flush =
+                    done || first || batch.len() >= 16 || last_flush.elapsed() >= Duration::from_millis(60);
+                if flush && (!batch.is_empty() || done) {
+                    let hits = std::mem::take(&mut batch);
+                    last_flush = Instant::now();
+                    if !hits.is_empty() {
+                        let is_first = first;
+                        // Metadata and path reconstruction stay off the UI thread.
+                        let converted = cx
+                            .background_spawn(async move {
+                                hits.into_iter()
+                                    .map(|hit| {
+                                        let page_path = hit.path.clone();
+                                        let mut entry = fs::entry_of(&hit.path).unwrap_or_else(|| {
+                                            let hidden = hit
+                                                .path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .is_some_and(|n| n.starts_with('.'));
+                                            let meta = std::fs::metadata(&hit.path).ok();
+                                            let size = meta.as_ref().map_or(0, |m| m.len());
+                                            let modified = meta.and_then(|m| m.modified().ok());
+                                            Entry::found(hit.path.clone(), false, hidden, size, modified)
+                                        });
+                                        if entry.dir().is_none()
+                                            && let Some(parent) = page_path.parent()
+                                        {
+                                            entry.set_dir(parent.to_path_buf());
+                                        }
+                                        if entry.full().is_none()
+                                            && entry.dir().map(|d| d.join(&entry.name)).as_deref()
+                                                != Some(page_path.as_path())
+                                        {
+                                            entry.set_full(Some(page_path));
+                                        }
+                                        (entry, hit.line_no, hit.snippet)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .await;
+                        let applied = this.update(cx, |this, cx| {
+                            if this.search_gen != generation {
+                                return false;
+                            }
+                            let keep = this.cursor_entry().map(|e| e.key());
+                            let mut entries = (*this.listing.entries).clone();
+                            let mut added = false;
+                            for (entry, line_no, snippet) in converted {
+                                let key = this.entry_path(&entry);
+                                if this.search_snippets.contains_key(&key) {
+                                    continue;
+                                }
+                                this.search_snippets.insert(key, (line_no, snippet));
+                                entries.push(entry);
+                                added = true;
+                            }
+                            if added {
+                                this.error = None;
+                                this.listing.entries = Arc::new(entries);
+                                if is_first {
+                                    this.after_rebuild(keep, None, fresh, fresh, fresh, cx);
+                                } else {
+                                    this.after_rebuild(keep, None, false, false, false, cx);
+                                }
+                            }
+                            true
+                        });
+                        if applied.unwrap_or(false) {
+                            if is_first {
+                                first = false;
+                            }
+                        } else {
+                            return;
+                        }
+                    }
+                    if done {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.search_gen != generation {
+                                return;
+                            }
+                            this.loading = false;
+                            if first {
+                                this.after_rebuild(None, None, false, false, false, cx);
+                            }
+                            cx.emit(PaneEvent::Listed);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+
     pub fn leave_search(&mut self, cx: &mut Context<Self>) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.cancel_content_search();
+        self.search_snippets.clear();
         if self.search.take().is_some() {
             self.load(self.path.clone(), true, cx);
         }
@@ -2024,6 +2422,8 @@ impl FilePane {
 
     /// Re-reads the current folder, keeping the selection and the view.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        // A file operation or watcher rescan invalidates pre-read listings.
+        read_ahead_invalidate_with_children(&self.path);
         // Finished moves/renames re-key their tags before the listing refreshes.
         crate::tags::apply_pending(cx);
         // A new folder is still loading: read it once more afterwards, the
@@ -2043,9 +2443,31 @@ impl FilePane {
     }
 
     fn load(&mut self, path: PathBuf, fresh: bool, cx: &mut Context<Self>) {
+        let folder_changed = !crate::util::path_eq(&self.path, &path);
+        if folder_changed {
+            self.freeze_order = false;
+            self.changing_now.clear();
+            self._changing_task = None;
+            self.read_ahead_target = None;
+            self._read_ahead_task = None;
+        }
+        let cached = if fresh && !crate::downloads_ui::is_page(&path) && !crate::disk_usage::is_page(&path) {
+            read_ahead_take(&path)
+        } else {
+            None
+        };
         // Opening a folder ends a search.
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.cancel_content_search();
+        self.search_snippets.clear();
         self.search = None;
         self.path = path.clone();
+        self.archive_drops_enabled = fs::archive::split(&path).is_none()
+            && on_disk(&path)
+            && !fs::is_home(&path)
+            && !crate::trash::is_trash(&path)
+            && !crate::gvfs::is_uri(&path)
+            && !crate::cloud_vfs::is_cloud(&path);
         if !crate::downloads_ui::is_page(&path) {
             self.downloads_view = None;
         } else if self.downloads_view.is_none() {
@@ -2112,18 +2534,39 @@ impl FilePane {
             self.cursor = None;
             self.anchor = None;
         }
+        let had_cache = cached.is_some();
+        if let Some(entries) = cached {
+            self.loading = false;
+            self.error = None;
+            self.offline_banner = None;
+            self.refresh_git(cx);
+            self.listing.entries = Arc::new(entries.as_ref().clone());
+            self.listing.rebuild_with(self.freeze_order);
+            let select = self.pending_select.take();
+            let last_row = self.last_row.take();
+            self.finish_rebuild(select, last_row, true, true, true, cx);
+            self.compute_sizes(cx);
+            self.shown += 1;
+            self.adapt_timeline(cx);
+            self.adapt_view(cx);
+            cx.emit(PaneEvent::Listed);
+            // The folder is open; the quiet refresh keeps cursor and selection.
+            self.fresh = false;
+            self.reveal = false;
+        }
         let is_net = (fs::is_network(&path) || crate::gvfs::is_uri(&path)) && !crate::trash::is_trash(&path);
         self.sizes_local = !is_net;
+        let bg_path = path.clone();
         let listing = cx.background_spawn(async move {
-            match fs::list_dir(&path) {
+            match fs::list_dir(&bg_path) {
                 Ok(entries) => {
                     if is_net {
-                        crate::netcache::save(&path, &entries);
+                        crate::netcache::save(&bg_path, &entries);
                     }
                     Ok((entries, None))
                 }
                 Err(err) => {
-                    if is_net && let Some(cached) = crate::netcache::load(&path) {
+                    if is_net && let Some(cached) = crate::netcache::load(&bg_path) {
                         let (entries, banner) = cached.into_listing();
                         Ok((entries, Some(banner)))
                     } else {
@@ -2132,9 +2575,18 @@ impl FilePane {
                 }
             }
         });
+        let load_path = path;
         self._load_task = Some(cx.spawn(async move |this, cx| {
             let result = listing.await;
-            let _ = this.update(cx, |this, cx| this.apply_listing(result, cx));
+            let _ = this.update(cx, |this, cx| {
+                if had_cache {
+                    // Cached rows are on screen: refresh quietly, keeping the
+                    // cursor and selection.
+                    this.apply_quiet_listing(&load_path, result, cx);
+                } else {
+                    this.apply_listing(result, cx);
+                }
+            });
         }));
         self.watch(cx);
         cx.emit(PaneEvent::Changed);
@@ -2217,6 +2669,37 @@ impl FilePane {
         }
     }
 
+    /// Applies a fresh read of a folder that was shown at once from the
+    /// read-ahead cache: keep the cursor and selection instead of treating the
+    /// listing as a newly opened folder.
+    fn apply_quiet_listing(
+        &mut self,
+        path: &Path,
+        result: std::io::Result<(Vec<Entry>, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::util::path_eq(&self.path, path) || self.search.is_some() {
+            return;
+        }
+        match result {
+            Ok((entries, banner)) => {
+                self.loading = false;
+                self.error = None;
+                self.offline_banner = banner;
+                let keep = self.cursor_entry().map(|e| e.key());
+                let last_row = self.cursor;
+                self.listing.entries = Arc::new(entries);
+                self.after_rebuild(keep, last_row, false, false, false, cx);
+                self.compute_sizes(cx);
+                cx.emit(PaneEvent::Listed);
+            }
+            Err(e) => {
+                self.loading = false;
+                self.apply_listing(Err(e), cx);
+            }
+        }
+    }
+
     /// Rebuilds rows and restores selection and cursor after any change to
     /// the entries, the filter or the hidden-files flag.
     fn after_rebuild(
@@ -2230,14 +2713,15 @@ impl FilePane {
     ) {
         self.rebuild_rev = self.rebuild_rev.wrapping_add(1);
         if self.listing.entries.len() < ASYNC_REBUILD_MIN {
+
             self._rebuild_task = None;
-            self.listing.rebuild();
+            self.listing.rebuild_with(self.freeze_order);
             self.finish_rebuild(cursor_name, fallback_row, select_first, reveal, fresh, cx);
             return;
         }
         // Big folder: sort on a worker; the rows on screen stay until then.
         let rev = self.rebuild_rev;
-        let input = self.listing.input();
+        let input = self.listing.input(self.freeze_order);
         self._rebuild_task = Some(cx.spawn(async move |this, cx| {
             let out = cx.background_spawn(async move { compute_rows(input) }).await;
             let _ = this.update(cx, |this, cx| {
@@ -2437,6 +2921,15 @@ impl FilePane {
             self.dirty_watch = true;
             return;
         }
+        // Watcher changes invalidate pre-read listings and mark the changed
+        // files as "changing now".
+        read_ahead_invalidate(dir);
+        for (name, _) in &changed {
+            read_ahead_invalidate(&dir.join(name));
+        }
+        let changed_names: Vec<String> =
+            changed.iter().filter(|(_, e)| e.is_some()).map(|(n, _)| n.clone()).collect();
+        self.record_changing_now(changed_names, cx);
         if self.patch_busy {
             if self.pending_watch_patch.len().saturating_add(changed.len()) > WATCH_PATCH_MAX {
                 // Burst overflowed the bounded queue: drop pending incremental work and rescan.
@@ -2464,9 +2957,10 @@ impl FilePane {
             let pgen = self.patch_gen;
             let base_entries = self.listing.entries.clone();
             let dir_owned = dir.to_path_buf();
+            let frozen = self.freeze_order;
             self._patch_task = Some(cx.spawn(async move |this, cx| {
                 let new_entries = cx
-                    .background_spawn(async move { Arc::new(apply_watch_patch(&base_entries, changed)) })
+                    .background_spawn(async move { Arc::new(apply_watch_patch_mode(&base_entries, changed, frozen)) })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.patch_gen != pgen || !crate::util::path_eq(&this.path, &dir_owned) || this.search.is_some() {
@@ -2502,9 +2996,26 @@ impl FilePane {
         for (n, e) in changed {
             latest.insert(crate::util::name_key(&n), e);
         }
+        let frozen = self.freeze_order;
         let entries = Arc::make_mut(&mut self.listing.entries);
-        entries.retain(|e| !latest.contains_key(&crate::util::name_key(e.key_ref().as_ref())));
-        entries.extend(latest.into_values().flatten());
+        if frozen {
+            // Keep existing entries in place; changed ones are replaced where
+            // they stand and brand-new ones go to the end.
+            let mut out = Vec::with_capacity(entries.len() + latest.len());
+            for e in entries.iter() {
+                let key = crate::util::name_key(e.key_ref().as_ref());
+                match latest.remove(&key) {
+                    Some(Some(new_e)) => out.push(new_e),
+                    Some(None) => {}
+                    None => out.push(e.clone()),
+                }
+            }
+            out.extend(latest.into_values().flatten());
+            *entries = out;
+        } else {
+            entries.retain(|e| !latest.contains_key(&crate::util::name_key(e.key_ref().as_ref())));
+            entries.extend(latest.into_values().flatten());
+        }
         self.after_rebuild(keep, last_row, false, false, false, cx);
         if !self.sizes_busy && self.listing.entries.iter().any(|e| e.is_dir && !e.link && !self.listing.dir_sizes.contains_key(&e.key())) {
             self.compute_sizes(cx);
@@ -2677,6 +3188,7 @@ impl FilePane {
         self.cursor = Some(row);
         self.refresh_sel_stats();
         self.reveal_row(row, cx);
+        self.schedule_read_ahead(Some(row), cx);
         cx.emit(PaneEvent::Changed);
         cx.notify();
     }
@@ -2747,9 +3259,9 @@ impl FilePane {
         let (x0, x1) = (band.start.x.min(band.cur.x), band.start.x.max(band.cur.x));
         let (y0, y1) = (band.start.y.min(band.cur.y), band.start.y.max(band.cur.y));
         let level = self.level();
-        let line_h = px(level.cell_h);
-        let first = (f32::from(y0) / level.cell_h).floor().max(0.) as usize;
-        let last = (f32::from(y1) / level.cell_h).floor().max(0.) as usize;
+        let row_h = self.row_height();
+        let first = (f32::from(y0) / row_h).floor().max(0.) as usize;
+        let last = (f32::from(y1) / row_h).floor().max(0.) as usize;
         let mut rows: Vec<usize> = Vec::new();
         if self.in_timeline() {
             rows = self.timeline_band((f32::from(x0), f32::from(x1)), (f32::from(y0), f32::from(y1)));
@@ -2775,7 +3287,6 @@ impl FilePane {
                 }
             }
         }
-        let _ = line_h;
         let mut sel = band.base;
         for &r in &rows {
             if let Some(e) = self.listing.entry(r) {
@@ -3232,6 +3743,7 @@ impl FilePane {
         self.cursor_shown = true;
         self.anchor = Some(row);
         self.refresh_sel_stats();
+        self.schedule_read_ahead(Some(row), cx);
         cx.emit(PaneEvent::Changed);
         cx.notify();
     }
@@ -3255,7 +3767,7 @@ impl FilePane {
         let step = if level.kind == ViewKind::Details { 1 } else { self.cols.max(1) };
         let page = {
             let height = self.scroll.0.borrow().base_handle.bounds().size.height;
-            let line_h = px(level.cell_h);
+            let line_h = px(self.row_height());
             ((height / line_h) as usize).saturating_sub(1).max(1) * step
         };
         let target = match (m, self.cursor) {
@@ -3385,6 +3897,129 @@ impl FilePane {
 
     fn on_toggle_hidden(&mut self, _: &ToggleHidden, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_hidden(cx);
+    }
+
+    fn on_toggle_freeze_order(&mut self, _: &ToggleFreezeOrder, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_freeze_order(cx);
+    }
+
+    /// Keeps the current row order on watcher patches (freeze) or returns to
+    /// the active sort order.
+    pub fn toggle_freeze_order(&mut self, cx: &mut Context<Self>) {
+        self.set_freeze_order(!self.freeze_order, cx);
+    }
+
+    pub fn is_order_frozen(&self) -> bool {
+        self.freeze_order
+    }
+
+    fn set_freeze_order(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.freeze_order == on {
+            return;
+        }
+        self.freeze_order = on;
+        let keep = self.cursor_entry().map(|e| e.key());
+        let fallback = self.cursor;
+        if on {
+            // Rewrite the entry order to the order currently on screen so the
+            // frozen rebuild (which skips sorting) keeps every row in place.
+            let mut rank: HashMap<String, usize> = HashMap::with_capacity(self.listing.rows.len());
+            for (pos, &i) in self.listing.rows.iter().enumerate() {
+                if let Some(e) = self.listing.view.get(i) {
+                    rank.entry(e.key()).or_insert(pos);
+                }
+            }
+            let mut entries = self.listing.entries.as_ref().clone();
+            entries.sort_by_key(|e| rank.get(&e.key()).copied().unwrap_or(usize::MAX));
+            self.listing.entries = Arc::new(entries);
+        }
+        self.after_rebuild(keep, fallback, false, false, false, cx);
+        cx.emit(PaneEvent::Changed);
+    }
+
+    /// Records watcher-changed names for the "changing now" badge and keeps
+    /// repainting until they expire.
+    fn record_changing_now(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for name in names {
+            note_changing_now(&mut self.changing_now, name, now);
+        }
+        self._changing_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                let keep_going = this.update(cx, |this, cx| {
+                    if prune_changing_now(&mut this.changing_now, Instant::now()) {
+                        cx.notify();
+                    }
+                    !this.changing_now.is_empty()
+                });
+                if !keep_going.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn active_changing_now(&self) -> Vec<String> {
+        active_changing_names_at(&self.changing_now, Instant::now())
+    }
+
+    fn is_read_ahead_dir(&self, path: &Path) -> bool {
+        on_disk(path)
+            && !fs::is_home(path)
+            && !fs::is_network(path)
+            && !crate::gvfs::is_uri(path)
+            && !crate::trash::is_trash(path)
+            && !crate::cloud_vfs::is_cloud(path)
+            && fs::archive::split(path).is_none()
+    }
+
+    /// Debounced background pre-read of the folder under the hover or cursor.
+    fn schedule_read_ahead(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        let target = row
+            .and_then(|r| self.listing.entry(r))
+            .filter(|e| e.is_dir && !e.link && !self.in_trash())
+            .map(|e| self.entry_path(e))
+            .filter(|p| self.is_read_ahead_dir(p));
+        let target = target.filter(|_| self.is_read_ahead_dir(&self.path));
+        if target == self.read_ahead_target {
+            return;
+        }
+        self.read_ahead_target = target.clone();
+        self._read_ahead_task = None;
+        let Some(path) = target else { return };
+        if read_ahead_peek(&path) {
+            return;
+        }
+        self._read_ahead_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(READ_AHEAD_DELAY).await;
+            let still = this
+                .update(cx, |this, _| this.read_ahead_target.as_deref() == Some(path.as_path()))
+                .unwrap_or(false);
+            if !still {
+                return;
+            }
+            let read_path = path.clone();
+            let entries = cx.background_spawn(async move { fs::list_dir(&read_path).ok() }).await;
+            if let Some(entries) = entries {
+                let _ = this.update(cx, |this, _| {
+                    if this.read_ahead_target.as_deref() == Some(path.as_path()) {
+                        read_ahead_put(&path, entries);
+                    }
+                });
+            }
+        }));
+    }
+
+    fn cancel_read_ahead_for(&mut self, path: &Path) {
+        if self.read_ahead_target.as_deref() == Some(path) {
+            self.read_ahead_target = None;
+            self._read_ahead_task = None;
+        }
     }
 
     /// Flips the "hidden files" setting; every pane follows it (`sync_hidden`).
@@ -3628,6 +4263,14 @@ impl FilePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(dest) = &dest {
+            read_ahead_invalidate_with_children(dest);
+        }
+        for p in &paths {
+            if let Some(parent) = p.parent() {
+                read_ahead_invalidate(parent);
+            }
+        }
         let label = {
             let first = paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if paths.len() > 1 { format!("{first} (+{})", paths.len() - 1) } else { first }
@@ -3986,7 +4629,7 @@ impl FilePane {
         }
         // Entries of an archive are removed by rewriting it: only zip and tar can.
         if paths.iter().any(|p| fs::archive::is_inside(p))
-            && !paths.iter().all(|p| fs::archive::split(p).is_some_and(|(arc, _)| fs::archive::writable(&arc)))
+            && !paths.iter().all(|p| fs::archive::split(p).is_some_and(|(arc, _)| fs::archive::rewritable(&arc)))
         {
             window.push_notification(tr("архив этого формата открыт только для чтения: изменять его можно только в zip и tar"), cx);
             return;
@@ -4192,7 +4835,7 @@ impl FilePane {
                 window.push_notification(tr("Облако не поддерживает это действие здесь"), cx);
                 return;
             }
-            if fs::archive::split(&path).is_some_and(|(arc, inner)| !inner.is_empty() && !fs::archive::writable(&arc)) {
+            if fs::archive::split(&path).is_some_and(|(arc, inner)| !inner.is_empty() && !fs::archive::rewritable(&arc)) {
                 window.push_notification(tr("архив этого формата открыт только для чтения: изменять его можно только в zip и tar"), cx);
                 return;
             }
@@ -4719,6 +5362,7 @@ impl FilePane {
                 }
                 match result {
                     Ok(()) => {
+                        read_ahead_invalidate_with_children(&dir);
                         if same {
                             this.close_name_dialog(window, cx);
                         }
@@ -4831,7 +5475,7 @@ impl FilePane {
             Some(row) => {
                 let line = self.line_of(row) as f32;
                 let col = if level.kind == ViewKind::Details { 0. } else { (self.listing.disp_of(row) % self.cols.max(1)) as f32 };
-                (col * level.cell_w + crate::ui::sf(40.), (line + 1.) * level.cell_h)
+                (col * level.cell_w + crate::ui::sf(40.), (line + 1.) * self.row_height())
             }
             None => (40., 40.),
         };
@@ -5165,6 +5809,91 @@ impl FilePane {
         )
     }
 
+    /// Compact strip under the pane header: content-search toggle, clickable
+    /// freeze-order pill and subtle "changing now" indicator. None when all
+    /// are inactive.
+    fn render_pane_badges(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let changing = self.active_changing_now();
+        if !self.freeze_order && changing.is_empty() && self.search.is_none() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (primary, warning, muted, border, hover) =
+            (theme.primary, theme.warning, theme.muted_foreground, theme.border, theme.list_hover);
+        let mut row = h_flex()
+            .id("pane-badges")
+            .flex_shrink_0()
+            .px_3()
+            .py_0p5()
+            .gap_1p5()
+            .items_center()
+            .text_xs();
+        if self.search.is_some() {
+            let content = self.content_search_active();
+            row = row.child(
+                div()
+                    .id("content-search-toggle")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if content { primary.opacity(0.4) } else { border })
+                    .when(content, |d| d.bg(primary.opacity(0.14)).text_color(primary))
+                    .when(!content, |d| d.text_color(muted).hover(move |s| s.bg(hover)))
+                    .child(Icon::new(Lucide::FileText).size_3())
+                    .child(tr("В тексте"))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tr(
+                            "Искать внутри файлов (можно начать запрос с text:)",
+                        ))
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_content_search(window, cx))),
+            );
+        }
+        if self.freeze_order {
+            row = row.child(
+                div()
+                    .id("freeze-order-pill")
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(primary.opacity(0.14))
+                    .text_color(primary)
+                    .child(tr("Порядок закреплён"))
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tr("Порядок строк закреплён — нажмите, чтобы снять"))
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_freeze_order(cx))),
+            );
+        }
+        if !changing.is_empty() {
+            let count = changing.len();
+            let names = changing.join("\n");
+            row = row.child(
+                div()
+                    .id("changing-now-badge")
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .bg(warning.opacity(0.16))
+                    .text_color(warning)
+                    .child(trf("Меняются: {}", &[&count]))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(SharedString::from(names.clone()))
+                            .build(window, cx)
+                    }),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
     // ---- rendering --------------------------------------------------------
 
     pub fn sort_state(&self) -> (usize, bool) {
@@ -5181,6 +5910,7 @@ impl FilePane {
         if col <= COL_SIZE && (self.listing.sort_col != col || self.listing.sort_desc != desc) {
             self.listing.sort_col = col;
             self.listing.sort_desc = desc;
+            self.freeze_order = false;
             let keep = self.cursor_entry().map(|e| e.key());
             self.after_rebuild(keep, None, false, true, false, cx);
         }
@@ -5193,6 +5923,7 @@ impl FilePane {
 
     pub fn sort_as(&mut self, col: usize, desc: bool, cx: &mut Context<Self>) {
         (self.listing.sort_col, self.listing.sort_desc) = (col, desc);
+        self.freeze_order = false;
         let keep = self.cursor_entry().map(|e| e.key());
         self.after_rebuild(keep, None, false, true, false, cx);
     }
@@ -5204,6 +5935,7 @@ impl FilePane {
             self.listing.sort_col = col;
             self.listing.sort_desc = false;
         }
+        self.freeze_order = false;
         let keep = self.cursor_entry().map(|e| e.key());
         self.after_rebuild(keep, None, false, true, false, cx);
     }
@@ -5487,6 +6219,13 @@ impl FilePane {
         let dragged = self.dragged_for(e, selected, selection);
         // Nothing is put into a folder that lies in the Recycle Bin.
         let is_dir = e.is_dir && !self.in_trash();
+        // Writable archive files (zip, 7z, tar) accept dropped files too.
+        let accepts_archive_drop = self.archive_drops_enabled
+            && !e.is_dir
+            && !self.in_trash()
+            && fs::archive::writable_name(&e.name_lower);
+        let accepts_drop = is_dir || accepts_archive_drop;
+        let hover_path = path.clone();
         let (drop_dir, ext_dir, spring_dir1, spring_dir2) =
             (path.clone(), path.clone(), path.clone(), path);
         el.on_mouse_down(
@@ -5525,26 +6264,29 @@ impl FilePane {
             }),
         )
         .when(drag, |d| drag_source(d, dragged))
-        // Folders accept drops and spring-open after hovering a drag for ~600 ms.
-        .when(is_dir, |d| {
+        // Folders and writable archives accept drops; folders also spring-open
+        // after hovering a drag for ~600 ms.
+        .when(accepts_drop, |d| {
             d.drag_over::<DraggedFiles>(move |style, _, _, _| style.bg(drop_bg))
                 .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
-                .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
-                    if ev.bounds.contains(&ev.event.position) {
-                        if !ev.drag(cx).paths.iter().any(|p| crate::util::path_eq(p, &spring_dir1)) {
-                            this.arm_spring_folder(spring_dir1.clone(), window, cx);
+                .when(is_dir, |d| {
+                    d.on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                        if ev.bounds.contains(&ev.event.position) {
+                            if !ev.drag(cx).paths.iter().any(|p| crate::util::path_eq(p, &spring_dir1)) {
+                                this.arm_spring_folder(spring_dir1.clone(), window, cx);
+                            }
+                        } else if this.spring_target.as_ref() == Some(&spring_dir1) {
+                            this.clear_spring();
                         }
-                    } else if this.spring_target.as_ref() == Some(&spring_dir1) {
-                        this.clear_spring();
-                    }
-                }))
-                .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
-                    if ev.bounds.contains(&ev.event.position) {
-                        this.arm_spring_folder(spring_dir2.clone(), window, cx);
-                    } else if this.spring_target.as_ref() == Some(&spring_dir2) {
-                        this.clear_spring();
-                    }
-                }))
+                    }))
+                    .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                        if ev.bounds.contains(&ev.event.position) {
+                            this.arm_spring_folder(spring_dir2.clone(), window, cx);
+                        } else if this.spring_target.as_ref() == Some(&spring_dir2) {
+                            this.clear_spring();
+                        }
+                    }))
+                })
                 .on_drop(cx.listener(move |this, d: &DraggedFiles, window, cx| {
                     cx.stop_propagation();
                     this.pending_collapse = None;
@@ -5581,11 +6323,13 @@ impl FilePane {
         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
             if *hovered {
                 this.hovered_row = Some(row);
+                this.schedule_read_ahead(Some(row), cx);
                 this.warm_menu(row, cx);
             } else {
                 if this.hovered_row == Some(row) {
                     this.hovered_row = None;
                 }
+                this.cancel_read_ahead_for(&hover_path);
                 if this.hover_card.as_ref().is_some_and(|h| h.row == row) {
                     this.clear_hover_card(cx);
                 }
@@ -5980,7 +6724,7 @@ impl FilePane {
                 .collect();
         }
 
-        let row_h = px(level.cell_h);
+        let row_h = px(self.row_height());
         let prop_cols = if only_names { Vec::new() } else { crate::prop_chooser::active_columns(cx) };
         if !prop_cols.is_empty() {
             let mut to_fetch: Vec<PathBuf> = Vec::new();
@@ -6058,6 +6802,7 @@ impl FilePane {
                 };
                 let e = self.listing.entry(row)?.clone();
                 let entry_full = self.entry_path(&e);
+                let snippet = self.search_snippets.get(&entry_full).cloned();
                 let tag_dots = crate::tags::tags_of(&entry_full, cx);
                 let prop_vals = self.prop_cache.get(&entry_full).cloned();
                 let selected = self.selected.contains(e.key_ref().as_ref());
@@ -6131,8 +6876,29 @@ impl FilePane {
                                     .min_w_0()
                                     .gap_2()
                                     .overflow_hidden()
+                                    .when(snippet.is_some(), |d| d.flex_1().items_center())
                                     .child(icon)
-                                    .child(name_el_with(&e, disambig.as_deref(), show_targets, true, cx))
+                                    .child({
+                                        let name =
+                                            name_el_with(&e, disambig.as_deref(), show_targets, true, cx);
+                                        match snippet {
+                                            Some((line_no, text)) => v_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .child(name)
+                                                .child(
+                                                    div()
+                                                        .text_size(crate::ui::s(11.))
+                                                        .line_height(crate::ui::s(13.))
+                                                        .text_color(muted)
+                                                        .truncate()
+                                                        .child(format!("L{line_no}: {text}")),
+                                                )
+                                                .into_any_element(),
+                                            None => name.into_any_element(),
+                                        }
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _: &MouseDownEvent, _, _| this.press_on_name = true),
@@ -6253,6 +7019,20 @@ impl FilePane {
             // Not a table; its own sizes are in `timeline.rs`.
             Some(ViewMode::Timeline) => level_at(DEFAULT_GRID_ZOOM).scaled(),
             _ => level_at(self.zoom).scaled(),
+        }
+    }
+
+    /// Row height for the details list in window px: content-search hits
+    /// reserve a second line for the matched line snippet.
+    fn row_height(&self) -> f32 {
+        let level = self.level();
+        if level.kind == ViewKind::Details
+            && !self.search_snippets.is_empty()
+            && self.special != Some(ViewMode::Columns)
+        {
+            level.cell_h.max(crate::ui::sf(44.))
+        } else {
+            level.cell_h
         }
     }
 
@@ -6511,6 +7291,7 @@ impl Render for FilePane {
             .on_action(cx.listener(Self::on_go_forward))
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_toggle_hidden))
+            .on_action(cx.listener(Self::on_toggle_freeze_order))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(|this, _: &OpenInNewWindow, _, cx| {
                 // Selected folders, or the current one when none is selected.
@@ -6683,6 +7464,7 @@ impl Render for FilePane {
             .children(self.render_typeahead(cx))
             .when(!crate::settings::General::get(cx).ui.command_bar, |d| d.child(self.render_canvas_header(cx)))
             .when(!grid && self.special != Some(ViewMode::Columns), |d| d.child(self.render_header(cx)))
+            .children(self.render_pane_badges(cx))
             // Ctrl+wheel changes the view size, as in Explorer.
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 this.clear_hover_card(cx);
@@ -6897,6 +7679,14 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
 }
 
 fn apply_watch_patch(base: &[Entry], changed: Vec<(String, Option<Entry>)>) -> Vec<Entry> {
+    apply_watch_patch_mode(base, changed, false)
+}
+
+/// Applies watcher changes to `base`. With `freeze` existing entries keep
+/// their position and changed ones are replaced in place; brand-new entries
+/// are appended at the end. Without it changed entries collect at the end for
+/// the following sort to place them.
+fn apply_watch_patch_mode(base: &[Entry], changed: Vec<(String, Option<Entry>)>, freeze: bool) -> Vec<Entry> {
     // Coalesce repeated events for the same normalized name, keeping ONLY the last
     // event so a modify followed by delete removes the row and double edits never duplicate.
     let mut latest: HashMap<String, Option<Entry>> = HashMap::with_capacity(changed.len());
@@ -6905,7 +7695,14 @@ fn apply_watch_patch(base: &[Entry], changed: Vec<(String, Option<Entry>)>) -> V
     }
     let mut out = Vec::with_capacity(base.len() + latest.len());
     for e in base {
-        if !latest.contains_key(&crate::util::name_key(e.key_ref().as_ref())) {
+        let key = crate::util::name_key(e.key_ref().as_ref());
+        if freeze {
+            match latest.remove(&key) {
+                Some(Some(new_e)) => out.push(new_e),
+                Some(None) => {}
+                None => out.push(e.clone()),
+            }
+        } else if !latest.contains_key(&key) {
             out.push(e.clone());
         }
     }
@@ -7066,6 +7863,93 @@ mod tests {
     }
 
     #[test]
+    fn changing_now_expires_old_entries_and_caps_the_list() {
+        use super::{
+            CHANGING_NOW_MAX, CHANGING_NOW_TTL, ChangingEntry, active_changing_names_at, note_changing_now,
+            prune_changing_now,
+        };
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let old = now.checked_sub(CHANGING_NOW_TTL + Duration::from_secs(1)).unwrap();
+        let mut entries: Vec<ChangingEntry> = Vec::new();
+        note_changing_now(&mut entries, "old.txt".into(), old);
+        note_changing_now(&mut entries, "old.txt".into(), old);
+        assert_eq!(entries.len(), 1, "the same name stays one entry");
+        note_changing_now(&mut entries, "fresh.txt".into(), now);
+        assert_eq!(active_changing_names_at(&entries, now), vec!["fresh.txt".to_string()]);
+        assert!(prune_changing_now(&mut entries, now));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "fresh.txt");
+        assert!(!prune_changing_now(&mut entries, now));
+        for i in 0..(CHANGING_NOW_MAX + 10) {
+            note_changing_now(&mut entries, format!("f{i}.txt"), now);
+        }
+        assert_eq!(entries.len(), CHANGING_NOW_MAX);
+        assert_eq!(entries.first().unwrap().name, "f10.txt");
+        assert_eq!(entries.last().unwrap().name, format!("f{}.txt", CHANGING_NOW_MAX + 9));
+    }
+
+    #[test]
+    fn read_ahead_cache_hits_expires_and_invalidates() {
+        use super::{
+            READ_AHEAD_TTL, read_ahead_get_at, read_ahead_invalidate, read_ahead_put_at, read_ahead_take,
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let base = std::env::temp_dir().join(format!("folderfox-read-ahead-{}", std::process::id()));
+        let dir = base.join("hit");
+        let entries = vec![crate::fs::Entry::new("a.txt".into(), false, false, 1, None)];
+        let now = Instant::now();
+        read_ahead_put_at(&dir, Arc::new(entries), now);
+        let hit = read_ahead_get_at(&dir, now + Duration::from_secs(5)).expect("cache hit before TTL");
+        assert_eq!(hit.len(), 1);
+        read_ahead_invalidate(&dir);
+        assert!(
+            read_ahead_get_at(&dir, now + Duration::from_secs(5)).is_none(),
+            "invalidation drops the cached listing"
+        );
+        read_ahead_put_at(&dir, Arc::new(Vec::new()), now);
+        assert!(
+            read_ahead_get_at(&dir, now + READ_AHEAD_TTL).is_none(),
+            "entry expires at TTL"
+        );
+        let other = base.join("take");
+        read_ahead_put_at(&other, Arc::new(Vec::new()), now);
+        assert!(read_ahead_take(&other).is_some());
+        assert!(read_ahead_take(&other).is_none());
+    }
+
+    #[test]
+    fn frozen_watch_patch_keeps_order_and_appends_new_entries() {
+        let mk = |name: &str, size: u64| crate::fs::Entry {
+            name: name.into(),
+            name_lower: name.to_lowercase(),
+            is_dir: false,
+            link: false,
+            broken: false,
+            size,
+            modified: None,
+            hidden: false,
+            system: false,
+            ext: "txt".into(),
+            extra: None,
+        };
+        let base = vec![mk("b.txt", 1), mk("d.txt", 2)];
+        let patched = super::apply_watch_patch_mode(
+            &base,
+            vec![
+                ("b.txt".into(), Some(mk("b.txt", 9))),
+                ("a.txt".into(), Some(mk("a.txt", 3))),
+                ("d.txt".into(), None),
+            ],
+            true,
+        );
+        let names: Vec<&str> = patched.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["b.txt", "a.txt"]);
+        assert_eq!(patched[0].size, 9);
+    }
+
+    #[test]
     fn apply_watch_patch_adds_updates_and_removes_entries() {
         let mk = |name: &str, size: u64| crate::fs::Entry {
             name: name.into(),
@@ -7128,6 +8012,7 @@ mod tests {
             show_system: false,
             sort_col: COL_NAME,
             sort_desc: false,
+            freeze: false,
         });
         // Folders first, then by name; hidden left out and not indexed.
         let names: Vec<&str> = out.rows.iter().map(|&i| out.view[i].name.as_str()).collect();
@@ -7413,6 +8298,59 @@ mod grid_cache_tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(result, vec![(1, 0); 3]);
+    }
+
+    #[::gpui::test]
+    fn freeze_order_keeps_rows_and_appends_new_entries(cx: &mut ::gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::General::default());
+            crate::motion::init(cx);
+            crate::place_names::init(cx);
+            crate::tags::init(cx);
+            crate::prop_chooser::init(cx);
+            icons::IconCache::init(cx);
+            crate::preview::ThumbCache::init(cx);
+        });
+        let d = std::env::temp_dir().join(format!("folderfox-freeze-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("b.txt"), "b").unwrap();
+        std::fs::write(d.join("d.txt"), "d").unwrap();
+        let win = cx.add_window(|w, c| FilePane::new(d.clone(), w, c));
+        cx.run_until_parked();
+        let names = |p: &FilePane| {
+            p.listing
+                .rows
+                .iter()
+                .filter_map(|&i| p.listing.view.get(i).map(|e| e.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        win.update(cx, |pane, _, c| {
+            assert_eq!(names(pane), vec!["b.txt", "d.txt"]);
+            pane.toggle_freeze_order(c);
+            assert!(pane.is_order_frozen());
+            std::fs::write(d.join("a.txt"), "a").unwrap();
+            std::fs::write(d.join("c.txt"), "c").unwrap();
+            pane.patch_listing(
+                &d,
+                vec![
+                    ("b.txt".into(), fs::entry_of(&d.join("b.txt"))),
+                    ("a.txt".into(), fs::entry_of(&d.join("a.txt"))),
+                    ("c.txt".into(), fs::entry_of(&d.join("c.txt"))),
+                ],
+                c,
+            );
+            let after = names(pane);
+            assert_eq!(&after[..2], ["b.txt", "d.txt"], "existing rows keep their order");
+            assert!(after[2..].contains(&"a.txt".to_string()) && after[2..].contains(&"c.txt".to_string()));
+            pane.toggle_freeze_order(c);
+            assert!(!pane.is_order_frozen());
+            assert_eq!(names(pane), vec!["a.txt", "b.txt", "c.txt", "d.txt"]);
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[::gpui::test]

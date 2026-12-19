@@ -12,11 +12,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use folderfox_core::treemap;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::assets::IconName as Lucide;
@@ -196,6 +197,32 @@ impl Drop for Scan {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Cleanup(disk_cleanup::Category),
+}
+
+fn category_label(category: disk_cleanup::Category) -> &'static str {
+    match category {
+        disk_cleanup::Category::Big => tr("Крупные файлы"),
+        disk_cleanup::Category::Empty => tr("Пустые папки"),
+        disk_cleanup::Category::Junk => tr("Временный мусор"),
+        disk_cleanup::Category::Leftovers => tr("Хвосты программ"),
+    }
+}
+
+struct CategoryScan {
+    stop: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for CategoryScan {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A place offered on the first page besides the drives.
 struct Spot {
     name: String,
@@ -243,6 +270,12 @@ pub struct DiskView {
     cleaning: bool,
     /// What was moved to the Recycle Bin a moment ago.
     undo: Option<(Vec<PathBuf>, SystemTime, u64, Task<()>)>,
+    tab: Tab,
+    category_items: Vec<disk_cleanup::CleanupEntry>,
+    category_selected: HashSet<PathBuf>,
+    category_loading: bool,
+    category_scan: Option<CategoryScan>,
+    category_gen: u64,
     drives: Vec<fs::DriveInfo>,
     spots: Vec<Spot>,
     dup_set: Arc<HashSet<usize>>,
@@ -288,6 +321,12 @@ impl DiskView {
             cleanup_report: None,
             cleaning: false,
             undo: None,
+            tab: Tab::Overview,
+            category_items: Vec::new(),
+            category_selected: HashSet::new(),
+            category_loading: false,
+            category_scan: None,
+            category_gen: 0,
             drives: Vec::new(),
             spots: Vec::new(),
             dup_set: Arc::default(),
@@ -303,6 +342,12 @@ impl DiskView {
     /// The pane went to another page.
     pub fn show(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.dir = target(path);
+        self.tab = Tab::Overview;
+        self.category_scan = None;
+        self.category_items.clear();
+        self.category_selected.clear();
+        self.category_loading = false;
+        self.category_gen = self.category_gen.wrapping_add(1);
         self.selected.clear();
         self.cursor = None;
         self.hover = None;
@@ -488,6 +533,15 @@ impl DiskView {
 
     /// F5: reads the folder on screen again with everything inside.
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.tab, Tab::Cleanup(_)) {
+            if self.dir.is_some() {
+                self.reload_category(cx);
+            } else {
+                self.load_places(cx);
+            }
+            cx.notify();
+            return;
+        }
         let Some(dir) = self.dir.clone() else {
             self.load_places(cx);
             return;
@@ -497,6 +551,129 @@ impl DiskView {
             None => self.start(dir, None, cx),
         }
         cx.notify();
+    }
+
+    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.category_scan = None;
+        self.category_items.clear();
+        self.category_selected.clear();
+        self.category_loading = false;
+        self.category_gen = self.category_gen.wrapping_add(1);
+        if let Tab::Cleanup(category) = tab
+            && let Some(dir) = self.dir.clone()
+        {
+            self.start_category_scan(dir, category, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_category_scan(&mut self, root: PathBuf, category: disk_cleanup::Category, cx: &mut Context<Self>) {
+        let generation = self.category_gen.wrapping_add(1);
+        self.category_gen = generation;
+        self.category_loading = true;
+        self.category_items.clear();
+        self.category_selected.clear();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_work = stop.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let items = cx
+                .background_spawn(async move { disk_cleanup::scan_category(&root, category, &stop_work) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.category_gen != generation || v.tab != Tab::Cleanup(category) {
+                    return;
+                }
+                v.category_loading = false;
+                v.category_items = items;
+                v.category_scan = None;
+                cx.notify();
+            });
+        });
+        self.category_scan = Some(CategoryScan { stop, _task: task });
+    }
+
+    fn reload_category(&mut self, cx: &mut Context<Self>) {
+        if let (Tab::Cleanup(category), Some(dir)) = (self.tab, self.dir.clone()) {
+            self.start_category_scan(dir, category, cx);
+        }
+    }
+
+    fn select_all_category(&mut self, cx: &mut Context<Self>) {
+        self.category_selected = self.category_items.iter().map(|entry| entry.path.clone()).collect();
+        cx.notify();
+    }
+
+    fn clear_category_selection(&mut self, cx: &mut Context<Self>) {
+        self.category_selected.clear();
+        cx.notify();
+    }
+
+    fn toggle_category_item(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.category_selected.remove(&path) {
+            self.category_selected.insert(path);
+        }
+        cx.notify();
+    }
+
+    fn category_selected_size(&self) -> u64 {
+        self.category_items
+            .iter()
+            .filter(|entry| self.category_selected.contains(&entry.path))
+            .map(|entry| entry.size)
+            .sum()
+    }
+
+    fn clean_category(&mut self, forever: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.dir.clone().filter(|_| !self.cleaning) else {
+            return;
+        };
+        if !matches!(self.tab, Tab::Cleanup(_)) {
+            return;
+        }
+        let selection = self.category_selected.clone();
+        if selection.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = selection.iter().cloned().collect();
+        let home = dirs::home_dir();
+        if paths.iter().any(|p| p.parent().is_none() || Some(p) == home.as_ref()) {
+            window.push_notification(tr("Эту папку целиком удалить нельзя"), cx);
+            return;
+        }
+        let size = self.category_selected_size();
+        let tab = self.tab;
+        self.cleaning = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let plan = cx
+                .background_spawn(async move {
+                    let free = fs::space_of(&root).map(|s| s.0);
+                    disk_cleanup::build_plan(&root, &paths, free)
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |v, cx| {
+                    v.cleaning = false;
+                    if v.dir.as_ref() == Some(&plan.root)
+                        && v.tab == tab
+                        && v.category_selected == selection
+                    {
+                        v.confirm_cleanup(plan, forever, size, window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn delete_action(&mut self, forever: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tab {
+            Tab::Overview => self.delete(forever, window, cx),
+            Tab::Cleanup(_) => self.clean_category(forever, window, cx),
+        }
     }
 
     fn load_places(&mut self, cx: &mut Context<Self>) {
@@ -960,6 +1137,7 @@ impl DiskView {
 
     fn offer_undo(&mut self, gone: Vec<PathBuf>, since: SystemTime, size: u64, cx: &mut Context<Self>) {
         self.selected.clear();
+        self.category_selected.clear();
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO_FOR).await;
             let _ = this.update(cx, |v, cx| {
@@ -995,6 +1173,224 @@ impl DiskView {
         }));
         self.filter = Some(input.clone());
         input
+    }
+
+    fn render_tab(&self, id: ElementId, label: &'static str, target: Tab, cx: &mut Context<Self>) -> Button {
+        Button::new(id)
+            .ghost()
+            .small()
+            .label(label)
+            .selected(self.tab == target)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_tab(target, cx)))
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        h_flex()
+            .h(s(34.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(self.render_tab("du-tab-overview".into(), tr("Обзор"), Tab::Overview, cx))
+            .child(div().w(px(1.)).h(s(16.)).mx_1().bg(border))
+            .children(disk_cleanup::Category::ALL.into_iter().map(|category| {
+                let target = Tab::Cleanup(category);
+                self.render_tab(
+                    ("du-tab-cleanup", category as usize).into(),
+                    category_label(category),
+                    target,
+                    cx,
+                )
+            }))
+    }
+
+    fn render_category_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted) = (theme.border, theme.muted_foreground);
+        let total: u64 = self.category_items.iter().map(|entry| entry.size).sum();
+        let status = if self.category_loading {
+            tr("Сканирование…").to_string()
+        } else {
+            trf("Найдено: {}, {}", &[&self.category_items.len(), &fs::format_size(total)])
+        };
+        h_flex()
+            .h(s(36.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(status))
+            .child(
+                Button::new("du-cat-select-all")
+                    .ghost()
+                    .xsmall()
+                    .label(tr("Выбрать всё"))
+                    .disabled(self.category_loading || self.category_items.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.select_all_category(cx))),
+            )
+            .child(
+                Button::new("du-cat-clear")
+                    .ghost()
+                    .xsmall()
+                    .label(tr("Снять выбор"))
+                    .disabled(self.category_selected.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_category_selection(cx))),
+            )
+            .child(
+                Button::new("du-cat-trash")
+                    .xsmall()
+                    .danger()
+                    .icon(Lucide::Trash)
+                    .label(trf("В корзину ({})", &[&self.category_selected.len()]))
+                    .disabled(self.category_selected.is_empty() || self.cleaning)
+                    .on_click(cx.listener(|this, _, window, cx| this.clean_category(false, window, cx))),
+            )
+    }
+
+    fn render_category(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, fg, hover_bg, active_bg) =
+            (theme.muted_foreground, theme.foreground, theme.list_hover, theme.list_active);
+        let mono = theme.mono_font_family.clone();
+        let root = self.dir.clone().unwrap_or_default();
+        let list = if self.category_loading {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .child(div().text_sm().text_color(muted).child(tr("Сканирование…")))
+                .into_any_element()
+        } else if self.category_items.is_empty() {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .child(div().text_sm().text_color(muted).child(tr("Ничего не найдено")))
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("du-category-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px_1()
+                .py_1()
+                .children(self.category_items.iter().enumerate().map(|(i, item)| {
+                    let checked = self.category_selected.contains(&item.path);
+                    let is_dir = item.is_dir;
+                    let size = item.size;
+                    let toggle_path = item.path.clone();
+                    let shown = item
+                        .path
+                        .strip_prefix(&root)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| item.path.display().to_string());
+                    h_flex()
+                        .id(("du-cat-row", i))
+                        .w_full()
+                        .h(s(30.))
+                        .px_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_sm()
+                        .when(checked, |d| d.bg(active_bg))
+                        .when(!checked, |d| d.hover(|d| d.bg(hover_bg)))
+                        .child(
+                            Checkbox::new(("du-cat-chk", i))
+                                .checked(checked)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_category_item(toggle_path.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Icon::new(if is_dir { Lucide::Folder } else { Lucide::File })
+                                .size(s(14.))
+                                .text_color(muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(fg)
+                                .child(shown),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(muted)
+                                .child(fs::format_size(size)),
+                        )
+                }))
+                .into_any_element()
+        };
+        v_flex()
+            .size_full()
+            .child(list)
+            .child(self.render_category_foot(cx))
+            .into_any_element()
+    }
+
+    fn render_category_foot(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let foot = h_flex()
+            .h(s(32.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_2()
+            .items_center()
+            .border_t_1()
+            .border_color(border)
+            .bg(theme.secondary.opacity(0.45))
+            .text_xs();
+        let text = |t: String| div().flex_1().min_w_0().truncate().child(t);
+        if let Some((gone, _, size, _)) = &self.undo {
+            let offer = h_flex().size_full().gap_2().items_center();
+            let offer = offer
+                .child(text(trf("В корзину перемещено: {}, {}", &[&gone.len(), &fs::format_size(*size)])))
+                .child(
+                    Button::new("du-undo").small().icon(Lucide::Undo2).label(tr("Отменить")).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            let Some((gone, since, ..)) = this.undo.take() else { return };
+                            this.cleanup_report = None;
+                            let back = crate::trash::undelete(gone, since);
+                            cx.spawn_in(window, async move |_, cx| {
+                                if let Ok(Err(e)) = back.await {
+                                    let _ = cx.update(|window, cx| window.push_notification(crate::i18n::say(&e), cx));
+                                }
+                            })
+                            .detach();
+                            cx.notify();
+                        },
+                    )),
+                );
+            return foot.child(crate::motion::fade("du-undo-in", offer)).into_any_element();
+        }
+        if self.category_selected.is_empty() {
+            return div().into_any_element();
+        }
+        let size = self.category_selected_size();
+        foot.child(text(trf("Выбрано: {}, {}", &[&self.category_selected.len(), &fs::format_size(size)])))
+            .child(
+                Button::new("du-cat-foot-trash")
+                    .small()
+                    .icon(Lucide::Trash)
+                    .label(tr("В корзину"))
+                    .disabled(self.cleaning)
+                    .on_click(cx.listener(|this, _, window, cx| this.clean_category(false, window, cx))),
+            )
+            .into_any_element()
     }
 
     fn render_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1776,8 +2172,11 @@ impl Render for DiskView {
         let c = Rgba::from(bg);
         let part = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
         self.draw(window, part(c.r) << 16 | part(c.g) << 8 | part(c.b), cx);
+        let cleanup_tab = matches!(self.tab, Tab::Cleanup(_));
         let body = if self.dir.is_none() {
             self.render_places(cx)
+        } else if cleanup_tab {
+            self.render_category(cx)
         } else if self.tree.is_none() {
             self.render_waiting(cx)
         } else {
@@ -1789,7 +2188,14 @@ impl Render for DiskView {
                 .child(self.render_panel(cx))
                 .into_any_element()
         };
-        let bar = self.dir.is_some().then(|| self.render_bar(window, cx).into_any_element());
+        let tabs = self.dir.is_some().then(|| self.render_tabs(cx).into_any_element());
+        let bar = if self.dir.is_none() {
+            None
+        } else if cleanup_tab {
+            Some(self.render_category_toolbar(cx).into_any_element())
+        } else {
+            Some(self.render_bar(window, cx).into_any_element())
+        };
         v_flex()
             .id("disk-view")
             .size_full()
@@ -1798,7 +2204,9 @@ impl Render for DiskView {
             .track_focus(&self.focus)
             .key_context(pane::CONTEXT)
             .on_action(cx.listener(|this, _: &pane::Open, window, cx| {
-                if let Some(id) = this.selected.last().copied() {
+                if matches!(this.tab, Tab::Overview)
+                    && let Some(id) = this.selected.last().copied()
+                {
                     this.enter(id, window, cx);
                 }
             }))
@@ -1813,14 +2221,40 @@ impl Render for DiskView {
             }))
             .on_action(cx.listener(|this, _: &pane::Refresh, _, cx| this.rescan(cx)))
             .on_action(cx.listener(|this, _: &crate::workspace::CopyOrRefresh, _, cx| this.rescan(cx)))
-            .on_action(cx.listener(|this, _: &pane::DeleteToTrash, window, cx| this.delete(false, window, cx)))
-            .on_action(cx.listener(|this, _: &pane::DeletePermanently, window, cx| this.delete(true, window, cx)))
-            .on_action(cx.listener(|this, _: &pane::QuickLook, window, cx| this.look(window, cx)))
-            .on_action(cx.listener(|this, _: &pane::SelectPrev, _, cx| this.step(-1, false, cx)))
-            .on_action(cx.listener(|this, _: &pane::SelectNext, _, cx| this.step(1, false, cx)))
-            .on_action(cx.listener(|this, _: &pane::ExtendPrev, _, cx| this.step(-1, true, cx)))
-            .on_action(cx.listener(|this, _: &pane::ExtendNext, _, cx| this.step(1, true, cx)))
+            .on_action(cx.listener(|this, _: &pane::DeleteToTrash, window, cx| this.delete_action(false, window, cx)))
+            .on_action(cx.listener(|this, _: &pane::DeletePermanently, window, cx| {
+                this.delete_action(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &pane::QuickLook, window, cx| {
+                if matches!(this.tab, Tab::Overview) {
+                    this.look(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &pane::SelectPrev, _, cx| {
+                if matches!(this.tab, Tab::Overview) {
+                    this.step(-1, false, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &pane::SelectNext, _, cx| {
+                if matches!(this.tab, Tab::Overview) {
+                    this.step(1, false, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &pane::ExtendPrev, _, cx| {
+                if matches!(this.tab, Tab::Overview) {
+                    this.step(-1, true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &pane::ExtendNext, _, cx| {
+                if matches!(this.tab, Tab::Overview) {
+                    this.step(1, true, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &pane::ClearSelection, window, cx| {
+                if matches!(this.tab, Tab::Cleanup(_)) {
+                    this.clear_category_selection(cx);
+                    return;
+                }
                 if this.selected.is_empty() {
                     this.reset_filter(window, cx);
                 }
@@ -1828,7 +2262,14 @@ impl Render for DiskView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &pane::CopyPath, window, cx| {
-                let (paths, _) = this.chosen();
+                let paths = match this.tab {
+                    Tab::Overview => this.chosen().0,
+                    Tab::Cleanup(_) => {
+                        let mut paths: Vec<PathBuf> = this.category_selected.iter().cloned().collect();
+                        paths.sort();
+                        paths
+                    }
+                };
                 if !paths.is_empty() {
                     this.with_pane(window, cx, move |p, window, cx| p.copy_paths(paths, window, cx));
                 }
@@ -1838,6 +2279,7 @@ impl Render for DiskView {
                     f.read(cx).focus_handle(cx).focus(window, cx);
                 }
             }))
+            .children(tabs)
             .children(bar)
             .children(self.cleanup_report.as_ref().map(|report| self.render_cleanup(report, cx)))
             .child(div().flex_1().min_h_0().child(body))

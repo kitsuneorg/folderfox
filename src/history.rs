@@ -281,6 +281,12 @@ pub fn record(entry: UndoEntry) {
     s.redo.clear();
 }
 
+/// A copy of the current undo stack, oldest first, for read-only views such as
+/// Folder Time Machine.
+pub fn undo_snapshot() -> Vec<UndoEntry> {
+    STACKS.lock().unwrap_or_else(|e| e.into_inner()).undo.clone()
+}
+
 #[allow(dead_code)]
 pub fn can_undo() -> bool {
     !STACKS.lock().unwrap_or_else(|e| e.into_inner()).undo.is_empty()

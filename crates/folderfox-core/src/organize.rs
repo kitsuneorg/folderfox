@@ -91,10 +91,10 @@ fn normalize_path_str(p: &Path) -> String {
 pub fn is_protected_dir(dir: &Path) -> bool {
     let norm = normalize_path_str(dir);
     // Drop a drive prefix so `D:\Windows` is treated like `C:\Windows`.
-    let rest = match norm.as_bytes() {
-        [d, b':', ..] if d.is_ascii_alphabetic() => &norm[2..],
-        _ => &norm[..],
-    };
+    let rest = norm
+        .strip_prefix(|c: char| c.is_ascii_alphabetic())
+        .and_then(|after| after.strip_prefix(':'))
+        .unwrap_or(&norm);
     if rest.is_empty() {
         return true;
     }
@@ -177,7 +177,7 @@ impl Rule {
 
 fn expand_template(tpl: &str, f: &FileFact) -> String {
     let stem = match f.name.rfind('.') {
-        Some(i) if i > 0 => &f.name[..i],
+        Some(i) if i > 0 => f.name.split_at(i).0,
         _ => &f.name,
     };
     tpl.replace("{name}", stem)

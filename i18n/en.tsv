@@ -2467,3 +2467,95 @@ WebDAV: неподдерживаемый редирект или слишком 
 ↑↓ — выбор · Enter — открыть · Alt+Enter — в папке · Ctrl+Enter — в сплите · Esc — закрыть	↑↓ — select · Enter — open · Alt+Enter — reveal · Ctrl+Enter — split · Esc — close
 Развернуть	Expand
 Свернуть	Collapse
+Крупные файлы	Large files
+Пустые папки	Empty folders
+Временный мусор	Temporary junk
+Хвосты программ	App leftovers
+Обзор	Overview
+Выбрать всё	Select all
+Найти в предпросмотре…	Find in preview…
+Поиск в предпросмотре (Ctrl+F)	Search in preview (Ctrl+F)
+Предыдущее совпадение	Previous match
+Следующее совпадение	Next match
+Скопировано	Copied
+Копировать ячейку	Copy cell
+Перейти по пути из буфера обмена	Go to clipboard path
+В буфере обмена нет пути	Clipboard has no path
+Закрепить порядок строк	Freeze row order
+Порядок закреплён	Order frozen
+Порядок строк закреплён — нажмите, чтобы снять	Row order is frozen — click to unfreeze
+Меняются: {}	Changing: {}
+Незакрытая кавычка в команде	Unterminated quote in command
+Пустая команда	Empty command
+Недопустимый символ в команде	Invalid character in command
+Не удалось запустить «{}»: {}	Could not start "{}": {}
+Запустить действие?	Run action?
+Выполнить команду «{}»?	Run command "{}"?
+Только файлы	Files only
+Только папки	Folders only
+Команда (напр. code --wait {path})	Command (e.g. code --wait {path})
+Укажите название и команду	Enter a name and a command
+Пока нет пользовательских действий	No custom actions yet
+Выше	Move up
+Вниз	Move down
+Изменить	Edit
+Плейсхолдеры: {path} — путь к выбранному, {dir} — его папка, {name} — имя. Кавычки группируют аргумент с пробелами; без плейсхолдеров путь добавляется в конец. Расширения — необязательный фильтр.	Placeholders: {path} — selected path, {dir} — its folder, {name} — its name. Quotes group an argument containing spaces; without placeholders the path is appended at the end. Extensions are an optional filter.
+Спрашивать перед запуском	Ask before running
+Включено действий: {} из {}	Actions enabled: {} of {}
+Свои команды для выбранных файлов и папок: появляются в контекстном меню, подставляют путь, папку или имя и могут ограничиваться расширениями.	Your own commands for selected files and folders: shown in the context menu, substitute the path, folder or name, and can be limited to certain extensions.
+Открыть пользовательские действия…	Open custom actions…
+Шаблон	Template
+По примеру	By example
+Новое имя	New name
+Второй пример (необязательно)	Second example (optional)
+Новое имя для первого файла (второй пример уточняет нумерацию)	New name for the first file (the second example refines numbering)
+В тексте	In text
+Искать внутри файлов (можно начать запрос с text:)	Search inside files (or start the query with text:)
+Поиск по содержимому работает только в обычных папках	Content search works only in regular folders
+Удалён из папки	Removed
+Новый	New
+Без изменений	Unchanged
+Восстановление из теневых копий доступно только в Windows	Restoring from shadow copies is only available on Windows
+Теневые копии Windows не найдены. Включите «Защиту системы» для этого диска в Windows — точки восстановления создаются автоматически, и Folder Time Machine покажет их без прав администратора.	Windows shadow copies were not found. Enable System Protection for this drive in Windows — restore points are created automatically, and Folder Time Machine will show them without administrator rights.
+Folder Time Machine использует теневые копии Windows (VSS / «Защита системы»). На этой системе снимки недоступны; слева показана история операций FolderFox для этой папки.	Folder Time Machine uses Windows shadow copies (VSS / System Protection). Snapshots are unavailable on this system; FolderFox operation history for this folder is shown on the left.
+Групповое переименование	Batch rename
+объектов: {}	items: {}
+Частичная операция	Partial operation
+замен: {}	replacements: {}
+Перемещение с объединением папок	Move with folder merge
+Машина времени	Time Machine
+Восстанавливаю «{}»…	Restoring “{}”…
+Восстановлено: {}	Restored: {}
+Восстановлен файл: {}	Restored file: {}
+Ищу теневые копии…	Looking for shadow copies…
+Теневые копии Windows	Windows shadow copies
+Теневые копии недоступны	Shadow copies unavailable
+Моменты времени	Points in time
+Изменений: {}	Changes: {}
+Изменений: {} из {}	Changes: {} of {}
+История FolderFox	FolderFox history
+Недавних операций для этой папки нет	No recent operations for this folder
+Нет файлов для выбранного фильтра	No files match the selected filter
+Снимок	Snapshot
+Снимков для сравнения нет	No snapshots to compare
+Теневые копии доступны только в Windows	Shadow copies are only available on Windows
+Недопустимое имя файла для восстановления	Invalid file name for restore
+Источник недоступен: {}	Source is unavailable: {}
+Нельзя восстановить ссылку из снимка	A link from a snapshot cannot be restored
+Из снимка можно восстановить только обычный файл	Only a regular file can be restored from a snapshot
+Папка восстановления недоступна: {}	Restore folder is unavailable: {}
+Папка восстановления недоступна	Restore folder is unavailable
+Не удалось создать файл: {}	Could not create the file: {}
+Не удалось скопировать файл: {}	Could not copy the file: {}
+Не удалось подобрать свободное имя для восстановления	Could not find a free name for restore
+Рабочие пространства	Workspaces
+Переход по подсказкам	Hint jump
+Рабочие пространства  {}	Workspaces  {}
+Название рабочего пространства	Workspace name
+Сохранить текущее	Save current
+Введите название	Enter a name
+Сохранённых рабочих пространств пока нет	No saved workspaces yet
+Вкладок: {}	Tabs: {}
+Введите название и нажмите «Сохранить текущее». Щелчок по строке или Enter — переключиться.	Enter a name and click “Save current”. Click a row or press Enter to switch.
+Режим перехода: введите буквы подсказки  ·  Esc — отмена	Hop mode: type the hint letters  ·  Esc to cancel
+Режим перехода: {}  ·  Backspace — стереть, Esc — отмена	Hop mode: {}  ·  Backspace to erase, Esc to cancel

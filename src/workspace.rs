@@ -1,6 +1,6 @@
 //! Main window: tabs, toolbar with the address bar, sidebar and status bar.
 
-use crate::ui::{ButtonA11y as _, CenteredDialog as _};
+use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 use crate::i18n::{tr, trf};
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,7 +29,7 @@ use crate::pane::{self, DraggedFiles, FilePane, PaneEvent};
 use crate::keymap;
 use crate::preview::Preview;
 use crate::settings::SettingsView;
-use crate::session::{self, Session, SessionTab};
+use crate::session::{self, NamedWorkspace, Session, SessionTab};
 use crate::tree::FolderTree;
 
 gpui_kit::actions!(
@@ -49,6 +49,7 @@ gpui_kit::actions!(
         NextTab,
         PrevTab,
         FocusAddress,
+        GoToClipboardPath,
         FocusNextRegion,
         FocusPrevRegion,
         FocusFilter,
@@ -70,6 +71,7 @@ gpui_kit::actions!(
         CompareFiles,
         OpenSmartCollections,
         OpenCustomActions,
+        OpenTimeMachine,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -90,6 +92,8 @@ gpui_kit::actions!(
         OpenDiskUsage,
         OpenDownloads,
         OpenShelf,
+        OpenWorkspaces,
+        ToggleHopMode,
         OpenOrganizer,
         OpenPropChooser,
         OpenGitPanel,
@@ -246,6 +250,155 @@ impl TabPanes {
     }
 }
 
+/// Maximum number of visible file rows offered as Hop mode targets.
+const HOP_ROW_MAX: usize = 32;
+/// Letters in hint-code order: the home row first, then the rest of the alphabet.
+const HOP_ALPHABET: [char; 26] = [
+    'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', 'z', 'x', 'c', 'v', 'b',
+    'n', 'm',
+];
+
+/// Short prefix-free jump hints for `count` targets: single home-row-first
+/// letters while they fit, then home-row-first two-letter combinations
+/// (`aa`, `as`, `ad`, ...). Mixing lengths is avoided so a short code can
+/// never block a longer one.
+pub fn generate_hop_codes(count: usize) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count <= HOP_ALPHABET.len() {
+        return HOP_ALPHABET.iter().take(count).map(|c| c.to_string()).collect();
+    }
+    // Longer target lists use one uniform width so the set stays prefix-free.
+    let mut width = 2usize;
+    while width < 6 && 26usize.pow(width as u32) < count {
+        width += 1;
+    }
+    let capacity = 26usize.pow(width as u32);
+    let count = count.min(capacity);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut n = i;
+        let mut chars = vec!['a'; width];
+        for slot in (0..width).rev() {
+            chars[slot] = HOP_ALPHABET[n % HOP_ALPHABET.len()];
+            n /= HOP_ALPHABET.len();
+        }
+        out.push(chars.into_iter().collect());
+    }
+    out
+}
+
+/// Indices of `codes` that start with `prefix` (all of them for an empty prefix).
+fn hop_matches(codes: &[String], prefix: &str) -> Vec<usize> {
+    if prefix.is_empty() {
+        return (0..codes.len()).collect();
+    }
+    codes
+        .iter()
+        .enumerate()
+        .filter(|(_, code)| code.starts_with(prefix))
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HopStep {
+    /// Key is not a hint letter or matches no remaining hint.
+    Ignore,
+    /// More letters are needed; the prefix grew.
+    Narrow(String),
+    /// A complete, unique hint matched target `usize`.
+    Execute(usize),
+}
+
+/// Feeds one letter into the typed hint prefix. Hints are prefix-free, so an
+/// exact match is always unique and can jump at once.
+fn hop_step(codes: &[String], prefix: &str, letter: char) -> HopStep {
+    if !letter.is_ascii_alphabetic() {
+        return HopStep::Ignore;
+    }
+    let mut next = prefix.to_ascii_lowercase();
+    next.push(letter.to_ascii_lowercase());
+    let matches = hop_matches(codes, &next);
+    if matches.is_empty() {
+        return HopStep::Ignore;
+    }
+    if matches.len() == 1 && codes[matches[0]] == next {
+        return HopStep::Execute(matches[0]);
+    }
+    HopStep::Narrow(next)
+}
+
+/// What a Hop mode hint jumps to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HopTarget {
+    /// A tab of the window-wide tab strip.
+    Tab(usize),
+    /// A tab of one side in per-pane tab mode.
+    SideTab { side: usize, ix: usize },
+    /// A visible breadcrumb segment in the address bar.
+    Crumb(PathBuf),
+    /// A pinned folder row in the visible sidebar.
+    Pin(PathBuf),
+    /// A visible top row of the active pane, by stable entry key.
+    Row { key: String, label: String },
+}
+
+/// Active Hop mode: targets, their hint codes and the letters typed so far.
+struct HopState {
+    prefix: String,
+    targets: Vec<HopTarget>,
+    codes: Vec<String>,
+}
+
+/// The ASCII letter typed by a key event, if it was one.
+fn hop_key_letter(ks: &Keystroke) -> Option<char> {
+    if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+        return None;
+    }
+    let single = |text: &str| -> Option<char> {
+        let mut chars = text.chars();
+        let c = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        let c = c.to_ascii_lowercase();
+        c.is_ascii_alphabetic().then_some(c)
+    };
+    ks.key_char.as_deref().and_then(single).or_else(|| single(&ks.key))
+}
+
+/// Compact high-contrast hint badge (`A`, `S`, `DF`, ...).
+fn hop_badge(code: &str, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .px(crate::ui::s(4.))
+        .h(crate::ui::s(16.))
+        .min_w(crate::ui::s(16.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .bg(theme.primary)
+        .text_color(theme.primary_foreground)
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .flex_shrink_0()
+        .child(SharedString::from(code.to_ascii_uppercase()))
+}
+
+/// A saved named workspace snapshot for the modal list.
+struct WorkspacesModal {
+    workspace: WeakEntity<Workspace>,
+    input: Entity<InputState>,
+    list: Vec<session::NamedWorkspace>,
+    selected: Option<usize>,
+    error: Option<String>,
+    _sub: Subscription,
+}
+
 /// One tab to open: a folder (and the other pane's folder when split).
 #[derive(Clone, Debug, Default)]
 pub struct TabSpec {
@@ -317,8 +470,12 @@ pub struct Workspace {
     tab_drag: Option<usize>,
     tab_menu: Option<TabMenu>,
     tabs: Vec<TabPanes>,
+    /// Horizontal scroll offset of the main tab strip.
+    tabs_scroll: ScrollHandle,
     closed_tabs: Vec<TabSpec>,
     active: usize,
+    /// Cached background counts for tab / breadcrumb hover cards.
+    hover_summaries: HashMap<PathBuf, FolderSummaryState>,
     address: Entity<InputState>,
     address_editing: bool,
     addr_submit_gen: u64,
@@ -406,6 +563,8 @@ pub struct Workspace {
     spring_tab: Option<usize>,
     spring_crumb: Option<PathBuf>,
     _spring_task: Option<Task<()>>,
+    /// Active Hop mode (Alt+J): hint codes over tabs, crumbs, pins and rows.
+    hop: Option<HopState>,
     /// Subscriptions of every pane, dropped with the pane.
     pane_subs: HashMap<EntityId, Vec<Subscription>>,
     _save_task: Option<Task<()>>,
@@ -498,6 +657,216 @@ fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
         parts.push((path.display().to_string(), path.to_path_buf()));
     }
     parts
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderSummary {
+    folders: usize,
+    files: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderSummaryState {
+    Loading,
+    Ready(FolderSummary),
+    Unavailable,
+}
+
+/// Counts the direct children of a folder off the UI thread for the hover
+/// cards on background tabs and parent breadcrumb segments.
+fn measure_folder_summary(path: &Path) -> Option<FolderSummary> {
+    if fs::is_home(path)
+        || fs::is_shell_path(path)
+        || crate::gvfs::is_uri(path)
+        || crate::cloud_vfs::is_cloud(path)
+    {
+        return None;
+    }
+    let read = std::fs::read_dir(path).ok()?;
+    let mut folders = 0usize;
+    let mut files = 0usize;
+    for entry in read.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            folders += 1;
+        } else {
+            files += 1;
+        }
+    }
+    Some(FolderSummary { folders, files })
+}
+
+fn hover_card_view(
+    path: PathBuf,
+    title: String,
+    summary: Option<FolderSummaryState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let path_text: SharedString = path.to_string_lossy().into_owned().into();
+    let title_text: SharedString = title.into();
+    gpui_kit::component::tooltip::Tooltip::element(move |_window, cx| {
+        let muted = cx.theme().muted_foreground;
+        let summary_line: Option<String> = match &summary {
+            Some(FolderSummaryState::Loading) => Some(tr("считается…").to_string()),
+            Some(FolderSummaryState::Ready(stats)) => {
+                let total = stats.files + stats.folders;
+                Some(trf(
+                    "Объектов: {} (файлов {}, папок {})",
+                    &[&total, &stats.files, &stats.folders],
+                ))
+            }
+            Some(FolderSummaryState::Unavailable) | None => None,
+        };
+        v_flex()
+            .gap_0p5()
+            .min_w(crate::ui::s(150.))
+            .max_w(crate::ui::s(360.))
+            .child(div().font_weight(FontWeight::MEDIUM).truncate().child(title_text.clone()))
+            .child(div().text_xs().text_color(muted).truncate().child(path_text.clone()))
+            .when_some(summary_line, |d, line| {
+                d.child(div().text_xs().text_color(muted).child(line))
+            })
+    })
+    .build(window, cx)
+}
+
+fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &text[prefix.len()..])
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_windows_drive_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_windows_drive_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Turns the path part of a `file://` URI (already stripped of the scheme)
+/// into a local path, handling `file:///...`, `file://localhost/...`,
+/// `file:///C:/...` and UNC `file://server/share/...`.
+fn parse_file_uri(rest: &str) -> Option<PathBuf> {
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.starts_with('/') {
+        let decoded = percent_decode(rest);
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes[3] == b'/' || bytes[3] == b'\\')
+        {
+            return Some(PathBuf::from(&decoded[1..]));
+        }
+        return Some(PathBuf::from(decoded));
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (percent_decode(authority), format!("/{tail}")),
+        None => (percent_decode(rest), String::new()),
+    };
+    let decoded_path = percent_decode(&path);
+    let authority_lower = authority.to_ascii_lowercase();
+    if authority_lower.is_empty() || authority_lower == "localhost" {
+        if decoded_path.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(decoded_path));
+    }
+    if is_windows_drive_prefix(&authority) {
+        return Some(PathBuf::from(format!("{authority}{decoded_path}")));
+    }
+    let tail = decoded_path.trim_start_matches('/').replace('/', "\\");
+    if tail.is_empty() {
+        Some(PathBuf::from(format!("\\\\{authority}")))
+    } else {
+        Some(PathBuf::from(format!("\\\\{authority}\\{tail}")))
+    }
+}
+
+fn is_navigable_uri(text: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "cloud://",
+        "sftp://",
+        "ssh://",
+        "ftp://",
+        "ftps://",
+        "webdav://",
+        "s3://",
+        "immich://",
+        "cloudreve://",
+        "smb://",
+        "dav://",
+        "davs://",
+        "afp://",
+        "nfs://",
+    ];
+    let lower = text.to_ascii_lowercase();
+    SCHEMES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
+}
+
+/// Cleans clipboard text into a path. Accepts trimmed text, wrapping quotes,
+/// `file://` URIs, absolute Unix paths, Windows drive paths, UNC paths and
+/// navigable cloud/network URIs. Plain text and relative fragments are None.
+fn parse_clipboard_path(raw: &str) -> Option<PathBuf> {
+    let mut text = raw.trim();
+    if text.len() >= 2 {
+        let bytes = text.as_bytes();
+        let (first, last) = (bytes[0], bytes[bytes.len() - 1]);
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            text = text[1..text.len() - 1].trim();
+        }
+    }
+    if text.is_empty() || text.contains(['\r', '\n']) {
+        return None;
+    }
+    if let Some(rest) = strip_prefix_ci(text, "file://") {
+        return parse_file_uri(rest);
+    }
+    if is_navigable_uri(text) {
+        return Some(PathBuf::from(text));
+    }
+    if is_windows_drive_path(text) || text.starts_with("\\\\") || text.starts_with('/') {
+        return Some(PathBuf::from(text));
+    }
+    None
+}
+
+/// Whether pasting `text` into the address bar should replace the whole field
+/// (a complete path) instead of inserting it at the caret.
+fn is_full_path_paste(text: &str) -> bool {
+    parse_clipboard_path(text).is_some()
 }
 
 impl Workspace {
@@ -605,8 +974,10 @@ impl Workspace {
             tab_drag: None,
             tab_menu: None,
             tabs: Vec::new(),
+            tabs_scroll: ScrollHandle::new(),
             closed_tabs: Vec::new(),
             active: 0,
+            hover_summaries: HashMap::new(),
             address,
             address_editing: false,
             addr_submit_gen: 0,
@@ -660,6 +1031,7 @@ impl Workspace {
             spring_tab: None,
             spring_crumb: None,
             _spring_task: None,
+            hop: None,
             pane_subs: HashMap::new(),
             _save_task: None,
             _jobs_task: None,
@@ -976,6 +1348,525 @@ impl Workspace {
         self.sidebar_w = saved.sidebar_w.unwrap_or(SIDEBAR_W).clamp(SIDEBAR_MIN_W, 600.);
         self.preview_w = saved.preview_w.unwrap_or(PREVIEW_W).clamp(180., 1200.);
         self.split = saved.split.unwrap_or(0.5).clamp(0.15, 0.85);
+    }
+
+    // ---- Named workspaces ---------------------------------------------------
+
+    /// Snapshots the current window's tabs, panes, split and preview visibility.
+    fn capture_named_workspace(&self, name: &str, cx: &App) -> NamedWorkspace {
+        let state = self.session(cx);
+        NamedWorkspace {
+            name: name.trim().to_string(),
+            tabs: state.tabs,
+            active: state.active,
+            per_pane: state.per_pane,
+            side_tabs: state.side_tabs,
+            side_active: state.side_active,
+            split: Some(self.split),
+            preview: self.preview.is_some(),
+        }
+    }
+
+    fn apply_saved_tab_view(pane: &Entity<FilePane>, tab: &SessionTab, cx: &mut Context<Self>) {
+        let (zoom, sort_col, sort_desc) = (tab.zoom_level(), tab.sort_col, tab.sort_desc);
+        let view = match tab.view.as_deref() {
+            Some("list") => Some(crate::pane::ViewMode::List),
+            Some("columns") => Some(crate::pane::ViewMode::Columns),
+            Some(v) if v.starts_with("timeline") => Some(crate::pane::ViewMode::Timeline),
+            _ => None,
+        };
+        if zoom.is_none() && sort_col.is_none() && view.is_none() {
+            return;
+        }
+        let timeline = tab.view.clone().unwrap_or_default();
+        pane.update(cx, |p, cx| {
+            if let Some(z) = zoom {
+                p.set_zoom(z, cx);
+            }
+            if view == Some(crate::pane::ViewMode::Timeline) {
+                p.restore_timeline(&timeline, cx);
+            } else if let Some(v) = view {
+                p.set_view_mode(v, cx);
+            }
+            if let Some(col) = sort_col {
+                p.set_sort_state(col, sort_desc.unwrap_or(false), cx);
+            }
+        });
+    }
+
+    /// Replaces the current tabs/panes with a named workspace snapshot.
+    fn apply_named_workspace(&mut self, saved: &NamedWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = |p: PathBuf| {
+            if p.is_dir()
+                || fs::is_home(&p)
+                || crate::trash::is_trash(&p)
+                || crate::disk_usage::is_page(&p)
+                || crate::downloads_ui::is_page(&p)
+                || crate::cloud_vfs::is_cloud(&p)
+                || crate::gvfs::is_uri(&p)
+            {
+                p
+            } else {
+                start_path()
+            }
+        };
+        self.settings_view = None;
+        self.tab_menu = None;
+        self.spring_tab = None;
+        self.spring_crumb = None;
+        self.hop = None;
+        self.wide_preview_open = false;
+        // Preview visibility from the snapshot; reuse an open preview view.
+        self.preview = if saved.preview {
+            match self.preview.take() {
+                Some(prev) => Some(prev),
+                None => Some(cx.new(Preview::new)),
+            }
+        } else {
+            if let Some(prev) = self.preview.take() {
+                prev.update(cx, |p, _| p.dispose(window));
+            }
+            None
+        };
+        self.split = saved.split.unwrap_or(0.5).clamp(0.15, 0.85);
+        self.tabs.clear();
+        self.side_tabs = [Vec::new(), Vec::new()];
+        self.side_active = [0, 0];
+        self.per_pane = false;
+        self.active = 0;
+
+        if saved.per_pane && saved.side_tabs.iter().all(|side| !side.is_empty()) {
+            for side in 0..2 {
+                for path in &saved.side_tabs[side] {
+                    let pane = self.new_pane(existing(path.clone()), window, cx);
+                    self.side_tabs[side].push(pane);
+                }
+                self.side_active[side] = saved.side_active[side].min(self.side_tabs[side].len() - 1);
+            }
+            self.per_pane = true;
+            if saved.tabs.len() == 1 {
+                let tab = &saved.tabs[0];
+                if let Some(pane) = self.side_tabs[0].get(self.side_active[0]) {
+                    Self::apply_saved_tab_view(pane, tab, cx);
+                }
+                if let Some(pane) = self.side_tabs[1].get(self.side_active[1]) {
+                    Self::apply_saved_tab_view(pane, tab, cx);
+                }
+            }
+            self.sync_sides();
+            if let Some(tab) = self.tabs.first_mut() {
+                tab.right_active = saved.tabs.get(saved.active).is_some_and(|t| t.right_active) && tab.right.is_some();
+            }
+            self.forget_closed_panes();
+            self.activate(0, window, cx);
+            return;
+        }
+
+        for tab in &saved.tabs {
+            let left = self.new_pane(existing(tab.left.clone()), window, cx);
+            Self::apply_saved_tab_view(&left, tab, cx);
+            let right = tab.right.as_ref().map(|right_path| {
+                let pane = self.new_pane(existing(right_path.clone()), window, cx);
+                Self::apply_saved_tab_view(&pane, tab, cx);
+                pane
+            });
+            self.tabs.push(TabPanes {
+                left,
+                right,
+                right_active: tab.right_active,
+                split: None,
+                pinned: tab.pinned,
+                custom_title: tab.custom_title.clone().filter(|s| !s.trim().is_empty()),
+            });
+        }
+        if self.tabs.is_empty() {
+            let pane = self.new_pane(start_path(), window, cx);
+            self.tabs.push(TabPanes {
+                left: pane,
+                right: None,
+                right_active: false,
+                split: None,
+                pinned: false,
+                custom_title: None,
+            });
+        }
+        self.forget_closed_panes();
+        let active = saved.active.min(self.tabs.len().saturating_sub(1));
+        self.activate(active, window, cx);
+        self.update_preview(cx);
+        cx.notify();
+    }
+
+    fn open_workspaces_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.weak_entity();
+        let view = cx.new(|cx| WorkspacesModal::new(workspace, window, cx));
+        let input = view.read(cx).input.clone();
+        let first = Cell::new(true);
+        window.open_resizable_centered(cx, ResizableSpec::design(560., 520., 420., 340.), move |dialog, window, cx| {
+            if first.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+            }
+            dialog
+                .title(tr("Рабочие пространства"))
+                .on_ok(|_, _, _| false)
+                .child(view.clone())
+                .footer(
+                    h_flex().w_full().justify_end().child(
+                        Button::new("ws-close")
+                            .small()
+                            .label(tr("Закрыть"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
+    fn on_open_workspaces(&mut self, _: &OpenWorkspaces, window: &mut Window, cx: &mut Context<Self>) {
+        self.hop = None;
+        self.open_workspaces_dialog(window, cx);
+    }
+
+    // ---- Hop mode (Alt+J) ---------------------------------------------------
+
+    fn hop_sidebar_shows_pins(&self, window: &Window, cx: &App) -> bool {
+        let ui = crate::settings::General::get(cx).ui;
+        if !ui.show_sidebar || self.focus_mode || self.sidebar_tree || self.settings_view.is_some() {
+            return false;
+        }
+        // Same layout rules as `render`: a narrow window folds the sidebar to
+        // the rail, where the pinned rows are not visible.
+        let width = f32::from(window.viewport_size().width) / crate::ui::scale();
+        let lists = if self.tabs.get(self.active).is_some_and(|t| t.right.is_some()) { 2. } else { 1. };
+        let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
+        let preview_right = self.preview.is_some() && !self.preview_bottom;
+        let preview_w = if preview_right { self.preview_w + SPLITTER_W } else { 0. };
+        let narrow = width < 720. || (width - (self.sidebar_w + SPLITTER_W) - preview_w < need);
+        let effective_rail = self.rail_collapsed || narrow;
+        !effective_rail
+    }
+
+    /// Top rows of the active pane, approximating the list order (folders
+    /// first, the pane's sort column, hidden files setting).
+    fn hop_pane_rows(&self, pane: &Entity<FilePane>, cx: &App) -> Vec<(String, String)> {
+        let p = pane.read(cx);
+        if fs::is_home(&p.path)
+            || crate::disk_usage::is_page(&p.path)
+            || crate::downloads_ui::is_page(&p.path)
+            || p.is_search()
+        {
+            return Vec::new();
+        }
+        let general = crate::settings::General::get(cx);
+        let (col, desc) = p.sort_state();
+        let mut entries: Vec<&fs::Entry> = p
+            .entries()
+            .iter()
+            .filter(|e| {
+                (general.show_hidden || !e.hidden) && (general.show_system || !e.system)
+            })
+            .collect();
+        let size_of = |e: &fs::Entry| e.size;
+        entries.sort_by(|a, b| {
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                let by_col = match col {
+                    crate::pane::COL_MODIFIED => a.modified.cmp(&b.modified),
+                    crate::pane::COL_TYPE => a.dir().cmp(&b.dir()).then_with(|| a.ext.cmp(&b.ext)),
+                    crate::pane::COL_SIZE => size_of(a).cmp(&size_of(b)),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                let ord = by_col.then_with(|| fs::natural_cmp(&a.sort_name(), &b.sort_name()));
+                if desc { ord.reverse() } else { ord }
+            })
+        });
+        entries
+            .into_iter()
+            .take(HOP_ROW_MAX)
+            .map(|e| (e.key(), e.shown(true).to_string()))
+            .collect()
+    }
+
+    fn build_hop_state(&self, window: &Window, cx: &App) -> Option<HopState> {
+        let mut targets: Vec<HopTarget> = Vec::new();
+        let settings_open = self.settings_view.is_some();
+        if self.per_pane {
+            if !settings_open {
+                for side in 0..2 {
+                    for ix in 0..self.side_tabs[side].len() {
+                        targets.push(HopTarget::SideTab { side, ix });
+                    }
+                }
+            }
+        } else {
+            for ix in 0..self.tabs.len() {
+                targets.push(HopTarget::Tab(ix));
+            }
+        }
+        if !settings_open && !self.address_editing {
+            let pane = self.pane().read(cx);
+            if !pane.is_search() {
+                let width = f32::from(window.viewport_size().width) / crate::ui::scale();
+                let max_crumbs = if width < 780. {
+                    3
+                } else if width < 1050. {
+                    4
+                } else {
+                    6
+                };
+                let crumbs = compact_crumbs(&breadcrumbs(&pane.path), max_crumbs);
+                for (_, path) in crumbs {
+                    targets.push(HopTarget::Crumb(path));
+                }
+            }
+        }
+        if self.hop_sidebar_shows_pins(window, cx) {
+            for pin in &self.pins {
+                targets.push(HopTarget::Pin(pin.clone()));
+            }
+        }
+        if !settings_open {
+            let rows = self.hop_pane_rows(self.pane(), cx);
+            for (key, label) in rows {
+                targets.push(HopTarget::Row { key, label });
+            }
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let codes = generate_hop_codes(targets.len());
+        let count = codes.len().min(targets.len());
+        targets.truncate(count);
+        Some(HopState { prefix: String::new(), targets, codes })
+    }
+
+    fn hop_hint_for(&self, target: &HopTarget) -> Option<String> {
+        let hop = self.hop.as_ref()?;
+        let ix = hop.targets.iter().position(|t| t == target)?;
+        let code = hop.codes.get(ix)?;
+        if hop.prefix.is_empty() || code.starts_with(&hop.prefix) {
+            Some(code.to_ascii_uppercase())
+        } else {
+            None
+        }
+    }
+
+    fn hop_rows_overlay(&self, cx: &App) -> Option<AnyElement> {
+        let hop = self.hop.as_ref()?;
+        let mut items: Vec<(String, String)> = Vec::new();
+        for (ix, target) in hop.targets.iter().enumerate() {
+            if let HopTarget::Row { label, .. } = target {
+                let code = hop.codes.get(ix)?;
+                if hop.prefix.is_empty() || code.starts_with(&hop.prefix) {
+                    items.push((code.to_ascii_uppercase(), label.clone()));
+                }
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let grid = h_flex()
+            .flex_wrap()
+            .gap_1()
+            .children(items.into_iter().map(|(code, label)| {
+                h_flex()
+                    .w(crate::ui::s(186.))
+                    .gap_1()
+                    .items_center()
+                    .child(hop_badge(&code, cx))
+                    .child(div().min_w_0().truncate().text_xs().text_color(theme.foreground).child(label))
+            }));
+        Some(
+            div()
+                .id("hop-rows-overlay")
+                .absolute()
+                .top(crate::ui::s(4.))
+                .left(crate::ui::s(4.))
+                .max_w(crate::ui::s(400.))
+                .p_1p5()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_lg()
+                .child(grid)
+                .into_any_element(),
+        )
+    }
+
+    fn hop_status_banner(&self, cx: &App) -> Option<AnyElement> {
+        let hop = self.hop.as_ref()?;
+        let theme = cx.theme();
+        let text: SharedString = if hop.prefix.is_empty() {
+            tr("Режим перехода: введите буквы подсказки  ·  Esc — отмена").into()
+        } else {
+            trf(
+                "Режим перехода: {}  ·  Backspace — стереть, Esc — отмена",
+                &[&hop.prefix.to_ascii_uppercase()],
+            )
+            .into()
+        };
+        Some(
+            div()
+                .absolute()
+                .top(crate::ui::s(86.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .shadow_lg()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(Icon::new(Lucide::Command).size_3p5().text_color(theme.primary))
+                        .child(text),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn on_toggle_hop_mode(&mut self, _: &ToggleHopMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hop.is_some() {
+            self.hop = None;
+            cx.notify();
+            return;
+        }
+        if self.address_editing {
+            self.address_editing = false;
+            self.clear_suggestions();
+        }
+        self.hop = self.build_hop_state(window, cx);
+        cx.notify();
+    }
+
+    fn on_hop_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hop.is_none() {
+            return;
+        }
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+            return;
+        }
+        let key = ks.key.as_str();
+        if key == "escape" {
+            cx.stop_propagation();
+            self.hop = None;
+            cx.notify();
+            return;
+        }
+        if key == "backspace" {
+            cx.stop_propagation();
+            let cancel = match self.hop.as_mut() {
+                Some(hop) => hop.prefix.pop().is_none(),
+                None => true,
+            };
+            if cancel {
+                self.hop = None;
+            }
+            cx.notify();
+            return;
+        }
+        let Some(letter) = hop_key_letter(ks) else { return };
+        cx.stop_propagation();
+        let step = match self.hop.as_ref() {
+            Some(hop) => hop_step(&hop.codes, &hop.prefix, letter),
+            None => return,
+        };
+        match step {
+            HopStep::Ignore => {}
+            HopStep::Narrow(prefix) => {
+                if let Some(hop) = self.hop.as_mut() {
+                    hop.prefix = prefix;
+                }
+                cx.notify();
+            }
+            HopStep::Execute(ix) => {
+                let target = self.hop.as_ref().and_then(|hop| hop.targets.get(ix).cloned());
+                self.hop = None;
+                if let Some(target) = target {
+                    self.execute_hop_target(target, window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn execute_hop_target(&mut self, target: HopTarget, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            HopTarget::Tab(ix) => {
+                if ix < self.tabs.len() {
+                    self.settings_view = None;
+                    self.activate(ix, window, cx);
+                }
+            }
+            HopTarget::SideTab { side, ix } => {
+                if side < 2 && ix < self.side_tabs[side].len() {
+                    self.activate_side(side, ix, window, cx);
+                }
+            }
+            HopTarget::Crumb(path) | HopTarget::Pin(path) => self.navigate(path, window, cx),
+            HopTarget::Row { key, .. } => self.hop_jump_row(key, window, cx),
+        }
+    }
+
+    /// Focuses the active pane and moves its selection to the row with `key`.
+    /// The row order lives in `FilePane`, so step through its own
+    /// SelectFirst/SelectNext actions until the cursor reports the target;
+    /// works in table and grid views alike.
+    fn hop_jump_row(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane().clone();
+        pane.update(cx, |p, cx| p.focus(window, cx));
+        window.dispatch_action(Box::new(crate::pane::SelectFirst), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let mut last: Option<String> = None;
+            let mut same = 0usize;
+            for _ in 0..160 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(6))
+                    .await;
+                let current = match this.update(cx, |ws, cx| {
+                    ws.pane()
+                        .read(cx)
+                        .cursor_item()
+                        .map(|(_, e)| e.key())
+                }) {
+                    Ok(current) => current,
+                    Err(_) => return,
+                };
+                if current.as_deref() == Some(key.as_str()) {
+                    return;
+                }
+                if current.is_none() {
+                    return;
+                }
+                if current == last {
+                    same += 1;
+                    if same >= 3 {
+                        return;
+                    }
+                } else {
+                    same = 0;
+                    last = current;
+                }
+                let _ = this.update_in(cx, |_, window, cx| {
+                    let grid = pane.read(cx).is_grid();
+                    if grid {
+                        window.dispatch_action(Box::new(crate::pane::SelectRight), cx);
+                    } else {
+                        window.dispatch_action(Box::new(crate::pane::SelectNext), cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// Pins the folder under the cursor, or the current folder; again unpins.
@@ -2879,6 +3770,115 @@ impl Workspace {
         cx.notify();
     }
 
+    /// `Ctrl+Shift+L`: open the path copied to the clipboard. A folder opens
+    /// in the active pane; a file opens its parent folder with the file
+    /// selected. Local existence checks run off the UI thread.
+    fn on_goto_clipboard_path(&mut self, _: &GoToClipboardPath, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            window.push_notification(tr("В буфере обмена нет пути"), cx);
+            return;
+        };
+        let Some(path) = parse_clipboard_path(&raw) else {
+            window.push_notification(tr("В буфере обмена нет пути"), cx);
+            return;
+        };
+        // Virtual folders, cloud locations and GVfs URIs resolve themselves;
+        // opening them works like the address bar's URI branch.
+        if crate::gvfs::is_uri(&path) || crate::cloud_vfs::is_cloud(&path) {
+            #[cfg(windows)]
+            {
+                let raw_path = path.to_string_lossy();
+                if raw_path.to_ascii_lowercase().starts_with("sftp://")
+                    && let Some(cloud) = crate::cloud_vfs::adhoc_sftp(&raw_path)
+                {
+                    self.address_editing = false;
+                    self.clear_suggestions();
+                    self.navigate(cloud, window, cx);
+                    return;
+                }
+            }
+            self.address_editing = false;
+            self.clear_suggestions();
+            self.navigate(path, window, cx);
+            return;
+        }
+        let pane = self.pane().clone();
+        let pane_id = pane.entity_id();
+        let shown = path.to_string_lossy().into_owned();
+        let path_bg = path;
+        cx.spawn_in(window, async move |this, cx| {
+            enum ClipTarget {
+                Dir(PathBuf),
+                File(PathBuf),
+                Missing,
+            }
+            let resolved = cx
+                .background_spawn(async move {
+                    if path_bg.is_dir() {
+                        ClipTarget::Dir(path_bg)
+                    } else if path_bg.is_file() {
+                        ClipTarget::File(path_bg)
+                    } else {
+                        ClipTarget::Missing
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let active = ws.pane().entity_id() == pane_id;
+                if active {
+                    ws.address_editing = false;
+                    ws.clear_suggestions();
+                }
+                match resolved {
+                    ClipTarget::Dir(dir) => {
+                        pane.update(cx, |p, cx| p.navigate(dir, window, cx));
+                    }
+                    ClipTarget::File(file) => {
+                        let dir = file.parent().map(Path::to_path_buf);
+                        let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+                        if let (Some(dir), Some(name)) = (dir, name) {
+                            pane.update(cx, |p, cx| p.navigate_to_item(dir, name, window, cx));
+                        } else if active {
+                            window.push_notification(trf("Путь не найден: {}", &[&shown]), cx);
+                        }
+                    }
+                    ClipTarget::Missing => {
+                        if active {
+                            window.push_notification(trf("Путь не найден: {}", &[&shown]), cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Starts loading the small folder summary used by tab and breadcrumb
+    /// hover cards, unless it is cached or already in flight.
+    fn prefetch_folder_summary(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.hover_summaries.contains_key(&path) {
+            return;
+        }
+        if self.hover_summaries.len() >= 512 {
+            self.hover_summaries.clear();
+        }
+        self.hover_summaries.insert(path.clone(), FolderSummaryState::Loading);
+        cx.spawn(async move |this, cx| {
+            let probe = path.clone();
+            let summary = cx.background_spawn(async move { measure_folder_summary(&probe) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.hover_summaries.get(&path) == Some(&FolderSummaryState::Loading) {
+                    let state = summary
+                        .map(FolderSummaryState::Ready)
+                        .unwrap_or(FolderSummaryState::Unavailable);
+                    this.hover_summaries.insert(path, state);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn on_focus_next_region(&mut self, _: &FocusNextRegion, window: &mut Window, cx: &mut Context<Self>) {
         self.cycle_focus_region(true, window, cx);
     }
@@ -3162,6 +4162,7 @@ impl Workspace {
         let compact_tab = tab_w < crate::ui::s(84.);
         // The settings page opens inside the current tab, so it stays marked.
         let active_ix = Some(self.active);
+        let ws_handle = cx.entity().downgrade();
         let mut row = h_flex()
             .id("tabs")
             .flex_1()
@@ -3171,7 +4172,29 @@ impl Workspace {
             .when(pills, |d| d.items_center().gap_1())
             .when(!pills, |d| d.items_end())
             .px_1()
-            .overflow_x_scroll();
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.tabs_scroll)
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let delta = ev.delta.pixel_delta(crate::ui::s(24.));
+                // Vertical wheel over the tab strip scrolls it sideways;
+                // horizontal trackpad movement is left to the scroller.
+                if f32::from(delta.x) != 0. {
+                    return;
+                }
+                let dy = f32::from(delta.y);
+                if dy == 0. {
+                    return;
+                }
+                let off = this.tabs_scroll.offset();
+                let max = f32::from(this.tabs_scroll.max_offset().x).max(0.);
+                let next = (f32::from(off.x) + dy).clamp(-max, 0.);
+                if next != f32::from(off.x) {
+                    this.tabs_scroll.set_offset(point(px(next), off.y));
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }));
         for (ix, tab) in self.tabs.iter().enumerate() {
             let active = Some(ix) == active_ix;
             // A hairline between two inactive browser tabs.
@@ -3190,6 +4213,8 @@ impl Workspace {
             let is_analysis = crate::disk_usage::is_page(&tab_path);
             let is_downloads = crate::downloads_ui::is_page(&tab_path);
             let dragged = DraggedTab { ix, title: title.clone().into() };
+            let hover_path = tab_path.clone();
+            let hover_title = title.clone();
             let (drop_p1, drop_p2) = (tab_path.clone(), tab_path);
             let drop_bg = primary.opacity(0.22);
             row = row.child(
@@ -3246,7 +4271,24 @@ impl Workspace {
                     .cursor_pointer()
                     .text_xs()
                     .text_color(if active { fg } else { muted })
-                    .when(!active, |d| d.hover(move |s| s.bg(hover_bg.opacity(0.6)).text_color(fg)))
+                    .when(!active, |d| {
+                        let prefetch_path = hover_path.clone();
+                        let tip_ws = ws_handle.clone();
+                        let tip_path = hover_path;
+                        let tip_title = hover_title;
+                        d.hover(move |s| s.bg(hover_bg.opacity(0.6)).text_color(fg))
+                            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                if *over {
+                                    this.prefetch_folder_summary(prefetch_path.clone(), cx);
+                                }
+                            }))
+                            .tooltip(move |window, cx| {
+                                let summary = tip_ws
+                                    .upgrade()
+                                    .and_then(|ws| ws.read(cx).hover_summaries.get(&tip_path).cloned());
+                                hover_card_view(tip_path.clone(), tip_title.clone(), summary, window, cx)
+                            })
+                    })
                     .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg).border_color(primary))
                     .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg).border_color(primary))
                     .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
@@ -3311,6 +4353,9 @@ impl Workspace {
                         Icon::new(IconName::Folder).size_3p5().text_color(if active { primary } else { muted })
                     })
                     .child(div().flex_1().min_w_0().truncate().child(title))
+                    .when_some(self.hop_hint_for(&HopTarget::Tab(ix)), |d, code| {
+                        d.child(hop_badge(&code, cx))
+                    })
                     .when(is_pinned, |d| {
                         d.child(Icon::new(Lucide::Pin).size_3().text_color(if active { primary } else { muted }))
                     })
@@ -3421,6 +4466,8 @@ impl Workspace {
                 .disabled(!enabled)
                 .on_click(move |_, window, cx| pane.update(cx, |pane, cx| f(pane, window, cx)))
         };
+        let ws_handle = cx.entity().downgrade();
+        let address_for_paste = self.address.clone();
         h_flex()
             .h(crate::ui::s(36.))
             .gap_1()
@@ -3442,7 +4489,28 @@ impl Workspace {
                     .relative()
                     .when(self.address_editing, |d| {
                         d.capture_key_down(cx.listener(Self::on_address_key))
-                            .child(Input::new(&self.address).small())
+                            .child({
+                                let ws = ws_handle.clone();
+                                let address = address_for_paste.clone();
+                                Input::new(&self.address).small().on_paste(move |item, window, cx| {
+                                    let Some(text) = item.text() else { return false };
+                                    if !is_full_path_paste(&text) {
+                                        return false;
+                                    }
+                                    let Some(path) = parse_clipboard_path(&text) else { return false };
+                                    let cleaned = path.to_string_lossy().into_owned();
+                                    address.update(cx, |input, cx| input.set_value(cleaned.clone(), window, cx));
+                                    let ws = ws.clone();
+                                    window.defer(cx, move |_window, cx| {
+                                        let _ = ws.update(cx, |ws, cx| {
+                                            ws.update_suggestions(cleaned, cx);
+                                            cx.notify();
+                                        });
+                                    });
+                                    // Swallow the paste: the whole field was replaced.
+                                    true
+                                })
+                            })
                             .when(!self.suggest.is_empty(), |d| d.child(self.render_suggestions(cx)))
                     })
                     .when(!self.address_editing, |d| {
@@ -3511,6 +4579,9 @@ impl Workspace {
                                     );
                                     let drop_bg = accent;
                                     let is_last = i == last_ix;
+                                    let tip_ws = ws_handle.clone();
+                                    let tip_path = seg_path.clone();
+                                    let tip_title = label.clone();
                                     h_flex()
                                         .gap_0p5()
                                         .items_center()
@@ -3537,6 +4608,26 @@ impl Workspace {
                                                 .text_color(if is_last { fg } else { muted })
                                                 .cursor_pointer()
                                                 .hover(move |s| s.bg(accent).text_color(fg))
+                                                .when(!is_last, |c| {
+                                                    let prefetch_path = tip_path.clone();
+                                                    c.on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                                                        if *over {
+                                                            this.prefetch_folder_summary(prefetch_path.clone(), cx);
+                                                        }
+                                                    }))
+                                                    .tooltip(move |window, cx| {
+                                                        let summary = tip_ws.upgrade().and_then(|ws| {
+                                                            ws.read(cx).hover_summaries.get(&tip_path).cloned()
+                                                        });
+                                                        hover_card_view(
+                                                            tip_path.clone(),
+                                                            tip_title.clone(),
+                                                            summary,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                })
                                                 .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
                                                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                                                 .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
@@ -3563,7 +4654,17 @@ impl Workspace {
                                                     this.clear_spring();
                                                     pane::drop_files(d.paths().to_vec(), drop_c2.clone(), window, cx);
                                                 }))
-                                                .child(label)
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .min_w_0()
+                                                        .child(div().min_w_0().truncate().child(label))
+                                                        .when_some(
+                                                            self.hop_hint_for(&HopTarget::Crumb(seg_path.clone())),
+                                                            |d, code| d.child(hop_badge(&code, cx)),
+                                                        ),
+                                                )
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, window, cx| {
@@ -4079,31 +5180,44 @@ impl Workspace {
 
     /// A pane, or the start page when the pane is on it.
     fn pane_view(&self, pane: &Entity<FilePane>, cx: &mut Context<Self>) -> AnyElement {
-        let p = pane.read(cx);
-        if fs::is_home(&p.path) && !p.is_search() {
-            return self.render_home(pane, cx).into_any_element();
-        }
-        if let Some(view) = p.disk_view() {
-            return cached_view(view.clone());
-        }
-        if let Some(view) = p.downloads_view() {
-            return cached_view(view.clone());
-        }
-        // Cached: a frame caused by another view (hovering rows of the other
-        // pane, the preview, the sidebar) reuses this pane's last layout and
-        // paint instead of building it again.
-        let parents = p.parent_columns();
-        let list = if no_view_cache() {
-            pane.clone().into_any_element()
-        } else {
-            pane.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+        let (home, disk, downloads, parents) = {
+            let p = pane.read(cx);
+            let home = fs::is_home(&p.path) && !p.is_search();
+            let disk = p.disk_view().cloned();
+            let downloads = p.downloads_view().cloned();
+            let parents = p.parent_columns();
+            (home, disk, downloads, parents)
         };
-        let Some(parents) = parents else { return list };
-        h_flex()
-            .size_full()
-            .child(parents)
-            .child(div().flex_1().min_w_0().h_full().child(list))
-            .into_any_element()
+        let base: AnyElement = if home {
+            self.render_home(pane, cx).into_any_element()
+        } else if let Some(view) = disk {
+            cached_view(view)
+        } else if let Some(view) = downloads {
+            cached_view(view)
+        } else {
+            // Cached: a frame caused by another view (hovering rows of the other
+            // pane, the preview, the sidebar) reuses this pane's last layout and
+            // paint instead of building it again.
+            let list = if no_view_cache() {
+                pane.clone().into_any_element()
+            } else {
+                pane.clone().cached(StyleRefinement::default().size_full()).into_any_element()
+            };
+            match parents {
+                Some(parents) => h_flex()
+                    .size_full()
+                    .child(parents)
+                    .child(div().flex_1().min_w_0().h_full().child(list))
+                    .into_any_element(),
+                None => list,
+            }
+        };
+        if self.pane() == pane {
+            if let Some(overlay) = self.hop_rows_overlay(cx) {
+                return div().relative().size_full().child(base).child(overlay).into_any_element();
+            }
+        }
+        base
     }
 
     fn render_split_node(
@@ -4360,6 +5474,10 @@ impl Workspace {
                             .text_color(if active { primary } else { muted }),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(title))
+                    .when_some(
+                        self.hop_hint_for(&HopTarget::SideTab { side, ix }),
+                        |d, code| d.child(hop_badge(&code, cx)),
+                    )
                     .child(
                         h_flex()
                             .id(("close-side-tab", side * 1000 + ix))
@@ -4693,6 +5811,9 @@ impl Render for Workspace {
             .relative()
             .children(crate::glass::layer(window, cx))
             .key_context(CONTEXT)
+            .capture_key_down(cx.listener(Self::on_hop_key))
+            .on_action(cx.listener(Self::on_open_workspaces))
+            .on_action(cx.listener(Self::on_toggle_hop_mode))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_new_window))
             .on_action(cx.listener(Self::on_move_tab))
@@ -4731,6 +5852,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
             .on_action(cx.listener(Self::on_focus_address))
+            .on_action(cx.listener(Self::on_goto_clipboard_path))
             .on_action(cx.listener(Self::on_focus_next_region))
             .on_action(cx.listener(Self::on_focus_prev_region))
             .on_action(cx.listener(Self::on_focus_filter))
@@ -4821,13 +5943,12 @@ impl Render for Workspace {
                 let _ = (this, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenCustomActions, window, cx| {
-                #[cfg(feature = "dev")]
-                {
-                    let sel = this.pane().read(cx).selected_paths().into_iter().next();
-                    crate::custom_actions_ui::open(sel, window, cx);
-                }
-                #[cfg(not(feature = "dev"))]
-                let _ = (this, window, cx);
+                let sel = this.pane().read(cx).selected_paths().into_iter().next();
+                crate::custom_actions_ui::open(sel, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenTimeMachine, window, cx| {
+                let dir = this.pane().read(cx).path.clone();
+                crate::time_machine_ui::open(dir, window, cx);
             }))
             .on_action(cx.listener(|_, _: &OpenDesignGallery, window, cx| {
                 #[cfg(feature = "dev")]
@@ -5287,6 +6408,7 @@ impl Render for Workspace {
                     })
             })
             .children(tab_menu)
+            .when_some(self.hop_status_banner(cx), |root, banner| root.child(banner))
             // Full-window capture shield while dragging any splitter so fast
             // mouse motion never drops the drag or triggers pane hover work.
             .when_some(self.dragging.map(|d| d.0), |root, which| {
@@ -5337,6 +6459,233 @@ fn swap_split_children(node: &mut folderfox_core::split_tree::SplitNode, a: u64,
         }
         swap_split_children(first, a, b);
         swap_split_children(second, a, b);
+    }
+}
+
+impl WorkspacesModal {
+    fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Название рабочего пространства")));
+        let _sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.save_current(window, cx),
+            InputEvent::Change => {
+                this.error = None;
+                cx.notify();
+            }
+            _ => {}
+        });
+        let list = session::load_workspaces();
+        let selected = (!list.is_empty()).then_some(0);
+        Self { workspace, input, list, selected, error: None, _sub }
+    }
+
+    fn save_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.error = Some(tr("Введите название").to_string());
+            cx.notify();
+            return;
+        }
+        let snapshot = match self.workspace.update(cx, |ws, cx| ws.capture_named_workspace(&name, cx)) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return,
+        };
+        let mut all = session::load_workspaces();
+        let Some(ix) = session::upsert_workspace(&mut all, snapshot) else { return };
+        if let Err(e) = session::save_workspaces(&all) {
+            self.error = Some(trf("Не удалось сохранить: {}", &[&crate::i18n::say(&e)]));
+            cx.notify();
+            return;
+        }
+        self.list = all;
+        self.selected = Some(ix.min(self.list.len().saturating_sub(1)));
+        self.error = None;
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn switch_to(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(data) = self.list.get(ix).cloned() else { return };
+        window.close_dialog(cx);
+        let _ = self.workspace.update(cx, |ws, cx| ws.apply_named_workspace(&data, window, cx));
+    }
+
+    fn switch_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.selected {
+            self.switch_to(ix, window, cx);
+        }
+    }
+
+    fn delete_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(name) = self.list.get(ix).map(|w| w.name.clone()) else { return };
+        let mut all = session::load_workspaces();
+        session::remove_workspace(&mut all, &name);
+        if let Err(e) = session::save_workspaces(&all) {
+            self.error = Some(trf("Не удалось сохранить: {}", &[&crate::i18n::say(&e)]));
+            cx.notify();
+            return;
+        }
+        self.list = all;
+        self.selected = if self.list.is_empty() {
+            None
+        } else {
+            Some(ix.min(self.list.len() - 1))
+        };
+        self.error = None;
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev.keystroke.key.as_str() {
+            "down" => {
+                cx.stop_propagation();
+                if !self.list.is_empty() {
+                    self.selected = Some(match self.selected {
+                        Some(ix) => (ix + 1).min(self.list.len() - 1),
+                        None => 0,
+                    });
+                    cx.notify();
+                }
+            }
+            "up" => {
+                cx.stop_propagation();
+                if !self.list.is_empty() {
+                    self.selected = Some(match self.selected {
+                        Some(ix) => ix.saturating_sub(1),
+                        None => 0,
+                    });
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                let value = self.input.read(cx).value();
+                let typing_name = self.input.read(cx).focus_handle(cx).is_focused(window)
+                    && !value.trim().is_empty();
+                if typing_name {
+                    // Let the input emit PressEnter, which saves the current layout.
+                    return;
+                }
+                cx.stop_propagation();
+                self.switch_selected(window, cx);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Render for WorkspacesModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (border, muted, fg, primary, danger, hover) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.foreground,
+            theme.primary,
+            theme.danger,
+            theme.list_hover,
+        );
+        let mut list = v_flex()
+            .id("workspaces-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1p5()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(border);
+        if self.list.is_empty() {
+            list = list.child(
+                div()
+                    .p_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(tr("Сохранённых рабочих пространств пока нет")),
+            );
+        } else {
+            for (ix, ws) in self.list.iter().enumerate() {
+                let selected = self.selected == Some(ix);
+                let name = ws.name.clone();
+                let tabs = ws.tab_count();
+                let dual = ws.has_dual_panes();
+                list = list.child(
+                    h_flex()
+                        .id(("ws-row", ix))
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(selected, |d| d.bg(hover))
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |this, _, window, cx| this.switch_to(ix, window, cx)))
+                        .child(Icon::new(Lucide::LayoutGrid).size_4().text_color(primary))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).text_color(fg).child(name))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(trf("Вкладок: {}", &[&tabs])),
+                        )
+                        .when(dual, |d| {
+                            d.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(Icon::new(Lucide::Columns2).size_3p5())
+                                    .child(tr("Две панели")),
+                            )
+                        })
+                        .child(
+                            Button::new(("ws-del", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(Lucide::Trash)
+                                .named_tooltip(tr("Удалить"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.delete_at(ix, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .gap_2()
+            .capture_key_down(cx.listener(Self::on_key))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                    .child(
+                        Button::new("ws-save")
+                            .primary()
+                            .small()
+                            .label(tr("Сохранить текущее"))
+                            .on_click(cx.listener(|this, _, window, cx| this.save_current(window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(tr(
+                        "Введите название и нажмите «Сохранить текущее». Щелчок по строке или Enter — переключиться.",
+                    )),
+            )
+            .when_some(self.error.clone(), |d, err| {
+                d.child(div().text_xs().text_color(danger).child(err))
+            })
+            .child(list)
     }
 }
 
@@ -6735,6 +8084,78 @@ fn chrome_bg(bg: Hsla) -> Hsla {
 }
 
 #[cfg(test)]
+mod hop_tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use std::collections::HashSet;
+
+    #[test]
+    fn hop_codes_use_home_row_first_singles_while_short() {
+        assert!(generate_hop_codes(0).is_empty());
+        assert_eq!(
+            generate_hop_codes(9),
+            vec!["a", "s", "d", "f", "g", "h", "j", "k", "l"]
+        );
+        let all = generate_hop_codes(26);
+        assert_eq!(all.len(), 26);
+        assert!(all.iter().all(|code| code.len() == 1));
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), 26);
+    }
+
+    #[test]
+    fn hop_codes_are_prefix_free() {
+        let codes = generate_hop_codes(36);
+        assert_eq!(codes.len(), 36);
+        assert!(codes.iter().all(|code| code.len() == 2));
+        assert_eq!(codes[0], "aa");
+        assert_eq!(codes[1], "as");
+        assert_eq!(codes[2], "ad");
+        // After all 26 second letters the first letter moves to the next home-row key.
+        assert_eq!(codes[26], "sa");
+
+        for count in [1, 5, 9, 10, 26, 27, 36, 60, 200, 676] {
+            let codes = generate_hop_codes(count);
+            assert_eq!(codes.len(), count);
+            assert_eq!(codes.iter().collect::<HashSet<_>>().len(), count, "{count}");
+            for i in 0..codes.len() {
+                for j in 0..codes.len() {
+                    if i != j {
+                        assert!(
+                            !codes[j].starts_with(&codes[i]),
+                            "{count}: {:?} is a prefix of {:?}",
+                            codes[i],
+                            codes[j]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hop_prefix_matching_narrows_and_executes_exact_hint() {
+        let codes = generate_hop_codes(36);
+        assert_eq!(hop_matches(&codes, "").len(), 36);
+        assert_eq!(hop_matches(&codes, "a").len(), 26);
+        assert_eq!(hop_matches(&codes, "s").len(), 10);
+        assert_eq!(hop_matches(&codes, "aa"), vec![0]);
+        assert!(hop_matches(&codes, "zz").is_empty());
+
+        assert_eq!(hop_step(&codes, "", 'a'), HopStep::Narrow("a".into()));
+        assert_eq!(hop_step(&codes, "a", 's'), HopStep::Execute(1));
+        // After "s" only 10 hints exist in this 36-target set; "sz" is not one.
+        assert_eq!(hop_step(&codes, "s", 'z'), HopStep::Ignore);
+        assert_eq!(hop_step(&codes, "", 'z'), HopStep::Ignore);
+        assert_eq!(hop_step(&codes, "", '1'), HopStep::Ignore);
+
+        // Single-letter codes execute at once when the target list is short.
+        let single = generate_hop_codes(9);
+        assert_eq!(hop_step(&single, "", 'f'), HopStep::Execute(3));
+        assert_eq!(hop_step(&single, "", 'x'), HopStep::Ignore);
+    }
+}
+
+#[cfg(test)]
 mod tab_strip_tests {
     use super::*;
     use core::prelude::v1::test;
@@ -6756,5 +8177,61 @@ mod tab_strip_tests {
         let (strip, tab) = tab_strip_layout(px(420.), 20, true);
         assert!(strip <= px(420.) - px(148.));
         assert_eq!(tab, crate::ui::s(48.));
+    }
+
+    #[test]
+    fn clipboard_paths_are_parsed_and_detected_as_full_paths() {
+        // Unix absolute paths, surrounding whitespace and quotes.
+        assert_eq!(parse_clipboard_path("  /tmp/a b  "), Some(PathBuf::from("/tmp/a b")));
+        assert_eq!(parse_clipboard_path("\"/home/user/My Docs\""), Some(PathBuf::from("/home/user/My Docs")));
+        assert_eq!(parse_clipboard_path("\r\n'/tmp/x'\n"), Some(PathBuf::from("/tmp/x")));
+        assert_eq!(parse_clipboard_path("/"), Some(PathBuf::from("/")));
+
+        // file:// URIs, including percent escapes and localhost.
+        assert_eq!(parse_clipboard_path("file:///tmp/a%20b"), Some(PathBuf::from("/tmp/a b")));
+        assert_eq!(parse_clipboard_path("FILE:///tmp/%D1%84"), Some(PathBuf::from("/tmp/ф")));
+        assert_eq!(parse_clipboard_path("file://localhost/tmp/x"), Some(PathBuf::from("/tmp/x")));
+        assert_eq!(
+            parse_clipboard_path("file:///C:/Users/Me/My%20File.txt"),
+            Some(PathBuf::from("C:/Users/Me/My File.txt"))
+        );
+        assert_eq!(
+            parse_clipboard_path("file://server/share/My%20Dir"),
+            Some(PathBuf::from(r"\\server\share\My Dir"))
+        );
+
+        // Windows drive and UNC paths.
+        assert_eq!(parse_clipboard_path(r"C:\Users\Test"), Some(PathBuf::from(r"C:\Users\Test")));
+        assert_eq!(parse_clipboard_path(r"d:/work/dir"), Some(PathBuf::from(r"d:/work/dir")));
+        assert_eq!(
+            parse_clipboard_path(r"\\server\share\dir"),
+            Some(PathBuf::from(r"\\server\share\dir"))
+        );
+
+        // Cloud and network URIs.
+        for uri in [
+            "cloud://nas/Docs",
+            "sftp://user@host/srv",
+            "webdav://host/x",
+            "s3://bucket/key",
+            "immich://x/y",
+            "cloudreve://host/dir",
+        ] {
+            assert_eq!(parse_clipboard_path(uri), Some(PathBuf::from(uri)), "{uri}");
+            assert!(is_full_path_paste(uri), "{uri}");
+        }
+
+        // Ordinary text and relative fragments are not full paths.
+        for plain in ["", "   ", "hello world", "src/main.rs", "https://example.com/x", "C:relative", "foo: bar"] {
+            assert_eq!(parse_clipboard_path(plain), None, "{plain:?}");
+            assert!(!is_full_path_paste(plain), "{plain:?}");
+        }
+        assert_eq!(parse_clipboard_path("/tmp/a\n/tmp/b"), None);
+
+        assert!(is_full_path_paste("/tmp"));
+        assert!(is_full_path_paste(r"C:\Windows"));
+        assert!(is_full_path_paste(r"\\server\share"));
+        assert!(is_full_path_paste("file:///tmp/x"));
+        assert!(is_full_path_paste("  \"/tmp/x\"  "));
     }
 }

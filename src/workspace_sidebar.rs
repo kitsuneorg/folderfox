@@ -894,6 +894,19 @@ impl Workspace {
                 )
                 .child(div().flex_1())
                 .child(
+                    Button::new("sidebar-workspaces")
+                        .xsmall()
+                        .ghost()
+                        .icon(Lucide::LayoutGrid)
+                        .named_tooltip(trf(
+                            "Рабочие пространства  {}",
+                            &[&keymap::shortcut("OpenWorkspaces", cx)],
+                        ))
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            window.dispatch_action(Box::new(OpenWorkspaces), cx);
+                        })),
+                )
+                .child(
                     Button::new("sidebar-collapse-rail")
                         .xsmall()
                         .ghost()
@@ -1174,6 +1187,7 @@ impl Workspace {
             let (alias_p, alias_def) = (pin.clone(), def_name);
             let (alias_p_btn, alias_def_btn) = (alias_p.clone(), alias_def.clone());
             let pin_group: SharedString = format!("pin-row-{i}").into();
+            let hop_hint = self.hop_hint_for(&HopTarget::Pin(pin.clone()));
             list = list.child(
                 item(("pin", i).into(), pin, cx)
                     .group(pin_group.clone())
@@ -1187,6 +1201,7 @@ impl Workspace {
                             .items_center()
                             .child(icon)
                             .child(div().flex_1().min_w_0().truncate().child(shown))
+                            .when_some(hop_hint, |d, code| d.child(hop_badge(&code, cx)))
                             .child(
                                 h_flex()
                                     .hidden()

@@ -39,6 +39,7 @@ const SEARCH_LINKS: &[(Page, &str, &str, &str)] = &[
     (Page::Layout, "Панели и элементы окна", "Вид вкладок", "interface layout panels sidebar tabs modules"),
     (Page::Layout, "Облака", "Места и сеть", "cloud webdav nextcloud sftp immich cloudreve network"),
     (Page::Menu, "Команды меню", "Открыть с помощью", "context menu right click open with"),
+    (Page::Menu, "Пользовательские действия", "Команды меню", "custom actions commands context menu"),
     (Page::Archives, "Создание архивов", "Распаковка", "archives zip rar 7z extract compression"),
     (Page::Archives, "Конвертация", "Путь к ffmpeg (пусто — найти в PATH)", "convert ffmpeg quality"),
     (Page::Preview, "Что показывать", "Тяжёлые файлы", "preview pdf video audio images raw size limit"),

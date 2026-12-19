@@ -823,10 +823,33 @@ impl SettingsView {
             |g| &mut g.menu_ahead,
             cx,
         ));
+        let (enabled_actions, total_actions) = crate::custom_actions_ui::action_counts();
+        let actions_note = if total_actions == 0 {
+            tr("Пока нет пользовательских действий").to_string()
+        } else {
+            trf("Включено действий: {} из {}", &[&enabled_actions, &total_actions])
+        };
+        let actions_body = v_flex()
+            .gap_2()
+            .child(div().text_xs().text_color(muted).child(tr(
+                "Свои команды для выбранных файлов и папок: появляются в контекстном меню, подставляют путь, папку или имя и могут ограничиваться расширениями.",
+            )))
+            .child(div().text_xs().text_color(muted).child(actions_note))
+            .child(
+                h_flex().gap_2().child(
+                    Button::new("menu-custom-actions")
+                        .small()
+                        .label(tr("Открыть пользовательские действия…"))
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            crate::custom_actions_ui::open(None, window, cx);
+                        })),
+                ),
+            );
         v_flex()
             .gap_4()
             .children(which)
             .child(self.settings_card("Команды меню", rows_body, cx))
+            .child(self.settings_card("Пользовательские действия", actions_body, cx))
             .child(self.settings_card("Открыть с помощью", with_body, cx))
             .child(self.related(
                 &[

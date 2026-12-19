@@ -62,7 +62,53 @@ pub struct Session {
     pub maximized: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A named workspace saved in `<config>/FolderFox/workspaces.json`: the tabs,
+/// panes, dual split ratio and preview visibility of one window snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NamedWorkspace {
+    pub name: String,
+    #[serde(default)]
+    pub tabs: Vec<SessionTab>,
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default)]
+    pub per_pane: bool,
+    #[serde(default)]
+    pub side_tabs: [Vec<PathBuf>; 2],
+    #[serde(default)]
+    pub side_active: [usize; 2],
+    /// Left pane share in dual mode (0..1).
+    #[serde(default)]
+    pub split: Option<f32>,
+    #[serde(default)]
+    pub preview: bool,
+}
+
+impl NamedWorkspace {
+    /// Tabs in the saved workspace; per-pane workspaces count each side's tabs.
+    pub fn tab_count(&self) -> usize {
+        if self.per_pane {
+            self.side_tabs.iter().map(Vec::len).sum()
+        } else {
+            self.tabs.len()
+        }
+    }
+
+    /// Whether the workspace has two panes (dual tab or per-pane sides).
+    pub fn has_dual_panes(&self) -> bool {
+        self.tabs.iter().any(|t| t.right.is_some())
+            || (self.per_pane && self.side_tabs.iter().all(|side| !side.is_empty()))
+    }
+}
+
+/// File body of `workspaces.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct WorkspacesFile {
+    #[serde(default)]
+    workspaces: Vec<NamedWorkspace>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionTab {
     pub left: PathBuf,
     pub right: Option<PathBuf>,
@@ -121,6 +167,53 @@ pub fn save(session: &Session) -> std::io::Result<()> {
     }
     let path = file().ok_or_else(|| std::io::Error::other("no config dir"))?;
     crate::util::write_json_atomic(&path, session, false)
+}
+
+fn workspaces_file() -> Option<PathBuf> {
+    crate::util::config_dir().map(|dir| dir.join("workspaces.json"))
+}
+
+/// Saved named workspaces, in the order they were first added.
+pub fn load_workspaces() -> Vec<NamedWorkspace> {
+    let Some(path) = workspaces_file() else { return Vec::new() };
+    let file: WorkspacesFile = crate::util::load_json_resilient(&path);
+    file.workspaces
+        .into_iter()
+        .filter(|w| !w.name.trim().is_empty())
+        .collect()
+}
+
+/// Writes the named workspaces atomically (temp file + rename).
+pub fn save_workspaces(list: &[NamedWorkspace]) -> std::io::Result<()> {
+    let path = workspaces_file().ok_or_else(|| std::io::Error::other("no config dir"))?;
+    crate::util::write_json_atomic(
+        &path,
+        &WorkspacesFile { workspaces: list.to_vec() },
+        false,
+    )
+}
+
+/// Adds `ws` or replaces the saved workspace with the same name in place.
+/// Returns the saved index; `None` when the trimmed name is empty.
+pub fn upsert_workspace(list: &mut Vec<NamedWorkspace>, mut ws: NamedWorkspace) -> Option<usize> {
+    ws.name = ws.name.trim().to_string();
+    if ws.name.is_empty() {
+        return None;
+    }
+    if let Some(ix) = list.iter().position(|w| w.name == ws.name) {
+        list[ix] = ws;
+        Some(ix)
+    } else {
+        list.push(ws);
+        Some(list.len() - 1)
+    }
+}
+
+/// Removes the workspace with `name`; false when there was none.
+pub fn remove_workspace(list: &mut Vec<NamedWorkspace>, name: &str) -> bool {
+    let before = list.len();
+    list.retain(|w| w.name != name);
+    list.len() != before
 }
 
 /// The manual UI scale a session asks for; `None` = automatic.
@@ -197,5 +290,137 @@ mod tests {
         assert_eq!(s.tabs[0].right.as_deref(), Some(std::path::Path::new("/b")));
         let back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.tabs.len(), 1);
+    }
+
+    #[test]
+    fn named_workspace_roundtrip_and_defaults() {
+        let ws = NamedWorkspace {
+            name: "Work".into(),
+            tabs: vec![
+                SessionTab {
+                    left: "/work/a".into(),
+                    right: Some("/work/b".into()),
+                    right_active: true,
+                    zoom: Some(4),
+                    zoom_f: Some(4.5),
+                    view: Some("columns".into()),
+                    sort_col: Some(1),
+                    sort_desc: Some(true),
+                    pinned: true,
+                    custom_title: Some("Project".into()),
+                },
+                SessionTab {
+                    left: "/work/c".into(),
+                    right: None,
+                    right_active: false,
+                    zoom: None,
+                    zoom_f: None,
+                    view: None,
+                    sort_col: None,
+                    sort_desc: None,
+                    pinned: false,
+                    custom_title: None,
+                },
+            ],
+            active: 1,
+            per_pane: false,
+            side_tabs: [vec!["/work/a".into()], vec!["/work/b".into()]],
+            side_active: [0, 0],
+            split: Some(0.4),
+            preview: true,
+        };
+        assert_eq!(ws.tab_count(), 2);
+        assert!(ws.has_dual_panes());
+        let json = serde_json::to_string(&ws).unwrap();
+        let back: NamedWorkspace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ws);
+        assert_eq!(back.tabs[0].custom_title.as_deref(), Some("Project"));
+        assert!(back.tabs[0].pinned);
+        assert_eq!(back.split, Some(0.4));
+        assert!(back.preview);
+
+        // A minimal old/hand-written entry gets defaults for every new field.
+        let minimal: NamedWorkspace = serde_json::from_str(r#"{"name":"Home"}"#).unwrap();
+        assert_eq!(minimal.tab_count(), 0);
+        assert!(!minimal.has_dual_panes());
+        assert!(!minimal.preview);
+        assert_eq!(minimal.active, 0);
+    }
+
+    #[test]
+    fn named_workspace_upsert_and_delete() {
+        let mut list = Vec::new();
+        let first = NamedWorkspace { name: " Work ".into(), preview: true, ..Default::default() };
+        assert_eq!(upsert_workspace(&mut list, first), Some(0));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Work");
+
+        // Same name (trimmed) updates in place instead of duplicating.
+        let tabs = vec![SessionTab {
+            left: "/new".into(),
+            right: None,
+            right_active: false,
+            zoom: None,
+            zoom_f: None,
+            view: None,
+            sort_col: None,
+            sort_desc: None,
+            pinned: false,
+            custom_title: None,
+        }];
+        let updated = NamedWorkspace { name: "Work".into(), tabs: tabs.clone(), split: Some(0.6), ..Default::default() };
+        assert_eq!(upsert_workspace(&mut list, updated), Some(0));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].tabs, tabs);
+        assert_eq!(list[0].split, Some(0.6));
+        assert!(!list[0].preview);
+
+        // Empty names are refused; a different name appends.
+        assert_eq!(upsert_workspace(&mut list, NamedWorkspace { name: "   ".into(), ..Default::default() }), None);
+        assert_eq!(upsert_workspace(&mut list, NamedWorkspace { name: "Play".into(), ..Default::default() }), Some(1));
+        assert_eq!(list.len(), 2);
+
+        // Delete by name, idempotent when missing.
+        assert!(remove_workspace(&mut list, "Work"));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Play");
+        assert!(!remove_workspace(&mut list, "Work"));
+        assert!(remove_workspace(&mut list, "Play"));
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn workspaces_file_roundtrip_and_resilience() {
+        let file = WorkspacesFile {
+            workspaces: vec![NamedWorkspace {
+                name: "Two".into(),
+                tabs: vec![
+                    SessionTab {
+                        left: "/a".into(),
+                        right: Some("/b".into()),
+                        right_active: false,
+                        zoom: None,
+                        zoom_f: None,
+                        view: None,
+                        sort_col: None,
+                        sort_desc: None,
+                        pinned: true,
+                        custom_title: None,
+                    },
+                ],
+                split: Some(0.55),
+                preview: true,
+                ..Default::default()
+            }],
+        };
+        let json = serde_json::to_string(&file).unwrap();
+        let back: WorkspacesFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.workspaces.len(), 1);
+        assert_eq!(back.workspaces[0].name, "Two");
+        assert_eq!(back.workspaces[0].split, Some(0.55));
+        assert!(back.workspaces[0].has_dual_panes());
+        // Missing "workspaces" key reads as an empty list.
+        let empty: WorkspacesFile = serde_json::from_str("{}").unwrap();
+        assert!(empty.workspaces.is_empty());
     }
 }

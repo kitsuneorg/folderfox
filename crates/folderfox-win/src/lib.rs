@@ -62,6 +62,7 @@ pub mod usn;
 pub mod vault;
 #[cfg(windows)]
 pub mod vfiles;
+pub mod vss;
 #[cfg(windows)]
 pub mod wide;
 #[cfg(windows)]

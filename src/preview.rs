@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::fs::{self, Category, Entry};
 use crate::pane::DraggedFiles;
 use crate::settings::PreviewSettings;
-use crate::ui::CenteredDialog as _;
+use crate::ui::{ButtonA11y as _, CenteredDialog as _};
 use crate::viewers::{self, Bgra, Info};
 
 #[path = "preview_kinds.rs"]
@@ -76,7 +76,7 @@ enum Content {
         /// Syntax colours: byte range, RGB, bold, italic.
         spans: Option<Arc<Vec<viewers::code::Span>>>,
     },
-    Markdown { text: SharedString, truncated: bool },
+    Markdown { truncated: bool, state: Entity<TextViewState> },
     /// A large text file streamed through a virtual list.
     Stream(StreamView),
     Folder(Arc<Mutex<FolderStats>>),
@@ -92,6 +92,31 @@ enum Content {
     Note(SharedString),
     /// Nothing to show beyond the details.
     None,
+}
+
+/// One case-insensitive occurrence found in the visible text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FindMatch {
+    start: usize,
+    end: usize,
+    line: usize,
+    line_start: usize,
+    line_end: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindSupport {
+    None,
+    Text,
+    Markdown,
+    Table,
+    Stream,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyTarget {
+    MarkdownCode(u64),
+    SheetCell(usize, usize),
 }
 
 impl Content {
@@ -458,6 +483,9 @@ pub struct Preview {
     last_lang: String,
     /// Path and modification time of what is shown, to skip needless reloads.
     shown: Option<(PathBuf, Option<SystemTime>)>,
+    /// Reload the same item even though path and modification time match
+    /// (settings or language changed).
+    force_reload: bool,
     /// The item last asked for, to reload it when the settings change.
     item: Option<(PathBuf, Entry)>,
     entry: Option<Entry>,
@@ -474,6 +502,31 @@ pub struct Preview {
     sheet_moved: bool,
     sheet_cell: Option<(usize, usize)>,
     sheet_all: bool,
+    /// Scroll position of the preview body (text, markdown, documents).
+    text_scroll: ScrollHandle,
+    /// Offset restored when a reload of the same path finishes.
+    pending_scroll: Option<Point<Pixels>>,
+    /// The same for a reloaded streamed text view.
+    pending_stream_scroll: Option<Point<Pixels>>,
+    /// In-preview find/filter bar (Ctrl+F).
+    find_open: bool,
+    find_input: Option<Entity<InputState>>,
+    _find_sub: Option<Subscription>,
+    find_query: String,
+    find_matches: Vec<FindMatch>,
+    find_active: usize,
+    /// The text `find_matches` were computed against (also guards the markdown
+    /// observer from reacting to highlight-only notifications).
+    find_text: String,
+    /// Whether a match landing (markdown parse) should scroll to the active one.
+    find_follow: bool,
+    /// Clear the input text on the next render (file changed outside a window context).
+    clear_find_input: bool,
+    /// The markdown view's observer, dropped with its content.
+    _markdown_sub: Option<Subscription>,
+    /// Brief feedback on copied markdown code / table cell.
+    copy_flash: Option<CopyTarget>,
+    _copy_flash_task: Option<Task<()>>,
     /// Format details (size, pages, tags...) under the content.
     info: Info,
     /// Thumbnails replaced since the last render, to free from the GPU atlas.
@@ -529,7 +582,7 @@ impl Preview {
                 cx.notify();
                 return;
             }
-            this.shown = None;
+            this.force_reload = true;
             let item = this.item.take();
             let back = this.back.take();
             this.show_item(item, cx);
@@ -542,7 +595,7 @@ impl Preview {
                 return;
             }
             this.last_lang = lang;
-            this.shown = None;
+            this.force_reload = true;
             let item = this.item.take();
             let back = this.back.take();
             this.show_item(item, cx);
@@ -553,6 +606,7 @@ impl Preview {
             focus: cx.focus_handle(),
             last_lang: crate::settings::General::get(cx).language,
             shown: None,
+            force_reload: false,
             item: None,
             entry: None,
             content: Content::Empty,
@@ -564,6 +618,21 @@ impl Preview {
             sheet_moved: false,
             sheet_cell: None,
             sheet_all: false,
+            text_scroll: ScrollHandle::new(),
+            pending_scroll: None,
+            pending_stream_scroll: None,
+            find_open: false,
+            find_input: None,
+            _find_sub: None,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_active: 0,
+            find_text: String::new(),
+            find_follow: true,
+            clear_find_input: false,
+            _markdown_sub: None,
+            copy_flash: None,
+            _copy_flash_task: None,
             info: Vec::new(),
             retired: Vec::new(),
             generation: 0,
@@ -614,8 +683,14 @@ impl Preview {
         self.focus.clone()
     }
 
-    /// The search field of a big text file has the keyboard.
+    /// The search field of a big text file, or the preview's own find bar, has
+    /// the keyboard (quick look lets letters and Space through while typing).
     pub fn typing(&self, window: &Window, cx: &App) -> bool {
+        if self.find_open
+            && self.find_input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return true;
+        }
         match &self.content {
             Content::Stream(s) => s.search_input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window)),
             _ => false,
@@ -632,6 +707,14 @@ impl Preview {
         self.back = None;
         self.pending_inner = None;
         self.info.clear();
+        self.find_open = false;
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_text.clear();
+        self.find_active = 0;
+        self.pending_scroll = None;
+        self.pending_stream_scroll = None;
+        self.copy_flash = None;
         self.set_content(Content::Empty);
         for image in self.retired.drain(..) {
             let _ = window.drop_image(image);
@@ -646,8 +729,29 @@ impl Preview {
         self.drop_detail();
         self.clear_selection();
         self.sheet_scroll.set_offset(Point::default());
+        let loading = matches!(content, Content::Loading);
         let old = std::mem::replace(&mut self.content, content);
+        if matches!(old, Content::Markdown { .. }) {
+            self._markdown_sub = None;
+        }
         self.retired.extend(old.images());
+        // Fresh content: matches are recomputed by the loader once it knows the
+        // new text; until then the bar shows no stale positions.
+        self.find_matches.clear();
+        self.find_active = 0;
+        self.find_text.clear();
+        self.copy_flash = None;
+        self._copy_flash_task = None;
+        if !loading {
+            if let Some(off) = self.pending_scroll.take() {
+                self.text_scroll.set_offset(off);
+            }
+            if let Some(off) = self.pending_stream_scroll.take()
+                && let Content::Stream(view) = &self.content
+            {
+                view.scroll.0.borrow().base_handle.set_offset(off);
+            }
+        }
     }
 
     /// Forgets the sharp part (the picture under it changed).
@@ -981,7 +1085,8 @@ impl Preview {
 
     fn show_item(&mut self, item: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
         let key = item.as_ref().map(|(p, e)| (p.clone(), e.modified));
-        if key == self.shown {
+        let forced = std::mem::take(&mut self.force_reload);
+        if key == self.shown && !forced {
             return;
         }
         // If we are already walking this exact folder, don't cancel and restart
@@ -995,6 +1100,36 @@ impl Preview {
             self.entry = Some(entry.clone());
             self.item = item;
             return;
+        }
+        // An external edit of the file already shown keeps the reader in place
+        // (text offset, active find query); another file starts at the top.
+        let same_path = match (&self.shown, &key) {
+            (Some((old, _)), Some((new, _))) => old == new,
+            _ => false,
+        };
+        let saved_scroll = if same_path { Some(self.text_scroll.offset()) } else { None };
+        let saved_stream_scroll = if same_path {
+            match &self.content {
+                Content::Stream(view) => Some(view.scroll.0.borrow().base_handle.offset()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if same_path {
+            self.pending_scroll = saved_scroll;
+            self.pending_stream_scroll = saved_stream_scroll;
+            self.find_follow = false;
+        } else {
+            self.pending_scroll = Some(Point::default());
+            self.pending_stream_scroll = None;
+            self.find_open = false;
+            self.find_query.clear();
+            self.find_matches.clear();
+            self.find_text.clear();
+            self.find_active = 0;
+            self.find_follow = true;
+            self.clear_find_input = true;
         }
         self.back = None;
         self.pending_inner = None;
@@ -1462,22 +1597,50 @@ impl Preview {
                         return Loaded::Stream(s);
                     }
                 }
-                let Some(text) = read_text(&path, &ext) else { return Loaded::Nothing };
+                let Some((text, truncated)) = read_text(&path, &ext) else { return Loaded::Nothing };
+                if !markdown && matches!(ext.as_str(), "csv" | "tsv") {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let delimiter = sniff_delimiter(&text, &ext);
+                    return Loaded::Sheet(delimited_sheet(&name, &text, delimiter));
+                }
                 let spans = if highlight {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    viewers::code::highlight(&text.0, &name, &ext, dark).map(Arc::new)
+                    viewers::code::highlight(&text, &name, &ext, dark).map(Arc::new)
                 } else {
                     None
                 };
-                Loaded::Text(text, spans)
+                Loaded::Text((text, truncated), spans)
             },
             move |this, loaded, cx| match loaded {
                 Loaded::Stream(stream) => this.show_stream(stream, cx),
                 Loaded::Text((text, truncated), _) if markdown => {
-                    this.set_content(Content::Markdown { text: text.into(), truncated })
+                    let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+                    this.set_content(Content::Markdown { truncated, state });
+                    if let Content::Markdown { state, .. } = &this.content {
+                        let state = state.clone();
+                        let sub = cx.observe(&state, |this, state, cx| {
+                            let current =
+                                matches!(&this.content, Content::Markdown { state: cur, .. } if cur.entity_id() == state.entity_id());
+                            if !current {
+                                return;
+                            }
+                            let rendered = state.read(cx).rendered_text().as_str().to_string();
+                            if rendered == this.find_text {
+                                return;
+                            }
+                            this.refresh_find(cx, this.find_follow);
+                        });
+                        this._markdown_sub = Some(sub);
+                    }
+                    this.refresh_find(cx, false);
                 }
                 Loaded::Text((text, truncated), spans) => {
-                    this.set_content(Content::Text { text: text.into(), truncated, spans })
+                    this.set_content(Content::Text { text: text.into(), truncated, spans });
+                    this.refresh_find(cx, false);
+                }
+                Loaded::Sheet(sheet) => {
+                    this.set_content(Content::Document { doc: viewers::office::Doc::Sheets(vec![sheet]), sheet: 0 });
+                    this.refresh_find(cx, false);
                 }
                 Loaded::Nothing if shell => this.load_thumb(thumb_path, Vec::new(), cx),
                 Loaded::Nothing => this.set_content(Content::None),
@@ -1666,6 +1829,7 @@ impl Preview {
                 Ok((doc, info)) => {
                     this.info = info;
                     this.set_content(Content::Document { doc, sheet: 0 });
+                    this.refresh_find(cx, false);
                 }
                 // Legacy formats without a handler: at least the thumbnail.
                 Err(e) => this.load_thumb(thumb_path, vec![(tr("Документ").into(), crate::i18n::say(&e))], cx),
@@ -1715,6 +1879,8 @@ impl Preview {
 enum Loaded {
     Stream(Arc<viewers::textstream::TextStream>),
     Text((String, bool), Option<Arc<Vec<viewers::code::Span>>>),
+    /// A CSV/TSV file shown as a table.
+    Sheet(viewers::office::Sheet),
     Nothing,
 }
 
@@ -2128,13 +2294,21 @@ impl Render for Preview {
         if matches!(self.content, Content::Stream(_)) {
             self.ensure_stream_input(window, cx);
         }
+        if std::mem::take(&mut self.clear_find_input)
+            && let Some(input) = self.find_input.clone()
+        {
+            window.defer(cx, move |window, cx| {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            });
+        }
         let settings = PreviewSettings::get(cx);
         let quick = self.quick;
         let hints = settings.hints && !quick;
         // A dialog drawn over the pane would hide behind the handler's window.
         let covered = window.has_active_dialog(cx);
         let theme = cx.theme();
-        let (border, muted, fg, primary) = (theme.border, theme.muted_foreground, theme.foreground, theme.primary);
+        let (border, muted, fg, primary, find_bg) =
+            (theme.border, theme.muted_foreground, theme.foreground, theme.primary, theme.muted);
 
         let big_icon = |icon: IconName| {
             div()
@@ -2278,17 +2452,54 @@ impl Render for Preview {
                     )
                     .into_any_element()
             }
-            Content::Markdown { text, truncated } => v_flex()
-                .gap_1()
-                .child(
-                    TextView::markdown("preview-markdown", text.clone())
-                        .selectable(true)
-                        .text_sm()
-                        .w_full()
-                        .on_link_click(|url, _, window, cx| open_markdown_link(url.as_ref(), window, cx)),
-                )
-                .when(*truncated, |d| d.child(note(tr("… показано начало файла"))))
-                .into_any_element(),
+            Content::Markdown { truncated, state } => {
+                let copied_key = match self.copy_flash {
+                    Some(CopyTarget::MarkdownCode(key)) => Some(key),
+                    _ => None,
+                };
+                let weak = cx.entity().downgrade();
+                let scroll = self.text_scroll.clone();
+                let expanded = *truncated;
+                v_flex()
+                    .gap_1()
+                    .child(
+                        TextView::new(state)
+                            .selectable(true)
+                            .text_sm()
+                            .w_full()
+                            .on_reveal(move |line, _, _| {
+                                let viewport = scroll.bounds();
+                                let mut offset = scroll.offset();
+                                if line.bottom() > viewport.bottom() {
+                                    offset.y -= line.bottom() - viewport.bottom();
+                                } else if line.top() < viewport.top() {
+                                    offset.y += viewport.top() - line.top();
+                                }
+                                scroll.set_offset(offset);
+                            })
+                            .code_block_actions(move |block, _window, _cx| {
+                                let code = block.code().to_string();
+                                let key = code_hash(&code);
+                                let copied = copied_key == Some(key);
+                                let weak = weak.clone();
+                                Button::new(("md-code-copy", key))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if copied { IconName::Check } else { IconName::Copy })
+                                    .named_tooltip(if copied { tr("Скопировано") } else { tr("Копировать") })
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.flash_copy(CopyTarget::MarkdownCode(key), cx);
+                                        });
+                                    })
+                                    .into_any_element()
+                            })
+                            .on_link_click(|url, _, window, cx| open_markdown_link(url.as_ref(), window, cx)),
+                    )
+                    .when(expanded, |d| d.child(note(tr("… показано начало файла"))))
+                    .into_any_element()
+            }
             Content::Folder(stats) => {
                 let s = stats.lock().unwrap_or_else(|e| e.into_inner());
                 let mut kinds: Vec<(Category, (u64, u64))> = s.by_kind.iter().map(|(k, v)| (*k, *v)).collect();
@@ -2623,7 +2834,7 @@ impl Render for Preview {
                 })
         });
 
-        let back = self.back.as_ref().map(|(_, e, inner)| {
+        let back: Option<AnyElement> = self.back.as_ref().map(|(_, e, inner)| {
             let label = if inner.is_empty() { e.name.clone() } else { format!("{}/{}", e.name, inner) };
             h_flex()
                 .id("preview-back")
@@ -2634,24 +2845,141 @@ impl Render for Preview {
                 .text_xs()
                 .text_color(fg)
                 .cursor_pointer()
-                .hover(|s| s.bg(cx.theme().accent))
+                .hover(move |s| s.bg(find_bg))
                 .child(Icon::new(IconName::ArrowLeft).size_3())
                 .child(div().truncate().child(label))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.back_to_archive(cx);
                     cx.notify();
                 }))
+                .into_any_element()
         });
+        let searchable = self.find_supported();
+        let header: Option<AnyElement> = if back.is_some() || (!quick && searchable) {
+            Some(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .w_full()
+                    .children(back)
+                    .child(div().flex_1())
+                    .when(!quick && searchable, |d| {
+                        d.child(
+                            Button::new("preview-find-toggle")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Search)
+                                .selected(self.find_open)
+                                .named_tooltip(tr("Поиск в предпросмотре (Ctrl+F)"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.find_open {
+                                        this.close_find(window, cx);
+                                    } else {
+                                        this.open_find(window, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let find_bar: Option<AnyElement> = if self.find_open
+            && matches!(self.find_support(), FindSupport::Text | FindSupport::Markdown | FindSupport::Table)
+        {
+            let status = self.find_status_text();
+            let is_table = self.find_support() == FindSupport::Table;
+            let no_matches = !is_table && self.find_matches.is_empty();
+            self.find_input.clone().map(|input| {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(find_bg)
+                    .child(div().flex_1().min_w_0().child(Input::new(&input).xsmall()))
+                    .when_some(status, |d, s| {
+                        d.child(div().flex_shrink_0().text_xs().text_color(muted).child(s))
+                    })
+                    .when(!is_table, |d| {
+                        d.child(
+                            Button::new("preview-find-prev")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronUp)
+                                .named_tooltip(tr("Предыдущее совпадение"))
+                                .disabled(no_matches)
+                                .on_click(cx.listener(|this, _, _, cx| this.step_match(-1, cx))),
+                        )
+                        .child(
+                            Button::new("preview-find-next")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronDown)
+                                .named_tooltip(tr("Следующее совпадение"))
+                                .disabled(no_matches)
+                                .on_click(cx.listener(|this, _, _, cx| this.step_match(1, cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("preview-find-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .named_tooltip(tr("Закрыть"))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+                    )
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
+        let has_top = header.is_some() || find_bar.is_some();
+        let top = v_flex().gap_1().w_full().children(header).children(find_bar);
         let root = v_flex()
             .id("preview")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_action(cx.listener(|this, _: &crate::workspace::FocusFilter, window, cx| {
+                if this.find_supported() {
+                    this.open_find(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 let m = &ev.keystroke.modifiers;
+                if key == "escape"
+                    && !m.control
+                    && !m.alt
+                    && !m.platform
+                    && this.dismiss_find(window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if (m.control || m.platform) && !m.alt && !m.shift {
+                    if key == "f" {
+                        if this.find_supported() {
+                            this.open_find(window, cx);
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
                     if matches!(key, "c" | "insert") {
                         if let Some(text) = this.copy_text() {
+                            let cell = match (&this.content, this.sheet_cell) {
+                                (Content::Document { doc: viewers::office::Doc::Sheets(_), .. }, Some(cell)) => {
+                                    Some(cell)
+                                }
+                                _ => None,
+                            };
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            if let Some((r, c)) = cell {
+                                this.flash_copy(CopyTarget::SheetCell(r, c), cx);
+                            }
                             cx.stop_propagation();
                             return;
                         }
@@ -2687,7 +3015,7 @@ impl Render for Preview {
                 (true, false) => d.p_3().gap_3(),
                 _ => d.p_3().gap_3().border_l_1().border_color(border),
             })
-            .children(back);
+            .when(has_top, |d| d.child(top));
         // Next to an icon the details are all there is to see.
         let about = !quick || self.quick_info || matches!(self.look_size(), Some(LookSize::Card));
         let bare = info.is_none();
@@ -2695,12 +3023,26 @@ impl Render for Preview {
         if quick && fills {
             let has = info.is_some() || details.is_some();
             let below = v_flex().px_3().pb_2().gap_2().flex_shrink_0().children(info).children(details);
-            return crate::motion::fade("preview-in", root.overflow_hidden().child(body).when(has, |d| d.child(below)));
+            let content = div().flex_1().min_h_0().w_full().child(body);
+            return crate::motion::fade("preview-in", root.overflow_hidden().child(content).when(has, |d| d.child(below)));
         }
         // Pictures, pages and the handler's window take the free height;
-        // nothing scrolls.
-        let root = if fills { root.overflow_hidden() } else { root.overflow_y_scroll() };
-        crate::motion::fade("preview-in", root.child(body).children(info).children(details))
+        // nothing scrolls. Text-like content scrolls inside a tracked body so
+        // the find bar stays put and an external reload can keep the offset.
+        let content = if fills {
+            div().flex_1().min_h_0().w_full().child(body).into_any_element()
+        } else {
+            div()
+                .id("preview-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.text_scroll)
+                .child(v_flex().gap_3().w_full().child(body).children(info).children(details))
+                .into_any_element()
+        };
+        crate::motion::fade("preview-in", root.overflow_hidden().child(content))
     }
 }
 
@@ -3063,11 +3405,316 @@ impl Preview {
         self.sheet_all = false;
     }
 
+    /// Whether the current content can be searched or filtered.
+    fn find_support(&self) -> FindSupport {
+        use viewers::office::Doc;
+        match &self.content {
+            Content::Text { .. } | Content::Document { doc: Doc::Text(_), .. } => FindSupport::Text,
+            Content::Markdown { .. } => FindSupport::Markdown,
+            Content::Document { doc: Doc::Sheets(_), .. } => FindSupport::Table,
+            Content::Stream(_) => FindSupport::Stream,
+            _ => FindSupport::None,
+        }
+    }
+
+    fn find_supported(&self) -> bool {
+        self.find_support() != FindSupport::None
+    }
+
+    /// Creates the find input lazily, once a window exists for it.
+    fn ensure_find_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_input.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Найти в предпросмотре…")));
+        let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => {
+                let query = input.read(cx).value().to_string();
+                this.set_find_query(query, cx);
+            }
+            InputEvent::PressEnter { shift, .. } => {
+                if matches!(this.find_support(), FindSupport::Table) {
+                    window.focus(&this.focus, cx);
+                } else {
+                    this.step_match(if *shift { -1 } else { 1 }, cx);
+                }
+            }
+            _ => {}
+        });
+        self.find_input = Some(input);
+        self._find_sub = Some(sub);
+    }
+
+    /// Opens (or refocuses) the find/filter bar; for streamed text it focuses
+    /// the stream's own search field.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.find_support() {
+            FindSupport::None => return,
+            FindSupport::Stream => {
+                self.ensure_stream_input(window, cx);
+                let input = match &self.content {
+                    Content::Stream(view) => view.search_input.clone(),
+                    _ => None,
+                };
+                if let Some(input) = input {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.ensure_find_input(window, cx);
+        self.find_open = true;
+        if let Some(input) = self.find_input.clone() {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Closes the find bar, clearing the query and all highlights/filters.
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        self.find_open = false;
+        if let Some(input) = self.find_input.clone() {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_text.clear();
+        self.find_active = 0;
+        self.sheet_cell = None;
+        self.sheet_all = false;
+        self.apply_markdown_highlights(cx, false);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Esc in the quick-look window: closes the find bar if open and reports
+    /// whether it consumed the key (so the window stays open).
+    pub fn dismiss_find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.find_open {
+            self.close_find(window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn set_find_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.find_query == query {
+            return;
+        }
+        self.find_query = query;
+        self.find_follow = true;
+        match self.find_support() {
+            FindSupport::Table => {
+                self.find_matches.clear();
+                self.find_text.clear();
+                self.find_active = 0;
+                self.sheet_cell = None;
+                self.sheet_all = false;
+            }
+            FindSupport::Text | FindSupport::Markdown => {
+                self.find_active = 0;
+                self.refresh_find(cx, true);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Computes matches for the current content and query and repaints the
+    /// highlights. `reveal` scrolls the active match into view.
+    fn refresh_find(&mut self, cx: &mut Context<Self>, reveal: bool) {
+        use viewers::office::Doc;
+        let text = match &self.content {
+            Content::Text { text, .. } => Some(text.to_string()),
+            Content::Markdown { state, .. } => Some(state.read(cx).rendered_text().as_str().to_string()),
+            Content::Document { doc: Doc::Text(text), .. } => Some(text.clone()),
+            _ => None,
+        };
+        if let Some(text) = text {
+            self.find_matches = find_matches(&text, &self.find_query);
+            self.find_text = text;
+            if self.find_active >= self.find_matches.len() {
+                self.find_active = 0;
+            }
+        } else {
+            self.find_matches.clear();
+            self.find_text.clear();
+            self.find_active = 0;
+        }
+        self.apply_markdown_highlights(cx, reveal);
+        if reveal {
+            self.scroll_to_active_match();
+        }
+    }
+
+    /// Paints match lines (and the active match) in a Markdown view, and asks
+    /// it to scroll to the active match when `reveal` is set.
+    fn apply_markdown_highlights(&self, cx: &mut Context<Self>, reveal: bool) {
+        let Content::Markdown { state, .. } = &self.content else { return };
+        let state = state.clone();
+        let (line_bg, active_bg) = {
+            let theme = cx.theme();
+            (theme.selection, theme.accent)
+        };
+        let mut highlights = Vec::new();
+        let mut last_line = None;
+        for m in &self.find_matches {
+            if last_line != Some(m.line) {
+                last_line = Some(m.line);
+                if m.line_start < m.line_end {
+                    highlights.push(RangeHighlight::new(m.line_start..m.line_end, line_bg));
+                }
+            }
+        }
+        let active = self.find_matches.get(self.find_active).cloned();
+        if let Some(m) = &active {
+            highlights.push(RangeHighlight::new(m.start..m.end, active_bg));
+        }
+        state.update(cx, |state, cx| {
+            let _ = state.set_range_highlights(highlights, cx);
+            if reveal && let Some(m) = active {
+                let _ = state.reveal_range(m.start..m.end, cx);
+            }
+        });
+    }
+
+    /// Scrolls the preview body so the active text match is visible.
+    fn scroll_to_active_match(&self) {
+        use viewers::office::Doc;
+        if !matches!(&self.content, Content::Text { .. } | Content::Document { doc: Doc::Text(_), .. }) {
+            return;
+        }
+        let Some(m) = self.find_matches.get(self.find_active) else { return };
+        let (pos, line_h) = {
+            let held = self.text_layout.borrow();
+            let Some((layout, _)) = held.as_ref() else { return };
+            let Some(pos) = layout.position_for_index(m.start) else { return };
+            (pos, layout.line_height())
+        };
+        let scroll = &self.text_scroll;
+        let viewport = scroll.bounds();
+        if viewport.size.height <= px(0.) {
+            return;
+        }
+        let mut off = scroll.offset();
+        let desired_top = viewport.top() + (viewport.size.height - line_h) / 2.;
+        off.y += desired_top - pos.y;
+        let max = scroll.max_offset();
+        off.y = off.y.clamp(-max.y, px(0.));
+        scroll.set_offset(off);
+    }
+
+    fn step_match(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let n = self.find_matches.len();
+        if n == 0 {
+            return;
+        }
+        let next = (self.find_active as isize + delta).rem_euclid(n as isize) as usize;
+        self.find_active = next;
+        self.find_follow = true;
+        self.apply_markdown_highlights(cx, true);
+        self.scroll_to_active_match();
+        cx.notify();
+    }
+
+    /// "1 / N" for text/markdown, "matched / total" for tables (matched data
+    /// rows out of all data rows, with row 0 always kept as the header).
+    fn find_status_text(&self) -> Option<String> {
+        if self.find_query.trim().is_empty() {
+            return None;
+        }
+        match self.find_support() {
+            FindSupport::Table => {
+                let Content::Document { doc: viewers::office::Doc::Sheets(sheets), sheet } = &self.content else {
+                    return None;
+                };
+                let current = sheets.get(*sheet).or(sheets.first())?;
+                let (matched, total) = sheet_match_counts(&current.rows, &self.find_query);
+                Some(format!("{matched} / {total}"))
+            }
+            FindSupport::Text | FindSupport::Markdown => {
+                if self.find_matches.is_empty() {
+                    Some(tr("Не найдено").to_string())
+                } else {
+                    Some(format!("{} / {}", self.find_active + 1, self.find_matches.len()))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Shows a short "copied" check on the source button, then clears it.
+    fn flash_copy(&mut self, target: CopyTarget, cx: &mut Context<Self>) {
+        self.copy_flash = Some(target);
+        self._copy_flash_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1200)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copy_flash == Some(target) {
+                    this.copy_flash = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn sheet_cell_value(&self, r: usize, c: usize) -> Option<String> {
+        let Content::Document { doc: viewers::office::Doc::Sheets(sheets), sheet } = &self.content else { return None };
+        let current = sheets.get(*sheet).or(sheets.first())?;
+        current.rows.get(r).and_then(|row| row.get(c)).cloned()
+    }
+
+    fn copy_cell(&mut self, r: usize, c: usize, cx: &mut Context<Self>) {
+        let Some(text) = self.sheet_cell_value(r, c) else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.flash_copy(CopyTarget::SheetCell(r, c), cx);
+    }
+
     /// Text the mouse can select (Ctrl+C copies it, Ctrl+A selects all),
     /// drawn with `spans` (sorted, disjoint byte ranges).
     fn selectable_text(&self, text: SharedString, spans: Vec<(std::ops::Range<usize>, HighlightStyle)>, cx: &mut Context<Self>) -> Div {
-        let bg = cx.theme().selection;
-        let highlights = with_selection(spans, self.text_sel, text.len(), bg);
+        let theme = cx.theme();
+        let bg = theme.selection;
+        let accent = theme.accent;
+        let mut overlays: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+        if !self.find_matches.is_empty() {
+            let mut last_line = None;
+            for m in &self.find_matches {
+                if last_line != Some(m.line) {
+                    last_line = Some(m.line);
+                    if m.line_start < m.line_end && m.line_end <= text.len() {
+                        overlays.push((
+                            m.line_start..m.line_end,
+                            HighlightStyle { background_color: Some(bg), ..Default::default() },
+                        ));
+                    }
+                }
+            }
+            if let Some(m) = self.find_matches.get(self.find_active)
+                && m.start < m.end
+                && m.end <= text.len()
+            {
+                overlays.push((
+                    m.start..m.end,
+                    HighlightStyle { background_color: Some(accent), ..Default::default() },
+                ));
+            }
+        }
+        if let Some((a, b)) = self.text_sel
+            && let (s, e) = (a.min(b).min(text.len()), a.max(b).min(text.len()))
+            && s < e
+        {
+            overlays.push((
+                s..e,
+                HighlightStyle { background_color: Some(bg), ..Default::default() },
+            ));
+        }
+        let highlights = with_highlights(spans, overlays, text.len());
         let styled = StyledText::new(text.clone()).with_highlights(highlights);
         *self.text_layout.borrow_mut() = Some((styled.layout().clone(), text));
         div()
@@ -3202,7 +3849,9 @@ impl Preview {
                     .children((0..cols).filter(|&c| widths[c] > 0.0).map(|c| head(widths[c], column_name(c), false)));
                 let sel_bg = theme.selection;
                 let (picked, all) = (self.sheet_cell, self.sheet_all);
-                let body = current.rows.iter().enumerate().map(|(r, row)| {
+                let visible = visible_sheet_rows(&current.rows, &self.find_query);
+                let body = visible.iter().map(|&r| {
+                    let row = &current.rows[r];
                     h_flex().w(crate::ui::s(total_w)).flex_shrink_0().child(head(ROW_NUM_W, (r + 1).to_string(), true)).children(
                         (0..cols).filter(|&c| widths[c] > 0.0).map(|c| {
                             let style = current.styles.get(r).and_then(|s| s.get(c)).copied().unwrap_or_default();
@@ -3210,38 +3859,66 @@ impl Preview {
                             sheet_cell(widths[c], row.get(c).cloned().unwrap_or_default(), style, fg, border, dark)
                                 .when(on, |d| d.bg(sel_bg))
                                 .id(("cell", r * 100_000 + c))
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                     if !this.sheet_moved {
                                         this.sheet_cell = Some((r, c));
                                         this.sheet_all = false;
                                         window.focus(&this.focus, cx);
+                                        if ev.click_count() >= 2 {
+                                            this.copy_cell(r, c, cx);
+                                        }
                                         cx.notify();
                                     }
                                 }))
                         }),
                     )
                 });
+                let copied_cell = matches!(
+                    (self.copy_flash, picked),
+                    (Some(CopyTarget::SheetCell(r, c)), Some((pr, pc))) if r == pr && c == pc
+                );
                 v_flex()
                     .size_full()
                     .min_w_0()
                     .min_h_0()
                     .gap_2()
                     .child({
-                        h_flex().gap_1().flex_wrap().children(sheets.iter().enumerate().map(|(i, s)| {
-                            Button::new(("sheet", i))
-                                .xsmall()
-                                .label(s.name.clone())
-                                .selected(i == sheet)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Content::Document { sheet, .. } = &mut this.content {
-                                        *sheet = i;
-                                        this.sheet_cell = None;
-                                        this.sheet_all = false;
-                                        this.sheet_scroll.set_offset(Point::default());
-                                        cx.notify();
-                                    }
-                                }))
-                        }))
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .items_center()
+                            .children(sheets.iter().enumerate().map(|(i, s)| {
+                                Button::new(("sheet", i))
+                                    .xsmall()
+                                    .label(s.name.clone())
+                                    .selected(i == sheet)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Content::Document { sheet, .. } = &mut this.content {
+                                            *sheet = i;
+                                            this.sheet_cell = None;
+                                            this.sheet_all = false;
+                                            this.sheet_scroll.set_offset(Point::default());
+                                            cx.notify();
+                                        }
+                                    }))
+                            }))
+                            .child(
+                                Button::new("sheet-copy-cell")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if copied_cell && picked.is_some() { IconName::Check } else { IconName::Copy })
+                                    .named_tooltip(if copied_cell && picked.is_some() {
+                                        tr("Скопировано")
+                                    } else {
+                                        tr("Копировать ячейку")
+                                    })
+                                    .disabled(picked.is_none())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some((r, c)) = this.sheet_cell {
+                                            this.copy_cell(r, c, cx);
+                                        }
+                                    })),
+                            )
                     })
                     .child(
                         div()
@@ -3310,6 +3987,7 @@ impl Preview {
 
 /// `spans` (sorted, disjoint) with the selection's background laid over
 /// them; the result is sorted and disjoint too.
+#[cfg(test)]
 fn with_selection(
     spans: Vec<(std::ops::Range<usize>, HighlightStyle)>,
     sel: Option<(usize, usize)>,
@@ -3348,6 +4026,272 @@ fn with_selection(
         push(&mut out, at..len, HighlightStyle::default(), (s, e), bg);
     }
     out
+}
+
+/// Overlays background highlights (search lines, active match, selection) on
+/// top of syntax spans. The result is sorted, disjoint and clamped to `len`.
+fn with_highlights(
+    base: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    mut overlays: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+    len: usize,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let clip = |r: &std::ops::Range<usize>| r.start.min(len)..r.end.min(len);
+    let mut base: Vec<_> = base
+        .into_iter()
+        .filter_map(|(r, st)| {
+            let r = clip(&r);
+            (r.start < r.end).then_some((r, st))
+        })
+        .collect();
+    base.sort_by_key(|(r, _)| r.start);
+    overlays = overlays
+        .into_iter()
+        .filter_map(|(r, st)| {
+            let r = clip(&r);
+            (r.start < r.end).then_some((r, st))
+        })
+        .collect();
+    // Stable sort keeps the push order for highlights starting together:
+    // line, active match, selection.
+    overlays.sort_by_key(|(r, _)| r.start);
+    if base.is_empty() && overlays.is_empty() {
+        return Vec::new();
+    }
+    let mut points: Vec<usize> = vec![0, len];
+    for (r, _) in &base {
+        points.push(r.start);
+        points.push(r.end);
+    }
+    for (r, _) in &overlays {
+        points.push(r.start);
+        points.push(r.end);
+    }
+    points.sort_unstable();
+    points.dedup();
+    let mut out: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let mut base_ix = 0usize;
+    let mut next_ov = 0usize;
+    let mut active_ov: Vec<usize> = Vec::new();
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a >= b {
+            continue;
+        }
+        while base_ix < base.len() && base[base_ix].0.end <= a {
+            base_ix += 1;
+        }
+        let mut st = if base_ix < base.len() && base[base_ix].0.start <= a && base[base_ix].0.end >= b {
+            base[base_ix].1
+        } else {
+            HighlightStyle::default()
+        };
+        while next_ov < overlays.len() && overlays[next_ov].0.start <= a {
+            active_ov.push(next_ov);
+            next_ov += 1;
+        }
+        active_ov.retain(|&i| overlays[i].0.end > a);
+        for &i in &active_ov {
+            if let Some(bg) = overlays[i].1.background_color {
+                st.background_color = Some(bg);
+            }
+        }
+        if st != HighlightStyle::default() {
+            if let Some((last_r, last_st)) = out.last_mut()
+                && last_r.end == a
+                && *last_st == st
+            {
+                last_r.end = b;
+            } else {
+                out.push((a..b, st));
+            }
+        }
+    }
+    out
+}
+
+/// Lowercase for case-insensitive matching (handles Unicode expansions).
+fn fold_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        out.extend(ch.to_lowercase());
+    }
+    out
+}
+
+/// Case-insensitive, non-overlapping occurrences of `query` in `text`,
+/// returning byte ranges and their line spans. An empty/blank query matches
+/// nothing.
+fn find_matches(text: &str, query: &str) -> Vec<FindMatch> {
+    if query.trim().is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut folded: Vec<(char, usize, usize)> = Vec::new();
+    for (start, ch) in text.char_indices() {
+        let end = start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            folded.push((lower, start, end));
+        }
+    }
+    let mut line_starts = vec![0usize];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(i + 1);
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= folded.len() {
+        if folded[i].0 == needle[0]
+            && folded[i..i + needle.len()].iter().map(|c| c.0).eq(needle.iter().copied())
+        {
+            let start = folded[i].1;
+            let end = folded[i + needle.len() - 1].2;
+            let line = line_starts.partition_point(|&s| s <= start).saturating_sub(1);
+            let line_start = line_starts.get(line).copied().unwrap_or(0);
+            let line_end = line_starts.get(line + 1).map_or(text.len(), |&s| s.saturating_sub(1));
+            out.push(FindMatch { start, end, line, line_start, line_end });
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn sheet_row_matches(row: &[String], needle_lower: &str) -> bool {
+    row.iter().any(|cell| fold_lower(cell).contains(needle_lower))
+}
+
+/// Row indices visible while filtering a table: row 0 (the header row) always
+/// stays, and data rows match when any cell contains the query.
+fn visible_sheet_rows(rows: &[Vec<String>], query: &str) -> Vec<usize> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let needle = fold_lower(query.trim());
+    if needle.is_empty() {
+        return (0..rows.len()).collect();
+    }
+    let mut visible = vec![0];
+    for (r, row) in rows.iter().enumerate().skip(1) {
+        if sheet_row_matches(row, &needle) {
+            visible.push(r);
+        }
+    }
+    visible
+}
+
+/// (matching data rows, all data rows), excluding the kept header row 0.
+fn sheet_match_counts(rows: &[Vec<String>], query: &str) -> (usize, usize) {
+    let total = rows.len().saturating_sub(1);
+    let needle = fold_lower(query.trim());
+    if needle.is_empty() {
+        return (total, total);
+    }
+    let matched = rows.iter().skip(1).filter(|row| sheet_row_matches(row, &needle)).count();
+    (matched, total)
+}
+
+const SHEET_MAX_ROWS: usize = 200;
+const SHEET_MAX_COLS: usize = 30;
+
+/// Picks tab, comma or semicolon from the first line (outside quotes).
+fn sniff_delimiter(text: &str, ext: &str) -> char {
+    if ext == "tsv" {
+        return '\t';
+    }
+    let first = text.lines().next().unwrap_or("");
+    let mut counts = [('\t', 0usize), (',', 0usize), (';', 0usize)];
+    let mut in_quotes = false;
+    for ch in first.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if in_quotes {
+            continue;
+        }
+        if let Some((_, n)) = counts.iter_mut().find(|(c, _)| *c == ch) {
+            *n += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|&(c, n)| (n, c == ','))
+        .filter(|&(_, n)| n > 0)
+        .map_or(',', |(c, _)| c)
+}
+
+/// A delimited text file (CSV/TSV) as a one-sheet table. Quoted fields may
+/// contain the delimiter, newlines and doubled quotes.
+fn delimited_sheet(name: &str, text: &str, delimiter: char) -> viewers::office::Sheet {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if ch == delimiter {
+            if row.len() < SHEET_MAX_COLS {
+                row.push(std::mem::take(&mut field));
+            } else {
+                field.clear();
+            }
+        } else if ch == '\n' || ch == '\r' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            if row.len() < SHEET_MAX_COLS {
+                row.push(std::mem::take(&mut field));
+            }
+            field.clear();
+            if !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+            }
+            if rows.len() >= SHEET_MAX_ROWS {
+                break;
+            }
+        } else {
+            field.push(ch);
+        }
+    }
+    if (!field.is_empty() || !row.is_empty()) && rows.len() < SHEET_MAX_ROWS {
+        if row.len() < SHEET_MAX_COLS {
+            row.push(field);
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+    }
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0).min(SHEET_MAX_COLS);
+    for row in &mut rows {
+        row.resize(width, String::new());
+    }
+    viewers::office::Sheet { name: name.to_string(), rows, styles: Vec::new(), widths: Vec::new() }
+}
+
+fn code_hash(code: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut h);
+    h.finish()
 }
 
 /// Width of the row number column of a sheet.
@@ -3756,6 +4700,99 @@ mod tests {
         assert_eq!(out[1].1.color, red.color);
         assert_eq!(out[2].1.color, None);
         assert_eq!(out[2].1.background_color, Some(bg));
+    }
+
+    #[test]
+    fn find_matches_is_case_insensitive_and_line_aware() {
+        let text = "Hello world\nfoo BAR\nbar foo\nпривет Мир";
+        let found = find_matches(text, "bar");
+        assert_eq!(found.len(), 2);
+        assert_eq!(&text[found[0].start..found[0].end], "BAR");
+        assert_eq!(found[0].line, 1);
+        assert_eq!(found[0].line_start, 12);
+        assert_eq!(found[0].line_end, 19);
+        assert_eq!(&text[found[1].start..found[1].end], "bar");
+        assert_eq!(found[1].line, 2);
+        assert_eq!(found[1].line_start, 20);
+        assert_eq!(found[1].line_end, 27);
+
+        let cyr = "Привет МИР\nещё мир";
+        let found = find_matches(cyr, "мир");
+        assert_eq!(found.len(), 2);
+        assert_eq!(&cyr[found[0].start..found[0].end], "МИР");
+        assert_eq!(found[0].line, 0);
+        assert_eq!(&cyr[found[1].start..found[1].end], "мир");
+        assert_eq!(found[1].line, 1);
+
+        assert!(find_matches("text", "").is_empty());
+        assert!(find_matches("text", "   ").is_empty());
+        assert!(find_matches("text", "zzz").is_empty());
+    }
+
+    #[test]
+    fn find_matches_are_non_overlapping() {
+        let text = "aaaa";
+        let found = find_matches(text, "aa");
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].start, found[0].end), (0, 2));
+        assert_eq!((found[1].start, found[1].end), (2, 4));
+    }
+
+    #[test]
+    fn table_filter_keeps_header_and_counts_data_rows() {
+        let rows = vec![
+            vec!["Name".to_string(), "City".to_string()],
+            vec!["Alice".to_string(), "Paris".to_string()],
+            vec!["Bob".to_string(), "London".to_string()],
+            vec!["ALINA".to_string(), "paris".to_string()],
+        ];
+        assert_eq!(visible_sheet_rows(&rows, ""), vec![0, 1, 2, 3]);
+        assert_eq!(visible_sheet_rows(&rows, "  paris "), vec![0, 1, 3]);
+        // Row 0 stays visible even when only the header contains the query.
+        assert_eq!(visible_sheet_rows(&rows, "name"), vec![0]);
+        assert_eq!(visible_sheet_rows(&rows, "zzz"), vec![0]);
+        assert_eq!(sheet_match_counts(&rows, ""), (3, 3));
+        assert_eq!(sheet_match_counts(&rows, "paris"), (2, 3));
+        assert_eq!(sheet_match_counts(&rows, "name"), (0, 3));
+        assert_eq!(sheet_match_counts(&rows, "zzz"), (0, 3));
+    }
+
+    #[test]
+    fn delimited_files_become_tables() {
+        let sheet = delimited_sheet("t.csv", "id,name,qty\n1,apple,10\n2,\"plum, red\",7\n", ',');
+        assert_eq!(
+            sheet.rows,
+            vec![
+                vec!["id", "name", "qty"],
+                vec!["1", "apple", "10"],
+                vec!["2", "plum, red", "7"],
+            ]
+        );
+        let tsv = delimited_sheet("t.tsv", "a\tb\n1\t2\n", '\t');
+        assert_eq!(tsv.rows, vec![vec!["a", "b"], vec!["1", "2"]]);
+        assert_eq!(sniff_delimiter("a;b;c\n1;2;3", "csv"), ';');
+        assert_eq!(sniff_delimiter("a,b;c", "csv"), ',');
+        assert_eq!(sniff_delimiter("anything", "tsv"), '\t');
+    }
+
+    #[test]
+    fn highlight_overlays_split_and_override_backgrounds() {
+        let blue: Hsla = gpui_kit::rgb(0x0000ff).into();
+        let red: Hsla = gpui_kit::rgb(0xff0000).into();
+        let base = vec![(0..6, HighlightStyle { color: Some(blue), ..Default::default() })];
+        let overlays = vec![
+            (1..4, HighlightStyle { background_color: Some(blue), ..Default::default() }),
+            (2..3, HighlightStyle { background_color: Some(red), ..Default::default() }),
+        ];
+        let out = with_highlights(base, overlays, 6);
+        let ranges: Vec<_> = out.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(ranges, vec![0..1, 1..2, 2..3, 3..4, 4..6]);
+        assert_eq!(out[0].1.background_color, None);
+        assert_eq!(out[1].1.background_color, Some(blue));
+        assert_eq!(out[2].1.background_color, Some(red));
+        assert_eq!(out[3].1.background_color, Some(blue));
+        assert_eq!(out[4].1.background_color, None);
+        assert_eq!(out[2].1.color, Some(blue));
     }
 
     #[test]
