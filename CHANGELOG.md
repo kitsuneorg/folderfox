@@ -3,6 +3,22 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.5.6] - 2026-12-19
+
+### New Features & UX Improvements
+
+- **Collapsible plugins & resizable modals:** plugins in Settings → Plugins now start collapsed (showing name, version, description, enable toggle, and Expand/Collapse button); large popup modals (Semantic Search, File/Folder Compare, Duplicates, Cloud Manager, Git Panel, Organizer, LocalSend, Convert, Shelf, Properties, Custom Actions, Time Machine, Workspaces) support native invisible 8-edge/corner resizing with double-click corner reset; title-bar tabs now shrink smoothly as the window narrows so window controls never get pushed off-screen.
+- **Modular Disk Cleanup & faster duplicates:** added 4 cleanup categories in Disk Usage (`Large files`, `Empty folders`, `Temporary junk`, `App leftovers`) powered by the safe before/after cleanup pipeline, plus verified 4 KB head+tail pre-hashing in Duplicates.
+- **Preview upgrades:** added `Ctrl+F` find in text/code/Markdown previews and live row filtering in CSV/TSV/XLSX/ODS tables, a Copy button on Markdown code blocks, click/double-click/`Ctrl+C` cell copying in tables, preserved scroll offset when the same file reloads externally, and `Esc` closing the find bar first in QuickLook.
+- **Address bar & tab navigation:** added `Ctrl+Shift+L` to jump to a path in the clipboard, smart replace-on-paste when pasting a full path into the address bar, horizontal mouse-wheel scrolling over the tab strip, and asynchronous folder-summary hover cards on background tabs and breadcrumbs.
+- **File pane & archives:** added **Freeze order** (`Alt+F`), a live **Changing** indicator for actively written files, background folder **read-ahead** caching on hover/selection, and direct drag-and-drop onto `.zip` and `.7z` archives in the file list.
+- **Custom Context-Menu Actions:** promoted from `dev` to full release with a resizable manager in Settings → Context Menu, safe shell-free argument parsing with `{path}`/`{dir}`/`{name}` placeholders, extension/scope filters, and optional confirmation.
+- **Rename by Example:** added a "By example" mode in Batch Rename that infers prefixes, suffixes, replacements, case changes, extension changes, and sequential numbering from 1–2 examples with inline red/green diff previews.
+- **Unified Content Search (`Ctrl+E`):** added pure-Rust exact/regex search inside text, code, and Office files (DOCX/XLSX/PPTX/ODF) via `text:` prefix or the "In text" toggle, showing matched line numbers and snippets directly below each result.
+- **Folder Time Machine (`Ctrl+Shift+H`):** added Windows Volume Shadow Copies (VSS, no admin required) + FolderFox operation history timeline with folder diff filtering and non-overwriting file restore.
+- **Named Workspaces (`Ctrl+Alt+W`) & Hop Mode (`Alt+J`):** save and switch named tab/split/pane layouts from the sidebar or `Ctrl+Alt+W`, and jump directly to tabs, breadcrumbs, pinned places, and visible rows via prefix-free keyboard hints (`Alt+J`).
+- **Build & safety hygiene:** trimmed dev debug info (`debug = false` for deps, `line-tables-only` for app crates) and added `opt-level = "s"` for rare heavy decoders plus `string_slice = "warn"` across core crates.
+
 ## [0.5.5] - 2026-12-16
 
 ### Security, Reliability & Audit Fixes

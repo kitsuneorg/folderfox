@@ -18,7 +18,7 @@ members = [
 
 [package]
 name = "folderfox"
-version = "0.5.5"
+version = "0.5.6"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"
@@ -164,6 +164,9 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[lints.clippy]
+string_slice = "warn"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
@@ -179,9 +182,30 @@ inherits = "release"
 strip = false
 debug = "line-tables-only"
 
+# Own crates keep file:line in backtraces without the huge full debug info.
+[profile.dev]
+debug = "line-tables-only"
+
 # Dependencies are optimized even in debug builds: GPUI is slow unoptimized.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
+
+# Rare heavy format crates: optimize size instead of speed in release.
+[profile.release.package.lofty]
+opt-level = "s"
+
+[profile.release.package.sevenz-rust2]
+opt-level = "s"
+
+[profile.release.package.jxl-oxide]
+opt-level = "s"
+
+[profile.release.package.gltf]
+opt-level = "s"
+
+[profile.release.package.stl_io]
+opt-level = "s"
 
 [build-dependencies]
 embed-resource = "3"

@@ -4187,7 +4187,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "folderfox"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "ab_glyph",
  "avif-parse",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-archive"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "bzip2",
  "chrono",
@@ -4288,7 +4288,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-cloud"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.13.0",
@@ -4307,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-core"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "chrono",
  "libc",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-dialog"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "embed-resource",
  "serde",
@@ -4329,7 +4329,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-localsend"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "folderfox-core",
  "rcgen",
@@ -4342,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-plugin"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4380,7 +4380,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-preview-protocol"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-preview-worker"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "craft-psd",
  "deckcraft-model",
@@ -4422,7 +4422,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-setup"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "embed-resource",
  "gpui-kit",
@@ -4432,7 +4432,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-win"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "crc32fast",
  "folderfox-core",
