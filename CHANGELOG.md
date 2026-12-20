@@ -3,6 +3,15 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.6.2] - 2026-12-20
+
+### Fixes & UX Improvements
+
+- **Photo & Quick Look framing:** fixed downscaled large photos, PDFs, SVGs, and thumbnails (`sharp`-backed images) rendering with black borders on all four sides in enlarged Quick Look windows, while keeping small standalone images at 1:1.
+- **No more stuck drag ghosts:** fixed floating drag previews (`index.html`, tab pills) and the tab split-zone overlay sticking to the cursor without holding the mouse button after double-clicking a file or clicking a tab.
+- **Large text/HTML stream preview:** switched the `Content::Stream` list wrapper to `v_flex` and tracked a monotonic `blocks_loaded` counter so streamed files never stall on `…` after fast block loads.
+- **Downloads discoverability & details:** added one-click **Downloads** buttons in the top bar (next to File Operations), inside the **File Operations** popover, and directly in the sidebar bottom dock; clicking any download row now expands a rich details panel (status, error, progress, current/peak speed, ETA, connections, chunk map, source URL with copy button, path, plugin, and completion time).
+
 ## [0.6.1] - 2026-12-20
 
 ### Fixes & New Features
