@@ -6,10 +6,12 @@
 pub mod audio;
 pub mod code;
 pub mod docrender;
+pub mod eml;
 pub mod exe;
 pub mod ffmpeg;
 pub mod figma;
 pub mod font;
+pub mod hex;
 pub mod numfmt;
 pub mod office;
 pub mod pdf;

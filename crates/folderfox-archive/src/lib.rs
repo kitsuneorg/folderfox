@@ -84,6 +84,83 @@ pub struct ArchiveItem {
     pub encrypted: bool,
 }
 
+/// Largest Mark-of-the-Web (`Zone.Identifier`) stream copied along on
+/// extraction.
+pub const MAX_MOTW_BYTES: usize = 4096;
+
+/// Checks a Mark-of-the-Web stream before it is written to an extracted file:
+/// it must be non-empty, free of NUL bytes, carry a `[ZoneTransfer]` section
+/// header with at least one line after it, and is capped at [`MAX_MOTW_BYTES`].
+pub fn sanitize_motw(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    fn trim_ascii(line: &[u8]) -> &[u8] {
+        let start = line.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(line.len());
+        let end = line.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(start, |i| i + 1);
+        &line[start..end]
+    }
+    let out = &bytes[..bytes.len().min(MAX_MOTW_BYTES)];
+    let mut in_zone = false;
+    let mut has_value = false;
+    for line in out.split(|&b| b == b'\n') {
+        let line = trim_ascii(line);
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(b"[") && line.ends_with(b"]") {
+            in_zone = line.eq_ignore_ascii_case(b"[ZoneTransfer]");
+            continue;
+        }
+        if in_zone {
+            has_value = true;
+            break;
+        }
+    }
+    has_value.then(|| out.to_vec())
+}
+
+#[cfg(windows)]
+fn motw_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(":Zone.Identifier");
+    PathBuf::from(name)
+}
+
+/// Reads the archive's Mark-of-the-Web (`Zone.Identifier`) stream so extracted
+/// files can carry it along. `None` off Windows, or when the archive has none.
+#[cfg(windows)]
+pub fn read_motw(archive: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let path = motw_path(archive);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_MOTW_BYTES as u64).saturating_add(1)).read_to_end(&mut buf).ok()?;
+    sanitize_motw(&buf)
+}
+
+/// Reads the archive's Mark-of-the-Web stream (a no-op off Windows).
+#[cfg(not(windows))]
+pub fn read_motw(_archive: &Path) -> Option<Vec<u8>> {
+    None
+}
+
+/// Copies a Mark-of-the-Web stream onto an extracted file. Best-effort: errors
+/// (such as on FAT32/exFAT volumes without alternate data streams) are ignored.
+#[cfg(windows)]
+pub fn write_motw(file: &Path, data: &[u8]) {
+    let Some(clean) = sanitize_motw(data) else { return };
+    let _ = std::fs::write(motw_path(file), &clean);
+}
+
+/// Copies a Mark-of-the-Web stream onto an extracted file (a no-op off Windows).
+#[cfg(not(windows))]
+pub fn write_motw(_file: &Path, _data: &[u8]) {}
+
 /// Error text of an operation stopped by the user (see [`Observer`]).
 pub const CANCELLED: &str = "CANCELLED";
 
@@ -509,6 +586,22 @@ mod tests {
         obs.cancel.store(true, Ordering::Relaxed);
         let err = ObservedReader::new(&b"x"[..], &obs, true).read_to_end(&mut out).unwrap_err();
         assert!(is_cancelled(&err.to_string()));
+    }
+
+    #[test]
+    fn sanitize_motw_checks_header_and_caps_size() {
+        let sample = b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.test/\r\n";
+        assert_eq!(sanitize_motw(sample), Some(sample.to_vec()));
+        assert_eq!(sanitize_motw(b""), None);
+        assert_eq!(sanitize_motw(b"[ZoneTransfer]\r\n"), None);
+        assert_eq!(sanitize_motw(b"[Other]\r\nKey=1\r\n"), None);
+        assert_eq!(sanitize_motw(b"[ZoneTransfer]\r\nKey=1\0\r\n"), None);
+        // Oversize input is truncated to the cap, keeping the header and values.
+        let mut big = b"[ZoneTransfer]\nZoneId=4\n".to_vec();
+        big.extend(std::iter::repeat_n(b'x', MAX_MOTW_BYTES + 100));
+        let out = sanitize_motw(&big).unwrap();
+        assert_eq!(out.len(), MAX_MOTW_BYTES);
+        assert!(out.starts_with(b"[ZoneTransfer]\nZoneId=4"));
     }
 
     #[test]

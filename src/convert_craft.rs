@@ -95,6 +95,7 @@ fn label_of(ext: &str) -> &'static str {
         "xlsx" => "XLSX",
         "ods" => "OpenDocument (ODS)",
         "csv" => "CSV",
+        "json" => "JSON",
         "png" => "PNG",
         "jpg" => "JPEG",
         "webp" => "WebP",
@@ -103,6 +104,7 @@ fn label_of(ext: &str) -> &'static str {
         "bmp" => "BMP",
         "tiff" => "TIFF",
         "ico" => "ICO",
+        "pdf" => "PDF",
         _ => "",
     }
 }
@@ -117,6 +119,7 @@ fn static_ext(ext: &str) -> &'static str {
         "xlsx" => "xlsx",
         "ods" => "ods",
         "csv" => "csv",
+        "json" => "json",
         "png" => "png",
         "jpg" => "jpg",
         "webp" => "webp",
@@ -125,6 +128,7 @@ fn static_ext(ext: &str) -> &'static str {
         "bmp" => "bmp",
         "tiff" => "tiff",
         "ico" => "ico",
+        "pdf" => "pdf",
         _ => "",
     }
 }
@@ -135,8 +139,8 @@ pub fn targets(src_ext: &str) -> Vec<Target> {
     let Some(kind) = kind_of(&src) else { return Vec::new() };
     let list: &[&str] = match kind {
         Kind::Text => &["docx", "odt", "rtf", "md", "html"],
-        Kind::Sheet => &["xlsx", "ods", "csv"],
-        Kind::Image => &["png", "jpg", "webp", "avif", "jxl", "bmp", "tiff", "ico"],
+        Kind::Sheet => &["xlsx", "ods", "csv", "json", "md", "html"],
+        Kind::Image => &["png", "jpg", "webp", "avif", "jxl", "bmp", "tiff", "ico", "pdf"],
     };
     list.iter()
         .filter(|t| **t != src)
@@ -144,9 +148,9 @@ pub fn targets(src_ext: &str) -> Vec<Target> {
             let lossy = match kind {
                 Kind::Text => text_rank(t) < text_rank(&src),
                 // Values only: formulas, styles, number formats and all but the first sheet (csv) are dropped.
-                Kind::Sheet => src != "csv",
+                Kind::Sheet => src != "csv" || matches!(*t, "json" | "md" | "html"),
                 Kind::Image => {
-                    matches!(*t, "jpg" | "ico" | "avif")
+                    matches!(*t, "jpg" | "ico" | "avif" | "pdf")
                         // Animation / layers are flattened into one picture.
                         || matches!(src.as_str(), "gif" | "psd" | "svg" | "exr" | "hdr" | CAMERA)
                 }
@@ -408,6 +412,9 @@ fn convert_sheet(src: &Path, src_ext: &str, tmp: File, dst_ext: &str, cancel: &A
         "xlsx" => write_xlsx(&sheets)?,
         "ods" => write_ods(&sheets)?,
         "csv" => write_csv(&sheets),
+        "json" => write_json(&sheets)?,
+        "md" => write_md(&sheets),
+        "html" => write_html(&sheets),
         _ => return Err(tr("Неподдерживаемый формат назначения").to_string()),
     };
     check_cancel(cancel)?;
@@ -513,6 +520,192 @@ fn value_text(v: &Value) -> String {
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Value::Error(e) => e.to_string(),
     }
+}
+
+/// Highest used row and column (both inclusive), or `None` for an empty sheet.
+fn sheet_bounds(sheet: &Sheet) -> Option<(u32, u32)> {
+    let max_row = sheet.cells.keys().map(|k| k.0).max()?;
+    let max_col = sheet.cells.keys().map(|k| k.1).max()?;
+    Some((max_row, max_col))
+}
+
+fn cell_text(sheet: &Sheet, r: u32, c: u32) -> String {
+    match sheet.cells.get(&(r, c)) {
+        Some(v) => value_text(v),
+        None => String::new(),
+    }
+}
+
+fn json_cell(v: Option<&Value>) -> serde_json::Value {
+    use serde_json::Value as Json;
+    match v {
+        None | Some(Value::Empty) => Json::Null,
+        Some(Value::Number(n)) => {
+            if n.fract() == 0.0 && n.abs() < 1e15 {
+                Json::Number(serde_json::Number::from(*n as i64))
+            } else {
+                serde_json::Number::from_f64(*n).map(Json::Number).unwrap_or(Json::Null)
+            }
+        }
+        Some(Value::Bool(b)) => Json::Bool(*b),
+        Some(Value::Text(t)) => Json::String(t.to_string()),
+        Some(Value::Error(e)) => Json::String(e.to_string()),
+    }
+}
+
+/// Column names from the first row: empty ones become `col_1`, `col_2`, ...,
+/// duplicates get a numeric suffix.
+fn json_headers(sheet: &Sheet) -> Vec<String> {
+    let cols = sheet.cells.keys().map(|k| k.1).max().map_or(0, |m| m as usize + 1);
+    let mut used: Vec<String> = Vec::new();
+    let mut out = Vec::with_capacity(cols);
+    for c in 0..cols as u32 {
+        let base = match sheet.cells.get(&(0, c)) {
+            Some(v) => {
+                let t = value_text(v);
+                if t.trim().is_empty() { String::new() } else { t }
+            }
+            None => String::new(),
+        };
+        let base = if base.is_empty() { format!("col_{}", c + 1) } else { base };
+        let mut candidate = base.clone();
+        let mut n = 2;
+        while used.iter().any(|u| u.eq_ignore_ascii_case(&candidate)) {
+            candidate = format!("{base}_{n}");
+            n += 1;
+        }
+        used.push(candidate.clone());
+        out.push(candidate);
+    }
+    out
+}
+
+fn sheet_json_rows(sheet: &Sheet) -> Vec<serde_json::Value> {
+    let Some((max_row, _)) = sheet_bounds(sheet) else { return Vec::new() };
+    let headers = json_headers(sheet);
+    let mut rows = Vec::new();
+    for r in 1..=max_row {
+        let mut obj = serde_json::Map::new();
+        for (c, header) in headers.iter().enumerate() {
+            obj.insert(header.clone(), json_cell(sheet.cells.get(&(r, c as u32))));
+        }
+        rows.push(serde_json::Value::Object(obj));
+    }
+    rows
+}
+
+fn write_json(sheets: &[Sheet]) -> Result<Vec<u8>, String> {
+    let root = if sheets.len() == 1 {
+        serde_json::Value::Array(sheet_json_rows(&sheets[0]))
+    } else {
+        let mut map = serde_json::Map::new();
+        let mut used: Vec<String> = Vec::new();
+        for (i, sheet) in sheets.iter().enumerate() {
+            let base = if sheet.name.trim().is_empty() { format!("Sheet{}", i + 1) } else { sheet.name.clone() };
+            let mut name = base.clone();
+            let mut n = 2;
+            while used.contains(&name.to_lowercase()) {
+                name = format!("{base} ({n})");
+                n += 1;
+            }
+            used.push(name.to_lowercase());
+            map.insert(name, serde_json::Value::Array(sheet_json_rows(sheet)));
+        }
+        serde_json::Value::Object(map)
+    };
+    let mut bytes = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn md_cell(text: &str) -> String {
+    text.replace("\r\n", "<br>").replace('\n', "<br>").replace('\r', "<br>").replace('|', "\\|")
+}
+
+fn md_row(sheet: &Sheet, r: u32, max_col: u32) -> String {
+    let mut line = String::from("|");
+    for c in 0..=max_col {
+        line.push(' ');
+        line.push_str(&md_cell(&cell_text(sheet, r, c)));
+        line.push_str(" |");
+    }
+    line.push('\n');
+    line
+}
+
+fn write_md(sheets: &[Sheet]) -> Vec<u8> {
+    let multi = sheets.len() > 1;
+    let mut out = String::new();
+    for sheet in sheets {
+        if multi {
+            out.push_str(&format!("## {}\n\n", sheet.name.replace('\n', " ").replace('\r', " ")));
+        }
+        let Some((max_row, max_col)) = sheet_bounds(sheet) else { continue };
+        out.push_str(&md_row(sheet, 0, max_col));
+        out.push('|');
+        for _ in 0..=max_col {
+            out.push_str(" --- |");
+        }
+        out.push('\n');
+        for r in 1..=max_row {
+            out.push_str(&md_row(sheet, r, max_col));
+        }
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn html_esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+fn write_html(sheets: &[Sheet]) -> Vec<u8> {
+    let title = sheets.first().map_or("Spreadsheet", |s| s.name.as_str());
+    let mut out = String::from("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
+    out.push_str(&format!("<title>{}</title>\n", html_esc(title)));
+    out.push_str(
+        "<style>\n\
+table { border-collapse: collapse; }\n\
+th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: left; vertical-align: top; }\n\
+th { background: #f2f2f2; }\n\
+</style>\n</head>\n<body>\n",
+    );
+    let multi = sheets.len() > 1;
+    for sheet in sheets {
+        if multi {
+            out.push_str(&format!("<h2>{}</h2>\n", html_esc(&sheet.name)));
+        }
+        out.push_str("<table>\n");
+        if let Some((max_row, max_col)) = sheet_bounds(sheet) {
+            out.push_str("<thead>\n<tr>");
+            for c in 0..=max_col {
+                out.push_str(&format!("<th>{}</th>", html_esc(&cell_text(sheet, 0, c))));
+            }
+            out.push_str("</tr>\n</thead>\n<tbody>\n");
+            for r in 1..=max_row {
+                out.push_str("<tr>");
+                for c in 0..=max_col {
+                    out.push_str(&format!("<td>{}</td>", html_esc(&cell_text(sheet, r, c))));
+                }
+                out.push_str("</tr>\n");
+            }
+            out.push_str("</tbody>\n");
+        }
+        out.push_str("</table>\n");
+    }
+    out.push_str("</body>\n</html>\n");
+    out.into_bytes()
 }
 
 /// First sheet only, values only, UTF-8 with BOM (Excel needs it for Cyrillic).
@@ -869,6 +1062,76 @@ fn flatten_on(img: &image::DynamicImage, back: u8) -> image::RgbImage {
     out
 }
 
+/// Page size in points (3/4 of a pixel at 96 DPI), scaled into PDF's valid page range
+/// `[72, 14400]` while keeping the aspect ratio where the range allows it.
+fn pdf_page_size(w: u32, h: u32) -> (f64, f64) {
+    const MIN: f64 = 72.0;
+    const MAX: f64 = 14_400.0;
+    let mut pw = f64::from(w.max(1)) * 0.75;
+    let mut ph = f64::from(h.max(1)) * 0.75;
+    let longest = pw.max(ph);
+    if longest > MAX {
+        let k = MAX / longest;
+        pw *= k;
+        ph *= k;
+    }
+    let shortest = pw.min(ph);
+    if shortest < MIN && shortest > 0.0 {
+        let k = MIN / shortest;
+        pw *= k;
+        ph *= k;
+    }
+    (pw.clamp(MIN, MAX), ph.clamp(MIN, MAX))
+}
+
+/// Minimal valid single-page PDF 1.4 holding one RGB JPEG as a DCTDecode image XObject
+/// that fills the page. No dependencies: byte offsets in the xref table are tracked as written.
+fn pdf_from_jpeg(jpeg: &[u8], img_w: u32, img_h: u32) -> Vec<u8> {
+    let (pw, ph) = pdf_page_size(img_w, img_h);
+    let content = format!("q\n{pw:.2} 0 0 {ph:.2} 0 0 cm\n/Im0 Do\nQ\n");
+    let mut out = Vec::with_capacity(jpeg.len() + content.len() + 1024);
+    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets = [0usize; 5];
+
+    offsets[0] = out.len();
+    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    offsets[1] = out.len();
+    out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+    offsets[2] = out.len();
+    out.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw:.2} {ph:.2}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+
+    offsets[3] = out.len();
+    out.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            jpeg.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(jpeg);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+
+    offsets[4] = out.len();
+    out.extend_from_slice(format!("5 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    out.extend_from_slice(content.as_bytes());
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+
+    let xref = out.len();
+    out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for offset in offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
+}
+
 /// The colour profile always goes along: without it the numbers of a photo
 /// with a wide gamut mean other colours.
 fn describe(encoder: &mut impl image::ImageEncoder, icc: Option<Vec<u8>>, exif: Option<Vec<u8>>) {
@@ -922,7 +1185,7 @@ fn encode_image(
     let mut w = BufWriter::new(file);
     let Picture { mut img, mut icc, exif } = pic;
     // These cannot carry a profile here.
-    if matches!(dst_ext, "avif" | "jxl" | "bmp" | "ico")
+    if matches!(dst_ext, "avif" | "jxl" | "bmp" | "ico" | "pdf")
         && let Some(icc) = icc.take()
         && img.color().has_color()
     {
@@ -1000,6 +1263,15 @@ fn encode_image(
             let rgba = img.to_rgba8();
             IcoEncoder::new(&mut w).write_image(rgba.as_raw(), rgba.width(), rgba.height(), ExtendedColorType::Rgba8).map_err(|e| bad(&e))?;
         }
+        "pdf" => {
+            // Transparent pixels go over a white page instead of turning black.
+            let rgb = flatten_on(&img, 255);
+            let mut jpeg = Vec::new();
+            let enc = JpegEncoder::new_with_quality(&mut jpeg, photo.map_or(90, |o| o.quality.clamp(1, 100)));
+            enc.write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8).map_err(|e| bad(&e))?;
+            let pdf = pdf_from_jpeg(&jpeg, rgb.width(), rgb.height());
+            w.write_all(&pdf).map_err(|e| bad(&e))?;
+        }
         _ => return Err(tr("Неподдерживаемый формат назначения").to_string()),
     }
     w.flush().map_err(|e| bad(&e))
@@ -1028,11 +1300,11 @@ mod tests {
         assert_eq!(exts("docx"), ["odt", "rtf", "md", "html"]);
         assert_eq!(exts("htm"), ["docx", "odt", "rtf", "md"]);
         assert_eq!(exts("doc"), ["docx", "odt", "rtf", "md", "html"]);
-        assert_eq!(exts("xlsx"), ["ods", "csv"]);
-        assert_eq!(exts("csv"), ["xlsx", "ods"]);
-        assert_eq!(exts("jpeg"), ["png", "webp", "avif", "jxl", "bmp", "tiff", "ico"]);
-        assert_eq!(exts("tif"), ["png", "jpg", "webp", "avif", "jxl", "bmp", "ico"]);
-        assert_eq!(exts("CR2").len(), 8);
+        assert_eq!(exts("xlsx"), ["ods", "csv", "json", "md", "html"]);
+        assert_eq!(exts("csv"), ["xlsx", "ods", "json", "md", "html"]);
+        assert_eq!(exts("jpeg"), ["png", "webp", "avif", "jxl", "bmp", "tiff", "ico", "pdf"]);
+        assert_eq!(exts("tif"), ["png", "jpg", "webp", "avif", "jxl", "bmp", "ico", "pdf"]);
+        assert_eq!(exts("CR2").len(), 9);
         assert!(targets("exe").is_empty());
         assert!(targets("").is_empty());
         let md = targets("docx").into_iter().find(|t| t.ext == "md").unwrap();
@@ -1041,9 +1313,77 @@ mod tests {
         assert!(!odt.lossy);
         assert!(targets("png").iter().find(|t| t.ext == "jpg").unwrap().lossy);
         assert!(targets("png").iter().find(|t| t.ext == "ico").unwrap().lossy);
+        let pdf = targets("png").into_iter().find(|t| t.ext == "pdf").unwrap();
+        assert!(pdf.lossy);
+        assert_eq!(pdf.label, "PDF");
         assert!(!targets("png").iter().find(|t| t.ext == "bmp").unwrap().lossy);
         assert!(targets("xlsx").iter().all(|t| t.lossy));
-        assert!(targets("csv").iter().all(|t| !t.lossy));
+        assert!(targets("csv").iter().filter(|t| matches!(t.ext, "xlsx" | "ods")).all(|t| !t.lossy));
+        assert!(targets("csv").iter().filter(|t| matches!(t.ext, "json" | "md" | "html")).all(|t| t.lossy));
+    }
+
+    #[test]
+    fn sheets_export_json_markdown_html() {
+        let dir = scratch("sheet-export");
+        let csv = dir.join("a.csv");
+        std::fs::write(&csv, "name,note,qty\napple,\"a|b <c> & \"\"d\"\"\",3\nbanana,plain,2.5\n").unwrap();
+        for ext in ["json", "md", "html"] {
+            let out = dir.join(format!("from_csv.{ext}"));
+            run(&csv, &out).unwrap();
+            assert!(std::fs::metadata(&out).unwrap().len() > 0, "{ext}");
+        }
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("from_csv.json")).unwrap()).unwrap();
+        let rows = json.as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "apple");
+        assert_eq!(rows[0]["note"], "a|b <c> & \"d\"");
+        assert_eq!(rows[0]["qty"], 3);
+        assert_eq!(rows[1]["qty"], 2.5);
+        let md = std::fs::read_to_string(dir.join("from_csv.md")).unwrap();
+        assert!(md.contains("| name | note | qty |"), "{md}");
+        assert!(md.contains("| --- | --- | --- |"), "{md}");
+        assert!(md.contains("a\\|b <c> & \"d\""), "{md}");
+        let html = std::fs::read_to_string(dir.join("from_csv.html")).unwrap();
+        assert!(html.starts_with("<!doctype html>"), "{html}");
+        assert!(html.contains("<thead>") && html.contains("<tbody>"), "{html}");
+        assert!(html.contains("a|b &lt;c&gt; &amp; &quot;d&quot;"), "{html}");
+
+        // The same exports from a workbook (xlsx) read back by our own writer.
+        let xlsx = dir.join("a.xlsx");
+        run(&csv, &xlsx).unwrap();
+        for ext in ["json", "md", "html"] {
+            let out = dir.join(format!("from_xlsx.{ext}"));
+            run(&xlsx, &out).unwrap();
+            let text = std::fs::read_to_string(&out).unwrap();
+            assert!(text.contains("apple"), "{ext}: {text}");
+        }
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("from_xlsx.json")).unwrap()).unwrap();
+        assert_eq!(json[0]["qty"], 3);
+
+        // Multi-sheet workbooks, header cleanup and escaping.
+        let mut first = Sheet { name: "First".into(), cells: BTreeMap::new() };
+        first.cells.insert((0, 0), Value::text("name"));
+        first.cells.insert((0, 2), Value::text("name"));
+        first.cells.insert((1, 0), Value::text("line1\nline2|pipe"));
+        first.cells.insert((1, 1), Value::Bool(true));
+        first.cells.insert((1, 2), Value::Number(4.5));
+        let mut second = Sheet { name: "Second".into(), cells: BTreeMap::new() };
+        second.cells.insert((0, 0), Value::text("a"));
+        second.cells.insert((0, 1), Value::text("b"));
+        second.cells.insert((1, 0), Value::text("<b>\"x\"&'</b>'"));
+        let sheets = vec![first, second];
+        let json: serde_json::Value = serde_json::from_slice(&write_json(&sheets).unwrap()).unwrap();
+        assert_eq!(json["First"][0]["col_2"], true);
+        assert_eq!(json["First"][0]["name_2"], 4.5);
+        assert_eq!(json["First"][0]["name"], "line1\nline2|pipe");
+        assert!(json["Second"][0]["b"].is_null());
+        let md = String::from_utf8(write_md(&sheets)).unwrap();
+        assert!(md.contains("## First") && md.contains("## Second"), "{md}");
+        assert!(md.contains("line1<br>line2\\|pipe"), "{md}");
+        let html = String::from_utf8(write_html(&sheets)).unwrap();
+        assert!(html.contains("<h2>First</h2>") && html.contains("<h2>Second</h2>"), "{html}");
+        assert!(html.contains("&lt;b&gt;&quot;x&quot;&amp;&#39;&lt;/b&gt;&#39;"), "{html}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1124,6 +1464,55 @@ mod tests {
         let (w, h) = image::image_dimensions(&ico).unwrap();
         assert!(w <= 256 && h <= 256, "{w}x{h}");
         assert_eq!((w, h), (256, 128));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn png_to_pdf_is_valid() {
+        let dir = scratch("pdf");
+        // A transparent PNG: the clear pixels must not turn black.
+        let png = dir.join("a.png");
+        image::RgbaImage::from_fn(37, 21, |x, y| image::Rgba([x as u8 * 6, y as u8 * 10, 128, if x < 5 { 0 } else { 255 }]))
+            .save(&png)
+            .unwrap();
+        let pdf = dir.join("a.pdf");
+        run(&png, &pdf).unwrap();
+        let bytes = std::fs::read(&pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.4"), "header");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/Filter /DCTDecode"), "image filter");
+        assert!(text.contains("/ColorSpace /DeviceRGB"), "colour space");
+        assert!(text.contains("/BitsPerComponent 8"), "bits");
+        assert!(text.contains("/Width 37 /Height 21"), "dimensions");
+        assert!(text.contains("xref\n0 6\n"), "xref table");
+        assert!(text.contains("/Im0 Do"), "content stream");
+        assert!(text.ends_with("%%EOF\n"), "eof");
+
+        // startxref points at the xref table, and every xref entry points at its object.
+        let marker = "startxref\n";
+        let at = text.rfind(marker).expect("startxref") + marker.len();
+        let digits: String = text[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        let xref_off: usize = digits.parse().expect("offset");
+        assert_eq!(&bytes[xref_off..xref_off + 4], b"xref");
+        let xref_at = text.rfind("xref\n0 6\n").expect("xref table");
+        let mut lines = text[xref_at + "xref\n0 6\n".len()..].lines();
+        lines.next().unwrap(); // free entry 0
+        for n in 1..=5 {
+            let line = lines.next().unwrap();
+            let off: usize = line[..10].parse().unwrap();
+            assert!(bytes[off..].starts_with(format!("{n} 0 obj").as_bytes()), "object {n} at {off}");
+            assert!(line.ends_with(" n "), "in-use entry: {line:?}");
+        }
+
+        // Page size is proportional to the pixels (96 DPI) and stays in PDF's valid range.
+        assert_eq!(pdf_page_size(1280, 720), (960.0, 540.0));
+        assert_eq!(pdf_page_size(1, 1), (72.0, 72.0));
+        let (big_w, big_h) = pdf_page_size(200_000, 100_000);
+        assert!(big_w <= 14_400.0 && big_h <= 14_400.0, "{big_w}x{big_h}");
+        assert!((big_w / big_h - 2.0).abs() < 0.001, "aspect kept: {big_w}x{big_h}");
+
+        // The CLI path sees the target too.
+        assert!(targets("png").iter().any(|t| t.ext == "pdf"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

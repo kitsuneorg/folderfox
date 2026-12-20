@@ -575,6 +575,10 @@ impl Workspace {
                     let (path, toggle_path, drop_in, drop_ext) =
                         (row.path.clone(), row.path.clone(), row.path.clone(), row.path.clone());
                     let (nav_ws, toggle_ws) = (entity.clone(), entity.clone());
+                    let (drop_ws1, drop_ws2) = (entity.clone(), entity.clone());
+                    let (spring_ws1, spring_ws2) = (entity.clone(), entity.clone());
+                    let (spring1_path, spring2_path, clear1_path, clear2_path) =
+                        (row.path.clone(), row.path.clone(), row.path.clone(), row.path.clone());
                     let icon = icons::icon(IconKey::Path(row.path.clone()), IconName::Folder, muted, cx);
                     let selected = row.path == current;
                     let open = row.open;
@@ -591,8 +595,40 @@ impl Workspace {
                         .when(selected, move |s| s.bg(accent))
                         .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
-                        .on_drop(move |d: &DraggedFiles, window, cx| pane::drop_files(d.paths.to_vec(), drop_in.clone(), window, cx))
+                        .on_drag_move(move |ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                            let ws = spring_ws1.clone();
+                            ws.update(cx, |this, cx| {
+                                if ev.bounds.contains(&ev.event.position) {
+                                    if !ev.drag(cx).paths.iter().any(|p| crate::util::path_eq(p, &spring1_path)) {
+                                        this.arm_spring_tree(spring1_path.clone(), open, window, cx);
+                                    }
+                                } else if this.spring_tree.as_ref() == Some(&clear1_path) {
+                                    this.clear_spring();
+                                }
+                            });
+                        })
+                        .on_drag_move(move |ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                            let ws = spring_ws2.clone();
+                            ws.update(cx, |this, cx| {
+                                if ev.bounds.contains(&ev.event.position) {
+                                    this.arm_spring_tree(spring2_path.clone(), open, window, cx);
+                                } else if this.spring_tree.as_ref() == Some(&clear2_path) {
+                                    this.clear_spring();
+                                }
+                            });
+                        })
+                        .on_drop(move |d: &DraggedFiles, window, cx| {
+                            drop_ws1.update(cx, |this, cx| {
+                                this.clear_spring();
+                                cx.notify();
+                            });
+                            pane::drop_files(d.paths.to_vec(), drop_in.clone(), window, cx)
+                        })
                         .on_drop(move |d: &ExternalPaths, window, cx| {
+                            drop_ws2.update(cx, |this, cx| {
+                                this.clear_spring();
+                                cx.notify();
+                            });
                             pane::drop_files(d.paths().to_vec(), drop_ext.clone(), window, cx)
                         })
                         .on_click(move |_, window, cx| {
@@ -754,8 +790,79 @@ impl Workspace {
         ).into_any_element()
     }
 
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        self.render_sidebar_as(false, cx)
+    /// Compact colored-tags section for the sidebar (shown with `ui.feat_tags`).
+    fn tag_section(&self, compact: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !crate::settings::General::get(cx).ui.feat_tags {
+            return None;
+        }
+        let (defs, counts): (Vec<folderfox_core::tags::TagDef>, std::collections::BTreeMap<String, usize>) = cx
+            .try_global::<crate::tags::TagsGlobal>()
+            .map(|g| (g.0.defs.clone(), g.0.counts()))
+            .unwrap_or_default();
+        if defs.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (accent, muted) = (theme.accent, theme.muted_foreground);
+        let current_filter = self.pane().read(cx).filter.read(cx).value().trim().to_lowercase();
+        let mut section = v_flex().flex_shrink_0().gap_0p5().child(
+            div()
+                .px_2()
+                .pt_5()
+                .pb_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if compact { transparent_black() } else { muted })
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(tr("Теги")),
+        );
+        for (i, def) in defs.into_iter().enumerate() {
+            let active = current_filter == format!("tag:{}", def.id.to_lowercase());
+            let tag_id = def.id.clone();
+            let rgb_val = u32::from_str_radix(&def.color, 16).unwrap_or(0x3b82f6);
+            let count = counts.get(&def.id).copied().unwrap_or(0);
+            let label = crate::tags::shown_name(&def);
+            let tip: SharedString = if count > 0 { format!("{label} ({count})") } else { label.clone() }.into();
+            section = section.child(
+                h_flex()
+                    .id(("sidebar-tag", i))
+                    .role(Role::Button)
+                    .aria_label(tip.clone())
+                    .aria_selected(active)
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .rounded_md()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(accent))
+                    .when(active, move |s| s.bg(accent).font_weight(FontWeight::MEDIUM))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let pane = this.pane().clone();
+                        pane.update(cx, |p, cx| p.toggle_tag_filter(&tag_id, window, cx));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(crate::ui::s(10.))
+                            .h(crate::ui::s(10.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(gpui_kit::rgb(rgb_val)),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().when(compact, |d| d.text_color(transparent_black())).child(label))
+                    .when(!compact && count > 0, |d| {
+                        d.child(div().flex_shrink_0().text_xs().text_color(muted).child(count.to_string()))
+                    }),
+            );
+        }
+        Some(section.into_any_element())
+    }
+
+    pub(super) fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        self.render_sidebar_as(false, window, cx)
     }
 
     /// `compact`: the same layout with every text made invisible (headings,
@@ -763,7 +870,7 @@ impl Workspace {
     /// exactly the places the full panel has them; hovering then widens the
     /// clip and the labels appear around icons that stay put. Always the
     /// places view (tree rows would be clipped away).
-    pub(super) fn render_sidebar_as(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_sidebar_as(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         prof_scope!("sidebar render");
         let _part = crate::perf::part("sidebar");
         let current = self.pane().read(cx).path.clone();
@@ -792,9 +899,12 @@ impl Workspace {
                 .overflow_hidden()
                 .child(text)
         };
-        // A clickable sidebar row that also accepts dropped files.
+        // A clickable sidebar row that also accepts dropped files and
+        // spring-opens after ~600 ms of hovering a drag over it.
         let item = |id: ElementId, path: PathBuf, cx: &mut Context<Self>| {
             let (nav, drop_in, drop_ext) = (path.clone(), path.clone(), path.clone());
+            let (spring1, spring2, leave1, leave2) =
+                (path.clone(), path.clone(), path.clone(), path.clone());
             let active = path == current;
             v_flex()
                 .id(id)
@@ -806,27 +916,48 @@ impl Workspace {
                 .when(active, move |s| s.bg(accent).font_weight(FontWeight::MEDIUM))
                 .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
-                .on_drop(move |d: &DraggedFiles, window, cx| {
+                .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                    if ev.bounds.contains(&ev.event.position) {
+                        if !ev.drag(cx).paths.iter().any(|p| crate::util::path_eq(p, &spring1)) {
+                            this.arm_spring_side(spring1.clone(), window, cx);
+                        }
+                    } else if this.spring_side.as_ref() == Some(&leave1) {
+                        this.clear_spring();
+                    }
+                }))
+                .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    if ev.bounds.contains(&ev.event.position) {
+                        this.arm_spring_side(spring2.clone(), window, cx);
+                    } else if this.spring_side.as_ref() == Some(&leave2) {
+                        this.clear_spring();
+                    }
+                }))
+                .on_drop(cx.listener(move |this, d: &DraggedFiles, window, cx| {
+                    this.clear_spring();
                     pane::drop_files(d.paths.to_vec(), drop_in.clone(), window, cx)
-                })
-                .on_drop(move |d: &ExternalPaths, window, cx| {
+                }))
+                .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
+                    this.clear_spring();
                     pane::drop_files(d.paths().to_vec(), drop_ext.clone(), window, cx)
-                })
+                }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.navigate(nav.clone(), window, cx)
                 }))
         };
 
         let tree_mode = self.sidebar_tree && !compact;
-        // A narrow panel shows the Places/Tree switch as icons only.
-        let icon_switch = self.sidebar_w < 205.;
+        // Reserve both icons, two tool buttons, padding and gaps. Measure the
+        // translated labels in the selected font before switching to icons.
+        let label_width = |text| crate::ui::text_width(window, text, &theme.font_family, 12., FontWeight::SEMIBOLD);
+        let icon_switch = compact
+            || self.sidebar_w < 120. + label_width(tr("Места").into()) + label_width(tr("Дерево").into());
         let ui_dock = crate::settings::General::get(cx).ui;
         let fg = theme.foreground;
         let switch: AnyElement = {
             h_flex()
                 .h(crate::ui::s(32.))
-                .px_2()
-                .gap_2()
+                .px_1()
+                .gap_1()
                 .items_center()
                 .flex_shrink_0()
                 .overflow_hidden()
@@ -845,7 +976,7 @@ impl Workspace {
                         .overflow_hidden()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .text_xs()
                         .font_weight(if !tree_mode { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                         .text_color(if !tree_mode { fg } else { muted })
@@ -875,7 +1006,7 @@ impl Workspace {
                         .overflow_hidden()
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_1()
                         .text_xs()
                         .font_weight(if tree_mode { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                         .text_color(if tree_mode { fg } else { muted })
@@ -1106,6 +1237,7 @@ impl Workspace {
         });
 
         if tree_mode {
+            let tags_section = self.tag_section(compact, cx);
             return v_flex()
                 .w(crate::ui::s(self.sidebar_w))
                 .h_full()
@@ -1116,6 +1248,7 @@ impl Workspace {
                 .text_sm()
                 .child(switch)
                 .child(self.render_tree(&current, cx))
+                .when_some(tags_section, |d, tags| d.child(div().px_1().child(tags)))
                 .children(shelf_card)
                 .children(tools_dock)
                 .into_any_element();
@@ -1203,9 +1336,12 @@ impl Workspace {
                             .child(div().flex_1().min_w_0().truncate().child(shown))
                             .when_some(hop_hint, |d, code| d.child(hop_badge(&code, cx)))
                             .child(
+                                // Scroll can change the hovered row between prepaint and paint.
+                                // Keep both buttons in the layout throughout the frame.
                                 h_flex()
-                                    .hidden()
-                                    .group_hover(pin_group, |s| s.flex())
+                                    .flex_shrink_0()
+                                    .invisible()
+                                    .group_hover(pin_group, |s| s.visible())
                                     .items_center()
                                     .child(
                                         Button::new(("rename-pin", i))
@@ -1237,6 +1373,11 @@ impl Workspace {
                             ),
                     ),
             );
+        }
+
+        // Colored tags: click sets the active pane's `tag:<id>` filter.
+        if let Some(tags_section) = self.tag_section(compact, cx) {
+            list = list.child(tags_section);
         }
 
         // Cloud sync roots (OneDrive, Google Drive, Nextcloud Desktop, Dropbox...) + connected Cloud/FTP profiles

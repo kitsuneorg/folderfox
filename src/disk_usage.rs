@@ -1162,7 +1162,7 @@ impl DiskView {
         if let Some(f) = &self.filter {
             return f.clone();
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Фильтр: *.mp4 >1GB >2y :duplicates")));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Фильтр: *.mp4 >1GB")));
         self._subs.push(cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => {
                 this.query = Filter::parse(&input.read(cx).value());
@@ -1187,15 +1187,16 @@ impl DiskView {
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         h_flex()
-            .h(s(34.))
+            .flex_wrap()
+            .min_h(s(34.))
             .flex_shrink_0()
             .px_2()
+            .py_1()
             .gap_1()
             .items_center()
             .border_b_1()
             .border_color(border)
             .child(self.render_tab("du-tab-overview".into(), tr("Обзор"), Tab::Overview, cx))
-            .child(div().w(px(1.)).h(s(16.)).mx_1().bg(border))
             .children(disk_cleanup::Category::ALL.into_iter().map(|category| {
                 let target = Tab::Cleanup(category);
                 self.render_tab(
@@ -1217,14 +1218,16 @@ impl DiskView {
             trf("Найдено: {}, {}", &[&self.category_items.len(), &fs::format_size(total)])
         };
         h_flex()
-            .h(s(36.))
+            .flex_wrap()
+            .min_h(s(36.))
             .flex_shrink_0()
             .px_2()
+            .py_1()
             .gap_1()
             .items_center()
             .border_b_1()
             .border_color(border)
-            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(status))
+            .child(div().flex_grow(1.).text_xs().text_color(muted).child(status))
             .child(
                 Button::new("du-cat-select-all")
                     .ghost()
@@ -1430,9 +1433,18 @@ impl DiskView {
             ))
             .child(div().flex_1())
             .when(self.hashing.is_some(), |d| {
-                d.child(div().text_xs().text_color(cx.theme().muted_foreground).child(tr("Сравниваю файлы…")))
+                d.child(div().min_w_0().truncate().text_xs().text_color(cx.theme().muted_foreground).child(tr("Сравниваю файлы…")))
             })
-            .child(div().w(s(290.)).child(Input::new(&input).small().cleanable(true).disabled(!ready)))
+            .child(
+                div()
+                    .id("du-filter-help")
+                    .w(s(290.))
+                    .min_w_0()
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tr("Фильтр: *.mp4 >1GB >2y :duplicates")).build(window, cx)
+                    })
+                    .child(Input::new(&input).small().cleanable(true).disabled(!ready)),
+            )
     }
 
     /// The choice is remembered for the next analysis.
@@ -1699,7 +1711,9 @@ impl DiskView {
             let on = self.lit == lit;
             h_flex()
                 .id(("du-legend", i))
-                .w_1_2()
+                .flex_grow(1.)
+                .flex_basis(s(150.))
+                .min_w_0()
                 .h(s(24.))
                 .px_2()
                 .gap_2()
@@ -1762,7 +1776,7 @@ impl DiskView {
     fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (border, muted) = (theme.border, theme.muted_foreground);
-        let head = |text: String| div().px_2().pt_2().pb_1().text_xs().text_color(muted).child(text);
+        let head = |text: String| div().px_2().pt_2().pb_1().text_xs().text_color(muted).truncate().child(text);
         let rows = self.rows();
         let title = match (&self.found, &self.tree) {
             (Some(f), Some(t)) => {
@@ -1776,7 +1790,9 @@ impl DiskView {
             _ => String::new(),
         };
         v_flex()
-            .w(s(310.))
+            .w(relative(0.46))
+            .max_w(s(310.))
+            .min_w_0()
             .h_full()
             .flex_shrink_0()
             .border_l_1()
@@ -1798,14 +1814,18 @@ impl DiskView {
                         .size_full(),
                 ),
             )
-            .child(div().border_t_1().border_color(border).pb_1().child(head(
-                if self.tint == Tint::Kind { tr("Содержимое") } else { tr("Последнее изменение") }.to_string(),
-            )).child(self.render_legend(cx)))
+            // Preserve a scrollable file list even when the legend has many entries.
             .child(
                 div()
+                    .id("du-details")
+                    .max_h(relative(0.48))
+                    .overflow_y_scroll()
                     .border_t_1()
                     .border_color(border)
                     .pb_1()
+                    .child(head(if self.tint == Tint::Kind { tr("Содержимое") } else { tr("Последнее изменение") }.to_string()))
+                    .child(self.render_legend(cx))
+                    .child(div().mt_1().border_t_1().border_color(border))
                     .child(head(tr("Что можно удалить").to_string()))
                     .child(self.render_hints(cx)),
             )
@@ -1893,7 +1913,8 @@ impl DiskView {
         let theme = cx.theme();
         let border = theme.border;
         let foot = h_flex()
-            .h(s(32.))
+            .flex_wrap()
+            .min_h(s(32.))
             .flex_shrink_0()
             .px_2()
             .gap_2()

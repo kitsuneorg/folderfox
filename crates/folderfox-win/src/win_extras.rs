@@ -235,14 +235,21 @@ pub fn windows_build() -> u32 {
     if status.is_err() { 0 } else { from_wide(&buf).parse().unwrap_or(0) }
 }
 
-/// Takes the Mica material off a window.
+/// Clear the previous backdrop on the owning UI thread, including the
+/// resize hook that would otherwise restore legacy Acrylic after a drag.
 pub fn clear_backdrop(hwnd: isize) {
     use windows::Win32::Graphics::Dwm::{DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
+    use windows::Win32::UI::Shell::RemoveWindowSubclass;
+    let hwnd = HWND(hwnd as *mut _);
+    // SAFETY: this is the same callback/id pair we install on this window.
+    if unsafe { RemoveWindowSubclass(hwnd, Some(resize_proc), 1) }.as_bool() {
+        set_legacy_accent(hwnd, false);
+    }
     let none = DWMSBT_NONE;
     // SAFETY: the attribute is one i32; an unknown one is an error we ignore.
     let _ = unsafe {
         DwmSetWindowAttribute(
-            HWND(hwnd as *mut _),
+            hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             (&raw const none).cast(),
             std::mem::size_of_val(&none) as u32,

@@ -53,6 +53,11 @@ impl Appearance {
         self
     }
 
+    pub fn user_theme(&self, dark: bool) -> Option<crate::themes::UserTheme> {
+        let name = self.preset_of(dark)?.strip_prefix(crate::themes::USER_PREFIX)?;
+        crate::themes::user_theme(name, dark)
+    }
+
     /// The palette key of the mode ("dark" / "light").
     pub fn preset_of(&self, dark: bool) -> Option<&str> {
         if dark { self.dark_preset.as_deref() } else { self.light_preset.as_deref() }
@@ -107,49 +112,17 @@ pub fn show_appearance(a: Appearance, window: Option<&mut Window>, cx: &mut App)
         _ => Theme::sync_system_appearance(window, cx),
     }
     let stock = Theme::global(cx).colors;
-    {
-        let theme = Theme::global_mut(cx);
-        let dark = theme.mode.is_dark();
-        let mode = if dark { "dark" } else { "light" };
-        let mut base = match a.preset_of(dark).and_then(|k| crate::themes::colors_of(k, dark)) {
-            Some(c) => c.map(crate::themes::color),
-            None => crate::themes::base_of(theme),
-        };
-        let mut changed = a.preset_of(dark).is_some();
-        for (i, (role, _)) in crate::themes::ROLES.iter().enumerate() {
-            if let Some(c) = a.colors.get(&format!("{mode}.{role}")).and_then(|h| crate::themes::parse(h)) {
-                base[i] = c;
-                changed = true;
-            }
-        }
-        if changed {
-            crate::themes::apply(theme, base);
-        }
-        if a.preset_of(dark) == Some("carbon") {
-            crate::design::theme_bridge::apply_tokens(theme, &crate::design::tokens::DesignTokens::CARBON);
-        }
-        if let Some(r) = a.radius {
-            theme.radius = px(r.clamp(0., 16.));
-            theme.radius_lg = px((r * 1.5).clamp(0., 24.));
-        }
-    }
     let accent_rgb = match a.accent.as_deref() {
         Some("system") => crate::sysaccent::system_accent(),
         Some(hex) => u32::from_str_radix(hex, 16).ok(),
         None => None,
     };
-    if let Some(rgb) = accent_rgb {
-        let color: Hsla = gpui_kit::rgb(rgb).into();
-        let theme = Theme::global_mut(cx);
-        theme.primary = color;
-        theme.primary_hover = color.opacity(0.9);
-        theme.primary_active = color.opacity(0.8);
-        theme.primary_foreground = crate::glass::text_on(color);
-        theme.ring = color;
-        theme.list_active = color.opacity(0.18);
-        theme.list_active_border = color;
+    let theme = Theme::global_mut(cx);
+    crate::design::theme_bridge::apply_palette(theme, &a, accent_rgb);
+    if let Some(r) = a.radius {
+        theme.radius = px(r.clamp(0., 16.));
+        theme.radius_lg = px((r * 1.5).clamp(0., 24.));
     }
-    crate::themes::mark_chosen(Theme::global_mut(cx));
     crate::glass::apply(&a.glass, cx);
     let (a_ui_font, a_mono_font) = (a.ui_font.clone(), a.mono_font.clone());
     cx.set_global(a);

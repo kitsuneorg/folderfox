@@ -7,6 +7,7 @@
 //! `resolve` checks the text against both a white and a black desktop and
 //! raises the opacity until it stays readable.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use gpui_kit::component::ActiveTheme as _;
@@ -41,6 +42,24 @@ impl Default for Glass {
             blur: true,
             shine: 0.4,
         }
+    }
+}
+
+impl Glass {
+    /// Keep a stored Mica choice portable. The material returns on a supported desktop.
+    pub fn effective_preset(&self) -> &str {
+        match self.preset.as_str() {
+            "custom" => "custom",
+            key if presets().any(|(k, _)| k == key) => key,
+            _ => "frosted",
+        }
+    }
+
+    fn with_preset(&self, key: &str) -> Self {
+        if self.effective_preset() == key {
+            return self.clone();
+        }
+        Self { preset: key.into(), opacity: None, ..self.clone() }
     }
 }
 
@@ -114,7 +133,7 @@ fn material(g: &Glass, dark: bool) -> Material {
     // hardly shows.
     let lit = |a: f32| if dark { a } else { (a * 3.).min(0.9) };
     let plain = |tint, weight, opacity, behind| Material { tint, weight, opacity, behind, sheens: Vec::new(), brushed: false };
-    match g.preset.as_str() {
+    match g.effective_preset() {
         "clear" => plain(WHITE, 0., 0.55, Transparent),
         "liquid" => Material {
             sheens: vec![
@@ -189,6 +208,7 @@ fn material(g: &Glass, dark: bool) -> Material {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
     pub behind: WindowBackgroundAppearance,
+    pub requested_opacity: f32,
     /// Opacity after the check of the text; never below the one asked for.
     pub opacity: f32,
     pub solid_files: bool,
@@ -201,12 +221,18 @@ pub struct Look {
 }
 
 #[derive(Default)]
-struct Current(Option<Look>, Option<[Hsla; 6]>);
+struct Current {
+    look: Option<Look>,
+    base: Option<[Hsla; 6]>,
+    /// Only resolve the gallery when it is open. Theme or material edits
+    /// replace this global, so scrolling never reruns the contrast search.
+    samples: OnceCell<Vec<(Glass, &'static str, Look)>>,
+}
 
 impl Global for Current {}
 
 pub fn look(cx: &App) -> Option<&Look> {
-    cx.try_global::<Current>().and_then(|c| c.0.as_ref())
+    cx.try_global::<Current>().and_then(|c| c.look.as_ref())
 }
 
 fn hex3(rgb: u32) -> Rgb3 {
@@ -236,63 +262,85 @@ fn contrast(a: Rgb3, b: Rgb3) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// White or near-black, whichever reads better on `c`; white wins a tie, as
-/// on the accent colours of both desktops.
+/// Keep the warm dark ink on light accents. Some mid-tones require pure black.
 pub fn text_on(c: Hsla) -> Hsla {
-    let (white, ink) = (contrast(WHITE, rgb3(c)), contrast(hex3(0x111111), rgb3(c)));
-    if white >= 3. || white >= ink { paint(WHITE, 1.) } else { paint(hex3(0x111111), 1.) }
+    let bg = rgb3(c);
+    let ink = hex3(crate::design::tokens::DesignTokens::CARBON.on_accent);
+    if contrast(WHITE, bg) >= contrast(BLACK, bg) {
+        paint(WHITE, 1.)
+    } else if contrast(ink, bg) >= TEXT {
+        paint(ink, 1.)
+    } else {
+        paint(BLACK, 1.)
+    }
+}
+
+/// An imported selection can be an opaque colour unrelated to the theme
+/// background. Keep its colour and only change ink that would disappear.
+pub fn selection_ink(bg: Hsla, selection: Hsla, fg: Hsla, muted: Hsla) -> (Hsla, Hsla) {
+    let surface = mix(rgb3(bg), rgb3(selection), selection.a);
+    let text = if contrast(rgb3(fg), surface) >= TEXT { fg } else { text_on(paint(surface, 1.)) };
+    let detail = if contrast(rgb3(muted), surface) >= TEXT { muted } else { text };
+    (text, detail)
 }
 
 /// How much the sheet of the active tab is lifted off the material.
 const RAISE: f32 = 0.07;
+const ROW_HOVER: f32 = 0.08;
+const BUTTON_HOVER: f32 = 0.12;
 
-/// Every colour the text may lie on: light and dark desktop, both ends of
-/// each sheen, with and without the lift of the active tab.
-fn grounds(tint: Rgb3, opacity: f32, sheens: &[Sheen], strength: f32, fg: Rgb3) -> Vec<Rgb3> {
-    let mut out = Vec::new();
-    for desktop in [WHITE, BLACK] {
+/// Active tabs, row and button hovers, and file selections are separate layers.
+fn grounds(
+    tint: Rgb3, opacity: f32, sheens: &[Sheen], strength: f32, fg: Rgb3, selection: Hsla,
+) -> impl Iterator<Item = Rgb3> + '_ {
+    // Opaque selections have their own ink and cannot be improved by
+    // changing the opacity of the surface underneath them.
+    let selected = rgb3(selection);
+    let alpha = if selection.a >= 1. { 0. } else { selection.a };
+    [WHITE, BLACK].into_iter().flat_map(move |desktop| {
         let base = mix(desktop, tint, opacity);
-        let ends = sheens.iter().flat_map(|s| [s.from, s.to]).map(|(c, a)| mix(base, c, a * strength));
-        out.extend(std::iter::once(base).chain(ends));
-    }
-    let raised: Vec<Rgb3> = out.iter().map(|c| mix(*c, fg, RAISE)).collect();
-    out.extend(raised);
-    out
+        let ends = sheens.iter().flat_map(|s| [s.from, s.to]).map(move |(c, a)| mix(base, c, a * strength));
+        std::iter::once(base).chain(ends)
+    }).flat_map(move |c| [
+        c, mix(c, fg, RAISE), mix(c, fg, ROW_HOVER), mix(c, fg, BUTTON_HOVER), mix(c, selected, alpha),
+    ])
 }
 
 const TEXT: f32 = 4.5;
-const MUTED: f32 = 3.5;
+// Keep a small margin for rounding in the desktop compositor.
+const TARGET: f32 = TEXT + 0.1;
 
-fn resolve(g: &Glass, bg: Rgb3, fg: Rgb3, muted: Rgb3, dark: bool) -> Look {
+fn resolve(g: &Glass, bg: Rgb3, fg: Rgb3, muted: Rgb3, dark: bool, selection: Hsla) -> Look {
     let m = material(g, dark);
     let opaque = m.behind == WindowBackgroundAppearance::Opaque;
-    let wanted = if opaque { 1. } else { g.opacity.unwrap_or(m.opacity).clamp(0.3, 1.) };
-    let worst = |text: Rgb3, on: &[Rgb3]| on.iter().map(|c| contrast(text, *c)).fold(f32::MAX, f32::min);
+    let wanted = if opaque { 1. } else { g.opacity.unwrap_or(m.opacity).clamp(0., 1.) };
+    let readable = |tint, opacity, strength, text| {
+        grounds(tint, opacity, &m.sheens, strength, fg, selection).all(|c| contrast(text, c) >= TARGET)
+    };
     // First a denser glass, then a weaker effect; plain background at last.
     let mut best = (1., 0., bg);
     'found: for strength in [1., 0.8, 0.6, 0.4, 0.2] {
         let tint = mix(bg, m.tint, m.weight * strength);
-        let mut opacity = wanted;
+        let mut opacity = wanted.max(0.3);
         while opacity <= wanted.max(0.9) + 0.001 {
-            if worst(fg, &grounds(tint, opacity, &m.sheens, strength, fg)) >= TEXT {
-                best = (opacity, strength, tint);
+            if readable(tint, opacity, strength, fg) {
+                best = (opacity.min(1.), strength, tint);
                 break 'found;
             }
             opacity += 0.01;
         }
     }
     let (opacity, strength, tint) = best;
-    let on = grounds(tint, opacity, &m.sheens, strength, fg);
     let muted = (0..=10)
         .map(|i| mix(muted, fg, i as f32 / 10.))
-        .find(|c| worst(*c, &on) >= MUTED)
+        .find(|c| readable(tint, opacity, strength, *c))
         .unwrap_or(fg);
     let mut sheens = m.sheens;
     for s in &mut sheens {
         s.from.1 *= strength;
         s.to.1 *= strength;
     }
-    Look { behind: m.behind, opacity, solid_files: g.solid_files, tint, sheens, brushed: m.brushed, dark, muted }
+    Look { behind: m.behind, requested_opacity: wanted, opacity, solid_files: g.solid_files, tint, sheens, brushed: m.brushed, dark, muted }
 }
 
 /// Makes `g` the current material over the theme just applied. Called at the
@@ -300,7 +348,7 @@ fn resolve(g: &Glass, bg: Rgb3, fg: Rgb3, muted: Rgb3, dark: bool) -> Look {
 pub fn apply(g: &Glass, cx: &mut App) {
     let look = g.on.then(|| {
         let t = cx.theme();
-        resolve(g, rgb3(t.background), rgb3(t.foreground), rgb3(t.muted_foreground), t.mode.is_dark())
+        resolve(g, rgb3(t.background), rgb3(t.foreground), rgb3(t.muted_foreground), t.mode.is_dark(), t.list_active)
     });
     let base = look.as_ref().map(|_| crate::themes::base_of(cx.theme()));
     if let Some(look) = &look {
@@ -312,18 +360,18 @@ pub fn apply(g: &Glass, cx: &mut App) {
         (t.border, t.input) = (fg.opacity(0.14), fg.opacity(0.36));
         (t.title_bar_border, t.sidebar_border, t.status_bar_border) = (t.border, t.border, t.border);
         (t.secondary, t.button, t.button_secondary) = (fg.opacity(0.07), fg.opacity(0.07), fg.opacity(0.07));
-        (t.secondary_hover, t.button_hover, t.button_secondary_hover) = (fg.opacity(0.12), fg.opacity(0.12), fg.opacity(0.12));
-        // Without an accent the primary colour is black or white: less is enough.
-        let chosen = t.primary.opacity(if t.primary.s < 0.1 { 0.16 } else { 0.4 });
+        let hover = fg.opacity(BUTTON_HOVER);
+        (t.secondary_hover, t.button_hover, t.button_secondary_hover) = (hover, hover, hover);
+        let chosen = t.list_active;
         (t.secondary_active, t.button_active, t.button_secondary_active) = (chosen, chosen, chosen);
-        (t.accent, t.list_hover, t.sidebar_accent) = (fg.opacity(0.11), fg.opacity(0.08), fg.opacity(0.11));
+        (t.accent, t.list_hover, t.sidebar_accent) = (fg.opacity(0.11), fg.opacity(ROW_HOVER), fg.opacity(0.11));
     }
-    cx.set_global(Current(look, base));
+    cx.set_global(Current { look, base, samples: OnceCell::new() });
 }
 
 /// The theme's base colours without the changes made for the material.
 pub fn base_of(cx: &App) -> [Hsla; 6] {
-    cx.try_global::<Current>().and_then(|c| c.1).unwrap_or_else(|| crate::themes::base_of(cx.theme()))
+    cx.try_global::<Current>().and_then(|c| c.base).unwrap_or_else(|| crate::themes::base_of(cx.theme()))
 }
 
 /// What lies behind a main window opened now.
@@ -525,56 +573,137 @@ pub fn tab(cx: &App) -> Option<Hsla> {
     look(cx).map(|_| cx.theme().foreground.opacity(RAISE))
 }
 
-/// A sample of a preset for the settings: the material over two stripes.
-pub fn sample(g: &Glass, cx: &App) -> Div {
+/// The current tile uses exactly the same material as the window. All other
+/// tiles show what selecting them will do, including the solid list option.
+pub fn samples(cx: &App) -> &[(Glass, &'static str, Look)] {
+    let Some(current) = cx.try_global::<Current>() else { return &[] };
+    let Some(active) = &current.look else { return &[] };
+    current.samples.get_or_init(|| {
+        let g = &cx.global::<crate::settings::Appearance>().glass;
+        let [bg, _, fg, muted, ..] = base_of(cx);
+        presets().chain([("custom", "Своё")]).map(|(key, name)| {
+            let shown = g.with_preset(key);
+            let look = if shown == *g {
+                active.clone()
+            } else {
+                resolve(&shown, rgb3(bg), rgb3(fg), rgb3(muted), active.dark, cx.theme().list_active)
+            };
+            (shown, name, look)
+        }).collect()
+    })
+}
+
+/// Real file rows over the same light and dark backdrop for every material.
+pub fn sample(name: &'static str, look: &Look, cx: &App) -> Div {
+    use crate::i18n::tr;
+    use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
+
     let t = cx.theme();
-    let look = resolve(g, rgb3(t.background), rgb3(t.foreground), rgb3(t.muted_foreground), t.mode.is_dark());
+    let [bg, _, fg, ..] = base_of(cx);
     let whole = || div().absolute().inset_0();
-    // Blur cannot be shown over a picture of ours; a softer border between
-    // the stripes hints at it.
-    let soft = matches!(look.behind, WindowBackgroundAppearance::Blurred | WindowBackgroundAppearance::MicaBackdrop);
-    let (warm, cold) = (hex3(0xE5522B), hex3(0x2B6CE5));
-    let stripes = if soft {
-        whole().bg(linear_gradient(
-            180.,
-            linear_color_stop(paint(warm, 1.), 0.25),
-            linear_color_stop(paint(cold, 1.), 0.75),
-        ))
-    } else {
-        whole().flex().flex_col().child(div().flex_1().bg(paint(warm, 1.))).child(div().flex_1().bg(paint(cold, 1.)))
+    let backdrop = whole().bg(linear_gradient(
+        130.,
+        linear_color_stop(rgb(0x295a7b), 0.1),
+        linear_color_stop(rgb(0xf7c69a), 0.9),
+    ));
+    let muted = paint(look.muted, 1.);
+    let (active_fg, active_muted) = selection_ink(bg, t.list_active, fg, muted);
+    let row = |icon: IconName, name: &'static str, detail: &'static str, selected: bool| {
+        h_flex()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_0p5()
+            .rounded_sm()
+            .when(selected, |d| d.bg(t.list_active).text_color(active_fg))
+            .child(Icon::new(icon).size_3().text_color(if selected { t.primary } else { fg }))
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(div().text_color(if selected { active_muted } else { muted }).child(detail))
     };
-    div().relative().overflow_hidden().child(stripes).child(picture(&look, look.opacity, size(px(TILE.0 as f32), px(TILE.1 as f32)), &whole))
+    let list = v_flex()
+        .relative()
+        .gap_0p5()
+        .p_1p5()
+        .text_size(crate::ui::s(11.))
+        .text_color(fg)
+        .when(look.solid_files, |d| d.bg(bg))
+        .child(row(IconName::Folder, tr("Проекты"), "12.04", false))
+        .child(row(IconName::File, tr("План.md"), "14.04", true));
+    v_flex()
+        .relative()
+        .overflow_hidden()
+        .child(backdrop)
+        .child(picture(look, look.opacity, size(px(TILE.0 as f32), px(TILE.1 as f32)), &whole))
+        .child(
+            div()
+                .relative()
+                .px_2()
+                .py_1()
+                .bg(shade(look, 0.2))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .truncate()
+                .child(tr(name)),
+        )
+        .child(list)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Glass, MUTED, PRESETS, TEXT, contrast, grounds, hex3, resolve};
+    use super::{Glass, PRESETS, TEXT, contrast, grounds, hex3, resolve};
     use core::prelude::v1::test;
+
+    #[test]
+    fn explicit_selections_keep_metadata_readable_without_flattening_glass() {
+        use crate::themes::color;
+        let (bg, fg, muted) = (color(0x1b2431), color(0xf3f4fa), color(0xb5c9d7));
+        let g = Glass { on: true, preset: "clear".into(), ..Default::default() };
+        for selected in [color(0x1b7056), color(0x6726ab), color(0xffddee)] {
+            let (ink, note) = super::selection_ink(bg, selected, fg, muted);
+            for c in [ink, note] {
+                assert!(contrast(super::rgb3(c), super::rgb3(selected)) >= TEXT);
+            }
+            let look = resolve(&g, super::rgb3(bg), super::rgb3(fg), super::rgb3(muted), true, selected);
+            assert!(look.opacity < 1.);
+        }
+    }
+
+    #[test]
+    fn only_a_different_material_resets_manual_opacity() {
+        let g = Glass { on: true, preset: "liquid".into(), opacity: Some(1.), ..Default::default() };
+        assert_eq!(g.with_preset("liquid"), g);
+        assert_eq!(g.with_preset("clear").opacity, None);
+        if !super::mica_available() {
+            let stored = Glass { preset: "mica".into(), ..g };
+            assert_eq!(stored.effective_preset(), "frosted");
+            assert_eq!(stored.with_preset("frosted"), stored);
+        }
+    }
 
     /// Every preset over every palette, at any opacity, keeps the text
     /// readable over a white and a black desktop.
     #[test]
     fn text_stays_readable() {
-        let carbon = crate::design::tokens::DesignTokens::CARBON.legacy_six();
         let palettes = crate::themes::PRESETS
             .iter()
             .map(|p| (p.key, p.dark, p.colors))
-            .chain([("carbon tokens", true, carbon)]);
+            .chain([
+                ("stock dark", true, [0x0a0a0a, 0, 0xfafafa, 0xa3a3a3, 0, 0]),
+                ("stock light", false, [0xffffff, 0, 0x0a0a0a, 0x737373, 0, 0]),
+            ]);
         for (palette, dark, c) in palettes {
             let (bg, fg, muted) = (hex3(c[0]), hex3(c[2]), hex3(c[3]));
-            if contrast(fg, bg) < TEXT {
-                continue;
-            }
+            assert!(contrast(fg, bg) >= TEXT, "{palette}");
             for key in PRESETS.iter().map(|p| p.0).chain(["custom"]) {
                 for opacity in [None, Some(0.), Some(0.6), Some(1.)] {
                     let g = Glass { on: true, preset: key.into(), opacity, tint: "ffee00".into(), shine: 1., ..Default::default() };
-                    let look = resolve(&g, bg, fg, muted, dark);
-                    for on in grounds(look.tint, look.opacity, &look.sheens, 1., fg) {
+                    let selected = crate::themes::color(0xe5714a).opacity(0.18);
+                    let look = resolve(&g, bg, fg, muted, dark, selected);
+                    for on in grounds(look.tint, look.opacity, &look.sheens, 1., fg, selected) {
                         let (t, m) = (contrast(fg, on), contrast(look.muted, on));
                         let what = format!("{palette}/{key}/{opacity:?}: {t:.2} {m:.2} at {}", look.opacity);
-                        // A solid background with the theme's own text is as good as it gets.
-                        assert!(t >= TEXT - 0.01 || look.opacity == 1., "{what}");
-                        assert!(m >= MUTED - 0.01 || look.muted == fg, "{what}");
+                        assert!(t >= TEXT && m >= TEXT, "{what}");
                     }
                 }
             }
@@ -585,11 +714,14 @@ mod tests {
     fn opacity_is_kept_when_it_can_be() {
         let look = |opacity| {
             let g = Glass { on: true, preset: "frosted".into(), opacity, ..Default::default() };
-            resolve(&g, hex3(0x111111), hex3(0xE7E7E7), hex3(0xA1A1AA), true)
+            resolve(&g, hex3(0x111111), hex3(0xE7E7E7), hex3(0xA1A1AA), true, crate::themes::color(0xe5714a).opacity(0.18))
         };
         assert_eq!(look(Some(0.85)).opacity, 0.85);
         // Too thin for the text: raised, but still glass.
         let thin = look(Some(0.3)).opacity;
         assert!(thin > 0.5 && thin < 0.8, "{thin}");
+        let zero = look(Some(0.));
+        assert_eq!(zero.requested_opacity, 0.);
+        assert_eq!(zero.opacity, thin);
     }
 }

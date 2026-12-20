@@ -138,6 +138,10 @@ use gpui_kit::*;
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
 fn main() {
+    // Headless file conversion: `folderfox convert --to <ext> [--out <dir>] <files...>`.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "convert" || a == "--convert") {
+        std::process::exit(convert::run_cli(std::env::args_os().skip(2)));
+    }
     // One-shot elevated index build from the NTFS MFT: exit before GPUI starts.
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|a| a == "--mft-build") {

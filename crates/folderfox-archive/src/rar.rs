@@ -46,6 +46,7 @@ struct ExtractState<'a> {
     obs: &'a dyn Observer,
     written: std::sync::atomic::AtomicU64,
     limit: u64,
+    motw: Option<&'a [u8]>,
 }
 
 struct Sink<'a> {
@@ -125,6 +126,10 @@ impl rarchive::Sink for Sink<'_> {
             if let Some(t) = mtime {
                 let _ = file.set_modified(t);
             }
+            drop(file);
+            if let Some(data) = self.st.motw {
+                crate::write_motw(&target, data);
+            }
             self.st.obs.file_done();
         }
         Ok(())
@@ -173,6 +178,7 @@ pub fn extract(
         a.verify_password().map_err(map_err)?;
     }
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    let motw = crate::read_motw(path);
     let inner = inner.trim_matches('/');
     let prefix = if inner.is_empty() {
         String::new()
@@ -188,6 +194,7 @@ pub fn extract(
         obs,
         written: std::sync::atomic::AtomicU64::new(0),
         limit,
+        motw: motw.as_deref(),
     };
     if let Err(e) = a.extract_parallel(rarchive::threads(), || Sink { st: &st, open: None }) {
         if let Some(err) = st.error.lock().unwrap_or_else(|e| e.into_inner()).take() {

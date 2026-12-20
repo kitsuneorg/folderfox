@@ -472,6 +472,8 @@ pub struct Workspace {
     tabs: Vec<TabPanes>,
     /// Horizontal scroll offset of the main tab strip.
     tabs_scroll: ScrollHandle,
+    /// Reveal the current tab on a switch or resize, without fighting the wheel.
+    tab_position: Cell<Option<(usize, usize, TabStripLayout)>>,
     closed_tabs: Vec<TabSpec>,
     active: usize,
     /// Cached background counts for tab / breadcrumb hover cards.
@@ -559,9 +561,11 @@ pub struct Workspace {
     side_active: [usize; 2],
     /// Full-window settings view when open (replaces the file area below the title bar).
     settings_view: Option<Entity<SettingsView>>,
-    /// Spring-loaded tab / breadcrumb hover target (~600 ms during drag).
+    /// Spring-loaded tab / breadcrumb / sidebar / tree hover target (~600 ms during drag).
     spring_tab: Option<usize>,
     spring_crumb: Option<PathBuf>,
+    spring_side: Option<PathBuf>,
+    spring_tree: Option<PathBuf>,
     _spring_task: Option<Task<()>>,
     /// Active Hop mode (Alt+J): hint codes over tabs, crumbs, pins and rows.
     hop: Option<HopState>,
@@ -975,6 +979,7 @@ impl Workspace {
             tab_menu: None,
             tabs: Vec::new(),
             tabs_scroll: ScrollHandle::new(),
+            tab_position: Cell::new(None),
             closed_tabs: Vec::new(),
             active: 0,
             hover_summaries: HashMap::new(),
@@ -1030,6 +1035,8 @@ impl Workspace {
             settings_view: None,
             spring_tab: None,
             spring_crumb: None,
+            spring_side: None,
+            spring_tree: None,
             _spring_task: None,
             hop: None,
             pane_subs: HashMap::new(),
@@ -1414,6 +1421,8 @@ impl Workspace {
         self.tab_menu = None;
         self.spring_tab = None;
         self.spring_crumb = None;
+        self.spring_side = None;
+        self.spring_tree = None;
         self.hop = None;
         self.wide_preview_open = false;
         // Preview visibility from the snapshot; reuse an open preview view.
@@ -3453,8 +3462,11 @@ impl Workspace {
                     self.navigate(path, window, cx);
                     return;
                 }
-                // 3. Virtual URIs resolve immediately without filesystem I/O.
-                let path = expand_home(&raw);
+                // 3. Environment variables in a path (%USERPROFILE%, %TEMP%),
+                // never inside URIs (cloud://, trash:///, disk:/// and other schemes).
+                let expanded = if is_uri_input(&raw) { raw.clone() } else { expand_env_vars(&raw) };
+                // Virtual URIs resolve immediately without filesystem I/O.
+                let path = expand_home(&expanded);
                 if crate::gvfs::is_uri(&path) || crate::cloud_vfs::is_cloud(&path) {
                     self.address_editing = false;
                     self.navigate(path, window, cx);
@@ -3466,7 +3478,7 @@ impl Workspace {
                 let cwd_raw = self.pane().read(cx).path.clone();
                 self.addr_submit_gen = self.addr_submit_gen.wrapping_add(1);
                 let rev = self.addr_submit_gen;
-                let raw_owned = raw.clone();
+                let raw_owned = expanded.clone();
                 let first_owned = first.clone();
                 cx.spawn_in(window, async move |this, cx| {
                     enum AddrTarget {
@@ -4026,6 +4038,8 @@ impl Workspace {
         }
         self.spring_tab = Some(ix);
         self.spring_crumb = None;
+        self.spring_side = None;
+        self.spring_tree = None;
         self._spring_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(600))
@@ -4036,6 +4050,9 @@ impl Workspace {
                     this._spring_task = None;
                     this.settings_view = None;
                     this.activate(ix, window, cx);
+                } else if this.spring_tab == Some(ix) {
+                    this.spring_tab = None;
+                    this._spring_task = None;
                 }
             });
         }));
@@ -4047,6 +4064,8 @@ impl Workspace {
         }
         self.spring_crumb = Some(path.clone());
         self.spring_tab = None;
+        self.spring_side = None;
+        self.spring_tree = None;
         self._spring_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(600))
@@ -4056,6 +4075,64 @@ impl Workspace {
                     this.spring_crumb = None;
                     this._spring_task = None;
                     this.navigate(path, window, cx);
+                } else if this.spring_crumb.as_ref() == Some(&path) {
+                    this.spring_crumb = None;
+                    this._spring_task = None;
+                }
+            });
+        }));
+    }
+
+    fn arm_spring_side(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spring_side.as_ref() == Some(&path) {
+            return;
+        }
+        self.spring_side = Some(path.clone());
+        self.spring_tab = None;
+        self.spring_crumb = None;
+        self.spring_tree = None;
+        self._spring_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if cx.has_active_drag() && this.spring_side.as_ref() == Some(&path) {
+                    this.spring_side = None;
+                    this._spring_task = None;
+                    this.navigate(path, window, cx);
+                } else if this.spring_side.as_ref() == Some(&path) {
+                    this.spring_side = None;
+                    this._spring_task = None;
+                }
+            });
+        }));
+    }
+
+    fn arm_spring_tree(&mut self, path: PathBuf, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spring_tree.as_ref() == Some(&path) {
+            return;
+        }
+        self.spring_tree = Some(path.clone());
+        self.spring_tab = None;
+        self.spring_crumb = None;
+        self.spring_side = None;
+        self._spring_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if cx.has_active_drag() && this.spring_tree.as_ref() == Some(&path) {
+                    this.spring_tree = None;
+                    this._spring_task = None;
+                    if !open {
+                        this.tree.toggle(&path, false);
+                        cx.notify();
+                    } else if this.pane().read(cx).path != path {
+                        this.navigate(path, window, cx);
+                    }
+                } else if this.spring_tree.as_ref() == Some(&path) {
+                    this.spring_tree = None;
+                    this._spring_task = None;
                 }
             });
         }));
@@ -4064,6 +4141,8 @@ impl Workspace {
     fn clear_spring(&mut self) {
         self.spring_tab = None;
         self.spring_crumb = None;
+        self.spring_side = None;
+        self.spring_tree = None;
         self._spring_task = None;
     }
 
@@ -4095,7 +4174,7 @@ impl Workspace {
     /// The collapsed hover sidebar: a narrow clip of the compact sidebar, so
     /// its icons sit exactly where the full panel draws them. Hovering it lets
     /// the full panel grow out of it (`render_sidebar_peek`).
-    fn render_sidebar_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar_strip(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (bg, border) = (crate::glass::panel(cx), theme.border);
         div()
@@ -4109,13 +4188,13 @@ impl Workspace {
             .overflow_hidden()
             .on_hover(cx.listener(|this, over: &bool, window, cx| this.peek_hover(0, *over, window, cx)))
             // Row icons end at ~30 px; labels start at ~38 px. Clip in between.
-            .child(div().w(crate::ui::s(31.)).h_full().overflow_hidden().child(self.render_sidebar_as(true, cx)))
+            .child(div().w(crate::ui::s(31.)).h_full().overflow_hidden().child(self.render_sidebar_as(true, window, cx)))
             .into_any_element()
     }
 
     /// The full sidebar growing out of the strip over the files: same left
     /// edge, so its icons do not move; only the width animates.
-    fn render_sidebar_peek(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar_peek(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let full = crate::ui::s(self.sidebar_w);
         let strip = crate::ui::s(Self::STRIP_W);
         div()
@@ -4131,7 +4210,7 @@ impl Workspace {
             .bg(cx.theme().sidebar)
             .shadow_lg()
             .on_hover(cx.listener(|this, over: &bool, window, cx| this.peek_hover(1, *over, window, cx)))
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(window, cx))
             .with_animation(
                 "sidebar-peek-grow",
                 Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease),
@@ -4158,16 +4237,21 @@ impl Workspace {
         let pills = crate::settings::General::get(cx).ui.tab_style == "pills";
         let chrome = chrome_bg(toolbar_bg);
         let sheet = crate::glass::tab(cx);
-        let (strip_max_w, tab_w) = tab_strip_layout(window.viewport_size().width, self.tabs.len(), pills);
-        let compact_tab = tab_w < crate::ui::s(84.);
+        let layout = tab_strip_layout(window.viewport_size().width, self.tabs.len(), pills);
+        let tab_w = layout.tab;
+        let compact_tab = tab_w < crate::ui::s(152.);
+        let position = (self.active, self.tabs.len(), layout);
+        if self.tab_position.replace(Some(position)) != Some(position) {
+            // Browser tabs alternate with a separator. Pills use a flex gap.
+            self.tabs_scroll.scroll_to_item(if pills { self.active } else { self.active * 2 });
+        }
         // The settings page opens inside the current tab, so it stays marked.
         let active_ix = Some(self.active);
         let ws_handle = cx.entity().downgrade();
         let mut row = h_flex()
             .id("tabs")
-            .flex_1()
             .min_w_0()
-            .max_w(strip_max_w)
+            .max_w(layout.row)
             .h_full()
             .when(pills, |d| d.items_center().gap_1())
             .when(!pills, |d| d.items_end())
@@ -4175,7 +4259,7 @@ impl Workspace {
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.tabs_scroll)
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
                 let delta = ev.delta.pixel_delta(crate::ui::s(24.));
                 // Vertical wheel over the tab strip scrolls it sideways;
                 // horizontal trackpad movement is left to the scroller.
@@ -4186,6 +4270,13 @@ impl Workspace {
                 if dy == 0. {
                     return;
                 }
+                // A wheel notch advances one tab. Preserve subpixel deltas
+                // from touchpads and high-resolution scrolling devices.
+                let dy = if ev.delta.precise() {
+                    dy
+                } else {
+                    dy.signum() * f32::from(tab_w + if pills { crate::ui::s(4.) } else { px(1.) })
+                };
                 let off = this.tabs_scroll.offset();
                 let max = f32::from(this.tabs_scroll.max_offset().x).max(0.);
                 let next = (f32::from(off.x) + dy).clamp(-max, 0.);
@@ -4221,12 +4312,11 @@ impl Workspace {
                 h_flex()
                     .id(("tab", ix))
                     .group("tab")
-                    // The title bar is a window-drag area on Windows (HTCAPTION):
-                    // without blocking it a tab drag moves the whole window and
-                    // a tab can never be dragged out into a new one.
-                    .occlude()
+                    // Block window dragging (HTCAPTION) while letting the
+                    // parent strip receive wheel events over a tab.
+                    .block_mouse_except_scroll()
                     .flex_shrink_0()
-                    .when(compact_tab, |d| d.px_2())
+                    .when(compact_tab, |d| d.pl_2().pr_1())
                     .when(!compact_tab, |d| d.pl_3().pr_1p5())
                     .w(tab_w)
                     .map(|d| {
@@ -4359,7 +4449,7 @@ impl Workspace {
                     .when(is_pinned, |d| {
                         d.child(Icon::new(Lucide::Pin).size_3().text_color(if active { primary } else { muted }))
                     })
-                    .when(!is_pinned && (!compact_tab || active), |d| {
+                    .when(!is_pinned, |d| {
                         d.child(
                             h_flex()
                                 .id(("close-tab", ix))
@@ -4393,40 +4483,64 @@ impl Workspace {
                             if t >= 1. {
                                 return d;
                             }
-                            d.w(tab_w * t).opacity(t)
+                            // A tab revealed on the first frame must already
+                            // occupy its full width in a scrolling strip.
+                            d.when(!layout.overflow, |d| d.w(tab_w * t)).opacity(t)
                         },
                     ),
             );
         }
-        row.child(
-            h_flex()
-                .id("new-tab")
-                .role(Role::Button)
-                .aria_label(tr("Новая вкладка"))
-                .occlude()
-                .size(crate::ui::s(24.))
-                .flex_shrink_0()
-                // Browser tabs (32 px scaled) sit on the bottom edge: centre the
-                // button on them, not on the bottom of the row.
-                .when(!pills, |d| d.mb(crate::ui::s(4.)))
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .cursor_pointer()
-                .text_color(muted)
-                .hover(move |s| s.bg(hover_bg).text_color(fg))
-                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("Новая вкладка")).build(window, cx))
-                .child(Icon::new(IconName::Plus).size_3p5())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        window.prevent_default();
-                        this.settings_view = None;
-                        this.on_new_tab(&NewTab, window, cx);
-                    }),
-                ),
-        )
+        let add = h_flex()
+            .id("new-tab")
+            .role(Role::Button)
+            .aria_label(tr("Новая вкладка"))
+            .occlude()
+            .size(crate::ui::s(24.))
+            .flex_shrink_0()
+            // Browser tabs (32 px scaled) sit on the bottom edge: centre the
+            // button on them, not on the bottom of the row.
+            .when(!pills, |d| d.mb(crate::ui::s(4.)))
+            .when(pills, |d| d.self_center())
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(muted)
+            .hover(move |s| s.bg(hover_bg).text_color(fg))
+            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new(tr("Новая вкладка")).build(window, cx))
+            .child(Icon::new(IconName::Plus).size_3p5())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    this.settings_view = None;
+                    this.on_new_tab(&NewTab, window, cx);
+                }),
+            );
+        h_flex()
+            .h_full()
+            .min_w_0()
+            .items_end()
+            .child(row)
+            .child(add)
+            .when(layout.overflow, |d| {
+                d.child(
+                    div()
+                        .occlude()
+                        .flex_shrink_0()
+                        .when(!pills, |d| d.mb(crate::ui::s(4.)))
+                        .when(pills, |d| d.self_center())
+                        .child(
+                            Button::new("tab-overflow")
+                                .ghost()
+                                .small()
+                                .icon(IconName::ChevronDown)
+                                .named_tooltip(tr("Поиск по вкладкам"))
+                                .on_click(cx.listener(|this, _, w, cx| this.open_tab_search(w, cx))),
+                        ),
+                )
+            })
     }
 
     fn render_toolbar(&self, viewport_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6021,6 +6135,8 @@ impl Render for Workspace {
                 let bar = if browser && !self.per_pane {
                     // Taller than the stock 34 px so the sheet has air above it.
                     bar.h(crate::ui::s(40.)).bg(crate::glass::title(chrome_bg(cx.theme().background), cx)).border_b_0()
+                } else if !self.per_pane {
+                    bar.h(crate::ui::s(34.).max(px(34.)))
                 } else {
                     bar
                 };
@@ -6074,7 +6190,7 @@ impl Render for Workspace {
                                 canvas(move |b, _, _| body_box.set(b), |_, _, _, _| {}).absolute().size_full()
                             })
                             .when(ui.show_sidebar && !focus && effective_rail && ui.sidebar_hover, |row| {
-                                row.relative().child(self.render_sidebar_strip(cx))
+                                row.relative().child(self.render_sidebar_strip(window, cx))
                             })
                             .when(ui.show_sidebar && !focus && !(effective_rail && ui.sidebar_hover), |row| {
                                 if effective_rail {
@@ -6223,7 +6339,7 @@ impl Render for Workspace {
                                             ),
                                     )
                                 } else {
-                                    row.child(self.render_sidebar(cx))
+                                    row.child(self.render_sidebar(window, cx))
                                         .child(self.render_splitter(Splitter::Sidebar, cx))
                                 }
                             })
@@ -6269,7 +6385,7 @@ impl Render for Workspace {
                             })
                             // Last child, so it paints over the files.
                             .when(ui.show_sidebar && !focus && effective_rail && ui.sidebar_hover && self.sidebar_peek, |row| {
-                                row.child(self.render_sidebar_peek(cx))
+                                row.child(self.render_sidebar_peek(window, cx))
                             }),
                     )
                     .children(jobs)
@@ -7142,7 +7258,7 @@ impl Render for QuickJump {
                 div()
                     .px_2()
                     .pt_1()
-                    .text_size(px(11.))
+                    .text_size(crate::ui::s(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(muted)
                     .child(tr("Папки"))
@@ -7155,7 +7271,7 @@ impl Render for QuickJump {
                     div()
                         .px_2()
                         .pt_2()
-                        .text_size(px(11.))
+                        .text_size(crate::ui::s(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(muted)
                         .child(tr("Файлы"))
@@ -7702,6 +7818,131 @@ fn expand_home(text: &str) -> PathBuf {
     PathBuf::from(text)
 }
 
+/// Expands `%VAR%` environment variable references in a typed path.
+/// Unknown names, `%%` and an unclosed `%` are left exactly as typed.
+pub(crate) fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push('%');
+            rest = after;
+            continue;
+        };
+        let var = &after[..end];
+        if var.is_empty() {
+            out.push_str("%%");
+        } else if let Some(value) = env_var(var) {
+            out.push_str(&value);
+        } else {
+            out.push('%');
+            out.push_str(var);
+            out.push('%');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn env_var(name: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(name) {
+        return Some(value);
+    }
+    #[cfg(windows)]
+    if let Some((_, value)) = std::env::vars_os().find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name)) {
+        return value.into_string().ok();
+    }
+    None
+}
+
+/// Whether typed address-bar text is a URI (scheme `://` or a virtual page),
+/// whose `%` characters must stay as typed rather than be expanded as variables.
+fn is_uri_input(text: &str) -> bool {
+    let Some((scheme, rest)) = text.split_once(':') else { return false };
+    let valid = scheme.len() >= 2
+        && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !valid {
+        return false;
+    }
+    rest.starts_with("//")
+        || matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "folderfox" | "trash" | "disk" | "downloads" | "recent"
+        )
+}
+
+#[cfg(test)]
+mod env_expansion_tests {
+    use super::{expand_env_vars, is_uri_input};
+    use core::prelude::v1::test;
+
+    #[test]
+    fn expands_known_vars_and_keeps_unknown_and_malformed() {
+        let name = format!("FOLDERFOX_ENV_TEST_{}", std::process::id());
+        let empty = format!("FOLDERFOX_ENV_EMPTY_{}", std::process::id());
+        unsafe {
+            std::env::set_var(&name, "/tmp/expanded");
+            std::env::set_var(&empty, "");
+        }
+        assert_eq!(expand_env_vars(&format!("%{name}%/file")), "/tmp/expanded/file");
+        assert_eq!(expand_env_vars(&format!("%{name}%\\file")), "/tmp/expanded\\file");
+        assert_eq!(
+            expand_env_vars(&format!("%{name}%/%NOPE_FF%")),
+            "/tmp/expanded/%NOPE_FF%"
+        );
+        assert_eq!(expand_env_vars("%FOLDERFOX_SURELY_MISSING_XYZ%\\a"), "%FOLDERFOX_SURELY_MISSING_XYZ%\\a");
+        // Malformed references never panic and stay as typed.
+        assert_eq!(expand_env_vars("100% unclosed"), "100% unclosed");
+        assert_eq!(expand_env_vars("trail %"), "trail %");
+        assert_eq!(expand_env_vars("a %% b"), "a %% b");
+        assert_eq!(expand_env_vars("%%"), "%%");
+        assert_eq!(expand_env_vars("%%PATH%%"), "%%PATH%%");
+        assert_eq!(expand_env_vars("%UNKNOWN"), "%UNKNOWN");
+        assert_eq!(expand_env_vars(""), "");
+        assert_eq!(expand_env_vars("plain/path"), "plain/path");
+        // An empty value disappears; an empty name stays as typed.
+        assert_eq!(expand_env_vars(&format!("a%{empty}%b")), "ab");
+        // Case-insensitive lookup on Windows.
+        #[cfg(windows)]
+        assert_eq!(
+            expand_env_vars(&format!("%{lower}%/file", lower = name.to_ascii_lowercase())),
+            "/tmp/expanded/file"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            expand_env_vars(&format!("%{lower}%/file", lower = name.to_ascii_lowercase())),
+            format!("%{}%/file", name.to_ascii_lowercase()),
+            "Unix environment names are case-sensitive"
+        );
+        unsafe {
+            std::env::remove_var(&name);
+            std::env::remove_var(&empty);
+        }
+    }
+
+    #[test]
+    fn uris_are_recognized_so_percent_stays_typed() {
+        for uri in [
+            "cloud://nas/%TEMP%",
+            "trash:///",
+            "disk:///",
+            "downloads:///",
+            "recent:///",
+            "folderfox:home",
+            "sftp://user:p%ss@host/%PATH%",
+        ] {
+            assert!(is_uri_input(uri), "{uri}");
+        }
+        for local in [r"C:\%USERPROFILE%\x", "/tmp/%HOME%", r"\\server\share\%TEMP%", "~/a/%X%"] {
+            assert!(!is_uri_input(local), "{local}");
+        }
+    }
+}
+
 /// Folders completing `text`: subfolders of its parent whose names start
 /// with the last segment (then those containing it), at most SUGGEST_MAX.
 fn complete_path(text: &str) -> Vec<PathBuf> {
@@ -8056,24 +8297,28 @@ fn compact_crumbs(crumbs: &[(String, PathBuf)], max_visible: usize) -> Vec<(Stri
     out
 }
 
-/// Computes `(strip_max_w, tab_w)` for the title-bar tab strip so tabs shrink
-/// smoothly as the window narrows and never push system window controls off-screen.
-fn tab_strip_layout(viewport_w: Pixels, tab_count: usize, pills: bool) -> (Pixels, Pixels) {
-    // Reserve room for system window controls (3 buttons + title-bar padding + drag handle).
-    let controls_reserve = px(148.);
-    let strip_max_w = (viewport_w - controls_reserve).max(crate::ui::s(80.));
-    let tab_max_w = crate::ui::s(220.);
-    let tab_min_w = crate::ui::s(48.);
-    if tab_count == 0 {
-        return (strip_max_w, tab_max_w);
-    }
-    let new_tab_w = crate::ui::s(32.);
-    let per_gap = if pills { px(4.) } else { px(1.) };
-    let gaps = per_gap * tab_count.saturating_sub(1) as f32;
-    let avail = (strip_max_w - new_tab_w - px(8.) - gaps).max(px(0.));
-    let per_tab = px(f32::from(avail) / tab_count as f32);
-    let tab_w = px(f32::from(per_tab).clamp(f32::from(tab_min_w), f32::from(tab_max_w)));
-    (strip_max_w, tab_w)
+#[derive(Clone, Copy, PartialEq)]
+struct TabStripLayout {
+    row: Pixels,
+    tab: Pixels,
+    overflow: bool,
+    pills: bool,
+}
+
+/// Size a whole number of readable tabs beside the fixed window controls.
+/// Keep Add (and Search when overflowing) outside the horizontal scroll area.
+fn tab_strip_layout(viewport_w: Pixels, count: usize, pills: bool) -> TabStripLayout {
+    let gap = if pills { crate::ui::s(4.) } else { px(1.) };
+    let padding = crate::ui::s(8.);
+    let min = crate::ui::s(132.);
+    let room = (viewport_w - px(148.) - crate::ui::s(32.)).max(px(0.));
+    let slots = |width: Pixels| ((width - padding + gap) / (min + gap)).floor() as usize;
+    let overflow = count > slots(room);
+    let row = if overflow { (room - crate::ui::s(28.)).max(px(0.)) } else { room };
+    let visible = count.min(slots(row)).max(1);
+    let per_tab = (row - padding - gap * (visible - 1) as f32) / visible as f32;
+    let tab = per_tab.max(min).min(crate::ui::s(220.));
+    TabStripLayout { row, tab, overflow, pills }
 }
 
 /// The title-bar colour behind browser-style tabs: a step darker than the
@@ -8162,21 +8407,18 @@ mod tab_strip_tests {
 
     #[test]
     fn tab_strip_shrinks_tabs_and_preserves_window_controls() {
-        // Wide window with 2 tabs: tabs stay at full max width.
-        let (strip, tab) = tab_strip_layout(px(1200.), 2, false);
-        assert!(strip <= px(1200.) - px(148.));
-        assert_eq!(tab, crate::ui::s(220.));
-
-        // Narrow window with 6 tabs: tabs shrink well below 120px to fit beside window controls.
-        let (strip, tab) = tab_strip_layout(px(640.), 6, false);
-        assert!(strip <= px(640.) - px(148.));
-        assert!(tab < crate::ui::s(100.), "expected tabs to shrink, got {tab:?}");
-        assert!(tab >= crate::ui::s(48.));
-
-        // Very crowded strip clamps at minimum tab width while keeping strip capped.
-        let (strip, tab) = tab_strip_layout(px(420.), 20, true);
-        assert!(strip <= px(420.) - px(148.));
-        assert_eq!(tab, crate::ui::s(48.));
+        let wide = tab_strip_layout(px(1200.), 2, false);
+        assert!(!wide.overflow);
+        assert_eq!(wide.tab, crate::ui::s(220.));
+        for pills in [false, true] {
+            for (width, count) in [(640., 6), (420., 20), (1120., 15)] {
+                let layout = tab_strip_layout(px(width), count, pills);
+                assert!(layout.overflow);
+                assert!(layout.row + crate::ui::s(60.) <= px(width - 148.));
+                assert!(layout.tab >= crate::ui::s(132.));
+                assert!(layout.tab <= crate::ui::s(220.));
+            }
+        }
     }
 
     #[test]

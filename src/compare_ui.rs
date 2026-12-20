@@ -42,12 +42,16 @@ struct Work {
     result: Mutex<Option<CompareOutcome>>,
 }
 
+const MAX_RECURSIVE_DEPTH: usize = 32;
+const MAX_RECURSIVE_FILES: usize = 100_000;
+
 pub struct QuickCompareModal {
     left_dir: PathBuf,
     right_dir: PathBuf,
     rows: Vec<CompareRow>,
     visible_indices: Vec<usize>,
     only_diffs: bool,
+    recursive: bool,
     left_err: Option<String>,
     right_err: Option<String>,
     skipped_items: usize,
@@ -125,39 +129,87 @@ fn exact_name_key(os: &std::ffi::OsStr) -> String {
     }
 }
 
-fn scan_dir(dir: &Path, hashes: Option<&HashMap<String, ([u8; 32], FileMetaStamp)>>) -> ScanOutcome {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) => {
-            return ScanOutcome {
-                files: Vec::new(),
-                dir_err: Some(e.to_string()),
-                skipped: 0,
-            };
-        }
-    };
-    let mut out = Vec::new();
-    let mut skipped = 0usize;
+fn scan_dir(
+    dir: &Path,
+    hashes: Option<&HashMap<String, ([u8; 32], FileMetaStamp)>>,
+    recursive: bool,
+    cancel: &AtomicBool,
+) -> ScanOutcome {
+    let mut out = ScanOutcome::default();
+    if let Err(e) = walk_dir(dir, "", "", 0, recursive, hashes, cancel, &mut out) {
+        out.files.clear();
+        out.dir_err = Some(e.to_string());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+    dir: &Path,
+    rel_prefix: &str,
+    key_prefix: &str,
+    depth: usize,
+    recursive: bool,
+    hashes: Option<&HashMap<String, ([u8; 32], FileMetaStamp)>>,
+    cancel: &AtomicBool,
+    out: &mut ScanOutcome,
+) -> std::io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let rd = std::fs::read_dir(dir)?;
     for entry in rd {
-        let Ok(entry) = entry else {
-            skipped += 1;
-            continue;
-        };
-        let Ok(meta) = entry.metadata() else {
-            skipped += 1;
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
         }
+        if out.files.len() >= MAX_RECURSIVE_FILES {
+            return Ok(());
+        }
+        let Ok(entry) = entry else {
+            out.skipped += 1;
+            continue;
+        };
+        // `file_type()` does not follow symlinks, so directory symlinks and
+        // reparse points are never traversed.
+        let Ok(ft) = entry.file_type() else {
+            out.skipped += 1;
+            continue;
+        };
         let raw_name = entry.file_name();
         let name = raw_name.to_string_lossy().into_owned();
+        let key_part = exact_name_key(&raw_name);
+        if ft.is_dir() {
+            if !recursive {
+                continue;
+            }
+            if depth >= MAX_RECURSIVE_DEPTH {
+                out.skipped += 1;
+                continue;
+            }
+            let next_rel = if rel_prefix.is_empty() { name } else { format!("{rel_prefix}/{name}") };
+            let next_key = if key_prefix.is_empty() { key_part } else { format!("{key_prefix}/{key_part}") };
+            if walk_dir(&entry.path(), &next_rel, &next_key, depth + 1, recursive, hashes, cancel, out).is_err() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                out.skipped += 1;
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            out.skipped += 1;
+            continue;
+        };
+        let rel_path = if rel_prefix.is_empty() { name } else { format!("{rel_prefix}/{name}") };
+        let hash_key = if key_prefix.is_empty() { key_part } else { format!("{key_prefix}/{key_part}") };
         let mtime_secs = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
-        let hash_key = exact_name_key(&raw_name);
         let cur_stamp = FileMetaStamp::of(&meta);
         // Only attach a previously computed hash if the file's identity and
         // metadata still match what was hashed.
@@ -165,18 +217,37 @@ fn scan_dir(dir: &Path, hashes: Option<&HashMap<String, ([u8; 32], FileMetaStamp
             .and_then(|m| m.get(&hash_key))
             .filter(|(_, stamped)| *stamped == cur_stamp)
             .map(|(h, _)| *h);
-        out.push(FileFingerprint {
-            rel_path: name,
+        out.files.push(FileFingerprint {
+            rel_path,
             size: meta.len(),
             mtime_secs,
             content_hash,
         });
     }
-    ScanOutcome {
-        files: out,
-        dir_err: None,
-        skipped,
+    Ok(())
+}
+
+/// Builds a filesystem path from a forward-slash relative path, component by
+/// component, so nested paths work the same on every platform.
+fn join_rel(dir: &Path, rel_path: &str) -> PathBuf {
+    let mut out = dir.to_path_buf();
+    for part in rel_path.split('/') {
+        out.push(part);
     }
+    out
+}
+
+/// Hash-map key for a forward-slash relative path; matches the per-component
+/// key built during `walk_dir` (including non-UTF-8 Unix names).
+fn rel_hash_key(rel_path: &str) -> String {
+    let mut key = String::with_capacity(rel_path.len());
+    for (i, part) in rel_path.split('/').enumerate() {
+        if i > 0 {
+            key.push('/');
+        }
+        key.push_str(&exact_name_key(std::ffi::OsStr::new(part)));
+    }
+    key
 }
 
 /// SHA-256 of a file with before/after metadata verification; `None` if the
@@ -208,9 +279,9 @@ fn sha256_file_stamped(path: &Path, cancel: &AtomicBool, done: &AtomicU64) -> Op
 }
 
 /// Scans both folders and compares them by metadata.
-fn compare_dirs(left: &Path, right: &Path) -> CompareOutcome {
-    let l = scan_dir(left, None);
-    let r = scan_dir(right, None);
+fn compare_dirs(left: &Path, right: &Path, recursive: bool, cancel: &AtomicBool) -> CompareOutcome {
+    let l = scan_dir(left, None, recursive, cancel);
+    let r = scan_dir(right, None, recursive, cancel);
     let rows = compare_sets(&l.files, &r.files, cfg!(windows));
     CompareOutcome {
         rows,
@@ -222,16 +293,16 @@ fn compare_dirs(left: &Path, right: &Path) -> CompareOutcome {
 }
 
 /// Hashes the `names` present in both folders (progress by bytes) and compares again.
-fn compare_hashed(left: &Path, right: &Path, names: &[String], w: &Work) -> CompareOutcome {
-    let size = |dir: &Path, n: &String| std::fs::metadata(dir.join(n)).map_or(0, |m| m.len());
+fn compare_hashed(left: &Path, right: &Path, names: &[String], recursive: bool, w: &Work) -> CompareOutcome {
+    let size = |dir: &Path, n: &String| std::fs::metadata(join_rel(dir, n)).map_or(0, |m| m.len());
     let total: u64 = names.iter().map(|n| size(left, n) + size(right, n)).sum();
     w.total.store(total, Ordering::Relaxed);
     let (mut lh, mut rh) = (HashMap::new(), HashMap::new());
     let mut hash_errors = 0usize;
     for n in names {
-        let lp = left.join(n);
-        let rp = right.join(n);
-        let key = exact_name_key(std::ffi::OsStr::new(n));
+        let lp = join_rel(left, n);
+        let rp = join_rel(right, n);
+        let key = rel_hash_key(n);
         match sha256_file_stamped(&lp, &w.cancel, &w.done) {
             Some(pair) => {
                 lh.insert(key.clone(), pair);
@@ -250,8 +321,8 @@ fn compare_hashed(left: &Path, right: &Path, names: &[String], w: &Work) -> Comp
             return CompareOutcome::default();
         }
     }
-    let l = scan_dir(left, Some(&lh));
-    let r = scan_dir(right, Some(&rh));
+    let l = scan_dir(left, Some(&lh), recursive, &w.cancel);
+    let r = scan_dir(right, Some(&rh), recursive, &w.cancel);
     let rows = compare_sets(&l.files, &r.files, cfg!(windows));
     CompareOutcome {
         rows,
@@ -296,6 +367,7 @@ impl QuickCompareModal {
             rows: Vec::new(),
             visible_indices: Vec::new(),
             only_diffs: false,
+            recursive: false,
             left_err: None,
             right_err: None,
             skipped_items: 0,
@@ -323,9 +395,16 @@ impl QuickCompareModal {
             return;
         }
         let (l, r) = (self.left_dir.clone(), self.right_dir.clone());
+        let recursive = self.recursive;
         self.verified = false;
-        self.start(false, move |_| compare_dirs(&l, &r), cx);
+        self.start(false, move |w| compare_dirs(&l, &r, recursive, &w.cancel), cx);
         cx.notify();
+    }
+
+    fn toggle_recursive(&mut self, cx: &mut Context<Self>) {
+        self.recursive = !self.recursive;
+        self.cancel_work(cx);
+        self.rescan(cx);
     }
 
     fn toggle_only_diffs(&mut self, cx: &mut Context<Self>) {
@@ -349,6 +428,10 @@ impl QuickCompareModal {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
                 let finished = this.update(cx, |this, cx| {
+                    let is_current = this.work.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &work));
+                    if !is_current {
+                        return true;
+                    }
                     let outcome = work.result.lock().unwrap_or_else(|e| e.into_inner()).take();
                     if let Some(outcome) = outcome {
                         if !work.cancel.load(Ordering::Relaxed) {
@@ -383,7 +466,8 @@ impl QuickCompareModal {
             .map(|r| r.rel_path.clone())
             .collect();
         let (l, r) = (self.left_dir.clone(), self.right_dir.clone());
-        self.start(true, move |w| compare_hashed(&l, &r, &names, w), cx);
+        let recursive = self.recursive;
+        self.start(true, move |w| compare_hashed(&l, &r, &names, recursive, w), cx);
         cx.notify();
     }
 
@@ -509,6 +593,13 @@ impl Render for QuickCompareModal {
                             .label(tr("Только различия"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_only_diffs(cx))),
                     )
+                    .child(
+                        Button::new("qc-recursive")
+                            .small()
+                            .selected(self.recursive)
+                            .label(tr("Подпапки"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_recursive(cx))),
+                    )
                     .when(busy.is_some(), |d| {
                         d.child(
                             Button::new("qc-cancel")
@@ -586,7 +677,8 @@ mod tests {
     fn scan_dir_reports_missing_dir_error() {
         let missing = std::env::temp_dir().join(format!("folderfox-qc-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&missing);
-        let outcome = scan_dir(&missing, None);
+        let cancel = AtomicBool::new(false);
+        let outcome = scan_dir(&missing, None, false, &cancel);
         assert!(outcome.dir_err.is_some(), "unreadable/missing dir must report an error");
         assert!(outcome.files.is_empty());
     }
@@ -614,13 +706,95 @@ mod tests {
                 }
             }
         }
-        let outcome = compare_dirs(&left, &right);
+        let cancel = AtomicBool::new(false);
+        let outcome = compare_dirs(&left, &right, false, &cancel);
         assert!(outcome.left_err.is_none() && outcome.right_err.is_none());
         assert_eq!(outcome.rows.len(), 305);
         let diffs = filter_row_indices(&outcome.rows, true);
         assert_eq!(diffs.len(), 1);
         assert_eq!(outcome.rows[diffs[0]].rel_path, "file_0304.txt");
         assert_eq!(outcome.rows[diffs[0]].status, CompareStatus::DifferentSize);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recursive_scan_includes_nested_files_with_forward_slashes() {
+        let root = std::env::temp_dir().join(format!("folderfox-qc-recursive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir_all(left.join("sub/deeper")).unwrap();
+        std::fs::create_dir_all(right.join("sub")).unwrap();
+        std::fs::write(left.join("top.txt"), b"same").unwrap();
+        std::fs::write(right.join("top.txt"), b"same").unwrap();
+        std::fs::write(left.join("sub/nested.txt"), b"short").unwrap();
+        std::fs::write(right.join("sub/nested.txt"), b"a different length").unwrap();
+        std::fs::write(left.join("sub/deeper/deep.txt"), b"deep").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let flat = scan_dir(&left, None, false, &cancel);
+        assert!(flat.dir_err.is_none());
+        assert!(flat.files.iter().any(|f| f.rel_path == "top.txt"));
+        assert!(!flat.files.iter().any(|f| f.rel_path.contains('/')), "flat scan must skip subdirectories");
+
+        let recursive = scan_dir(&left, None, true, &cancel);
+        assert!(recursive.dir_err.is_none());
+        let paths: Vec<&str> = recursive.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(paths.contains(&"top.txt"));
+        assert!(paths.contains(&"sub/nested.txt"));
+        assert!(paths.contains(&"sub/deeper/deep.txt"));
+
+        let flat_cmp = compare_dirs(&left, &right, false, &cancel);
+        assert!(flat_cmp.left_err.is_none() && flat_cmp.right_err.is_none());
+        assert_eq!(flat_cmp.rows.len(), 1, "non-recursive compare only sees the top level");
+        let deep_cmp = compare_dirs(&left, &right, true, &cancel);
+        assert!(deep_cmp.left_err.is_none() && deep_cmp.right_err.is_none());
+        let nested = deep_cmp
+            .rows
+            .iter()
+            .find(|r| r.rel_path == "sub/nested.txt")
+            .expect("nested file must be compared");
+        assert_eq!(nested.status, CompareStatus::DifferentSize);
+        let deep = deep_cmp
+            .rows
+            .iter()
+            .find(|r| r.rel_path == "sub/deeper/deep.txt")
+            .expect("deep file must be compared");
+        assert_eq!(deep.status, CompareStatus::OnlyLeft);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recursive_scan_stops_when_cancelled() {
+        let root = std::env::temp_dir().join(format!("folderfox-qc-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"b").unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let outcome = scan_dir(&root, None, true, &cancel);
+        assert!(outcome.files.is_empty(), "a cancelled scan must stop immediately");
+        assert!(outcome.dir_err.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_scan_does_not_follow_directory_symlinks() {
+        let root = std::env::temp_dir().join(format!("folderfox-qc-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let left = root.join("left");
+        std::fs::create_dir_all(left.join("real")).unwrap();
+        std::fs::write(left.join("real/file.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(&left, left.join("loop")).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let outcome = scan_dir(&left, None, true, &cancel);
+        assert!(outcome.dir_err.is_none());
+        let paths: Vec<&str> = outcome.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(paths.contains(&"real/file.txt"));
+        assert!(paths.iter().all(|p| !p.starts_with("loop/")), "directory symlinks must not be followed");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

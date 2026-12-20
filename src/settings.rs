@@ -509,14 +509,18 @@ impl Render for SettingsView {
             theme.primary,
         );
 
+        let room = f32::from(window.viewport_size().width) / crate::ui::scale();
+        let compact = room < 700.;
+        let query_input = self.query_input.clone();
+        let search = || Input::new(&query_input).small().cleanable(true);
         let mut nav = v_flex()
-            .w(crate::ui::s(240.))
+            .w(crate::ui::s(if compact { 56. } else { 240. }))
             .h_full()
             .flex_shrink_0()
             .bg(sidebar_bg)
             .border_r_1()
             .border_color(border)
-            .p_3()
+            .map(|d| if compact { d.p_2() } else { d.p_3() })
             .gap_1()
             .child(
                 h_flex()
@@ -531,13 +535,14 @@ impl Render for SettingsView {
                             .ghost()
                             .small()
                             .icon(IconName::ArrowLeft)
-                            .label(tr("Назад к файлам"))
+                            .when(!compact, |b| b.label(tr("Назад к файлам")))
+                            .when(compact, |b| b.named_tooltip(tr("Назад к файлам")))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let _ = this.workspace.update(cx, |ws, cx| ws.close_settings(window, cx));
                             })),
                     ),
             )
-            .child(
+            .when(!compact, |nav| nav.child(
                 div()
                     .px_2()
                     .py_1()
@@ -546,7 +551,7 @@ impl Render for SettingsView {
                     .text_color(muted)
                     .child(tr("Настройки")),
             )
-            .child(div().pb_2().child(Input::new(&self.query_input).small().cleanable(true)));
+            .child(div().pb_2().child(search())));
 
         let searching = !self.query_input.read(cx).value().trim().is_empty();
         let mut nav_list = v_flex()
@@ -561,6 +566,8 @@ impl Render for SettingsView {
             nav_list = nav_list.child(
                 h_flex()
                     .id(("set-nav", page as usize))
+                    .aria_label(tr(page.title()))
+                    .flex_shrink_0()
                     .px_2p5()
                     .py_1p5()
                     .gap_2p5()
@@ -573,7 +580,10 @@ impl Render for SettingsView {
                     .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .text_color(if active { fg } else { muted })
                     .child(icon)
-                    .child(div().truncate().child(tr(page.title())))
+                    .when(!compact, |d| d.child(div().truncate().child(tr(page.title()))))
+                    .when(compact, |d| d.justify_center().tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tr(page.title())).build(window, cx)
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
                         this.open_page(page, cx);
@@ -619,13 +629,13 @@ impl Render for SettingsView {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
-                    .px_8()
-                    .py_6()
+                    .map(|d| if room < 900. { d.p_3() } else { d.px_8().py_6() })
                     .child(
                         v_flex()
                             .w_full()
                             .max_w(crate::ui::s(860.))
                             .gap_4()
+                            .when(compact, |d| d.child(search()))
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -633,7 +643,7 @@ impl Render for SettingsView {
                                     .pb_2()
                                     .border_b_1()
                                     .border_color(border)
-                                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(page_title))
+                                    .child(div().flex_1().min_w_0().text_xl().font_weight(FontWeight::SEMIBOLD).child(page_title))
                                     .child(
                                         crate::ui::icon_close_btn("settings-close-top", tr("Закрыть настройки (Esc)"))
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -872,6 +882,7 @@ impl SettingsView {
             .gap_1()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child(div().w(crate::ui::s(180.)).child(Input::new(&name)))
@@ -881,8 +892,9 @@ impl SettingsView {
                             let name = if typed.is_empty() { crate::themes::next_name() } else { typed };
                             let t = cx.theme();
                             let colors = crate::glass::base_of(cx).map(crate::themes::rgb_u32);
-                            let accent = Some(crate::themes::rgb_u32(t.primary));
-                            this.look_note = Some(match crate::themes::export(&name, dark, colors, accent) {
+                            let accent = crate::themes::rgb_u32(t.primary);
+                            let states = cx.try_global::<Appearance>().and_then(|a| a.user_theme(dark)).and_then(|u| u.states);
+                            this.look_note = Some(match crate::themes::export(&name, dark, colors, accent, states) {
                                 Ok(p) => trf("Сохранено: {}", &[&p.display()]),
                                 Err(e) => trf("Не удалось сохранить: {}", &[&crate::i18n::say(&e)]),
                             }
@@ -911,7 +923,7 @@ impl SettingsView {
         let dark = theme.mode.is_dark();
         let base = crate::glass::base_of(cx);
         let mode_key = if dark { "dark" } else { "light" };
-        let mut modes = h_flex().gap_1();
+        let mut modes = h_flex().flex_wrap().gap_1();
         for (i, (mode, label)) in [("system", tr("Как в системе")), ("light", tr("Светлая")), ("dark", tr("Тёмная"))]
             .into_iter()
             .enumerate()
@@ -933,20 +945,19 @@ impl SettingsView {
             a
         };
         let mut palettes = h_flex().gap_2().flex_wrap();
-        // (key, name, colours, accent of a user theme)
-        type Choice = (Option<String>, SharedString, Option<[u32; 6]>, Option<u32>);
-        let choices: Vec<Choice> = std::iter::once((None, tr("Стандартная").into(), None, None))
+        type Choice = (Option<String>, SharedString, Option<[u32; 6]>, bool);
+        let choices: Vec<Choice> = std::iter::once((None, tr("Стандартная").into(), None, false))
             .chain(
                 crate::themes::PRESETS
                     .iter()
                     .filter(|p| p.dark == dark)
-                    .map(|p| (Some(p.key.to_string()), tr(p.name).into(), Some(p.colors), None)),
+                    .map(|p| (Some(p.key.to_string()), tr(p.name).into(), Some(p.colors), false)),
             )
             .chain(crate::themes::user_themes(dark).into_iter().map(|t| {
-                (Some(format!("{}{}", crate::themes::USER_PREFIX, t.name)), t.name.into(), Some(t.colors), t.accent)
+                (Some(format!("{}{}", crate::themes::USER_PREFIX, t.name)), t.name.into(), Some(t.colors), t.accent.is_some())
             }))
             .collect();
-        for (i, (key, name, colors, accent)) in choices.into_iter().enumerate() {
+        for (i, (key, name, colors, theme_accent)) in choices.into_iter().enumerate() {
             let on = current.preset_of(dark) == key.as_deref();
             let mut next = own_colors(&current);
             if dark {
@@ -954,8 +965,8 @@ impl SettingsView {
             } else {
                 next.light_preset = key;
             }
-            if let Some(a) = accent {
-                next.accent = Some(format!("{a:06x}"));
+            if theme_accent {
+                next.accent = None;
             }
             let stripes: Vec<Hsla> = match colors {
                 Some(c) => vec![c[0], c[1], c[2], c[5]].into_iter().map(crate::themes::color).collect(),
@@ -978,6 +989,9 @@ impl SettingsView {
                     )
                     .child(div().px_1p5().py_0p5().text_xs().truncate().child(name))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if on {
+                            return;
+                        }
                         this.pickers.clear();
                         apply_appearance(next.clone(), Some(window), cx)
                     })),
@@ -1052,7 +1066,7 @@ impl SettingsView {
             .child(ColorPicker::new(&accent_state))
             .child(div().text_xs().text_color(muted).child(tr("любой цвет")));
 
-        let mut radii = h_flex().gap_1();
+        let mut radii = h_flex().flex_wrap().gap_1();
         for (i, (r, label)) in
             [(None, tr("Как в теме")), (Some(0.), tr("Без")), (Some(3.), "3"), (Some(6.), "6"), (Some(10.), "10")]
                 .into_iter()
@@ -1071,6 +1085,7 @@ impl SettingsView {
         self.ensure_fonts(window, cx);
         let font_row = |label: &'static str, state: &FontSelect| {
             h_flex()
+                .flex_wrap()
                 .gap_3()
                 .items_center()
                 .child(div().w(crate::ui::s(170.)).flex_shrink_0().text_sm().child(tr(label)))
@@ -1094,6 +1109,7 @@ impl SettingsView {
             .gap_3()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_3()
                     .items_center()
                     .child({
@@ -1273,7 +1289,7 @@ impl SettingsView {
                             .text_xs()
                             .text_color(if ok { cx.theme().success } else { cx.theme().warning })
                             .child(trf(
-                                "Контраст текста: {}:1 ({})",
+                                "Текст на основном фоне: {}:1 ({})",
                                 &[&format!("{ratio:.1}"), &(if ok { "AA" } else { "< AA" })],
                             ))
                     })
@@ -1303,7 +1319,7 @@ impl SettingsView {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let px_size = crate::ui::s(PACK_PREVIEW_PX as f32);
-        let mut row = h_flex().gap_2().items_center().min_h(px_size + crate::ui::s(16.));
+        let mut row = h_flex().flex_wrap().gap_2().items_center().min_h(px_size + crate::ui::s(16.));
         if matches!(crate::icon_theme::parse_setting(value), crate::icon_theme::Mode::Builtin) {
             // The built-in pack draws its own icons: a folder and a generic file.
             return row
@@ -1453,25 +1469,32 @@ impl SettingsView {
         }
 
         let mut samples = h_flex().gap_2().flex_wrap();
-        for (i, (key, name)) in glass::presets().chain([("custom", "Своё")]).enumerate() {
-            let chosen = g.preset == key;
-            let next = with(&|g| {
-                g.preset = key.into();
-                g.opacity = None;
-            });
-            let shown = glass::Glass { preset: key.into(), opacity: None, ..g.clone() };
+        for (i, (shown, name, look)) in glass::samples(cx).iter().enumerate() {
+            let chosen = *shown == g;
+            let shown = shown.clone();
             samples = samples.child(
                 v_flex()
                     .id(("glass", i))
-                    .w(crate::ui::s(104.))
+                    .w(crate::ui::s(168.))
+                    .max_w(relative(0.48))
+                    .min_w(crate::ui::s(136.))
+                    .role(Role::Button)
+                    .aria_label(tr(name))
+                    .aria_selected(chosen)
                     .rounded_md()
                     .overflow_hidden()
                     .border_2()
                     .border_color(if chosen { primary } else { border })
+                    .when(!chosen, |d| d.hover(move |s| s.border_color(muted)))
                     .cursor_pointer()
-                    .child(glass::sample(&shown, cx).w_full().h(crate::ui::s(44.)))
-                    .child(div().px_1p5().py_0p5().text_xs().truncate().child(tr(name)))
-                    .on_click(cx.listener(move |_, _, window, cx| apply_appearance(next.clone(), Some(window), cx))),
+                    .child(glass::sample(name, look, cx).w_full())
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        if !chosen {
+                            let mut next = cx.global::<Appearance>().clone();
+                            next.glass = shown.clone();
+                            apply_appearance(next, Some(window), cx);
+                        }
+                    })),
             );
         }
 
@@ -1502,19 +1525,20 @@ impl SettingsView {
             .into_any_element()
         };
 
-        let opacity = (!glass::is_metal(&g.preset)).then(|| {
+        let opacity = (!glass::is_metal(g.effective_preset())).then(|| {
             let real = glass::look(cx).map_or(1., |l| l.opacity);
-            let wanted = g.opacity.unwrap_or(real);
+            let wanted = glass::look(cx).map_or(real, |l| l.requested_opacity);
             let reset = with(&|g| g.opacity = None);
             v_flex()
                 .gap_1()
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap_3()
                         .items_center()
                         .child(label("Непрозрачность"))
                         .child(slider("glass-opacity", wanted, |g, v| g.opacity = Some(v), cx))
-                        .child(div().text_sm().child(format!("{}%", (real * 100.).round())))
+                        .child(div().text_sm().child(format!("{}%", (wanted * 100.).round())))
                         .when(g.opacity.is_some(), |d| {
                             d.child(Button::new("glass-opacity-reset").xsmall().ghost().label(tr("Сбросить")).on_click(
                                 cx.listener(move |_, _, window, cx| apply_appearance(reset.clone(), Some(window), cx)),
@@ -1522,7 +1546,10 @@ impl SettingsView {
                         }),
                 )
                 .when(real > wanted + 0.005, |d| {
-                    d.child(div().text_xs().text_color(muted).child(tr("Прозрачнее нельзя: текст станет нечитаемым на ярком фоне.")))
+                    d.child(div().text_xs().text_color(muted).child(trf(
+                        "Для читаемости текста непрозрачность повышена до {}%.",
+                        &[&(real * 100.).round().to_string()],
+                    )))
                 })
         });
 
@@ -1539,6 +1566,7 @@ impl SettingsView {
                 .child(h_flex().gap_3().items_center().child(label("Цвет")).child(ColorPicker::new(&state)))
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap_3()
                         .items_center()
                         .child(label("Блик"))
@@ -1570,7 +1598,7 @@ impl SettingsView {
                 move |_, cx| apply_appearance(solid.clone(), None, cx),
                 cx,
             ))
-            .when(cfg!(target_os = "linux"), |d| {
+            .when(cfg!(target_os = "linux") && glass::behind(cx) == WindowBackgroundAppearance::Blurred, |d| {
                 d.child(div().text_xs().text_color(muted).child(tr(
                     "Размытие делает рабочий стол: оно есть в KDE Plasma. Там, где его нет, стекло просто прозрачное.",
                 )))
@@ -1798,7 +1826,7 @@ impl SettingsView {
     /// Animations and smooth scrolling.
     fn render_motion(&self, cx: &mut Context<Self>) -> Div {
         let general = General::get(cx);
-        let mut modes = h_flex().gap_1();
+        let mut modes = h_flex().flex_wrap().gap_1();
         for (i, (key, label)) in
             [("system", tr("Как в системе")), ("on", tr("Включены")), ("off", tr("Выключены"))].into_iter().enumerate()
         {
@@ -1816,6 +1844,7 @@ impl SettingsView {
             .gap_2()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_3()
                     .items_center()
                     .child(div().w(crate::ui::s(170.)).flex_shrink_0().text_sm().child(tr("Анимации")))

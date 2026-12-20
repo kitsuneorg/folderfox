@@ -23,12 +23,13 @@ pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, String> {
     let a = sevenz_rust2::Archive::read(&mut src, &sevenz_rust2::Password::empty()).map_err(|e| e.to_string())?;
     Ok(a.files
         .iter()
-        .map(|f| ArchiveItem {
+        .enumerate()
+        .map(|(i, f)| ArchiveItem {
             path: f.name.clone(),
             is_dir: f.is_directory,
             size: f.size,
             modified: filetime_to_system(u64::from(f.last_modified_date)),
-            encrypted: false,
+            encrypted: !f.is_directory && a.is_file_encrypted(i),
         })
         .collect())
 }
@@ -286,5 +287,44 @@ pub fn create_observed(
             let _ = std::fs::remove_file(&actual);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn listing_reports_encrypted_entries() {
+        let dir = std::env::temp_dir().join(format!("folderfox-7z-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, b"public contents").unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, b"private contents").unwrap();
+        let plan_plain = vec![(plain.clone(), "plain.txt".to_string())];
+        let plan_enc = vec![(secret.clone(), "secret.txt".to_string())];
+
+        let open = dir.join("open.7z");
+        create_observed(&open, &plan_plain, Packing { level: 1, dict: None, password: None }, &crate::NoObserver).unwrap();
+        let items = list(&open).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].encrypted);
+
+        let locked = dir.join("locked.7z");
+        create_observed(&locked, &plan_enc, Packing { level: 1, dict: None, password: Some("pw") }, &crate::NoObserver).unwrap();
+        let items = list(&locked).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].encrypted);
+        assert_eq!(for_each_entry(&locked, Some("pw"), |_, _, r| {
+            let mut v = Vec::new();
+            io::Read::read_to_end(r, &mut v).map_err(|e| e.to_string())?;
+            assert_eq!(v, b"private contents");
+            Ok(())
+        }), Ok(()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

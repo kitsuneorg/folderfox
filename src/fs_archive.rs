@@ -398,6 +398,7 @@ fn extract_limited_observed(
         Kind::Iso => return folderfox_archive::iso::extract_limited(arc, inner, dest, limit),
         _ => {}
     }
+    let motw = folderfox_archive::read_motw(arc);
     let name = inner.rsplit('/').next().unwrap_or(inner);
     let safe_name = safe_archive_rel(name).ok_or_else(|| tr("недопустимое имя в архиве").to_string())?;
     let target = free_name(dest.join(safe_name));
@@ -408,7 +409,16 @@ fn extract_limited_observed(
         let p = clean(p);
         (safe_archive_rel(&p).is_some() && (p == inner || p.starts_with(&format!("{inner}/")))).then_some(p)
     };
-    unpack_with_password(arc, dest, &wanted, &|p| out_path(&target, inner, p), limit, None, obs)?;
+    unpack_with_password(
+        arc,
+        dest,
+        &wanted,
+        &|p| out_path(&target, inner, p),
+        limit,
+        None,
+        motw.as_deref(),
+        obs,
+    )?;
     Ok(target)
 }
 
@@ -552,6 +562,7 @@ pub fn extract_all_observed(
         }
         _ => {}
     }
+    let motw = folderfox_archive::read_motw(arc);
     let wanted = |p: &str| {
         let c = clean(p);
         safe_archive_rel(&c).is_some().then_some(c)
@@ -576,9 +587,16 @@ pub fn extract_all_observed(
                 safe_rel(p).map(|r| target.join(r))
             }
         };
-        if let Err(e) =
-            unpack_with_password(arc, &target, &wanted, &place_smart, MAX_EXTRACT_BYTES, password, obs)
-        {
+        if let Err(e) = unpack_with_password(
+            arc,
+            &target,
+            &wanted,
+            &place_smart,
+            MAX_EXTRACT_BYTES,
+            password,
+            motw.as_deref(),
+            obs,
+        ) {
             drop_if_password_error(&e, &target);
             return Err(e);
         }
@@ -612,7 +630,16 @@ pub fn extract_all_observed(
             safe_rel(p).map(|r| dest.join(r))
         }
     };
-    unpack_with_password(arc, dest, &wanted, &place, MAX_EXTRACT_BYTES, password, obs)?;
+    unpack_with_password(
+        arc,
+        dest,
+        &wanted,
+        &place,
+        MAX_EXTRACT_BYTES,
+        password,
+        motw.as_deref(),
+        obs,
+    )?;
     Ok(dest.to_path_buf())
 }
 
@@ -653,6 +680,7 @@ fn unpack_with_password(
     place: &dyn Fn(&str) -> Option<PathBuf>,
     limit: u64,
     password: Option<&str>,
+    motw: Option<&[u8]>,
     obs: &dyn Observer,
 ) -> Result<(), String> {
     use std::io::{Read as _, Write as _};
@@ -680,6 +708,9 @@ fn unpack_with_password(
                 return Err(tr("распакованный файл больше допустимого").into());
             }
             file.flush().map_err(|e| e.to_string())?;
+            if let Some(data) = motw {
+                folderfox_archive::write_motw(&actual, data);
+            }
             obs.file_done();
             Ok(())
         })();
@@ -744,9 +775,10 @@ pub fn writable(arc: &Path) -> bool {
         && !is_split_name(&arc.to_string_lossy().to_lowercase())
 }
 
-/// Existing entries can be removed or renamed in zip and tar archives only.
+/// Existing entries can be removed or renamed in zip, 7z and tar archives.
 pub fn rewritable(arc: &Path) -> bool {
-    matches!(kind_of(arc), Kind::Zip | Kind::Tar(_)) && !is_split_name(&arc.to_string_lossy().to_lowercase())
+    matches!(kind_of(arc), Kind::Zip | Kind::SevenZ | Kind::Tar(_))
+        && !is_split_name(&arc.to_string_lossy().to_lowercase())
 }
 
 /// Suffix check for a writable archive name (zip, 7z or tar), with no
@@ -1003,6 +1035,7 @@ fn add_sevenz(
                 &place,
                 MAX_EXTRACT_BYTES,
                 password,
+                None,
                 &CancelOnly(obs),
             )
             .map_err(|e| if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e })?;
@@ -1149,6 +1182,99 @@ pub fn remove_totals(arc: &Path, inners: &[String]) -> (u64, u64) {
     })
 }
 
+/// Unpacks the members of a 7z archive to a hidden folder next to it, applies
+/// `edit` to every entry and packs the result into a new archive. 7z has no
+/// in-place editing; cancel or failure leaves the archive untouched and always
+/// removes the staging folder and temp file.
+fn rewrite_sevenz(
+    arc: &Path,
+    tmp: &Path,
+    edit: &dyn Fn(&str) -> folderfox_archive::Edit,
+    obs: &dyn Observer,
+) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    if obs.cancelled() {
+        return Err(folderfox_archive::CANCELLED.into());
+    }
+    let listed = folderfox_archive::sevenz::list(arc).map_err(|e| {
+        if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e }
+    })?;
+    if listed.iter().any(|i| i.encrypted) {
+        return Err(tr("архив защищён паролем").to_string());
+    }
+    let total = listed.iter().filter(|i| !i.is_dir).fold(0u64, |a, i| a.saturating_add(i.size));
+    if total > MAX_EXTRACT_BYTES {
+        return Err(trf(
+            "Распакованный размер архива ({}) превышает допустимый предел ({})",
+            &[&crate::fs::format_size(total), &crate::fs::format_size(MAX_EXTRACT_BYTES)],
+        ));
+    }
+    let staging = part_of(arc, "sevenzrewrite");
+    let result = (|| -> Result<PathBuf, String> {
+        std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        if obs.cancelled() {
+            return Err(folderfox_archive::CANCELLED.into());
+        }
+        let mut plan: Vec<(PathBuf, String)> = Vec::new();
+        let mut written = 0u64;
+        let mut seq = 0u64;
+        folderfox_archive::sevenz::for_each_entry(arc, None, |name, is_dir, data| {
+            if obs.cancelled() {
+                return Err(folderfox_archive::CANCELLED.into());
+            }
+            let target = match edit(name) {
+                folderfox_archive::Edit::Drop | folderfox_archive::Edit::DropExtracted => return Ok(()),
+                folderfox_archive::Edit::Keep => name.to_string(),
+                folderfox_archive::Edit::Rename(name) => name,
+            };
+            seq += 1;
+            let staged = staging.join(format!("e{seq}"));
+            if is_dir {
+                std::fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
+                plan.push((staged, format!("{}/", target.trim_end_matches('/'))));
+                return Ok(());
+            }
+            let (mut file, actual) = folderfox_archive::create_new_unique(&staged).map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 64 * 1024];
+            let res = (|| -> Result<(), String> {
+                loop {
+                    if obs.cancelled() {
+                        return Err(folderfox_archive::CANCELLED.into());
+                    }
+                    let n = match data.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    written = written.saturating_add(n as u64);
+                    if written > MAX_EXTRACT_BYTES {
+                        return Err(tr("распакованный файл больше допустимого").into());
+                    }
+                    file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                }
+                file.flush().map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            if res.is_err() {
+                drop(file);
+                let _ = std::fs::remove_file(&actual);
+                return res;
+            }
+            plan.push((actual, target));
+            Ok(())
+        })
+        .map_err(|e| if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e })?;
+        if obs.cancelled() {
+            return Err(folderfox_archive::CANCELLED.into());
+        }
+        let packing = folderfox_archive::sevenz::Packing { level: Level::Normal.number(), dict: None, password: None };
+        folderfox_archive::sevenz::create_observed(tmp, &plan, packing, obs)
+    })();
+    let _ = std::fs::remove_dir_all(&staging);
+    result
+}
+
 /// Rewrites `arc` through `edit` into a temp file next to it and replaces
 /// the original only when that is complete. Cancel or failure leaves the
 /// archive untouched and removes the temp file.
@@ -1169,6 +1295,7 @@ fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn
             let plain = part_of(arc, "tar");
             folderfox_archive::tar_arc::rewrite_observed(arc, &tmp, &plain, comp, Level::Normal.number(), edit, obs)
         }
+        Kind::SevenZ => rewrite_sevenz(arc, &tmp, edit, obs),
         _ => unreachable!(),
     };
     replace_archive(arc, result)
@@ -2226,7 +2353,117 @@ mod tests {
         std::fs::write(&gz, b"not really gzip").unwrap();
         assert!(!writable(&gz));
         assert_eq!(remove_observed(&gz, &["a.txt".into()], &NoObserver).unwrap_err(), read_only_error());
-        assert_eq!(rename_inner(&dir.join("x.7z"), "a", "b", &NoObserver).unwrap_err(), read_only_error());
+        assert_eq!(rename_inner(&dir.join("x.rar"), "a", "b", &NoObserver).unwrap_err(), read_only_error());
+        assert!(rewritable(&dir.join("x.7z")) && !rewritable(&dir.join("x.7z.001")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_from_7z_keeps_the_rest() {
+        let dir = rewrite_dir("7z-remove");
+        let blob = big();
+        std::fs::create_dir_all(dir.join("src/d/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("src/e")).unwrap();
+        std::fs::write(dir.join("src/keep.txt"), "keep me").unwrap();
+        std::fs::write(dir.join("src/z.txt"), "zzz").unwrap();
+        std::fs::write(dir.join("src/d/a.txt"), "aaa").unwrap();
+        std::fs::write(dir.join("src/d/sub/b.txt"), "bbb").unwrap();
+        std::fs::write(dir.join("src/e/c.bin"), &blob).unwrap();
+        let arc = dir.join("t.7z");
+        let sources = [
+            dir.join("src/keep.txt"),
+            dir.join("src/z.txt"),
+            dir.join("src/d"),
+            dir.join("src/e"),
+        ];
+        create(&arc, &sources, Level::Fast).unwrap();
+        let before = contents(&arc);
+        remove_observed(&arc, &["z.txt".into(), "d".into(), "nope".into()], &NoObserver).unwrap();
+        let after = contents(&arc);
+        let mut want = before;
+        want.retain(|k, _| k != "z.txt" && k != "d/" && !k.starts_with("d/"));
+        assert_eq!(after, want);
+        assert_eq!(after["e/c.bin"], blob);
+        assert_eq!(after["keep.txt"], b"keep me");
+        // Removing what is left leaves a valid, empty archive.
+        remove_observed(&arc, &["keep.txt".into(), "e".into()], &NoObserver).unwrap();
+        assert!(index(&arc).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2); // t.7z and src
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_inside_7z() {
+        let dir = rewrite_dir("7z-rename");
+        std::fs::create_dir_all(dir.join("src/d/sub")).unwrap();
+        std::fs::write(dir.join("src/top.txt"), "t").unwrap();
+        std::fs::write(dir.join("src/d/a.txt"), "a").unwrap();
+        std::fs::write(dir.join("src/d/sub/b.txt"), "b").unwrap();
+        std::fs::write(dir.join("src/other.txt"), "o").unwrap();
+        let arc = dir.join("n.7z");
+        let sources = [dir.join("src/top.txt"), dir.join("src/d"), dir.join("src/other.txt")];
+        create(&arc, &sources, Level::Fast).unwrap();
+        assert_eq!(rename_inner(&arc, "d", "e", &NoObserver).unwrap(), "e");
+        assert_eq!(rename_inner(&arc, "top.txt", "new.txt", &NoObserver).unwrap(), "new.txt");
+        let got = contents(&arc);
+        let names: Vec<&str> = got.keys().map(String::as_str).collect();
+        assert_eq!(names, ["e/", "e/a.txt", "e/sub/", "e/sub/b.txt", "new.txt", "other.txt"]);
+        assert_eq!(got["e/sub/b.txt"], b"b");
+        // Taken names and bad names are refused, the archive stays.
+        assert!(rename_inner(&arc, "new.txt", "other.txt", &NoObserver).is_err());
+        assert!(rename_inner(&arc, "new.txt", "../x", &NoObserver).is_err());
+        assert!(rename_inner(&arc, "new.txt", "a/b", &NoObserver).is_err());
+        assert_eq!(contents(&arc), got);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_or_corrupted_7z_rewrite_leaves_original() {
+        let dir = rewrite_dir("7z-cancel");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let blob = big();
+        std::fs::write(dir.join("src/a.txt"), "a").unwrap();
+        std::fs::write(dir.join("src/b.bin"), &blob).unwrap();
+        std::fs::write(dir.join("src/c.txt"), "c").unwrap();
+        std::fs::write(dir.join("src/d.txt"), "d").unwrap();
+        let arc = dir.join("c.7z");
+        let sources = [
+            dir.join("src/a.txt"),
+            dir.join("src/b.bin"),
+            dir.join("src/c.txt"),
+            dir.join("src/d.txt"),
+        ];
+        create(&arc, &sources, Level::Fast).unwrap();
+        let bytes = std::fs::read(&arc).unwrap();
+        for after in [0usize, 2, 4] {
+            let obs = CancelAfter(Default::default(), after);
+            let err = remove_observed(&arc, &["a.txt".into()], &obs).unwrap_err();
+            assert!(folderfox_archive::is_cancelled(&err), "{err}");
+            assert_eq!(std::fs::read(&arc).unwrap(), bytes);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2); // c.7z and src
+        }
+        // A damaged archive fails before anything is touched.
+        std::fs::write(&arc, b"not a 7z archive").unwrap();
+        let bad = std::fs::read(&arc).unwrap();
+        assert!(remove_observed(&arc, &["a.txt".into()], &NoObserver).is_err());
+        assert_eq!(std::fs::read(&arc).unwrap(), bad);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_7z_refuses_rewrite_without_changes() {
+        let dir = rewrite_dir("7z-enc-rw");
+        let src = dir.join("secret.txt");
+        std::fs::write(&src, "hidden").unwrap();
+        let arc = dir.join("enc.7z");
+        let how = Packing { password: Some("pw".into()), ..Default::default() };
+        create_with(&arc, &[src], &how, &NoObserver).unwrap();
+        let bytes = std::fs::read(&arc).unwrap();
+        let err = remove_observed(&arc, &["secret.txt".into()], &NoObserver).unwrap_err();
+        assert!(is_password_error(&err), "{err}");
+        assert_eq!(std::fs::read(&arc).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2); // enc.7z and secret.txt
         let _ = std::fs::remove_dir_all(&dir);
     }
 

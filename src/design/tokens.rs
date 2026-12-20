@@ -109,6 +109,9 @@ pub struct ThemeFileV1 {
     pub accent: String,
     pub selection: String,
     pub danger: String,
+    /// Optional for older v1 files. Export preserves a hand-picked hover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover: Option<String>,
 }
 
 fn parse_hex_rgb(s: &str) -> Result<u32, String> {
@@ -145,6 +148,16 @@ impl ThemeFileV1 {
         tokens.border = parse_hex_rgb(&file.border)?;
         tokens.text = parse_hex_rgb(&file.text)?;
         tokens.muted = parse_hex_rgb(&file.muted)?;
+        tokens.hover = match &file.hover {
+            Some(hex) => parse_hex_rgb(hex)?,
+            None => {
+                // Derive the lift from this theme, including for light imports.
+                let bg = crate::themes::color(tokens.canvas);
+                let fg = crate::themes::color(tokens.text);
+                let hover = crate::themes::mix(bg, fg, 0.065);
+                crate::themes::rgb_u32(hover)
+            }
+        };
         tokens.accent = parse_hex_rgb(&file.accent)?;
         tokens.focus_ring = tokens.accent;
         tokens.active_pane = tokens.accent;

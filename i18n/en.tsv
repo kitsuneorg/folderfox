@@ -761,7 +761,7 @@ SFTP RMDIR: символическая ссылка	SFTP RMDIR: symlink
 Тест скорости	Speed test
 Полка: {}	Shelf: {}
 Закрыть настройки (Esc)	Close settings (Esc)
-Контраст текста: {}:1 ({})	Text contrast: {}:1 ({})
+Текст на основном фоне: {}:1 ({})	Text on the main background: {}:1 ({})
 Дисков: {}	Drives: {}
 Закрыть просмотр	Close preview
 Отправить	Push
@@ -1482,6 +1482,7 @@ Shell-скрипт	Shell script
 Архивы и образы дисков	Archives and disk images
 Одинаковые файлы	Identical files
 Эту папку целиком удалить нельзя	This folder cannot be deleted as a whole
+Фильтр: *.mp4 >1GB	Filter: *.mp4 >1GB
 Фильтр: *.mp4 >1GB >2y :duplicates	Filter: *.mp4 >1GB >2y :duplicates
 Карта	Map
 Кольца	Rings
@@ -1524,7 +1525,8 @@ WSL и диски виртуальных машин	WSL and virtual machine disk
 Mica	Mica
 Своё	Custom
 Непрозрачность	Opacity
-Прозрачнее нельзя: текст станет нечитаемым на ярком фоне.	It cannot be thinner: the text would be unreadable over a bright background.
+Для читаемости текста непрозрачность повышена до {}%.	Opacity increased to {}% to keep the text readable.
+План.md	Plan.md
 Цвет	Color
 Блик	Shine
 Размывать то, что за окном	Blur what is behind the window
@@ -2559,3 +2561,14 @@ Folder Time Machine использует теневые копии Windows (VSS 
 Введите название и нажмите «Сохранить текущее». Щелчок по строке или Enter — переключиться.	Enter a name and click “Save current”. Click a row or press Enter to switch.
 Режим перехода: введите буквы подсказки  ·  Esc — отмена	Hop mode: type the hint letters  ·  Esc to cancel
 Режим перехода: {}  ·  Backspace — стереть, Esc — отмена	Hop mode: {}  ·  Backspace to erase, Esc to cancel
+Дублировать	Duplicate
+Новая папка из выделения…	New folder from selection…
+Новая папка из выделения	New folder from selection
+Подпапки	Subfolders
+Скопировать блок слева направо	Copy block from left to right
+Скопировать блок справа налево	Copy block from right to left
+Не удалось прочитать файл {}: {}	Could not read file {}: {}
+Не удалось записать файл {}: {}	Could not write file {}: {}
+{}: файл слишком большой для текстового сравнения	{}: file is too large for text comparison
+{}: файл больше не является текстом	{}: file is no longer text
+Файл изменился во время сравнения	The file changed during comparison

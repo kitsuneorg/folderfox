@@ -80,6 +80,16 @@ pub fn sf(n: f32) -> f32 {
     n * scale()
 }
 
+/// Width in design pixels, using the same font and shaping cache as the UI.
+pub fn text_width(window: &Window, text: SharedString, font: &SharedString, size: f32, weight: FontWeight) -> f32 {
+    let mut style = window.text_style();
+    style.font_family = font.clone();
+    style.font_weight = weight;
+    let run = style.to_run(text.len());
+    let line = window.text_system().layout_line(text, s(size), &[run], None);
+    (f32::from(line.width) / scale()).ceil()
+}
+
 /// Auto scale for a display of the given logical height: 1.0 up to 1440,
 /// then proportional, at most 2.0, in steps of 0.05.
 pub fn auto_scale_for(display_height: f32) -> f32 {

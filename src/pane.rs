@@ -41,6 +41,7 @@ gpui_kit::actions!(
         Refresh,
         Rename,
         NewFolder,
+        MoveToNewFolder,
         CreateArchive,
         ExtractHere,
         ExtractToFolder,
@@ -48,6 +49,7 @@ gpui_kit::actions!(
         DeleteToTrash,
         DeletePermanently,
         CopyFiles,
+        DuplicateFiles,
         CopyPath,
         CopyNames,
         OpenInNewWindow,
@@ -347,6 +349,13 @@ enum Matcher {
     Regex(regex::Regex),
     /// A regex that does not compile matches nothing.
     Nothing,
+    /// `tag:` query with AND / OR / NOT and plain text terms.
+    Tag {
+        query: folderfox_core::tags::TagQuery,
+        tags: Option<folderfox_core::tags::TagStore>,
+        base: PathBuf,
+        texts: HashMap<String, Matcher>,
+    },
 }
 
 impl Matcher {
@@ -380,6 +389,20 @@ impl Matcher {
             }
             Matcher::Regex(re) => re.is_match(&e.name),
             Matcher::Nothing => false,
+            Matcher::Tag { query, tags, base, texts } => {
+                let path = if let Some(full) = e.full() {
+                    full.clone()
+                } else if let Some(dir) = e.dir() {
+                    dir.join(&e.name)
+                } else {
+                    base.join(&e.name)
+                };
+                let text_matches = |term: &str| texts.get(term).is_some_and(|m| m.accepts(e));
+                match tags {
+                    Some(store) => store.query_matches(&path, query, &text_matches),
+                    None => query.matches(&|_| false, &text_matches),
+                }
+            }
         }
     }
 }
@@ -522,10 +545,13 @@ impl Listing {
     }
 
     /// Everything a rebuild needs, owned (it may run on another thread).
-    fn input(&self, freeze: bool) -> RebuildInput {
+    fn input(&self, freeze: bool, base_path: &Path, tags: Option<folderfox_core::tags::TagStore>) -> RebuildInput {
         RebuildInput {
             entries: self.entries.clone(),
             filter: self.filter.clone(),
+            tag_query: folderfox_core::tags::TagQuery::parse(&self.filter),
+            tags,
+            base_path: base_path.to_path_buf(),
             spec: self.spec.clone(),
             group: self.group,
             collapsed: self.collapsed.clone(),
@@ -549,12 +575,12 @@ impl Listing {
     }
 
     fn rebuild(&mut self) {
-        self.rebuild_with(false);
+        self.rebuild_with(false, Path::new(""), None);
     }
 
     /// Rebuilds rows from `entries`, keeping their current order when frozen.
-    fn rebuild_with(&mut self, freeze: bool) {
-        let out = compute_rows(self.input(freeze));
+    fn rebuild_with(&mut self, freeze: bool, base_path: &Path, tags: Option<folderfox_core::tags::TagStore>) {
+        let out = compute_rows(self.input(freeze, base_path, tags));
         self.apply(out);
     }
 
@@ -579,6 +605,9 @@ const ASYNC_REBUILD_MIN: usize = 20_000;
 struct RebuildInput {
     entries: Arc<Vec<Entry>>,
     filter: String,
+    tag_query: Option<folderfox_core::tags::TagQuery>,
+    tags: Option<folderfox_core::tags::TagStore>,
+    base_path: PathBuf,
     spec: FilterSpec,
     group: Group,
     collapsed: HashSet<String>,
@@ -609,7 +638,20 @@ fn row_index(entries: &[Entry], rows: &[usize]) -> HashMap<String, usize> {
 fn compute_rows(input: RebuildInput) -> RebuildOutput {
     prof_scope!("compute rows");
     let entries = &input.entries;
-    let matcher = Matcher::new(&input.filter);
+    let matcher = match input.tag_query {
+        Some(query) => {
+            let texts = query
+                .text_terms()
+                .into_iter()
+                .map(|term| {
+                    let matcher = Matcher::new(&term);
+                    (term, matcher)
+                })
+                .collect();
+            Matcher::Tag { query, tags: input.tags, base: input.base_path, texts }
+        }
+        None => Matcher::new(&input.filter),
+    };
     let spec = &input.spec;
     let (show_hidden, show_system) = (input.show_hidden, input.show_system);
     let mut rows: Vec<usize> = (0..entries.len())
@@ -1218,6 +1260,8 @@ enum NameMode {
     /// Full path of the item being renamed.
     Rename(PathBuf),
     NewFolder,
+    /// Creates a subfolder in the current folder, then moves these items into it.
+    MoveToNewFolder(Vec<PathBuf>),
     /// A new file of this kind in the current folder.
     NewFile(crate::new_file::Kind),
 }
@@ -1239,6 +1283,8 @@ pub struct FilePane {
     /// header. Taken at the start of `render`; rows that find another width
     /// ask for the next frame.
     list_w: std::cell::Cell<f32>,
+    /// Design width of a localized timestamp, shared by header and rows.
+    date_width: f32,
     /// Keyboard focus row and the anchor of Shift ranges.
     cursor: Option<usize>,
     /// The cursor row is drawn: false right after a folder opens (no file
@@ -1471,6 +1517,7 @@ impl FilePane {
             sel_stats: (0, 0, None),
             side_active: true,
             list_w: std::cell::Cell::new(0.),
+            date_width: 0.,
             cursor: None,
             cursor_shown: false,
             band: None,
@@ -2541,7 +2588,8 @@ impl FilePane {
             self.offline_banner = None;
             self.refresh_git(cx);
             self.listing.entries = Arc::new(entries.as_ref().clone());
-            self.listing.rebuild_with(self.freeze_order);
+            let tags = self.tag_store_for_filter(cx);
+            self.listing.rebuild_with(self.freeze_order, &self.path, tags);
             let select = self.pending_select.take();
             let last_row = self.last_row.take();
             self.finish_rebuild(select, last_row, true, true, true, cx);
@@ -2712,16 +2760,17 @@ impl FilePane {
         cx: &mut Context<Self>,
     ) {
         self.rebuild_rev = self.rebuild_rev.wrapping_add(1);
+        let tags = self.tag_store_for_filter(cx);
         if self.listing.entries.len() < ASYNC_REBUILD_MIN {
 
             self._rebuild_task = None;
-            self.listing.rebuild_with(self.freeze_order);
+            self.listing.rebuild_with(self.freeze_order, &self.path, tags);
             self.finish_rebuild(cursor_name, fallback_row, select_first, reveal, fresh, cx);
             return;
         }
         // Big folder: sort on a worker; the rows on screen stay until then.
         let rev = self.rebuild_rev;
-        let input = self.listing.input(self.freeze_order);
+        let input = self.listing.input(self.freeze_order, &self.path, tags);
         self._rebuild_task = Some(cx.spawn(async move |this, cx| {
             let out = cx.background_spawn(async move { compute_rows(input) }).await;
             let _ = this.update(cx, |this, cx| {
@@ -3027,6 +3076,33 @@ impl FilePane {
         let keep = self.cursor_entry().map(|e| e.key());
         self.listing.filter = filter;
         self.after_rebuild(keep, None, true, true, false, cx);
+    }
+
+    /// The tag store to snapshot for a rebuild, only when tags are enabled (or
+    /// exist) and the filter actually has `tag:` tokens.
+    fn tag_store_for_filter(&self, cx: &App) -> Option<folderfox_core::tags::TagStore> {
+        if folderfox_core::tags::TagQuery::parse(&self.listing.filter).is_none() {
+            return None;
+        }
+        let enabled = cx.try_global::<crate::settings::General>().is_none_or(|g| g.ui.feat_tags);
+        let store = cx.try_global::<crate::tags::TagsGlobal>()?;
+        if !enabled && store.0.files.is_empty() {
+            return None;
+        }
+        Some(store.0.clone())
+    }
+
+    /// Sidebar tag click: sets the filter to `tag:<id>` (or clears it when
+    /// that tag is already the whole filter) and shows the filter bar.
+    pub(crate) fn toggle_tag_filter(&mut self, tag_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = format!("tag:{}", tag_id.to_lowercase());
+        let current = self.filter.read(cx).value().trim().to_lowercase();
+        let next = if current == query { String::new() } else { query };
+        self.filter_open = true;
+        let value = next.clone();
+        self.filter.update(cx, |input, cx| input.set_value(value, window, cx));
+        self.set_filter(next, cx);
+        cx.notify();
     }
 
     /// Why the list is empty and what to do, over the empty list: a folder
@@ -4854,6 +4930,34 @@ impl FilePane {
         self.open_name_dialog(NameMode::NewFolder, window, cx);
     }
 
+    /// Duplicates the selected local items into the current folder through the
+    /// copy queue: free names on conflict, progress, cancel and undo.
+    pub(crate) fn on_duplicate_files(&mut self, _: &DuplicateFiles, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() || self.search.is_some() || self.in_trash() || !on_disk(&self.path) || fs::is_home(&self.path) {
+            return;
+        }
+        if !paths.iter().all(|p| on_disk(p)) {
+            return;
+        }
+        // Copying into the source folder gives a free "(copy)" name instead of
+        // overwriting: the queue sets Conflict::Rename for this case.
+        self.run_op(FileOp::Copy, paths, Some(self.path.clone()), window, cx);
+    }
+
+    /// Asks for a name, creates that subfolder here and moves the selected
+    /// local items into it through the move queue.
+    pub(crate) fn on_move_to_new_folder(&mut self, _: &MoveToNewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() || self.search.is_some() || self.in_trash() || !on_disk(&self.path) || fs::is_home(&self.path) {
+            return;
+        }
+        if !paths.iter().all(|p| on_disk(p)) {
+            return;
+        }
+        self.open_name_dialog(NameMode::MoveToNewFolder(paths), window, cx);
+    }
+
     /// "New file" from the folder menu: asks for the name, then creates it.
     pub fn new_file(&mut self, kind: crate::new_file::Kind, window: &mut Window, cx: &mut Context<Self>) {
         if self.search.is_some() || !on_disk(&self.path) {
@@ -5155,6 +5259,11 @@ impl FilePane {
                 let len = name.len();
                 (tr("Новая папка"), name, tr("Создать"), Some(len))
             }
+            NameMode::MoveToNewFolder(_) => {
+                let name = tr("Новая папка").to_string();
+                let len = name.len();
+                (tr("Новая папка из выделения"), name, tr("Создать"), Some(len))
+            }
             NameMode::NewFile(kind) => {
                 let name = crate::new_file::default_name(kind);
                 let stem_end = name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len());
@@ -5366,6 +5475,10 @@ impl FilePane {
                         if same {
                             this.close_name_dialog(window, cx);
                         }
+                        if let NameMode::MoveToNewFolder(sources) = &mode {
+                            let dest = dir.join(&name);
+                            this.run_op(FileOp::Move, sources.clone(), Some(dest), window, cx);
+                        }
                         // Gone to another folder meanwhile: nothing to select here.
                         if !crate::util::path_eq(&this.path, &dir) {
                             return;
@@ -5376,7 +5489,7 @@ impl FilePane {
                         }
                         let key = match (&mode, this.search.is_some()) {
                             (NameMode::Rename(old), true) => old.with_file_name(&name).to_string_lossy().into_owned(),
-                            _ => name,
+                            _ => name.clone(),
                         };
                         this.selected = HashSet::from([key.clone()]);
                         this.pending_select = Some(key);
@@ -6063,6 +6176,7 @@ impl FilePane {
             cx.try_global::<crate::settings::General>().map(|g| g.columns.clone()).unwrap_or_default()
         });
         cols.type_min = if self.search.is_some() || self.in_trash() { 260. } else { 0. };
+        cols.date_width = self.date_width;
         cols
     }
 
@@ -6604,6 +6718,7 @@ impl FilePane {
         let side_active = self.side_active;
         let (active, active_border) =
             if side_active { (active, active_border) } else { (active.opacity(0.45), theme.border) };
+        let (active_fg, active_muted) = crate::glass::selection_ink(theme.background, active, theme.foreground, muted);
         let drop_bg = theme.drag_border;
         let k = crate::ui::scale();
         let level = self.level();
@@ -6629,6 +6744,7 @@ impl FilePane {
                             let Some(Disp::Item(row)) = self.listing.display.get(disp).copied() else { continue };
                             let Some(e) = self.listing.entry(row).cloned() else { continue };
                             let selected = self.selected.contains(e.key_ref().as_ref());
+                            let muted = if selected { active_muted } else { muted };
                             let is_cursor = focused && self.cursor_shown && self.cursor == Some(row);
                             let mark = self.mark_color(&e, cx);
                             let badge = self.git_badge(&e, cx);
@@ -6650,7 +6766,7 @@ impl FilePane {
                                 .border_1()
                                 .border_color(if is_cursor { active_border } else { transparent_black() })
                                 .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
-                                .when(selected, |d| d.bg(active))
+                                .when(selected, |d| d.bg(active).text_color(active_fg))
                                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                                 .when(e.hidden, |d| d.opacity(0.55))
                                 .when(ignored, |d| d.opacity(0.5))
@@ -6806,6 +6922,7 @@ impl FilePane {
                 let tag_dots = crate::tags::tags_of(&entry_full, cx);
                 let prop_vals = self.prop_cache.get(&entry_full).cloned();
                 let selected = self.selected.contains(e.key_ref().as_ref());
+                let muted = if selected { active_muted } else { muted };
                 let is_cursor = focused && self.cursor_shown && self.cursor == Some(row);
                 let mark = self.mark_color(&e, cx);
                 let badge = self.git_badge(&e, cx);
@@ -6854,7 +6971,7 @@ impl FilePane {
                     .border_l_2()
                     .when(selected && side_active, |d| d.border_color(active_border))
                     .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
-                    .when(selected, |d| d.bg(active))
+                    .when(selected, |d| d.bg(active).text_color(active_fg))
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                     .when(e.hidden, |d| d.opacity(0.55))
                     .when(ignored, |d| d.opacity(0.5))
@@ -7266,9 +7383,19 @@ impl Render for FilePane {
 
         let timeline = self.in_timeline().then(|| self.render_timeline(window, cx));
         let dense = if self.special == Some(ViewMode::List) { LIST_LEVEL } else { level_at(self.zoom) }.cell_h;
+        let text_size = LIST_TEXT.min(dense * 0.78);
+        if !grid {
+            // A monospaced timestamp plus the cell's two px_2 insets and rounding.
+            let sample: SharedString = match tr("%d.%m.%Y %H:%M") {
+                "%d.%m.%Y %H:%M" => "88.88.8888 88:88".into(),
+                "%Y-%m-%d %H:%M" => "8888-88-88 88:88".into(),
+                _ => fs::format_time(Some(std::time::UNIX_EPOCH)).replace(['\n', '\r'], " ").into(),
+            };
+            self.date_width = crate::ui::text_width(window, sample, &cx.theme().mono_font_family, text_size, FontWeight::NORMAL) + 18.;
+        }
         let list = uniform_list("rows", count, cx.processor(Self::render_rows))
             // The two densest levels are lower than a line of normal text.
-            .text_size(crate::ui::s(LIST_TEXT.min(dense * 0.78)))
+            .text_size(crate::ui::s(text_size))
             .track_scroll(&self.scroll)
             .size_full()
             // Without a header nothing parts the first row from the bar.
@@ -7317,6 +7444,8 @@ impl Render for FilePane {
             .on_action(cx.listener(Self::on_delete_permanently))
             .on_action(cx.listener(Self::on_rename))
             .on_action(cx.listener(Self::on_new_folder))
+            .on_action(cx.listener(Self::on_duplicate_files))
+            .on_action(cx.listener(Self::on_move_to_new_folder))
             .on_action(cx.listener(Self::on_create_archive))
             .on_action(cx.listener(Self::on_extract_here))
             .on_action(cx.listener(Self::on_extract_to_folder))
@@ -7659,7 +7788,7 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
             }
             res
         }
-        NameMode::NewFolder => {
+        NameMode::NewFolder | NameMode::MoveToNewFolder(_) => {
             let path = dir.join(name);
             let res = std::fs::create_dir(&path);
             if res.is_ok() {
@@ -8004,6 +8133,9 @@ mod tests {
         let out = compute_rows(RebuildInput {
             entries: Arc::new(entries),
             filter: String::new(),
+            tag_query: None,
+            tags: None,
+            base_path: PathBuf::new(),
             spec: FilterSpec::default(),
             group: Group::None,
             collapsed: HashSet::new(),

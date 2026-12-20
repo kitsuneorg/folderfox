@@ -543,6 +543,189 @@ pub fn wants_ffmpeg(ext: &str) -> bool {
     !ffmpeg_offers(ext).is_empty()
 }
 
+/// Arguments of the headless conversion CLI (`folderfox convert ...`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CliArgs {
+    pub to: String,
+    pub out: Option<PathBuf>,
+    pub inputs: Vec<PathBuf>,
+    pub help: bool,
+}
+
+const CLI_USAGE: &str = "Usage: folderfox convert --to <ext> [--out <dir>] <files...>
+
+Options:
+  -t, --to <ext>    Target format: file extension without dot (e.g. json, md, html, png)
+  -o, --out <dir>   Output directory (default: next to each input file)
+  -h, --help        Show this help
+";
+
+/// The headless CLI talks English only, like the other command-line modes.
+fn cli_error(message: impl Into<String>) -> String {
+    message.into()
+}
+
+fn normalize_cli_target(s: &str) -> Result<String, String> {
+    let t = s.trim().trim_start_matches('.').to_ascii_lowercase();
+    if t.is_empty() {
+        return Err(cli_error("empty target format"));
+    }
+    if t.contains(['/', '\\']) || t.contains("..") {
+        return Err(cli_error(format!("invalid target format: {s}")));
+    }
+    let t = match t.as_str() {
+        "htm" => "html",
+        "markdown" => "md",
+        "tsv" => "csv",
+        "jpeg" => "jpg",
+        other => other,
+    };
+    Ok(t.to_string())
+}
+
+/// Parses `folderfox convert` arguments without touching the filesystem.
+pub fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut it = args.into_iter().map(Into::into);
+    let mut to: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut help = false;
+    let mut only_paths = false;
+    while let Some(arg) = it.next() {
+        let text = arg.to_str().map(str::to_string);
+        if !only_paths
+            && let Some(s) = text.as_deref()
+        {
+            match s {
+                "--help" | "-h" => {
+                    help = true;
+                    continue;
+                }
+                "--" => {
+                    only_paths = true;
+                    continue;
+                }
+                "--to" | "-t" => {
+                    let v = it.next().ok_or_else(|| cli_error("missing value for --to"))?;
+                    let v = v.to_str().ok_or_else(|| cli_error("target format is not valid UTF-8"))?;
+                    to = Some(normalize_cli_target(v)?);
+                    continue;
+                }
+                "--out" | "-o" => {
+                    let v = it.next().ok_or_else(|| cli_error("missing value for --out"))?;
+                    if v.is_empty() {
+                        return Err(cli_error("empty --out directory"));
+                    }
+                    out = Some(PathBuf::from(v));
+                    continue;
+                }
+                _ if s.starts_with("--to=") => {
+                    to = Some(normalize_cli_target(&s[5..])?);
+                    continue;
+                }
+                _ if s.starts_with("--out=") => {
+                    let dir = &s[6..];
+                    if dir.is_empty() {
+                        return Err(cli_error("empty --out directory"));
+                    }
+                    out = Some(PathBuf::from(dir));
+                    continue;
+                }
+                _ if s.starts_with('-') && s != "-" => return Err(cli_error(format!("unknown option: {s}"))),
+                _ => {}
+            }
+        }
+        inputs.push(PathBuf::from(arg));
+    }
+    if help {
+        return Ok(CliArgs { to: String::new(), out, inputs, help: true });
+    }
+    let to = to.ok_or_else(|| cli_error("missing required --to <ext>"))?;
+    if inputs.is_empty() {
+        return Err(cli_error("no input files"));
+    }
+    Ok(CliArgs { to, out, inputs, help })
+}
+
+/// Runs one headless conversion and returns the destination path.
+fn convert_cli_one(
+    src: &Path,
+    args: &CliArgs,
+    cfg: &ConvertConfig,
+    ffmpeg_cache: &mut Option<Option<PathBuf>>,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    let out_dir = match &args.out {
+        Some(d) => d.clone(),
+        None => src.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(),
+    };
+    if let Some(d) = &args.out {
+        std::fs::create_dir_all(d).map_err(|e| cli_error(format!("cannot create output directory {}: {e}", d.display())))?;
+        if !d.is_dir() {
+            return Err(cli_error(format!("output path is not a directory: {}", d.display())));
+        }
+    }
+    let src_ext = ext_of(src);
+    let target = args.to.as_str();
+    if crate::convert_craft::targets(&src_ext).iter().any(|t| t.ext == target) {
+        let dst = free_target_in(&out_dir, src, target);
+        crate::convert_craft::convert(src, &dst, cancel)?;
+        return Ok(dst);
+    }
+    let ffmpeg = ffmpeg_cache.get_or_insert_with(|| ffmpeg_path(cfg)).clone();
+    if let Some(ffmpeg) = ffmpeg {
+        let path = src.to_path_buf();
+        let offers = offers(std::slice::from_ref(&path), true);
+        if let Some(offer) = offers.iter().find(|o| o.ext == target)
+            && let Plan::Ffmpeg(recipe) = Plan::of_offer(offer, cfg)
+        {
+            let dst = free_target_in(&out_dir, src, target);
+            run_ffmpeg(&ffmpeg, src, &dst, &recipe, cancel, |_| {})?;
+            return Ok(dst);
+        }
+    }
+    Err(cli_error(format!("conversion from \"{src_ext}\" to \"{target}\" is not supported")))
+}
+
+/// Headless CLI entry point (`folderfox convert --to <ext> [--out <dir>] <files...>`).
+/// Prints each produced path to stdout and errors to stderr; returns the process exit code.
+pub fn run_cli<I, S>(args: I) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let parsed = match parse_cli_args(args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("folderfox convert: {e}");
+            eprintln!("{}", CLI_USAGE.trim_end());
+            return 2;
+        }
+    };
+    if parsed.help {
+        print!("{CLI_USAGE}");
+        return 0;
+    }
+    let cancel = AtomicBool::new(false);
+    let cfg = ConvertConfig::default();
+    let mut ffmpeg_cache: Option<Option<PathBuf>> = None;
+    let mut failures = 0u32;
+    for src in &parsed.inputs {
+        match convert_cli_one(src, &parsed, &cfg, &mut ffmpeg_cache, &cancel) {
+            Ok(dst) => println!("{}", dst.display()),
+            Err(e) => {
+                eprintln!("folderfox convert: {}: {e}", src.display());
+                failures += 1;
+            }
+        }
+    }
+    if failures == 0 { 0 } else { 1 }
+}
+
 /// How long a lookup result is trusted (PATH entries can be slow network
 /// drives on Windows, so the menu and settings must not stat them per frame).
 const LOOKUP_TTL: Duration = Duration::from_secs(30);
@@ -874,6 +1057,80 @@ mod tests {
         std::fs::write(dir.join("clip.mp4"), b"x").unwrap();
         assert_eq!(free_target(&src, "mp4"), dir.join("clip (2).mp4"));
         assert_eq!(free_target(&src, "mkv"), dir.join("clip (2).mkv"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("folderfox-convert-cli-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_cli_args_works() {
+        let a = parse_cli_args(["--to", ".JSON", "--out", "out", "a.csv", "b.csv"]).unwrap();
+        assert_eq!(a.to, "json");
+        assert_eq!(a.out.as_deref(), Some(Path::new("out")));
+        assert_eq!(a.inputs, [PathBuf::from("a.csv"), PathBuf::from("b.csv")]);
+        assert!(!a.help);
+        let b = parse_cli_args(["-t", "Markdown", "-o", "dest", "x.md"]).unwrap();
+        assert_eq!(b.to, "md");
+        assert_eq!(b.out.as_deref(), Some(Path::new("dest")));
+        assert_eq!(b.inputs, [PathBuf::from("x.md")]);
+        let c = parse_cli_args(["--to=html", "--out=dir", "--", "-odd.md"]).unwrap();
+        assert_eq!(c.to, "html");
+        assert_eq!(c.out.as_deref(), Some(Path::new("dir")));
+        assert_eq!(c.inputs, [PathBuf::from("-odd.md")]);
+        let help = parse_cli_args(["--help"]).unwrap();
+        assert!(help.help);
+        assert!(parse_cli_args(["-h"]).unwrap().help);
+        assert!(parse_cli_args(["a.csv"]).is_err());
+        assert!(parse_cli_args(["--to", "json"]).is_err());
+        assert!(parse_cli_args(["--to"]).is_err());
+        assert!(parse_cli_args(["--to", "json", "--out"]).is_err());
+        assert!(parse_cli_args(["--to", "json", "--bogus", "a.csv"]).is_err());
+        assert!(parse_cli_args(["--to", ".", "a.csv"]).is_err());
+    }
+
+    #[test]
+    fn cli_converts_and_avoids_collisions() {
+        let dir = fresh_dir("run");
+        let csv = dir.join("data.csv");
+        std::fs::write(&csv, "name,qty\napple,3\nbanana,2.5\n").unwrap();
+        let out = dir.join("out");
+        let out_s = out.to_str().unwrap();
+        let csv_s = csv.to_str().unwrap();
+        assert_eq!(run_cli(["--to", "json", "--out", out_s, csv_s]), 0);
+        let json = out.join("data.json");
+        assert!(json.is_file());
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        assert_eq!(v[0]["name"], "apple");
+        assert_eq!(v[0]["qty"], 3);
+        assert_eq!(v[1]["qty"], 2.5);
+        // Running again never overwrites the first result.
+        assert_eq!(run_cli(["--to", "json", "--out", out_s, csv_s]), 0);
+        assert!(out.join("data (2).json").is_file());
+        // Markdown -> HTML into the same folder, plus collision naming in place.
+        let md = dir.join("page.md");
+        std::fs::write(&md, "# Title\n\nSome text.\n").unwrap();
+        let md_s = md.to_str().unwrap();
+        assert_eq!(run_cli(["--to", "html", "--out", out_s, md_s]), 0);
+        let html = out.join("page.html");
+        assert!(html.is_file());
+        assert!(std::fs::read_to_string(&html).unwrap().contains("Some text."));
+        assert_eq!(run_cli(["--to", "html", "--out", out_s, md_s]), 0);
+        assert!(out.join("page (2).html").is_file());
+        // Default output directory = next to the source.
+        assert_eq!(run_cli(["--to", "md", csv_s]), 0);
+        assert!(dir.join("data.md").is_file());
+        // Unsupported target fails without writing anything.
+        let before = std::fs::read_dir(&out).unwrap().count();
+        assert_ne!(run_cli(["--to", "xyz", "--out", out_s, csv_s]), 0);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), before);
+        // Help returns success.
+        assert_eq!(run_cli(["--help"]), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,9 +23,9 @@ use crate::i18n::{tr, trf};
 use crate::ops::LinkKind;
 use crate::settings::{General, UiConfig};
 use crate::pane::{
-    AddToShelf, CopyFiles, CopyNames, CopyPath, OpenInNewWindow, CreateArchive, CutFiles, DeletePermanently, DeleteToTrash, ExtractHere,
-    ExtractToFolder, FilePane, NewFolder, Open, OpenTagPicker, PasteFiles, QuickLook, Refresh,
-    Rename, RotateImageCcw, RotateImageCw, ShowProperties, ToggleHidden,
+    AddToShelf, CopyFiles, CopyNames, CopyPath, DuplicateFiles, MoveToNewFolder, OpenInNewWindow, CreateArchive, CutFiles,
+    DeletePermanently, DeleteToTrash, ExtractHere, ExtractToFolder, FilePane, NewFolder, Open, OpenTagPicker, PasteFiles,
+    QuickLook, Refresh, Rename, RotateImageCcw, RotateImageCw, ShowProperties, ToggleHidden,
 };
 use crate::workspace::{FindDuplicates, OpenDiskUsage, OpenLocalSend, OpenTerminal, Redo, Undo};
 
@@ -154,7 +154,8 @@ fn action_strip(buttons: Vec<StripButton>, focus: FocusHandle) -> PopupMenuItem 
                         let label = label.clone();
                         move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                     })
-                    .flex_1()
+                    // Give longer commands room before sharing leftover space.
+                    .flex_auto()
                     .min_w_0()
                     .items_center()
                     .gap_0p5()
@@ -207,7 +208,9 @@ pub fn build_filtered(
     let g = General::get(cx);
     let query = filter.trim().to_string();
     PopupMenu::build(window, cx, move |mut menu, window, cx| {
-        menu = menu.action_context(focus.clone()).min_w(crate::ui::s(320.));
+        let width = if !spec.selection.is_empty() && !spec.trash && query.is_empty() { 364. } else { 320. };
+        let room = (window.viewport_size().width - crate::ui::s(16.)).max(px(0.));
+        menu = menu.action_context(focus.clone()).min_w(crate::ui::s(width).min(room));
         if !query.is_empty() {
             let q_disp = query.clone();
             menu = menu
@@ -298,7 +301,7 @@ type Flag = fn(&mut UiConfig) -> &mut bool;
 
 /// The rows that can be moved or hidden: id, label, switch, only on Windows.
 /// "Open", deleting for good and the strip on top always stay.
-pub const ROWS: [(&str, &str, Option<Flag>, bool); 29] = [
+pub const ROWS: [(&str, &str, Option<Flag>, bool); 31] = [
     ("new-tab", "Открыть в новой вкладке", None, false),
     ("other-pane", "Открыть в другой панели", None, false),
     ("new-window", "Открыть в новом окне", None, false),
@@ -314,6 +317,8 @@ pub const ROWS: [(&str, &str, Option<Flag>, bool); 29] = [
     ("pack", "Создать архив…", None, false),
     ("convert", "Конвертировать в", Some(|u| &mut u.feat_convert), false),
     ("rotate", "Повернуть фото", None, false),
+    ("duplicate", "Дублировать", None, false),
+    ("move-to-new-folder", "Новая папка из выделения…", None, false),
     ("tags", "Цветные теги…", None, false),
     ("shelf", "Добавить на Полку", None, false),
     ("localsend", "Отправить через LocalSend…", None, false),
@@ -750,6 +755,10 @@ fn selection_menu(
 
     // Organize and share.
     rows.group();
+    if spec.pack && !spec.in_search {
+        rows.action("duplicate", "Дублировать", Lucide::CopyPlus, DuplicateFiles);
+        rows.action("move-to-new-folder", "Новая папка из выделения…", Lucide::FolderInput, MoveToNewFolder);
+    }
     if ui.feat_tags {
         rows.action("tags", "Цветные теги…", Lucide::Tag, OpenTagPicker);
     }

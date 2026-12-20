@@ -4,14 +4,17 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::i18n::tr;
-use crate::ui::{CenteredDialog as _, ResizableSpec};
+use crate::i18n::{tr, trf};
+use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIFF_LINES: usize = 4_000;
@@ -37,6 +40,25 @@ struct DiffLine {
     left_no: Option<usize>,
     right_no: Option<usize>,
     text: String,
+}
+
+/// One contiguous block of non-equal diff lines. `start_idx..end_idx` are
+/// indices into the diff line list; the `left_*`/`right_*` pairs are 0-based
+/// line ranges in the left and right files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Hunk {
+    start_idx: usize,
+    end_idx: usize,
+    left_start: usize,
+    left_count: usize,
+    right_start: usize,
+    right_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HunkDirection {
+    LeftToRight,
+    RightToLeft,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +107,8 @@ pub struct CompareFilesModal {
     body: CompareBody,
     only_diffs: bool,
     visible_lines: Vec<usize>,
+    hunks: Vec<Hunk>,
+    saving: bool,
     image_mode: ImageMode,
     curtain_pct: u8,
     scroll: UniformListScrollHandle,
@@ -344,6 +368,192 @@ fn diff_lines(a: &[&str], b: &[&str]) -> (Vec<DiffLine>, usize, usize) {
     (out, added, removed)
 }
 
+/// Groups contiguous non-equal lines into hunks with 0-based line ranges for
+/// both files.
+fn group_hunks(lines: &[DiffLine]) -> Vec<Hunk> {
+    let mut hunks = Vec::new();
+    let (mut left_pos, mut right_pos) = (0usize, 0usize);
+    let mut i = 0usize;
+    while i < lines.len() {
+        match lines[i].tag {
+            DiffTag::Equal => {
+                left_pos += 1;
+                right_pos += 1;
+                i += 1;
+            }
+            DiffTag::Removed | DiffTag::Added => {
+                let start_idx = i;
+                let (left_start, right_start) = (left_pos, right_pos);
+                let (mut left_count, mut right_count) = (0usize, 0usize);
+                while i < lines.len() && lines[i].tag != DiffTag::Equal {
+                    match lines[i].tag {
+                        DiffTag::Removed => {
+                            left_pos += 1;
+                            left_count += 1;
+                        }
+                        DiffTag::Added => {
+                            right_pos += 1;
+                            right_count += 1;
+                        }
+                        DiffTag::Equal => unreachable!(),
+                    }
+                    i += 1;
+                }
+                hunks.push(Hunk {
+                    start_idx,
+                    end_idx: i,
+                    left_start,
+                    left_count,
+                    right_start,
+                    right_count,
+                });
+            }
+        }
+    }
+    hunks
+}
+
+/// Line ending used by the target file (first newline decides).
+fn detect_eol(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(i) if i > 0 && text.as_bytes()[i - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    }
+}
+
+/// Replaces target lines `target_start..target_start + target_count` with
+/// `replacement` (lines without endings), keeping the target file's line
+/// endings and trailing-newline state. `None` if the range is out of bounds.
+fn apply_hunk_to_target(
+    target_text: &str,
+    target_start: usize,
+    target_count: usize,
+    replacement: &[&str],
+) -> Option<String> {
+    let target_lines: Vec<&str> = target_text.lines().collect();
+    let end = target_start.checked_add(target_count)?;
+    if end > target_lines.len() {
+        return None;
+    }
+    let trailing_newline = target_text.ends_with('\n');
+    let eol = detect_eol(target_text);
+    let mut new_lines: Vec<&str> =
+        Vec::with_capacity(target_lines.len() - target_count + replacement.len());
+    new_lines.extend_from_slice(&target_lines[..target_start]);
+    new_lines.extend_from_slice(replacement);
+    new_lines.extend_from_slice(&target_lines[end..]);
+    if new_lines.is_empty() {
+        return Some(String::new());
+    }
+    let mut out = new_lines.join(eol);
+    if trailing_newline {
+        out.push_str(eol);
+    }
+    Some(out)
+}
+
+/// Applies one hunk by copying the left block into the right file.
+fn apply_hunk_left_to_right(left_text: &str, right_text: &str, hunk: &Hunk) -> Option<String> {
+    let left_lines: Vec<&str> = left_text.lines().collect();
+    let end = hunk.left_start.checked_add(hunk.left_count)?;
+    let block = left_lines.get(hunk.left_start..end)?;
+    apply_hunk_to_target(right_text, hunk.right_start, hunk.right_count, block)
+}
+
+/// Applies one hunk by copying the right block into the left file.
+fn apply_hunk_right_to_left(left_text: &str, right_text: &str, hunk: &Hunk) -> Option<String> {
+    let right_lines: Vec<&str> = right_text.lines().collect();
+    let end = hunk.right_start.checked_add(hunk.right_count)?;
+    let block = right_lines.get(hunk.right_start..end)?;
+    apply_hunk_to_target(left_text, hunk.left_start, hunk.left_count, block)
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn read_text_for_hunk(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| trf("Не удалось прочитать файл {}: {}", &[&path.display(), &crate::i18n::say(&e)]))?;
+    if meta.len() > MAX_TEXT_BYTES {
+        return Err(trf("{}: файл слишком большой для текстового сравнения", &[&path.display()]));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| trf("Не удалось прочитать файл {}: {}", &[&path.display(), &crate::i18n::say(&e)]))?;
+    if bytes.iter().take(8192).any(|&b| b == 0) {
+        return Err(trf("{}: файл больше не является текстом", &[&path.display()]));
+    }
+    String::from_utf8(bytes).map_err(|_| trf("{}: файл больше не является текстом", &[&path.display()]))
+}
+
+fn write_text_atomic(target: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut created = None;
+    for _ in 0..1000 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".folderfox-hunk-{}-{seq}.tmp", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((f, tmp));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (mut file, tmp) = created
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free temp file"))?;
+    let write_res = file.write_all(text.as_bytes()).and_then(|()| file.flush());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(meta) = std::fs::metadata(target) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn copy_hunk_to_file(
+    left_path: &Path,
+    right_path: &Path,
+    hunk: &Hunk,
+    direction: HunkDirection,
+) -> Result<(), String> {
+    let (source_path, target_path) = match direction {
+        HunkDirection::LeftToRight => (left_path, right_path),
+        HunkDirection::RightToLeft => (right_path, left_path),
+    };
+    let source_text = read_text_for_hunk(source_path)?;
+    let target_text = read_text_for_hunk(target_path)?;
+    let updated = match direction {
+        HunkDirection::LeftToRight => apply_hunk_left_to_right(&source_text, &target_text, hunk),
+        HunkDirection::RightToLeft => apply_hunk_right_to_left(&target_text, &source_text, hunk),
+    }
+    .ok_or_else(|| tr("Файл изменился во время сравнения").to_string())?;
+    write_text_atomic(target_path, &updated).map_err(|e| {
+        trf(
+            "Не удалось записать файл {}: {}",
+            &[&target_path.display(), &crate::i18n::say(&e)],
+        )
+    })?;
+    if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::ops::note_changed_dirs(vec![parent.to_path_buf()]);
+    }
+    Ok(())
+}
+
 fn try_read_utf8(path: &Path, size: u64) -> Option<String> {
     if size > MAX_TEXT_BYTES {
         return None;
@@ -435,16 +645,7 @@ impl CompareFilesModal {
         let task = cx.spawn(async move |this, cx| {
             let res = cx.background_executor().spawn(async move { run_compare(&l, &r) }).await;
             let _ = this.update(cx, |view, cx| {
-                if view.closed {
-                    drop_body_images(res.body, cx);
-                    return;
-                }
-                view.left_meta = Some(res.left);
-                view.right_meta = Some(res.right);
-                view.identical = res.identical;
-                let old = std::mem::replace(&mut view.body, res.body);
-                drop_body_images(old, cx);
-                view.rebuild_visible_lines();
+                view.apply_compare_result(res, cx);
                 cx.notify();
             });
         });
@@ -457,12 +658,27 @@ impl CompareFilesModal {
             body: CompareBody::Loading,
             only_diffs: false,
             visible_lines: Vec::new(),
+            hunks: Vec::new(),
+            saving: false,
             image_mode: ImageMode::SideBySide,
             curtain_pct: 50,
             scroll: UniformListScrollHandle::new(),
             closed: false,
             _task: Some(task),
         }
+    }
+
+    fn apply_compare_result(&mut self, res: CompareResult, cx: &mut Context<Self>) {
+        if self.closed {
+            drop_body_images(res.body, cx);
+            return;
+        }
+        self.left_meta = Some(res.left);
+        self.right_meta = Some(res.right);
+        self.identical = res.identical;
+        let old = std::mem::replace(&mut self.body, res.body);
+        drop_body_images(old, cx);
+        self.rebuild_visible_lines();
     }
 
     fn release_images(&mut self, cx: &mut Context<Self>) {
@@ -479,9 +695,145 @@ impl CompareFilesModal {
                 .filter(|(_, l)| !self.only_diffs || l.tag != DiffTag::Equal)
                 .map(|(i, _)| i)
                 .collect();
+            self.hunks = group_hunks(lines);
         } else {
             self.visible_lines.clear();
+            self.hunks.clear();
         }
+    }
+
+    fn copy_hunk(
+        &mut self,
+        hunk_index: usize,
+        direction: HunkDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving || self.closed {
+            return;
+        }
+        let CompareBody::Text { truncated, .. } = &self.body else {
+            return;
+        };
+        if *truncated || self.identical {
+            return;
+        }
+        let Some(hunk) = self.hunks.get(hunk_index).cloned() else {
+            return;
+        };
+        let (left, right) = (self.left_path.clone(), self.right_path.clone());
+        self.saving = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let left_bg = left.clone();
+            let right_bg = right.clone();
+            let res = cx
+                .background_spawn(async move {
+                    copy_hunk_to_file(&left_bg, &right_bg, &hunk, direction)?;
+                    Ok::<CompareResult, String>(run_compare(&left_bg, &right_bg))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match res {
+                    Ok(result) => this.apply_compare_result(result, cx),
+                    Err(e) => window.push_notification(crate::i18n::say(&e), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_text_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let success = theme.success;
+        let danger = theme.danger;
+        let mono = theme.mono_font_family.clone();
+        let (truncated, saving, not_identical) = (
+            matches!(&self.body, CompareBody::Text { truncated: true, .. }),
+            self.saving,
+            !self.identical,
+        );
+        let show_actions = !truncated && not_identical;
+        let CompareBody::Text { lines, .. } = &self.body else {
+            return Vec::new();
+        };
+        range
+            .filter_map(|vis_ix| {
+                let line_ix = *self.visible_lines.get(vis_ix)?;
+                let line = lines.get(line_ix)?;
+                let (prefix, bg, color) = match line.tag {
+                    DiffTag::Added => ("+", Some(success.opacity(0.14)), success),
+                    DiffTag::Removed => ("-", Some(danger.opacity(0.14)), danger),
+                    DiffTag::Equal => (" ", None, fg),
+                };
+                let lno = line.left_no.map_or_else(String::new, |n| n.to_string());
+                let rno = line.right_no.map_or_else(String::new, |n| n.to_string());
+                let hunk_idx = self
+                    .hunks
+                    .binary_search_by_key(&line_ix, |h| h.start_idx)
+                    .ok()
+                    .filter(|_| show_actions);
+                Some(
+                    h_flex()
+                        .w_full()
+                        .h(crate::ui::s(20.))
+                        .px_2()
+                        .gap_2()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .when_some(bg, |d, c| d.bg(c))
+                        .child(div().w(crate::ui::s(38.)).text_right().text_color(muted).child(lno))
+                        .child(div().w(crate::ui::s(38.)).text_right().text_color(muted).child(rno))
+                        .child(div().w(crate::ui::s(12.)).text_color(color).child(prefix))
+                        .when(show_actions, |d| {
+                            d.child(
+                                div().w(crate::ui::s(46.)).flex_shrink_0().when_some(hunk_idx, |d, idx| {
+                                    d.child(
+                                        h_flex()
+                                            .gap_0p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new(("cmp-hunk-to-right", line_ix))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .compact()
+                                                    .disabled(saving)
+                                                    .label("→")
+                                                    .named_tooltip(tr("Скопировать блок слева направо"))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.copy_hunk(idx, HunkDirection::LeftToRight, window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("cmp-hunk-to-left", line_ix))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .compact()
+                                                    .disabled(saving)
+                                                    .label("←")
+                                                    .named_tooltip(tr("Скопировать блок справа налево"))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.copy_hunk(idx, HunkDirection::RightToLeft, window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                }),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().truncate().text_color(fg).child(line.text.clone()))
+                        .into_any_element(),
+                )
+            })
+            .collect()
     }
 }
 
@@ -773,45 +1125,7 @@ impl Render for CompareFilesModal {
                 let list = uniform_list(
                     "file-compare-lines",
                     count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        let theme = cx.theme();
-                        let fg = theme.foreground;
-                        let muted = theme.muted_foreground;
-                        let success = theme.success;
-                        let danger = theme.danger;
-                        let mono = theme.mono_font_family.clone();
-                        let CompareBody::Text { lines, .. } = &this.body else {
-                            return Vec::new();
-                        };
-                        range
-                            .filter_map(|vis_ix| {
-                                let line_ix = *this.visible_lines.get(vis_ix)?;
-                                let line = lines.get(line_ix)?;
-                                let (prefix, bg, color) = match line.tag {
-                                    DiffTag::Added => ("+", Some(success.opacity(0.14)), success),
-                                    DiffTag::Removed => ("-", Some(danger.opacity(0.14)), danger),
-                                    DiffTag::Equal => (" ", None, fg),
-                                };
-                                let lno = line.left_no.map_or_else(String::new, |n| n.to_string());
-                                let rno = line.right_no.map_or_else(String::new, |n| n.to_string());
-                                Some(
-                                    h_flex()
-                                        .w_full()
-                                        .h(crate::ui::s(20.))
-                                        .px_2()
-                                        .gap_2()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .when_some(bg, |d, c| d.bg(c))
-                                        .child(div().w(crate::ui::s(38.)).text_right().text_color(muted).child(lno))
-                                        .child(div().w(crate::ui::s(38.)).text_right().text_color(muted).child(rno))
-                                        .child(div().w(crate::ui::s(12.)).text_color(color).child(prefix))
-                                        .child(div().flex_1().min_w_0().truncate().text_color(fg).child(line.text.clone()))
-                                        .into_any_element(),
-                                )
-                            })
-                            .collect()
-                    }),
+                    cx.processor(Self::render_text_rows),
                 )
                 .size_full()
                 .w_full()
@@ -926,5 +1240,108 @@ mod tests {
         a.put_pixel(0, 0, image::Rgba([250, 20, 30, 255]));
         let (_, pct_same) = build_pixel_diff(&a, &b);
         assert_eq!(pct_same, 0.0);
+    }
+
+    fn hunks_of(left: &str, right: &str) -> (Vec<DiffLine>, Vec<Hunk>) {
+        let l: Vec<&str> = left.lines().collect();
+        let r: Vec<&str> = right.lines().collect();
+        let (lines, _, _) = diff_lines(&l, &r);
+        let hunks = group_hunks(&lines);
+        (lines, hunks)
+    }
+
+    #[test]
+    fn group_hunks_tracks_line_ranges() {
+        let a = ["one", "two", "three", "four"];
+        let b = ["one", "TWO", "three", "four", "five"];
+        let (lines, added, removed) = diff_lines(&a, &b);
+        assert_eq!((added, removed), (2, 1));
+        let hunks = group_hunks(&lines);
+        assert_eq!(hunks.len(), 2);
+
+        let first = &hunks[0];
+        assert_eq!(
+            (first.left_start, first.left_count, first.right_start, first.right_count),
+            (1, 1, 1, 1)
+        );
+        assert!(lines[first.start_idx..first.end_idx].iter().all(|l| l.tag != DiffTag::Equal));
+
+        let second = &hunks[1];
+        assert_eq!(
+            (second.left_start, second.left_count, second.right_start, second.right_count),
+            (4, 0, 4, 1)
+        );
+        assert_eq!(second.end_idx, lines.len());
+        for hunk in &hunks {
+            assert!(hunk.start_idx < hunk.end_idx);
+            assert!(lines[hunk.start_idx].tag != DiffTag::Equal);
+            assert!(lines[hunk.end_idx - 1].tag != DiffTag::Equal);
+        }
+    }
+
+    #[test]
+    fn apply_hunk_replaces_both_directions() {
+        let left = "alpha\nbeta\ngamma\n";
+        let right = "alpha\nBETA\ngamma\n";
+        let (_, hunks) = hunks_of(left, right);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(apply_hunk_left_to_right(left, right, &hunks[0]).as_deref(), Some(left));
+        assert_eq!(apply_hunk_right_to_left(left, right, &hunks[0]).as_deref(), Some(right));
+    }
+
+    #[test]
+    fn apply_hunk_handles_insert_and_delete() {
+        let left = "a\nc\n";
+        let right = "a\nb\nc\n";
+        let (_, hunks) = hunks_of(left, right);
+        assert_eq!(hunks.len(), 1);
+        // Left has no "b": copying left to right deletes it, copying right to left inserts it.
+        assert_eq!(apply_hunk_left_to_right(left, right, &hunks[0]).as_deref(), Some(left));
+        assert_eq!(apply_hunk_right_to_left(left, right, &hunks[0]).as_deref(), Some(right));
+    }
+
+    #[test]
+    fn apply_hunk_handles_first_and_last_lines() {
+        let left = "first\nkeep\nlast\n";
+        let right = "FIRST\nkeep\nLAST\n";
+        let (lines, hunks) = hunks_of(left, right);
+        assert_eq!(hunks.len(), 2);
+        // Hunk at the first line.
+        assert_eq!((hunks[0].left_start, hunks[0].right_start), (0, 0));
+        let after_first = apply_hunk_left_to_right(left, right, &hunks[0]).unwrap();
+        assert_eq!(after_first, "first\nkeep\nLAST\n");
+        // Hunk at the last line.
+        assert_eq!((hunks[1].left_start, hunks[1].left_count), (2, 1));
+        assert_eq!(hunks[1].end_idx, lines.len());
+        let after_last = apply_hunk_left_to_right(left, right, &hunks[1]).unwrap();
+        assert_eq!(after_last, "FIRST\nkeep\nlast\n");
+        let last_into_left = apply_hunk_right_to_left(left, right, &hunks[1]).unwrap();
+        assert_eq!(last_into_left, "first\nkeep\nLAST\n");
+        assert_eq!(
+            apply_hunk_to_target("a\nb\n", 3, 0, &["c"]),
+            None,
+            "out-of-range target start must be rejected"
+        );
+    }
+
+    #[test]
+    fn apply_hunk_preserves_crlf_and_trailing_newline() {
+        let left = "new\nkeep\n";
+        let right = "old\r\nkeep\r\n";
+        let (_, hunks) = hunks_of(left, right);
+        assert_eq!(hunks.len(), 1);
+        let updated = apply_hunk_left_to_right(left, right, &hunks[0]).unwrap();
+        assert_eq!(updated, "new\r\nkeep\r\n");
+
+        let right_no_newline = "old\r\nkeep";
+        let updated = apply_hunk_left_to_right(left, right_no_newline, &hunks[0]).unwrap();
+        assert_eq!(updated, "new\r\nkeep", "trailing-newline absence must be preserved");
+
+        let crlf_left = "x\r\nold\r\ny\r\n";
+        let crlf_right = "x\r\nnew\r\ny\r\n";
+        let (_, hunks) = hunks_of(crlf_left, crlf_right);
+        let updated = apply_hunk_right_to_left(crlf_left, crlf_right, &hunks[0]).unwrap();
+        assert_eq!(updated, crlf_right);
+        assert!(updated.contains("\r\n"));
     }
 }

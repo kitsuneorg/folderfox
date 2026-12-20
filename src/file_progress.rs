@@ -14,6 +14,8 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{Icon, Theme};
 use gpui_kit::*;
 
+use crate::ui::s;
+
 const DONE_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,29 +140,29 @@ pub fn badge_element(state: FileProgressBadge, theme: &Theme) -> Div {
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .px(px(6.))
-                .py(px(2.))
+                .gap(s(4.))
+                .px(s(6.))
+                .py(s(2.))
                 .rounded_full()
                 .bg(theme.primary.opacity(0.16))
                 .border_1()
                 .border_color(theme.primary.opacity(0.45))
-                .text_size(px(10.))
-                .text_color(theme.primary)
-                .child(Icon::new(Lucide::LoaderCircle).size(px(11.)).text_color(theme.primary))
+                .text_size(s(10.))
+                .text_color(theme.foreground)
+                .child(Icon::new(Lucide::LoaderCircle).size(s(11.)).text_color(theme.primary))
                 .child(pct)
         }
         FileProgressBadge::Done => div()
             .flex()
             .items_center()
             .justify_center()
-            .w(px(18.))
-            .h(px(18.))
+            .w(s(18.))
+            .h(s(18.))
             .rounded_full()
             .bg(theme.success.opacity(0.20))
             .border_1()
             .border_color(theme.success.opacity(0.6))
-            .child(Icon::new(Lucide::Check).size(px(11.)).text_color(theme.success)),
+            .child(Icon::new(Lucide::Check).size(s(11.)).text_color(theme.success)),
     }
 }
 

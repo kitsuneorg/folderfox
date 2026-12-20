@@ -91,7 +91,7 @@ pub fn apply_pending(cx: &mut App) {
 
 /// The name as shown: the built-in tags are stored with Russian names, and
 /// one the user has not renamed reads in the current language.
-fn shown_name(def: &TagDef) -> String {
+pub(crate) fn shown_name(def: &TagDef) -> String {
     match TagStore::default().defs.iter().any(|d| d.id == def.id && d.name == def.name) {
         true => crate::i18n::label(&def.name).to_string(),
         false => def.name.clone(),

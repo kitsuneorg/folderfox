@@ -429,7 +429,7 @@ impl Render for SemanticSearchView {
                                     .when(!snippet.is_empty(), |d| {
                                         d.child(div().pl_5().text_xs().text_color(muted).truncate().child(snippet))
                                     })
-                                    .child(div().pl_5().text_size(px(11.)).text_color(muted).truncate().child(parent))
+                                    .child(div().pl_5().text_size(crate::ui::s(11.)).text_color(muted).truncate().child(parent))
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                         this.select_index(i, cx);
                                         if ev.click_count() >= 2 {
@@ -511,7 +511,7 @@ impl Render for SemanticSearchView {
                                                             .items_center()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(11.))
+                                                                    .text_size(crate::ui::s(11.))
                                                                     .font_weight(FontWeight::SEMIBOLD)
                                                                     .text_color(primary)
                                                                     .child(tr("Совпадение")),
@@ -519,7 +519,7 @@ impl Render for SemanticSearchView {
                                                             .when(!hit.location.is_empty(), |h| {
                                                                 h.child(
                                                                     div()
-                                                                        .text_size(px(11.))
+                                                                        .text_size(crate::ui::s(11.))
                                                                         .text_color(muted)
                                                                         .child(hit.location.clone()),
                                                                 )

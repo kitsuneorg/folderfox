@@ -119,18 +119,25 @@ pub fn extract(path: &Path, inner: &str, dest: &Path) -> Result<PathBuf, String>
 
 /// Extracts entries matching `inner` into `dest`, aborting if total written bytes exceed `limit`.
 pub fn extract_limited(path: &Path, inner: &str, dest: &Path, limit: u64) -> Result<PathBuf, String> {
+    let motw = crate::read_motw(path);
     if let Ok(dev) = device(path)
         && let Ok(mut udf) = UdfFs::mount(dev, MountOptions::new())
     {
-        return extract_fs(&mut udf, inner, dest, limit);
+        return extract_fs(&mut udf, inner, dest, limit, motw.as_deref());
     }
     let dev = device(path)?;
     let mut iso = IsoFs::mount(dev, MountOptions::new())
         .map_err(|e| format!("Не удалось смонтировать ISO: {e}"))?;
-    extract_fs(&mut iso, inner, dest, limit)
+    extract_fs(&mut iso, inner, dest, limit, motw.as_deref())
 }
 
-fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path, limit: u64) -> Result<PathBuf, String> {
+fn extract_fs<F: FileSystem>(
+    fs: &mut F,
+    inner: &str,
+    dest: &Path,
+    limit: u64,
+    motw: Option<&[u8]>,
+) -> Result<PathBuf, String> {
     let nodes = walk(fs)?;
     let inner = inner.trim_matches('/');
     let prefix = if inner.is_empty() {
@@ -152,7 +159,7 @@ fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path, limit: u64) -
             let combined = format!("{root_name}/{rest}");
             let Some(rel) = safe_rel(&combined) else { continue };
             let target = dest.join(rel);
-            written = write_node(fs, n, dest, &target, &mut buf, written, limit)?;
+            written = write_node(fs, n, dest, &target, &mut buf, written, limit, motw)?;
             if first_out.is_none() {
                 first_out = Some(dest.join(root_name));
             }
@@ -163,7 +170,7 @@ fn extract_fs<F: FileSystem>(fs: &mut F, inner: &str, dest: &Path, limit: u64) -
 
         let Some(rel) = safe_rel(rel_str) else { continue };
         let target = dest.join(rel);
-        written = write_node(fs, n, dest, &target, &mut buf, written, limit)?;
+        written = write_node(fs, n, dest, &target, &mut buf, written, limit, motw)?;
         if first_out.is_none() {
             first_out = Some(target);
         }
@@ -179,6 +186,7 @@ fn write_node<F: FileSystem>(
     buf: &mut [u8],
     written: u64,
     limit: u64,
+    motw: Option<&[u8]>,
 ) -> Result<u64, String> {
     if n.is_dir {
         crate::create_dir_all_no_symlink(root, target).map_err(|e| e.to_string())?;
@@ -215,11 +223,16 @@ fn write_node<F: FileSystem>(
         Ok(())
     })();
     let _ = fs.close(n.id);
-    if res.is_err()
-        && let Some(partial) = created
-    {
+    if res.is_err() {
         // Do not leave a truncated file behind.
-        let _ = std::fs::remove_file(partial);
+        if let Some(partial) = created.as_ref() {
+            let _ = std::fs::remove_file(partial);
+        }
+    }
+    if res.is_ok()
+        && let (Some(data), Some(path)) = (motw, created.as_ref())
+    {
+        crate::write_motw(path, data);
     }
     res.map(|()| total)
 }

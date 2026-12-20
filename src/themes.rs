@@ -73,7 +73,7 @@ pub fn mark_chosen(t: &mut Theme) {
     t.colors.button_secondary_active = chosen;
 }
 
-fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+pub(crate) fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
     let (a, b) = (a.to_rgb(), b.to_rgb());
     let at = |a: f32, b: f32| a + (b - a) * t;
     Rgba { r: at(a.r, b.r), g: at(a.g, b.g), b: at(a.b, b.b), a: 1. }.into()
@@ -149,6 +149,15 @@ pub struct UserTheme {
     /// RGB in the order of `ROLES`.
     pub colors: [u32; 6],
     pub accent: Option<u32>,
+    pub states: Option<ThemeStates>,
+}
+
+/// Extra roles explicitly supplied by a v1 theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeStates {
+    pub raised: u32,
+    pub selection: u32,
+    pub danger: u32,
 }
 
 /// Palette key of a user theme in `appearance.json`.
@@ -180,6 +189,7 @@ pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
             dark: tokens.dark,
             colors: tokens.legacy_six(),
             accent: Some(tokens.accent),
+            states: Some(ThemeStates { raised: tokens.raised, selection: tokens.selection, danger: tokens.danger }),
         });
     }
     let name: String = v
@@ -210,7 +220,7 @@ pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
         Some(c) => Some(rgb_of(c)?),
         None => None,
     };
-    Ok(UserTheme { name, dark, colors, accent })
+    Ok(UserTheme { name, dark, colors, accent, states: None })
 }
 
 /// Reads the themes folder into the list `user_themes` returns; the result is
@@ -259,14 +269,6 @@ pub fn user_themes(dark: bool) -> Vec<UserTheme> {
     USER.read().map(|u| u.iter().filter(|t| t.dark == dark).cloned().collect()).unwrap_or_default()
 }
 
-/// The base colours of a palette key: a built-in preset or "user:<name>".
-pub fn colors_of(key: &str, dark: bool) -> Option<[u32; 6]> {
-    match key.strip_prefix(USER_PREFIX) {
-        Some(name) => user_theme(name, dark).map(|t| t.colors),
-        None => preset(key).map(|p| p.colors),
-    }
-}
-
 pub fn user_theme(name: &str, dark: bool) -> Option<UserTheme> {
     USER.read().ok()?.iter().find(|t| t.dark == dark && t.name == name).cloned()
 }
@@ -279,23 +281,44 @@ fn file_stem(name: &str) -> String {
 }
 
 /// The JSON of a theme file.
-pub fn theme_json(name: &str, dark: bool, colors: [u32; 6], accent: Option<u32>) -> String {
+fn theme_json(name: &str, dark: bool, colors: [u32; 6], accent: u32, states: Option<ThemeStates>) -> String {
+    if let Some(states) = states {
+        let hex = |rgb| format!("#{rgb:06x}");
+        let [bg, panel, fg, muted, border, hover] = colors;
+        let file = crate::design::tokens::ThemeFileV1 {
+            schema_version: crate::design::tokens::THEME_SCHEMA_VERSION,
+            name: name.into(),
+            dark,
+            canvas: hex(bg),
+            surface: hex(panel),
+            raised: hex(states.raised),
+            border: hex(border),
+            text: hex(fg),
+            muted: hex(muted),
+            accent: hex(accent),
+            selection: hex(states.selection),
+            danger: hex(states.danger),
+            hover: Some(hex(hover)),
+        };
+        return serde_json::to_string_pretty(&file).unwrap_or_default();
+    }
     let mut map = serde_json::Map::new();
     for (i, (role, _)) in ROLES.iter().enumerate() {
         map.insert(role.to_string(), format!("#{:06x}", colors[i]).into());
     }
-    if let Some(a) = accent {
-        map.insert("accent".into(), format!("#{a:06x}").into());
-    }
+    map.insert("accent".into(), format!("#{accent:06x}").into());
     let v = serde_json::json!({ "name": name, "mode": if dark { "dark" } else { "light" }, "colors": map });
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }
 
 /// Writes the theme to `themes/<name>.json`; returns the file.
-pub fn export(name: &str, dark: bool, colors: [u32; 6], accent: Option<u32>) -> Result<std::path::PathBuf, String> {
+pub fn export(name: &str, dark: bool, colors: [u32; 6], accent: u32, states: Option<ThemeStates>) -> Result<std::path::PathBuf, String> {
+    if states.is_some() && (name.trim().is_empty() || name.trim().len() > 64) {
+        return Err("theme name must be 1..=64 characters".into());
+    }
     let dir = user_dir().ok_or("no config dir")?;
     let path = dir.join(format!("{}.json", file_stem(name)));
-    let json = theme_json(name, dark, colors, accent);
+    let json = theme_json(name, dark, colors, accent, states);
     crate::util::write_bytes_atomic(&path, json.as_bytes(), false).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -371,8 +394,31 @@ mod tests {
     #[test]
     fn exported_theme_parses_back() {
         let colors = PRESETS[0].colors;
-        let t = parse_theme(&theme_json("My", true, colors, Some(0x112233))).unwrap();
+        let t = parse_theme(&theme_json("My", true, colors, 0x112233, None)).unwrap();
         assert_eq!((t.colors, t.accent, t.name.as_str()), (colors, Some(0x112233), "My"));
         assert_eq!(file_stem("a/b:c"), "a_b_c");
+    }
+
+    #[test]
+    fn light_v1_derives_hover_and_retains_explicit_states_on_export() {
+        let source = r#"{
+            "schema_version":1,"name":"Cloud","dark":false,
+            "canvas":"f7f9fc","surface":"eef2f8","raised":"ffffff","border":"d9e0ea",
+            "text":"1e2633","muted":"5e687d","accent":"e5714a","selection":"ffddee","danger":"882244"
+        }"#;
+        let t = parse_theme(source).unwrap();
+        let [bg, _, fg, muted, _, hover] = t.colors;
+        assert_ne!(bg, hover);
+        for text in [fg, muted] {
+            assert!(crate::design::tokens::contrast_ratio(text, hover) >= 4.5);
+        }
+        assert_eq!(t.states, Some(ThemeStates { raised: 0xffffff, selection: 0xffddee, danger: 0x882244 }));
+        let mut colors = t.colors;
+        colors[5] = 0xe9eff5;
+        let saved = theme_json(&t.name, t.dark, colors, t.accent.unwrap(), t.states);
+        let again = parse_theme(&saved).unwrap();
+        assert_eq!(again.colors, colors);
+        assert_eq!(again.states, t.states);
+        assert_eq!(again.accent, t.accent);
     }
 }

@@ -26,11 +26,14 @@ pub struct Columns {
     /// results, the Recycle Bin). Set by the pane, never saved.
     #[serde(skip)]
     pub type_min: f32,
+    /// Measured for the current locale, font and zoom. Never persisted.
+    #[serde(skip)]
+    pub date_width: f32,
 }
 
 impl Default for Columns {
     fn default() -> Self {
-        Self { compact: true, widths: DEFAULT, order: vec![COL_MODIFIED, COL_TYPE, COL_SIZE], type_min: 0. }
+        Self { compact: true, widths: DEFAULT, order: vec![COL_MODIFIED, COL_TYPE, COL_SIZE], type_min: 0., date_width: 0. }
     }
 }
 
@@ -50,6 +53,8 @@ impl Columns {
         let w = self.widths[col];
         if col == COL_NAME {
             NAME_MIN
+        } else if col == COL_MODIFIED && w == DEFAULT[col] {
+            w.max(self.date_width)
         } else if col == COL_TYPE && self.type_min > w {
             self.type_min
         } else if w.is_finite() && w >= MIN_W {
@@ -106,6 +111,17 @@ fn auto_name_width(longest: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_fit_the_font_until_the_user_resizes_the_column() {
+        let mut cols = Columns { date_width: 184., ..Columns::default() };
+        assert_eq!(cols.width(COL_MODIFIED), 184.);
+        assert_eq!(serde_json::to_value(&cols).unwrap(), serde_json::to_value(Columns::default()).unwrap());
+        cols.resize(COL_MODIFIED, 104.);
+        assert_eq!(cols.width(COL_MODIFIED), 104.);
+        cols.reset_width(COL_MODIFIED);
+        assert_eq!(cols.width(COL_MODIFIED), 184.);
+    }
 
     #[test]
     fn wide_list_keeps_columns_next_to_the_name() {
