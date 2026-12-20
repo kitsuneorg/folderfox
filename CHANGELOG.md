@@ -3,6 +3,22 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.6.0] - 2026-12-20
+
+### New Features & UX Improvements
+
+- **File commands & navigation:** added **Duplicate** and **New folder from selection…** actions, `%VAR%` environment variable expansion in the address bar, optional synthetic `..` parent row in the file list (safely excluded from selection/operations), right-click navigation history menus on **Back / Forward**, **Shift+click multi-sort** in Details headers, and **spring-loaded folders** in the sidebar and folder tree.
+- **Vertical tabs, customizable toolbar & Home:** added **Vertical tabs** in the sidebar (`Settings → Interface → Tab style`), a **Customizable Toolbar** with reorderable actions and user-defined command buttons (`{folder}`, `{file}`, `{files}`, `{name}`), visibility toggles for all 5 **Home** sections, and an accessibility (`aria_label`) pass across icon buttons.
+- **Tags & PDF content search:** added boolean `tag:` filter queries (`AND`, `OR`, `NOT`, `-tag:`, parentheses) plus a clickable **Tags** section in the sidebar, and added **PDF text search** in `Ctrl+E` content search routed safely through the isolated `folderfox-preview-worker` IPC.
+- **Preview upgrades:** added a native cross-platform **`.eml` email viewer** (headers, attachments, searchable body) and a **Hex dump** mode (`Hex` / `Show in Hex`) for inspecting binary files.
+- **Compare upgrades:** added **Recursive folder compare** (`Subfolders` toggle, symlink-loop safe) in Quick Compare and **hunk copy (`→` / `←`)** with atomic writes and line-ending preservation in Text Diff.
+- **Archive UX & safety:** added **7z in-place delete and rename**, interactive **extraction conflict resolution** (`Replace` / `Skip` / `Rename` / `Cancel`) with atomic replacement, **Mark of the Web (`Zone.Identifier`)** propagation on Windows extraction, **Undo/Redo** for archive rename and add, and a lock badge on encrypted archive entries (zip/rar/7z).
+- **Converter & CLI:** added spreadsheet export to **JSON**, **Markdown**, and **HTML**, **Images → PDF** conversion, and a headless CLI (`folderfox convert --to <ext> [--out <dir>] <files...>`).
+- **Properties:** added single-pass **SHA-384** and **SHA-512** checksums (with hash matching) and a Windows **Unblock** (`Zone.Identifier` / MOTW) button.
+- **Windows reliability & MTP:** isolated third-party Windows shell context-menu extensions (`IContextMenu`) in a helper process (`folderfox --shell-menu`) so crashing DLLs cannot crash FolderFox, and upgraded **MTP (phone/e-reader) transfers** with read-only detection, `PKEY_FreeSpace` preflight checks, live Job-panel progress/cancel, and aborted-copy cleanup.
+- **Visual polish & Glass 2.0:** fixed light imported-theme hover contrast, accent text readability, custom color preservation in Carbon, repeated glass-material opacity resets, live file-list glass swatches in Settings, 100–200% DPI layout clipping, and a hover crash on pinned folders.
+- **Packaging & CI:** added native **`.deb`** and **`.rpm`** Linux packages and **ARM64** (`linux-arm64`, `windows-arm64`) CI builds.
+
 ## [0.5.6] - 2026-12-19
 
 ### New Features & UX Improvements
