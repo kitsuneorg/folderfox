@@ -966,9 +966,18 @@ impl Workspace {
                 }
             }),
             // The newest window is the target of folders from other launches.
-            cx.observe_window_activation(window, |_, window, cx| {
+            // Also clear any stale in-window drag when focus leaves the window
+            // (e.g. double-clicking a file launches an external app before MouseUp).
+            cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     Mains::touch(cx.entity_id(), cx);
+                } else {
+                    if this.tab_drag.take().is_some() {
+                        cx.notify();
+                    }
+                    if cx.has_active_drag() {
+                        cx.stop_active_drag(window);
+                    }
                 }
             }),
             // The owner closing while other windows live: save its state and
@@ -5108,6 +5117,19 @@ impl Workspace {
                     })),
             )
             })
+            .when(crate::downloads_ui::offered(cx), |bar| {
+                bar.child(
+                    Button::new("tb-downloads")
+                        .ghost()
+                        .small()
+                        .icon(Lucide::Download)
+                        .selected(crate::downloads_ui::is_page(&self.pane().read(cx).path))
+                        .named_tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_open_downloads(&OpenDownloads, window, cx);
+                        })),
+                )
+            })
             .when(ops_button, |bar| bar.child(self.render_ops_button(cx)))
     }
 
@@ -5809,6 +5831,13 @@ impl Workspace {
     }
 
     fn on_drag_splitter(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Guard against stuck GPUI drags when MouseUp was lost (e.g. external app
+        // stole focus on double-click, or TitleBar swallowed WM_LBUTTONUP on a tab).
+        if ev.pressed_button != Some(MouseButton::Left) && cx.has_active_drag() {
+            self.tab_drag = None;
+            cx.stop_active_drag(window);
+            cx.notify();
+        }
         let Some((which, start_x, start)) = self.dragging else { return };
         if ev.pressed_button != Some(MouseButton::Left) {
             self.dragging = None;
@@ -6237,8 +6266,20 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(Self::on_drag_splitter))
             // A tab dragged anywhere (fires in the capture phase, also while
             // the cursor is outside the window).
-            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DraggedTab>, _, cx| {
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DraggedTab>, window, cx| {
+                if ev.event.pressed_button != Some(MouseButton::Left) {
+                    this.tab_drag = None;
+                    cx.stop_active_drag(window);
+                    cx.notify();
+                    return;
+                }
                 this.tab_drag = Some(ev.drag(cx).ix);
+            }))
+            .on_drag_move(cx.listener(|_this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                if ev.event.pressed_button != Some(MouseButton::Left) {
+                    cx.stop_active_drag(window);
+                    cx.notify();
+                }
             }))
             // A tab released outside the window becomes a window of its own.
             .on_mouse_up_out(

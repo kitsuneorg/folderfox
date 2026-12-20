@@ -196,6 +196,9 @@ struct Inner {
     cache: Lru,
     /// Background block loads in flight: (epoch, block).
     loading: HashSet<(u64, usize)>,
+    /// Monotonic count of blocks decoded into `cache` (wakes pollers even if a
+    /// load starts and finishes between two poll ticks).
+    blocks_loaded: u64,
     /// Indexing stopped on a read error.
     error: bool,
     /// Full re-indexes so far.
@@ -232,6 +235,7 @@ impl TextStream {
             index: Index::default(),
             cache: Lru::new(),
             loading: HashSet::new(),
+            blocks_loaded: 0,
             error: false,
             restarts: 0,
         };
@@ -318,6 +322,12 @@ impl TextStream {
     pub fn pending(&self) -> usize {
         let g = lock(&self.inner);
         g.loading.iter().filter(|(e, _)| *e == g.epoch).count()
+    }
+
+    /// Monotonic count of blocks decoded into cache so UI pollers never miss
+    /// fast loads that finish between ticks.
+    pub fn blocks_loaded(&self) -> u64 {
+        lock(&self.inner).blocks_loaded
     }
 
     /// The file's size or modification time differs from when it was indexed.
@@ -514,6 +524,7 @@ fn load_block(path: &Path, inner: &Mutex<Inner>, k: usize) -> Arc<Vec<String>> {
     let mut g = lock(inner);
     if complete && g.epoch == epoch && !cancel.load(Ordering::Relaxed) {
         g.cache.put(k, want, block.clone());
+        g.blocks_loaded = g.blocks_loaded.wrapping_add(1);
     }
     block
 }

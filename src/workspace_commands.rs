@@ -779,6 +779,7 @@ impl Workspace {
         let share = running.iter().map(|j| job_share(j)).sum::<f32>() / running.len().max(1) as f32;
         let danger = cx.theme().danger;
         let icon = Icon::new(Lucide::ListChecks).when(failed, |i| i.text_color(danger));
+        let ws = cx.entity().downgrade();
         Popover::new("ops-popover")
             .default_open(debug_opens("ops"))
             .anchor(Anchor::TopRight)
@@ -790,7 +791,7 @@ impl Workspace {
                     .when(!running.is_empty(), |b| b.label(format!("{}%", (share * 100.) as u32)))
                     .named_tooltip(tr("Файловые операции")),
             )
-            .content(|_, _, cx| ops_center(cx))
+            .content(move |_, _, cx| ops_center(ws.clone(), cx))
     }
 
     /// The downloads of the plugins in the status bar; a click lists them.
@@ -822,10 +823,11 @@ impl Workspace {
             chip.on_click(cx.listener(|this, _, window, cx| this.on_open_downloads(&OpenDownloads, window, cx)))
                 .into_any_element()
         } else {
+            let ws = cx.entity().downgrade();
             Popover::new("downloads-popover")
                 .anchor(Anchor::BottomRight)
                 .trigger(chip)
-                .content(|_, _, cx| ops_center(cx))
+                .content(move |_, _, cx| ops_center(ws.clone(), cx))
                 .into_any_element()
         })
     }
@@ -982,13 +984,14 @@ fn job_share(job: &ops::Job) -> f32 {
 }
 
 /// The list in the popover of the operations button.
-fn ops_center(cx: &mut App) -> AnyElement {
+fn ops_center(ws: WeakEntity<Workspace>, cx: &mut App) -> AnyElement {
     use std::sync::atomic::Ordering::Relaxed;
     let mut jobs: Vec<std::sync::Arc<ops::Job>> = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // Running ones first, then the newest.
     jobs.reverse();
     jobs.sort_by_key(|j| j.finished.load(Relaxed));
     let any_finished = jobs.iter().any(|j| j.finished.load(Relaxed));
+    let show_downloads = crate::downloads_ui::offered(cx);
     let muted = cx.theme().muted_foreground;
     let rows: Vec<AnyElement> = jobs.iter().map(|job| job_row(job, true, cx)).collect();
     v_flex()
@@ -997,7 +1000,21 @@ fn ops_center(cx: &mut App) -> AnyElement {
         .child(
             h_flex()
                 .items_center()
+                .gap_1()
                 .child(div().flex_1().text_sm().font_weight(FontWeight::MEDIUM).child(tr("Файловые операции")))
+                .when(show_downloads, |d| {
+                    let ws = ws.clone();
+                    d.child(
+                        Button::new("ops-open-downloads")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Download)
+                            .label(tr("Загрузки"))
+                            .on_click(move |_, window, cx| {
+                                let _ = ws.update(cx, |this, cx| this.on_open_downloads(&OpenDownloads, window, cx));
+                            }),
+                    )
+                })
                 .when(any_finished, |d| {
                     d.child(Button::new("ops-clear").ghost().xsmall().label(tr("Убрать завершённые")).on_click(
                         |_, window, _| {

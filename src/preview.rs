@@ -322,21 +322,29 @@ struct Detail {
     image: Arc<RenderImage>,
 }
 
+/// Base scale that fits `image` inside `bx` like `object-fit: contain`.
+/// Small standalone images stay at most 1:1; images backed by a sharper source
+/// (downscaled large photos, PDFs, SVGs, shell thumbnails) grow to fill `bx`
+/// so they match `LookWindow::fit` and leave no borders on all four sides.
+fn loupe_fit(image: (f32, f32), bx: (f32, f32), allow_grow: bool) -> f32 {
+    let fit = (bx.0 / image.0).min(bx.1 / image.1);
+    if allow_grow { fit } else { fit.min(1.) }
+}
+
 /// Where the fitted and zoomed picture lies in the loupe box: left, top,
 /// width, height in pixels.
-fn placement(image: (f32, f32), bx: (f32, f32), l: &Loupe) -> (f32, f32, f32, f32) {
-    // Fitted like object-fit: contain, never above 1:1 for small images.
-    let fit = (bx.0 / image.0).min(bx.1 / image.1).min(1.);
+fn placement(image: (f32, f32), bx: (f32, f32), l: &Loupe, allow_grow: bool) -> (f32, f32, f32, f32) {
+    let fit = loupe_fit(image, bx, allow_grow);
     let s = fit * l.scale.max(1.);
     let (w, h) = (image.0 * s, image.1 * s);
     ((bx.0 - w) / 2. + l.off.0, (bx.1 - h) / 2. + l.off.1, w, h)
 }
 
-fn clamp_loupe_off(off: (f32, f32), image: (f32, f32), bx: (f32, f32), scale: f32) -> (f32, f32) {
+fn clamp_loupe_off(off: (f32, f32), image: (f32, f32), bx: (f32, f32), scale: f32, allow_grow: bool) -> (f32, f32) {
     if scale <= 1.001 || bx.0 <= 0. || bx.1 <= 0. || image.0 <= 0. || image.1 <= 0. {
         return (0., 0.);
     }
-    let fit = (bx.0 / image.0).min(bx.1 / image.1).min(1.);
+    let fit = loupe_fit(image, bx, allow_grow);
     let s = fit * scale.max(1.);
     let (w, h) = (image.0 * s, image.1 * s);
     let max_x = ((w - bx.0) / 2.).max(0.);
@@ -814,7 +822,7 @@ impl Preview {
         }
         let size = base.size(0);
         let (iw, ih) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
-        let (left, top, w, h) = placement((iw, ih), bx, &self.loupe);
+        let (left, top, w, h) = placement((iw, ih), bx, &self.loupe, true);
         let sf = window.scale_factor();
         let more = match &src {
             Sharp::Raster(full) => full.width() as f32 > iw + 0.5,
@@ -1749,20 +1757,27 @@ impl Preview {
         let mut last_lines = watched.lines();
         let mut last_done = watched.is_done();
         let mut last_pending = watched.pending();
+        let mut last_loaded = watched.blocks_loaded();
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let busy = !watched.is_done() || watched.pending() > 0;
-                let wait = if busy { 150 } else { 1000 };
+                let busy = !watched.is_done() || watched.pending() > 0 || watched.blocks_loaded() == 0;
+                let wait = if busy { 80 } else { 1000 };
                 cx.background_executor().timer(Duration::from_millis(wait)).await;
                 let w = watched.clone();
                 let changed = cx.background_spawn(async move { w.refresh() }).await;
                 let lines = watched.lines();
                 let done = watched.is_done();
                 let pending = watched.pending();
-                let dirty = changed || lines != last_lines || done != last_done || pending != last_pending;
+                let loaded = watched.blocks_loaded();
+                let dirty = changed
+                    || lines != last_lines
+                    || done != last_done
+                    || pending != last_pending
+                    || loaded != last_loaded;
                 last_lines = lines;
                 last_done = done;
                 last_pending = pending;
+                last_loaded = loaded;
                 if dirty && this.update(cx, |_, cx| cx.notify()).is_err() {
                     return;
                 }
@@ -2499,7 +2514,9 @@ impl Render for Preview {
                 let search_status = view.search_status.clone();
                 v_flex()
                     .flex_1()
-                    .min_h(crate::ui::s(200.))
+                    .min_h_0()
+                    .w_full()
+                    .when(quick, |d| d.px_2().pb_1())
                     .gap_1()
                     .when_some(search_input, |d, input| {
                         let prev_in = input.clone();
@@ -2534,10 +2551,11 @@ impl Render for Preview {
                     })
                     .child(note(&status))
                     .child(
-                        div()
+                        v_flex()
                             .relative()
                             .flex_1()
                             .min_h_0()
+                            .w_full()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_xs()
                             .text_color(fg)
@@ -3605,6 +3623,7 @@ impl Preview {
         let bounds = self.loupe_box.get();
         let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         let l = self.loupe;
+        let allow_grow = self.loupe_source().is_some();
         let cell = self.loupe_box.clone();
         let frame = div()
             .id("loupe")
@@ -3629,7 +3648,7 @@ impl Preview {
             );
         let mut sharp = None;
         let picture = if bw > 0. && bh > 0. {
-            let (left, top, w, h) = placement((iw, ih), (bw, bh), &l);
+            let (left, top, w, h) = placement((iw, ih), (bw, bh), &l, allow_grow);
             // The sharp part, where it lies now (also while a newer one renders).
             if let Some(d) = &self.detail {
                 let r = d.region;
@@ -3655,11 +3674,12 @@ impl Preview {
         };
         v_flex()
             .flex_1()
+            .w_full()
             .min_h(crate::ui::s(120.))
             .gap_1()
             .child(
                 frame
-                    .child(checkerboard((iw, ih), l, cx))
+                    .child(checkerboard((iw, ih), l, allow_grow, cx))
                     .child(picture)
                     .children(sharp)
                     .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
@@ -3693,7 +3713,7 @@ impl Preview {
                                     this.loupe = Loupe::default();
                                 } else {
                                     // 1:1 pixels, or twice the size for small pictures.
-                                    let fit = (bw / iw).min(bh / ih).min(1.);
+                                    let fit = loupe_fit((iw, ih), (bw, bh), allow_grow);
                                     let target = if fit < 0.99 { 1. / fit } else { 2. };
                                     this.zoom_loupe(target, c, (iw, ih), (bw, bh));
                                 }
@@ -3715,7 +3735,14 @@ impl Preview {
                         }
                         let raw = (off.0 + f32::from(ev.position.x - start.x), off.1 + f32::from(ev.position.y - start.y));
                         let b = this.loupe_box.get();
-                        this.loupe.off = clamp_loupe_off(raw, (iw, ih), (f32::from(b.size.width), f32::from(b.size.height)), this.loupe.scale);
+                        let allow_grow = this.loupe_source().is_some();
+                        this.loupe.off = clamp_loupe_off(
+                            raw,
+                            (iw, ih),
+                            (f32::from(b.size.width), f32::from(b.size.height)),
+                            this.loupe.scale,
+                            allow_grow,
+                        );
                         cx.notify();
                     })),
             )
@@ -3746,7 +3773,8 @@ impl Preview {
         let (ox, oy) = self.loupe.off;
         self.loupe.scale = new;
         let off = if new <= 1.001 { (0., 0.) } else { (c.0 - (c.0 - ox) * k, c.1 - (c.1 - oy) * k) };
-        self.loupe.off = clamp_loupe_off(off, image_sz, box_sz, new);
+        let allow_grow = self.loupe_source().is_some();
+        self.loupe.off = clamp_loupe_off(off, image_sz, box_sz, new, allow_grow);
     }
 
     fn clear_selection(&mut self) {
@@ -4905,7 +4933,7 @@ mod imp {
 /// A checkerboard where the picture lies (same placement as the image), so
 /// its transparent parts show. Placement is computed at paint time from the
 /// frame's own bounds.
-fn checkerboard(image: (f32, f32), loupe: Loupe, cx: &App) -> AnyElement {
+fn checkerboard(image: (f32, f32), loupe: Loupe, allow_grow: bool, cx: &App) -> AnyElement {
     let (c1, c2) = (cx.theme().background, cx.theme().border);
     canvas(
         |_, _, _| (),
@@ -4914,7 +4942,7 @@ fn checkerboard(image: (f32, f32), loupe: Loupe, cx: &App) -> AnyElement {
             if fw <= 0. || fh <= 0. {
                 return;
             }
-            let (left, top, w, h) = placement(image, (fw, fh), &loupe);
+            let (left, top, w, h) = placement(image, (fw, fh), &loupe, allow_grow);
             let pic = Bounds::new(
                 point(frame.origin.x + px(left), frame.origin.y + px(top)),
                 size(px(w), px(h)),
@@ -5298,5 +5326,90 @@ mod thumb_cache_tests {
 
         assert!(max_x > px(0.), "wide spreadsheet must overflow horizontally, max_x={max_x:?}");
         assert!(off_after < px(0.), "sheet_scroll must accept horizontal offset, got {off_after:?}");
+    }
+
+    #[::gpui::test]
+    fn stream_preview_has_nonzero_list_viewport(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let dir = std::env::temp_dir().join(format!("folderfox-stream-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("big.html");
+        let mut body = String::with_capacity(700_000);
+        for i in 0..10_000 {
+            body.push_str(&format!("<div class=\"msg\">Line {i}: hello folderfox stream preview</div>\n"));
+        }
+        std::fs::write(&path, &body).unwrap();
+
+        let stream = match viewers::textstream::open(&path, true, 1024) {
+            viewers::textstream::Open::Stream(s) => s,
+            _ => panic!("expected Open::Stream"),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stream.is_done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(stream.lines() >= 10_000);
+
+        struct LookWrap {
+            preview: Entity<Preview>,
+        }
+        impl Render for LookWrap {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .size_full()
+                    .child(div().h(px(34.)).w_full())
+                    .child(v_flex().flex_1().min_h_0().w_full().child(self.preview.clone()))
+            }
+        }
+
+        let preview_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<Preview>>>> = Default::default();
+        let slot = preview_slot.clone();
+        let win = cx.open_window(size(px(860.), px(600.)), move |window, cx| {
+            let preview = cx.new(|cx| {
+                let mut p = Preview::new(cx);
+                p.quick = true;
+                p.show_stream(stream.clone(), cx);
+                p
+            });
+            *slot.borrow_mut() = Some(preview.clone());
+            let wrap = cx.new(|_| LookWrap { preview });
+            gpui_kit::component::Root::new(wrap, window, cx)
+        });
+        let preview = preview_slot.borrow().clone().unwrap();
+        let vcx = &mut ::gpui::VisualTestContext::from_window(win.into(), cx);
+        vcx.run_until_parked();
+        preview.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        preview.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+
+        let (item_size, bounds) = preview.read_with(vcx, |p, _cx| match &p.content {
+            Content::Stream(v) => {
+                let s = v.scroll.0.borrow();
+                (s.last_item_size, s.base_handle.bounds())
+            }
+            _ => panic!("expected Content::Stream"),
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let item_size = item_size.expect("uniform_list must have been prepainted");
+        assert!(
+            item_size.item.height > px(100.) && item_size.item.width > px(100.),
+            "stream uniform_list viewport collapsed: item_size={item_size:?}, bounds={bounds:?}"
+        );
+    }
+
+    #[test]
+    fn loupe_placement_grows_sharp_backed_images_without_all_side_borders() {
+        let l = Loupe::default();
+        // Downscaled preview (1600x900) backed by a larger original inside a 2140x1204 Quick Look box.
+        let (left, top, w, h) = placement((1600., 900.), (2140., 1204.), &l, true);
+        assert!(w > 2138. && h > 1202., "sharp-backed image must fill viewport, got ({left}, {top}, {w}, {h})");
+        assert!(left.abs() < 1.5 && top.abs() < 1.5, "expected no all-side borders, got left={left}, top={top}");
+
+        // Small standalone image (200x150) without a sharper source stays 1:1.
+        let (left, top, w, h) = placement((200., 150.), (600., 400.), &l, false);
+        assert_eq!((w, h), (200., 150.));
+        assert_eq!((left, top), (200., 125.));
     }
 }

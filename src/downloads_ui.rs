@@ -66,6 +66,8 @@ pub struct DownloadsView {
     sums: HashMap<Key, Sum>,
     /// Finished files that are no longer there.
     missing: HashSet<Key>,
+    /// Rows with expanded details panel.
+    expanded: HashSet<Key>,
     /// The download that gets a new link, and the field for it.
     relink: Option<(Key, Entity<InputState>)>,
     _watch: Task<()>,
@@ -100,7 +102,17 @@ impl DownloadsView {
                 }
             }
         });
-        Self { pane, focus, filter: Filter::All, most: PAGE, sums: HashMap::new(), missing: HashSet::new(), relink: None, _watch: watch }
+        Self {
+            pane,
+            focus,
+            filter: Filter::All,
+            most: PAGE,
+            sums: HashMap::new(),
+            missing: HashSet::new(),
+            expanded: HashSet::new(),
+            relink: None,
+            _watch: watch,
+        }
     }
 
     fn with_pane(
@@ -280,6 +292,8 @@ impl DownloadsView {
         };
         let live = !row.phase.is_over();
         let gone = row.phase == Phase::Done && self.missing.contains(&key);
+        let is_expanded = self.expanded.contains(&key);
+        let toggle_key = key.clone();
         let text = if row.phase == Phase::Failed { row.error.clone() } else { status(row, gone) };
         let relink = self.relink.as_ref().filter(|(k, _)| *k == key).map(|(_, i)| i.clone());
         let sum = self.sums.get(&key).map(|s| match s {
@@ -308,17 +322,39 @@ impl DownloadsView {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(icon.size_5().flex_shrink_0().text_color(color))
                     .child(
-                        v_flex()
+                        h_flex()
+                            .id(eid("toggle"))
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(row.title.clone()))
+                            .gap_3()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded.remove(&toggle_key) {
+                                    this.expanded.insert(toggle_key.clone());
+                                }
+                                cx.notify();
+                            }))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if row.phase == Phase::Failed { danger } else { muted })
-                                    .child(text),
+                                Icon::new(if is_expanded { Lucide::ChevronDown } else { Lucide::ChevronRight })
+                                    .size_3p5()
+                                    .flex_shrink_0()
+                                    .text_color(muted),
+                            )
+                            .child(icon.size_5().flex_shrink_0().text_color(color))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_sm().truncate().child(row.title.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(if row.phase == Phase::Failed { danger } else { muted })
+                                            .child(text),
+                                    ),
                             ),
                     )
                     .when(row.phase == Phase::Running && row.speeds.iter().any(|s| *s > 0), |d| {
@@ -327,6 +363,7 @@ impl DownloadsView {
                     .child(self.render_buttons(row, gone, cx)),
             )
             .when(live, |d| d.child(progress(row, primary, border)))
+            .when(is_expanded, |d| d.child(self.render_details(row, gone, cx)))
             .when_some(sum, |d, (text, color)| d.child(div().text_xs().text_color(color).child(text)))
             .when_some(relink, |d, input| {
                 d.child(
@@ -343,6 +380,143 @@ impl DownloadsView {
                             },
                         ))),
                 )
+            })
+            .into_any_element()
+    }
+
+    fn render_details(&self, row: &Arc<Row>, gone: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, fg, danger, primary, border) =
+            (theme.muted_foreground, theme.foreground, theme.danger, theme.primary, theme.border);
+        let surface = theme.secondary.opacity(0.45);
+        let key = row.key();
+        let phase_label = match row.phase {
+            Phase::Running => tr("Загружается"),
+            Phase::Paused => tr("На паузе"),
+            Phase::Queued => tr("В очереди"),
+            Phase::Done if gone => tr("файл удалён или перемещён"),
+            Phase::Done => tr("Завершено"),
+            Phase::Failed => tr("Ошибка"),
+            Phase::Cancelled => tr("Отменено"),
+        };
+        let progress_line = match (row.done, row.total) {
+            (0, 0) => String::new(),
+            (done, 0) => format_size(done),
+            (done, total) => {
+                let pct = ((done as f64 / total as f64) * 100.).min(100.);
+                format!("{} / {} ({pct:.1}%)", format_size(done), format_size(total))
+            }
+        };
+        let speed_line = {
+            let mut parts = Vec::new();
+            if row.rate > 0 {
+                parts.push(trf("{}/с", &[&format_size(row.rate)]));
+            }
+            if let Some(peak) = row.speeds.iter().copied().max().filter(|&p| p > 0) {
+                parts.push(trf("пик {}/с", &[&format_size(peak)]));
+            }
+            if row.rate > 0 && row.total > row.done {
+                let secs = (row.total - row.done) / row.rate;
+                parts.push(trf("осталось {}", &[&format_eta(secs)]));
+            }
+            if row.links > 0 {
+                parts.push(trf("соединений: {}", &[&row.links]));
+            }
+            parts.join(" · ")
+        };
+        let dest_path = row
+            .file
+            .as_ref()
+            .filter(|f| !f.as_os_str().is_empty())
+            .unwrap_or(&row.dest)
+            .display()
+            .to_string();
+        let ended = if row.phase.is_over() && row.ended > 0 {
+            crate::fs::format_time(Some(UNIX_EPOCH + Duration::from_secs(row.ended)))
+        } else {
+            String::new()
+        };
+        let chunks_info = (row.map.len() > 1).then(|| chunk_summary(&row.map));
+        let field = |label: &'static str, value: String, value_color: Hsla| {
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_start()
+                .child(div().w(crate::ui::s(108.)).flex_shrink_0().text_xs().text_color(muted).child(tr(label)))
+                .child(div().flex_1().min_w_0().text_xs().text_color(value_color).child(value))
+        };
+
+        v_flex()
+            .w_full()
+            .mt_1()
+            .px_3()
+            .py_2()
+            .gap_1p5()
+            .rounded_md()
+            .bg(surface)
+            .border_1()
+            .border_color(border.opacity(0.6))
+            .child(field(
+                "Статус",
+                if row.note.is_empty() {
+                    phase_label.to_string()
+                } else {
+                    format!("{phase_label} · {}", row.note)
+                },
+                if row.phase == Phase::Failed { danger } else { fg },
+            ))
+            .when(!row.error.is_empty(), |d| d.child(field("Ошибка", row.error.clone(), danger)))
+            .when(!progress_line.is_empty(), |d| d.child(field("Прогресс", progress_line, fg)))
+            .when(!speed_line.is_empty(), |d| d.child(field("Скорость", speed_line, fg)))
+            .when_some(chunks_info, |d, (total_chunks, done_chunks)| {
+                d.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(field("Чанки", trf("{} (готово {})", &[&total_chunks, &done_chunks]), fg))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(crate::ui::s(8.))
+                                .gap_px()
+                                .rounded_sm()
+                                .overflow_hidden()
+                                .children(row.map.iter().map(|p| {
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .bg(border)
+                                        .child(div().h_full().bg(primary).w(relative(f32::from(*p) / 100.)))
+                                })),
+                        ),
+                )
+            })
+            .when(!row.link.is_empty(), |d| {
+                let link = row.link.clone();
+                let copy_id = ElementId::Name(format!("dl-copy-link-{}-{}", key.0, key.1).into());
+                d.child(
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .items_center()
+                        .child(div().w(crate::ui::s(108.)).flex_shrink_0().text_xs().text_color(muted).child(tr("Источник")))
+                        .child(div().flex_1().min_w_0().text_xs().truncate().text_color(fg).child(row.link.clone()))
+                        .child(
+                            Button::new(copy_id)
+                                .ghost()
+                                .xsmall()
+                                .icon(Lucide::Copy)
+                                .tooltip(tr("Скопировать ссылку"))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                                }),
+                        ),
+                )
+            })
+            .when(!dest_path.is_empty(), |d| d.child(field("Путь", dest_path, fg)))
+            .when(!row.plugin.is_empty(), |d| {
+                let meta = if ended.is_empty() { row.plugin.clone() } else { format!("{} · {ended}", row.plugin) };
+                d.child(field("Плагин", meta, muted))
             })
             .into_any_element()
     }
@@ -585,6 +759,20 @@ impl Render for DownloadsView {
     }
 }
 
+fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn chunk_summary(map: &[u8]) -> (usize, usize) {
+    (map.len(), map.iter().filter(|&&p| p >= 100).count())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,5 +791,13 @@ mod tests {
         assert!(line.starts_with("25% · ") && line.contains("5 MB/s") && line.contains('4'), "{line}");
         (row.phase, row.links, row.note) = (Phase::Done, 0, String::new());
         assert_eq!(status(&row, false), format_size(200));
+    }
+
+    #[test]
+    fn details_helpers_format_eta_and_chunks() {
+        assert_eq!(format_eta(42), "42s");
+        assert_eq!(format_eta(125), "2m 05s");
+        assert_eq!(format_eta(3665), "1h 01m");
+        assert_eq!(chunk_summary(&[100, 50, 100, 0]), (4, 2));
     }
 }

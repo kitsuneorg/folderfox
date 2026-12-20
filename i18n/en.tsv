@@ -2640,3 +2640,15 @@ Folder Time Machine использует теневые копии Windows (VSS 
 Приватный	Private
 Инфо-хэш	Info-hash
 Копировать magnet	Copy magnet
+Загружается	Downloading
+На паузе	Paused
+В очереди	Queued
+Завершено	Completed
+Статус	Status
+Прогресс	Progress
+Чанки	Chunks
+Источник	Source
+Плагин	Plugin
+пик {}/с	peak {}/s
+осталось {}	{} left
+{} (готово {})	{} ({} done)
