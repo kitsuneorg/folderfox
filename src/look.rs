@@ -26,7 +26,7 @@ use crate::settings::PreviewSettings;
 
 /// Height of the title bar, least size of a picture (design px).
 const TITLE_H: f32 = 34.;
-const MIN_W: f32 = 380.;
+const MIN_W: f32 = 420.;
 const MIN_H: f32 = 180.;
 
 struct LookWindow {
@@ -248,15 +248,18 @@ impl Render for LookWindow {
             // Occluded: the title bar around it drags the window.
             Button::new(id).small().ghost().icon(icon).tooltip(tip)
         };
+        let show_meta = f32::from(window.viewport_size().width) / crate::ui::scale() >= 480.;
         let bar = TitleBar::new().child(
             h_flex()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .gap_1()
                 .items_center()
                 .child(
                     h_flex()
                         .occlude()
+                        .flex_shrink_0()
                         .child(button("dl-prev", Lucide::ChevronLeft, tr("Предыдущий файл")).on_click(cx.listener(
                             |this, _, _, cx| this.step(-1, cx),
                         )))
@@ -265,7 +268,9 @@ impl Render for LookWindow {
                         ))),
                 )
                 .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
-                .child(div().flex_shrink_0().px_1().text_xs().text_color(muted).child(meta))
+                .when(show_meta && !meta.is_empty(), |d| {
+                    d.child(div().flex_shrink_0().px_1().text_xs().text_color(muted).child(meta))
+                })
                 .child(
                     h_flex()
                         .occlude()
@@ -306,7 +311,7 @@ impl Render for LookWindow {
             .bg(bg)
             .text_color(fg)
             .child(bar)
-            .child(div().flex_1().min_h_0().w_full().child(self.preview.clone()))
+            .child(v_flex().flex_1().min_h_0().w_full().child(self.preview.clone()))
     }
 }
 

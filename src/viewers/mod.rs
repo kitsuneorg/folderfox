@@ -20,6 +20,7 @@ pub mod raw;
 pub mod step;
 pub mod textstream;
 pub mod svg;
+pub mod torrent;
 pub mod util;
 pub mod xdg;
 

@@ -36,6 +36,7 @@ pub(super) enum Kind {
     Pdf,
     Office,
     Email,
+    Torrent,
     Text,
     Markdown,
     Model,
@@ -59,6 +60,7 @@ impl Kind {
             Kind::Psd => "psd",
             Kind::Pdf => "pdf",
             Kind::Office | Kind::Email => "office",
+            Kind::Torrent => "archive",
             Kind::Text => "text",
             Kind::Markdown => "markdown",
             Kind::Model => "model",
@@ -80,6 +82,10 @@ impl Kind {
     pub(super) fn size_limit(self, base_limit: u64) -> Option<u64> {
         if self == Kind::Email {
             let cap = viewers::eml::MAX_EML_BYTES as u64;
+            return Some(if base_limit == 0 { cap } else { base_limit.min(cap) });
+        }
+        if self == Kind::Torrent {
+            let cap = viewers::torrent::MAX_TORRENT_BYTES as u64;
             return Some(if base_limit == 0 { cap } else { base_limit.min(cap) });
         }
         if base_limit == 0 {
@@ -120,6 +126,8 @@ impl Kind {
             Kind::Image
         } else if ext == "eml" {
             Kind::Email
+        } else if ext == "torrent" {
+            Kind::Torrent
         } else if has(viewers::office::EXTS) || has(HANDLER_EXTS) {
             Kind::Office
         } else if has(viewers::audio::EXTS) {

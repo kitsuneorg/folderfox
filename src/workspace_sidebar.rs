@@ -932,13 +932,14 @@ impl Workspace {
     /// `compact` draws only the icons for the collapsed sidebar strip and rail.
     pub(super) fn render_vertical_tabs_section(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (accent, hover_bg, muted, fg, primary, drop_bg) = (
+        let (accent, hover_bg, muted, fg, primary, drop_bg, border) = (
             theme.accent,
             theme.list_hover,
             theme.muted_foreground,
             theme.foreground,
             theme.primary,
             theme.drag_border,
+            theme.border,
         );
         let mut list = v_flex()
             .id("sidebar-tabs-list")
@@ -948,7 +949,7 @@ impl Workspace {
             .pb_1()
             .gap_0p5()
             .overflow_y_scroll()
-            .max_h(crate::ui::s(if compact { 132. } else { 180. }));
+            .max_h(crate::ui::s(if compact { 132. } else { self.vertical_tabs_h }));
         for (ix, tab) in self.tabs.iter().enumerate() {
             let active = ix == self.active;
             let title = tab.display_title(cx);
@@ -1084,6 +1085,27 @@ impl Workspace {
                 });
             list = list.child(row);
         }
+        let active_resize = self.vertical_tabs_drag.is_some();
+        let resize_bar = (!compact).then(|| {
+            div()
+                .id("sidebar-tabs-resize")
+                .flex_shrink_0()
+                .w_full()
+                .h(crate::ui::s(5.))
+                .cursor_row_resize()
+                .flex_col()
+                .justify_center()
+                .hover(move |s| s.bg(primary.opacity(0.25)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.vertical_tabs_drag = Some((f32::from(ev.position.y), this.vertical_tabs_h));
+                        cx.notify();
+                    }),
+                )
+                .child(div().h(px(1.)).w_full().bg(if active_resize { primary } else { border }))
+        });
         v_flex()
             .w_full()
             .flex_shrink_0()
@@ -1120,6 +1142,7 @@ impl Workspace {
                     ),
             )
             .child(list)
+            .when_some(resize_bar, |d, bar| d.child(bar))
             .into_any_element()
     }
 

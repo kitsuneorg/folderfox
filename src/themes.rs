@@ -22,21 +22,62 @@ pub struct Preset {
     pub dark: bool,
     /// RGB in the order of `ROLES`.
     pub colors: [u32; 6],
+    /// Community presets are listed apart from the original ones.
+    pub community: bool,
+    /// Signature accent of a community preset; None keeps the user's accent.
+    pub accent: Option<u32>,
+}
+
+const fn community(key: &'static str, name: &'static str, dark: bool, colors: [u32; 6], accent: u32) -> Preset {
+    Preset { key, name, dark, colors, community: true, accent: Some(accent) }
 }
 
 pub const PRESETS: &[Preset] = &[
-    Preset { key: "carbon", name: "Карбон", dark: true, colors: crate::design::tokens::DesignTokens::CARBON.legacy_six() },
-    Preset { key: "slate", name: "Сланцевая", dark: true, colors: [0x16181d, 0x1e2128, 0xe6e9ef, 0x8e95a5, 0x2c313c, 0x282d37] },
-    Preset { key: "graphite", name: "Графит", dark: true, colors: [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x9ea1a6, 0x393b40, 0x35373b] },
-    Preset { key: "midnight", name: "Полночь", dark: true, colors: [0x101622, 0x172030, 0xe4e9f2, 0x93a1b7, 0x263248, 0x1e293d] },
-    Preset { key: "oled", name: "Чёрная", dark: true, colors: [0x000000, 0x0a0a0a, 0xe5e5e5, 0x8a8a8a, 0x1f1f1f, 0x1a1a1a] },
-    Preset { key: "forest", name: "Лес", dark: true, colors: [0x15201b, 0x1b2a23, 0xdce8e0, 0x8aa396, 0x2a3d33, 0x24362d] },
-    Preset { key: "coffee", name: "Кофе", dark: true, colors: [0x211b17, 0x2b231e, 0xece3da, 0xa3958a, 0x3d322b, 0x372d26] },
-    Preset { key: "plum", name: "Слива", dark: true, colors: [0x1d1724, 0x261e30, 0xe9e1f2, 0x9d90ad, 0x382c46, 0x31263e] },
-    Preset { key: "paper", name: "Бумага", dark: false, colors: [0xfbf7ef, 0xf2ecdf, 0x2b2620, 0x6d6255, 0xe0d7c5, 0xe9e1d1] },
-    Preset { key: "frost", name: "Иней", dark: false, colors: [0xf7f9fc, 0xeef2f8, 0x1e2633, 0x5e687d, 0xd9e0ea, 0xe3e9f2] },
-    Preset { key: "mint", name: "Мята", dark: false, colors: [0xf5fbf8, 0xe9f5ef, 0x1d2a24, 0x546f62, 0xd3e6dc, 0xdeefe6] },
-    Preset { key: "contrast", name: "Контрастная", dark: false, colors: [0xffffff, 0xf0f0f0, 0x000000, 0x3a3a3a, 0x8a8a8a, 0xdcdcdc] },
+    Preset { key: "carbon", name: "Карбон", dark: true, colors: crate::design::tokens::DesignTokens::CARBON.legacy_six(), community: false, accent: None },
+    Preset { key: "slate", name: "Сланцевая", dark: true, colors: [0x16181d, 0x1e2128, 0xe6e9ef, 0x8e95a5, 0x2c313c, 0x282d37], community: false, accent: None },
+    Preset { key: "graphite", name: "Графит", dark: true, colors: [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x9ea1a6, 0x393b40, 0x35373b], community: false, accent: None },
+    Preset { key: "midnight", name: "Полночь", dark: true, colors: [0x101622, 0x172030, 0xe4e9f2, 0x93a1b7, 0x263248, 0x1e293d], community: false, accent: None },
+    Preset { key: "oled", name: "Чёрная", dark: true, colors: [0x000000, 0x0a0a0a, 0xe5e5e5, 0x8a8a8a, 0x1f1f1f, 0x1a1a1a], community: false, accent: None },
+    Preset { key: "forest", name: "Лес", dark: true, colors: [0x15201b, 0x1b2a23, 0xdce8e0, 0x8aa396, 0x2a3d33, 0x24362d], community: false, accent: None },
+    Preset { key: "coffee", name: "Кофе", dark: true, colors: [0x211b17, 0x2b231e, 0xece3da, 0xa3958a, 0x3d322b, 0x372d26], community: false, accent: None },
+    Preset { key: "plum", name: "Слива", dark: true, colors: [0x1d1724, 0x261e30, 0xe9e1f2, 0x9d90ad, 0x382c46, 0x31263e], community: false, accent: None },
+    Preset { key: "paper", name: "Бумага", dark: false, colors: [0xfbf7ef, 0xf2ecdf, 0x2b2620, 0x6d6255, 0xe0d7c5, 0xe9e1d1], community: false, accent: None },
+    Preset { key: "frost", name: "Иней", dark: false, colors: [0xf7f9fc, 0xeef2f8, 0x1e2633, 0x5e687d, 0xd9e0ea, 0xe3e9f2], community: false, accent: None },
+    Preset { key: "mint", name: "Мята", dark: false, colors: [0xf5fbf8, 0xe9f5ef, 0x1d2a24, 0x546f62, 0xd3e6dc, 0xdeefe6], community: false, accent: None },
+    Preset { key: "contrast", name: "Контрастная", dark: false, colors: [0xffffff, 0xf0f0f0, 0x000000, 0x3a3a3a, 0x8a8a8a, 0xdcdcdc], community: false, accent: None },
+    // Community dark themes.
+    community("catppuccin-mocha", "Catppuccin Mocha", true, [0x1e1e2e, 0x181825, 0xcdd6f4, 0xa6adc8, 0x45475a, 0x313244], 0x89b4fa),
+    community("catppuccin-macchiato", "Catppuccin Macchiato", true, [0x24273a, 0x1e2030, 0xcad3f5, 0xa5adcb, 0x494d64, 0x363a4f], 0x8aadf4),
+    community("catppuccin-frappe", "Catppuccin Frappé", true, [0x303446, 0x292c3c, 0xc6d0f5, 0xb5bfe2, 0x51576d, 0x414559], 0x8da4e2),
+    community("tokyo-night", "Tokyo Night", true, [0x1a1b26, 0x16161e, 0xc0caf5, 0xa9b1d6, 0x3b4261, 0x292e42], 0x7aa2f7),
+    community("tokyo-night-storm", "Tokyo Night Storm", true, [0x24283b, 0x1f2335, 0xc0caf5, 0xa9b1d6, 0x3b4261, 0x292e42], 0x7aa2f7),
+    community("dracula", "Dracula", true, [0x282a36, 0x21222c, 0xf8f8f2, 0xbdc1d8, 0x44475a, 0x343746], 0xbd93f9),
+    community("nord", "Nord", true, [0x2e3440, 0x292e39, 0xeceff4, 0xb8c0cc, 0x434c5e, 0x3b4252], 0x88c0d0),
+    community("gruvbox-dark", "Gruvbox Dark", true, [0x282828, 0x1d2021, 0xebdbb2, 0xbdae93, 0x504945, 0x3c3836], 0xfabd2f),
+    community("one-dark", "One Dark", true, [0x282c34, 0x21252b, 0xabb2bf, 0x9da5b4, 0x3e4451, 0x2c313a], 0x61afef),
+    community("rose-pine", "Rosé Pine", true, [0x191724, 0x1f1d2e, 0xe0def4, 0x908caa, 0x403d52, 0x26233a], 0xc4a7e7),
+    community("rose-pine-moon", "Rosé Pine Moon", true, [0x232136, 0x2a273f, 0xe0def4, 0xa5a1bd, 0x44415a, 0x393552], 0xc4a7e7),
+    community("kanagawa", "Kanagawa", true, [0x1f1f28, 0x16161d, 0xdcd7ba, 0xb3b0a0, 0x54546d, 0x2a2a37], 0x7e9cd8),
+    community("everforest-dark", "Everforest Dark", true, [0x2d353b, 0x232a2e, 0xd3c6aa, 0xaab5ac, 0x475258, 0x343f44], 0xa7c080),
+    community("solarized-dark", "Solarized Dark", true, [0x002b36, 0x073642, 0xeee8d5, 0x9aa8a8, 0x586e75, 0x0b3a46], 0x268bd2),
+    community("monokai-pro", "Monokai Pro", true, [0x2d2a2e, 0x221f22, 0xfcfcfa, 0xb5b0b8, 0x403e41, 0x363337], 0xffd866),
+    community("ayu-dark", "Ayu Dark", true, [0x0b0e14, 0x0d1017, 0xbfbdb6, 0x9da3ae, 0x1f2430, 0x1a1f29], 0xe6b450),
+    community("ayu-mirage", "Ayu Mirage", true, [0x1f2430, 0x171b24, 0xcccac2, 0x9da3ae, 0x2d3441, 0x242936], 0xffcc66),
+    community("github-dark", "GitHub Dark", true, [0x0d1117, 0x161b22, 0xc9d1d9, 0x8b949e, 0x30363d, 0x1f242c], 0x58a6ff),
+    community("flexoki-dark", "Flexoki Dark", true, [0x100f0f, 0x1c1b1a, 0xcecdc3, 0x9f9d96, 0x343331, 0x282726], 0x4385be),
+    community("vesper", "Vesper", true, [0x101010, 0x161616, 0xffffff, 0xa0a0a0, 0x2c2c2c, 0x1f1f1f], 0xffc799),
+    // Community light themes.
+    community("catppuccin-latte", "Catppuccin Latte", false, [0xeff1f5, 0xe6e9ef, 0x4c4f69, 0x5c5f77, 0xbcc0cc, 0xdce0e8], 0x1e66f5),
+    community("tokyo-night-day", "Tokyo Night Day", false, [0xe1e2e7, 0xd5d6db, 0x24325f, 0x49537d, 0xb4b5be, 0xc8cad4], 0x2e7de9),
+    community("nord-light", "Nord Light", false, [0xeceff4, 0xe5e9f0, 0x2e3440, 0x4c566a, 0xd8dee9, 0xd8dee9], 0x5e81ac),
+    community("gruvbox-light", "Gruvbox Light", false, [0xfbf1c7, 0xf2e5bc, 0x3c3836, 0x504945, 0xd5c4a1, 0xebdbb2], 0xb57614),
+    community("one-light", "One Light", false, [0xfafafa, 0xf0f0f0, 0x383a42, 0x5f626d, 0xd4d4d4, 0xe5e5e6], 0x4078f2),
+    community("rose-pine-dawn", "Rosé Pine Dawn", false, [0xfaf4ed, 0xfffaf3, 0x575279, 0x625e7a, 0xdfdad9, 0xf2e9e1], 0x907aa9),
+    community("everforest-light", "Everforest Light", false, [0xfdf6e3, 0xf4f0d9, 0x3d4a4f, 0x56656d, 0xe0dcc7, 0xefebd4], 0x8da101),
+    community("solarized-light", "Solarized Light", false, [0xfdf6e3, 0xeee8d5, 0x073642, 0x4a6067, 0xd3cbb7, 0xe7e0cd], 0x268bd2),
+    community("ayu-light", "Ayu Light", false, [0xfafafa, 0xf3f4f5, 0x5c6166, 0x61666b, 0xd8dbde, 0xeceef0], 0xff9940),
+    community("github-light", "GitHub Light", false, [0xffffff, 0xf6f8fa, 0x24292f, 0x57606a, 0xd0d7de, 0xeaeef2], 0x0969da),
+    community("flexoki-light", "Flexoki Light", false, [0xfffcf0, 0xf2f0e5, 0x100f0f, 0x5c5b57, 0xd8d3c3, 0xe6e4d9], 0x4385be),
 ];
 
 pub fn preset(key: &str) -> Option<&'static Preset> {
@@ -223,6 +264,340 @@ pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
     Ok(UserTheme { name, dark, colors, accent, states: None })
 }
 
+/// Maximum size of a text theme file read from disk.
+const MAX_THEME_TEXT: u64 = 256 * 1024;
+/// Maximum size of a Telegram `.tdesktop-theme` archive read from disk.
+const MAX_THEME_ARCHIVE: u64 = 32 * 1024 * 1024;
+
+fn hex_rgb(text: &str) -> Result<u32, String> {
+    let hex = text.trim().trim_start_matches('#');
+    if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("bad color {text:?}"));
+    }
+    u32::from_str_radix(&hex[..6], 16).map_err(|_| format!("bad color {text:?}"))
+}
+
+fn blend_u32(a: u32, b: u32, t: f32) -> u32 {
+    rgb_u32(mix(color(a), color(b), t))
+}
+
+fn clean_name(raw: &str) -> Result<String, String> {
+    let name: String = raw.trim().chars().take(40).collect();
+    if name.is_empty() {
+        Err("theme has no name".into())
+    } else {
+        Ok(name)
+    }
+}
+
+/// Builds a theme from whatever roles were found, deriving safe fallbacks.
+fn fill_theme(name: String, dark: bool, given: [Option<u32>; 6], accent: Option<u32>) -> UserTheme {
+    let defaults = PRESETS
+        .iter()
+        .find(|p| p.dark == dark && !p.community)
+        .map(|p| p.colors)
+        .unwrap_or([0x1e1e1e, 0x2a2a2a, 0xeeeeee, 0xaaaaaa, 0x444444, 0x333333]);
+    let toward = if dark { 0xffffff } else { 0x000000 };
+    let bg = given[0].unwrap_or(defaults[0]);
+    let mut panel = given[1].unwrap_or_else(|| blend_u32(bg, toward, 0.05));
+    if panel == bg {
+        panel = blend_u32(bg, toward, 0.09);
+    }
+    let fg = given[2].unwrap_or(defaults[2]);
+    let muted = given[3].unwrap_or_else(|| blend_u32(fg, bg, 0.25));
+    let border = given[4].unwrap_or_else(|| blend_u32(panel, fg, 0.18));
+    let mut hover = given[5].unwrap_or_else(|| blend_u32(panel, fg, 0.07));
+    if hover == bg || hover == panel {
+        hover = blend_u32(panel, fg, 0.14);
+    }
+    if hover == bg || hover == panel {
+        hover = defaults[5];
+    }
+    UserTheme {
+        name,
+        dark,
+        colors: [bg, panel, fg, muted, border, hover],
+        accent,
+        states: None,
+    }
+}
+
+fn style_color(style: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<Option<u32>, String> {
+    match style.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(hex_rgb(s)?)),
+        Some(_) => Err("color is not a string".into()),
+    }
+}
+
+/// Parses a Zed JSON theme file (one or several themes in `"themes"`).
+pub fn parse_zed_themes(text: &str) -> Result<Vec<UserTheme>, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let list = v.get("themes").and_then(|t| t.as_array()).ok_or("no \"themes\" array")?;
+    if list.is_empty() {
+        return Err("no themes in file".into());
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let raw_name = item
+            .get("name")
+            .and_then(|n| n.as_str())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .ok_or("no \"name\"")?;
+        let name = clean_name(raw_name)?;
+        let style = item.get("style").and_then(|s| s.as_object()).ok_or("theme has no \"style\"")?;
+        let bg = style_color(style, "background")?;
+        let panel = match style_color(style, "surface.background")? {
+            Some(c) => Some(c),
+            None => match style_color(style, "panel.background")? {
+                Some(c) => Some(c),
+                None => style_color(style, "elevated_surface.background")?,
+            },
+        };
+        let fg = style_color(style, "text")?;
+        let muted = style_color(style, "text.muted")?;
+        let border = style_color(style, "border")?;
+        let hover = style_color(style, "element.hover")?;
+        let accent = match style_color(style, "text.accent")? {
+            Some(c) => Some(c),
+            None => style_color(style, "element.selected")?,
+        };
+        let dark = match item.get("appearance").and_then(|a| a.as_str()) {
+            Some("dark") => true,
+            Some("light") => false,
+            Some(_) => return Err("appearance must be dark or light".into()),
+            None => bg.map(|b| crate::design::tokens::relative_luminance(b) < 0.5).unwrap_or(true),
+        };
+        out.push(fill_theme(name, dark, [bg, panel, fg, muted, border, hover], accent));
+    }
+    Ok(out)
+}
+
+fn strip_palette_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let (mut block, mut line) = (false, false);
+    while let Some(c) = chars.next() {
+        if block {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                block = false;
+            }
+            continue;
+        }
+        if line {
+            if c == '\n' {
+                line = false;
+                out.push(c);
+            }
+            continue;
+        }
+        if c == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    line = true;
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    block = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn parse_palette_entries(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let clean = strip_palette_comments(text);
+    for stmt in clean.split(';') {
+        let stmt = stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = stmt.split_once(':') {
+            let (k, v) = (k.trim(), v.trim());
+            if !k.is_empty() && !v.is_empty() {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn resolve_palette(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+    stack: &mut Vec<String>,
+) -> Option<u32> {
+    let value = map.get(key)?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(rgb) = hex_rgb(value) {
+        return Some(rgb);
+    }
+    if value.starts_with('#') || stack.len() >= 32 || stack.iter().any(|k| k == key) {
+        return None;
+    }
+    if !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    stack.push(key.to_string());
+    let out = resolve_palette(map, value, stack);
+    stack.pop();
+    out
+}
+
+fn pick_palette(map: &std::collections::HashMap<String, String>, keys: &[&str]) -> Option<u32> {
+    for k in keys {
+        if map.contains_key(*k) {
+            let mut stack = Vec::new();
+            if let Some(c) = resolve_palette(map, k, &mut stack) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// Parses a Telegram Desktop `.tdesktop-palette` / `colors.tdesktop-theme` text.
+pub fn parse_tdesktop_palette(name: &str, text: &str) -> Result<UserTheme, String> {
+    let name = clean_name(name)?;
+    let map = parse_palette_entries(text);
+    if map.is_empty() {
+        return Err("no colors in palette".into());
+    }
+    let bg = pick_palette(&map, &["windowBg", "dialogsBg"]);
+    let dark = bg.map(|c| crate::design::tokens::relative_luminance(c) < 0.5).unwrap_or(true);
+    let panel = pick_palette(&map, &["dialogsBg", "sideBarBg", "titleBg"]);
+    let fg = pick_palette(&map, &["windowFg", "dialogsNameFg"]);
+    let muted = pick_palette(&map, &["windowSubTextFg", "dialogsTextFg"]);
+    let border = pick_palette(&map, &["dialogsDividerFg", "shadowFg", "windowBgRipple"]);
+    let hover = pick_palette(&map, &["windowBgOver", "dialogsBgOver"]);
+    let accent = pick_palette(&map, &["windowActiveTextFg", "activeButtonBg", "dialogsBgActive"]);
+    if [bg, panel, fg, muted, border, hover, accent].iter().all(|c| c.is_none()) {
+        return Err("no known colors".into());
+    }
+    Ok(fill_theme(name, dark, [bg, panel, fg, muted, border, hover], accent))
+}
+
+/// Parses a Telegram Desktop `.tdesktop-theme` ZIP archive (only its small
+/// colours text file is read; wallpapers are skipped).
+pub fn parse_tdesktop_theme_zip(name: &str, bytes: &[u8]) -> Result<UserTheme, String> {
+    use std::io::Read as _;
+    const MAX_TEXT: u64 = 2 * 1024 * 1024;
+    let mut arc = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let (mut theme_idx, mut palette_idx) = (None, None);
+    for i in 0..arc.len() {
+        let entry = arc.by_index(i).map_err(|e| e.to_string())?;
+        let path = entry.name().map_err(|e| e.to_string())?.replace('\\', "/");
+        let base = path.rsplit('/').next().unwrap_or(&path).to_ascii_lowercase();
+        if base == "colors.tdesktop-theme" {
+            theme_idx = Some(i);
+            break;
+        }
+        if palette_idx.is_none() && base.ends_with(".tdesktop-palette") {
+            palette_idx = Some(i);
+        }
+    }
+    let idx = theme_idx.or(palette_idx).ok_or("no colors file in theme archive")?;
+    let entry = arc.by_index(idx).map_err(|e| e.to_string())?;
+    if entry.size() > MAX_TEXT {
+        return Err("colors file is too large".into());
+    }
+    let mut buf = Vec::new();
+    entry.take(MAX_TEXT + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_TEXT {
+        return Err("colors file is too large".into());
+    }
+    let text = String::from_utf8_lossy(&buf);
+    parse_tdesktop_palette(name, &text)
+}
+
+/// Parses a Telegram Android `.attheme` file (`key=signed_i32_argb` lines).
+pub fn parse_attheme(name: &str, text: &str) -> Result<UserTheme, String> {
+    let name = clean_name(name)?;
+    let mut map: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        let v = v.trim().trim_end_matches(';').trim();
+        let token = v.split_whitespace().next().unwrap_or("");
+        let argb = match token.parse::<i32>() {
+            Ok(n) => n as u32,
+            Err(_) => match token.parse::<u32>() {
+                Ok(n) => n,
+                Err(_) => continue,
+            },
+        };
+        if !key.is_empty() {
+            map.insert(key.to_string(), argb & 0x00ff_ffff);
+        }
+    }
+    let pick = |keys: &[&str]| keys.iter().find_map(|k| map.get(*k).copied());
+    let bg = pick(&["windowBackgroundWhite"]);
+    let dark = bg.map(|c| crate::design::tokens::relative_luminance(c) < 0.5).unwrap_or(true);
+    let panel = pick(&["windowBackgroundGray", "actionBarDefault"]);
+    let fg = pick(&["windowBackgroundWhiteBlackText"]);
+    let muted = pick(&["windowBackgroundWhiteGrayText"]);
+    let border = pick(&["divider"]);
+    let hover = pick(&["listSelectorSDK21"]);
+    let accent = pick(&["windowBackgroundWhiteBlueText4", "actionBarDefault"]);
+    if [bg, panel, fg, muted, border, hover, accent].iter().all(|c| c.is_none()) {
+        return Err("no known Android theme colors".into());
+    }
+    Ok(fill_theme(name, dark, [bg, panel, fg, muted, border, hover], accent))
+}
+
+fn parse_json_themes(text: &str) -> Result<Vec<UserTheme>, String> {
+    match parse_theme(text) {
+        Ok(t) => Ok(vec![t]),
+        Err(native) => match parse_zed_themes(text) {
+            Ok(list) if !list.is_empty() => Ok(list),
+            Ok(_) => Err(native),
+            Err(zed) => Err(if text.contains("\"themes\"") { zed } else { native }),
+        },
+    }
+}
+
+fn read_text_limited(path: &std::path::Path, max: u64) -> Result<String, String> {
+    let bytes = crate::util::read_limited(path, max)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_theme_path(path: &std::path::Path, ext: &str, stem: &str) -> Result<Vec<UserTheme>, String> {
+    match ext {
+        "json" => {
+            let text = read_text_limited(path, crate::design::tokens::MAX_THEME_FILE_BYTES as u64)?;
+            parse_json_themes(&text)
+        }
+        "tdesktop-palette" => {
+            let text = read_text_limited(path, MAX_THEME_TEXT)?;
+            parse_tdesktop_palette(stem, &text).map(|t| vec![t])
+        }
+        "attheme" => {
+            let text = read_text_limited(path, MAX_THEME_TEXT)?;
+            parse_attheme(stem, &text).map(|t| vec![t])
+        }
+        "tdesktop-theme" => {
+            let bytes = crate::util::read_limited(path, MAX_THEME_ARCHIVE)?;
+            parse_tdesktop_theme_zip(stem, &bytes).map(|t| vec![t])
+        }
+        _ => Err("unsupported theme file".into()),
+    }
+}
+
 /// Reads the themes folder into the list `user_themes` returns; the result is
 /// one short line per invalid file.
 pub fn scan_user() -> Vec<String> {
@@ -230,28 +605,22 @@ pub fn scan_user() -> Vec<String> {
     if let Some(entries) = user_dir().and_then(|d| std::fs::read_dir(d).ok()) {
         for e in entries.flatten().take(200) {
             let path = e.path();
-            if path.extension().is_none_or(|x| x != "json") {
+            let ext = path.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if !matches!(ext.as_str(), "json" | "tdesktop-theme" | "tdesktop-palette" | "attheme") {
                 continue;
             }
             let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let text = match std::fs::metadata(&path) {
-                Ok(m) if !m.is_file() => Err("not a file".to_string()),
-                Ok(m) if m.len() > 64 * 1024 => Err("file too large".to_string()),
-                Ok(_) => {
-                    use std::io::Read;
-                    let mut t = String::new();
-                    std::fs::File::open(&path)
-                        .and_then(|f| f.take(64 * 1024 + 1).read_to_string(&mut t))
-                        .map_err(|e| e.to_string())
-                        .and_then(|_| if t.len() > 64 * 1024 { Err("file too large".to_string()) } else { Ok(t) })
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Theme");
+            match parse_theme_path(&path, &ext, stem) {
+                Ok(list) => {
+                    for t in list {
+                        if found.iter().any(|f| f.name == t.name && f.dark == t.dark) {
+                            errors.push(format!("{fname}: duplicate name"));
+                        } else {
+                            found.push(t);
+                        }
+                    }
                 }
-                Err(e) => Err(e.to_string()),
-            };
-            match text.and_then(|t| parse_theme(&t)) {
-                Ok(t) if found.iter().any(|f| f.name == t.name && f.dark == t.dark) => {
-                    errors.push(format!("{fname}: duplicate name"))
-                }
-                Ok(t) => found.push(t),
                 Err(why) => errors.push(format!("{fname}: {why}")),
             }
         }
@@ -262,6 +631,56 @@ pub fn scan_user() -> Vec<String> {
         *u = found;
     }
     errors
+}
+
+fn default_accent(dark: bool) -> u32 {
+    if dark { 0x3b82f6 } else { 0x2563eb }
+}
+
+fn save_imported(dir: &std::path::Path, theme: &UserTheme) -> Result<UserTheme, String> {
+    let mut t = theme.clone();
+    let mut name = t.name.clone();
+    let mut n = 1;
+    let path = loop {
+        let path = dir.join(format!("{}.json", file_stem(&name)));
+        if !path.exists() {
+            t.name = name;
+            break path;
+        }
+        let same = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| parse_theme(&s).ok())
+            .is_some_and(|e| e.name == t.name && e.dark == t.dark);
+        if same {
+            t.name = name;
+            break path;
+        }
+        n += 1;
+        if n > 99 {
+            return Err("too many themes with the same name".into());
+        }
+        let base: String = t.name.chars().take(36).collect();
+        name = format!("{base} ({n})");
+    };
+    let accent = t.accent.unwrap_or_else(|| default_accent(t.dark));
+    let json = theme_json(&t.name, t.dark, t.colors, accent, t.states);
+    crate::util::write_bytes_atomic(&path, json.as_bytes(), false).map_err(|e| e.to_string())?;
+    Ok(t)
+}
+
+/// Imports a `.json` (FolderFox or Zed), `.tdesktop-theme`, `.tdesktop-palette`
+/// or `.attheme` file into the user themes folder and rescans it.
+pub fn import_file(path: &std::path::Path) -> Result<Vec<UserTheme>, String> {
+    let ext = path.extension().map(|x| x.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let stem = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).unwrap_or("Theme");
+    let parsed = parse_theme_path(path, &ext, stem)?;
+    let dir = user_dir().ok_or("no config dir")?;
+    let mut written = Vec::new();
+    for theme in &parsed {
+        written.push(save_imported(&dir, theme)?);
+    }
+    let _ = scan_user();
+    Ok(written)
 }
 
 /// User themes of a mode, from the last scan.
@@ -397,6 +816,160 @@ mod tests {
         let t = parse_theme(&theme_json("My", true, colors, 0x112233, None)).unwrap();
         assert_eq!((t.colors, t.accent, t.name.as_str()), (colors, Some(0x112233), "My"));
         assert_eq!(file_stem("a/b:c"), "a_b_c");
+    }
+
+    #[test]
+    fn all_presets_have_readable_foreground() {
+        for p in PRESETS {
+            let [bg, panel, fg, _, _, hover] = p.colors;
+            for (surface, what) in [(bg, "background"), (panel, "panel"), (hover, "hover")] {
+                let r = crate::design::tokens::contrast_ratio(fg, surface);
+                assert!(r >= 4.5, "{}: fg on {what} is {r:.2}", p.key);
+            }
+            assert!(bg != panel && panel != hover && bg != hover, "{}: surfaces are not distinct", p.key);
+        }
+        assert!(PRESETS.iter().any(|p| p.community && p.dark));
+        assert!(PRESETS.iter().any(|p| p.community && !p.dark));
+    }
+
+    #[test]
+    fn zed_json_imports_dark_and_light_themes() {
+        let text = r##"{
+            "themes": [
+                {"name":"Zed Dark","appearance":"dark","style":{
+                    "background":"#1e1e2e","surface.background":"#181825","text":"#cdd6f4",
+                    "text.muted":"#a6adc8","border":"#45475a","element.hover":"#313244","text.accent":"#89b4fa"
+                }},
+                {"name":"Zed Light","appearance":"light","style":{
+                    "background":"#fafafa","panel.background":"#f0f0f0ff","text":"#383a42",
+                    "text.muted":"#5f626d","border":"#d4d4d4","element.hover":"#e5e5e6","element.selected":"#4078f2"
+                }},
+                {"name":"Minimal","appearance":"dark","style":{"background":"#101010"}}
+            ]
+        }"##;
+        let list = parse_zed_themes(text).unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(list[0].dark && !list[1].dark && list[2].dark);
+        assert_eq!(list[0].colors, [0x1e1e2e, 0x181825, 0xcdd6f4, 0xa6adc8, 0x45475a, 0x313244]);
+        assert_eq!(list[0].accent, Some(0x89b4fa));
+        assert_eq!(list[1].colors[1], 0xf0f0f0);
+        assert_eq!(list[1].accent, Some(0x4078f2));
+        assert_eq!(list[2].colors[0], 0x101010);
+        assert_ne!(list[2].colors[1], list[2].colors[0]);
+        assert_eq!(list[2].accent, None);
+        assert!(parse_zed_themes(r#"{"themes":[]}"#).is_err());
+        assert!(parse_zed_themes(r#"{"themes":[{"name":"A","appearance":"grey","style":{}}]}"#).is_err());
+    }
+
+    #[test]
+    fn tdesktop_palette_imports_hex_refs_and_cycles() {
+        let text = r#"
+            // line comment
+            windowBg: #1c2733;
+            dialogsBg: base;
+            sideBarBg: #202b36;
+            base: #17212b;
+            windowFg: #ffffff;
+            windowSubTextFg: #a0b0c0;
+            dialogsDividerFg: #2f3b47;
+            windowBgOver: #202b36aa;
+            windowActiveTextFg: accent;
+            accent: #5288c1;
+            loopA: loopB;
+            loopB: loopA;
+            /* windowBg: #000000; */
+        "#;
+        let t = parse_tdesktop_palette("Telegram Dark", text).unwrap();
+        assert!(t.dark);
+        assert_eq!(t.colors[0], 0x1c2733);
+        assert_eq!(t.colors[1], 0x17212b);
+        assert_eq!(t.colors[2], 0xffffff);
+        assert_eq!(t.colors[3], 0xa0b0c0);
+        assert_eq!(t.colors[4], 0x2f3b47);
+        assert_eq!(t.colors[5], 0x202b36);
+        assert_eq!(t.accent, Some(0x5288c1));
+
+        let light = parse_tdesktop_palette(
+            "Telegram Light",
+            "windowBg: #f5f5f5; windowFg: #111111; windowSubTextFg: #555555;",
+        )
+        .unwrap();
+        assert!(!light.dark && light.colors[0] == 0xf5f5f5 && light.colors[2] == 0x111111);
+
+        let cyclic = parse_tdesktop_palette(
+            "Cycle",
+            "windowBg: #101010; windowFg: loopA; loopA: loopB; loopB: loopA;",
+        )
+        .unwrap();
+        assert_eq!(cyclic.colors[0], 0x101010);
+        assert!(parse_tdesktop_palette("Empty", "just: nothing;").is_err());
+    }
+
+    #[test]
+    fn tdesktop_theme_zip_reads_colors_only() {
+        use std::io::Write as _;
+        let make = |entries: &[(&str, &[u8])]| {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut w = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                for (name, bytes) in entries {
+                    w.start_file(*name, opts).unwrap();
+                    w.write_all(bytes).unwrap();
+                }
+                w.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        let colors = b"windowBg: #101820; dialogsBg: #0c1218; windowFg: #f0f0f0; \
+            windowSubTextFg: #b0b8c0; windowBgOver: #1a2430; windowActiveTextFg: #58a6ff;";
+        let bytes = make(&[("background.jpg", &[0u8; 4096]), ("colors.tdesktop-theme", colors)]);
+        let t = parse_tdesktop_theme_zip("Telegram Night", &bytes).unwrap();
+        assert_eq!(t.name, "Telegram Night");
+        assert!(t.dark);
+        assert_eq!(t.colors[0], 0x101820);
+        assert_eq!(t.colors[1], 0x0c1218);
+        assert_eq!(t.colors[2], 0xf0f0f0);
+        assert_eq!(t.colors[3], 0xb0b8c0);
+        assert_eq!(t.colors[5], 0x1a2430);
+        assert_eq!(t.accent, Some(0x58a6ff));
+
+        let palette = make(&[("colors.tdesktop-palette", b"windowBg: #fafafa; windowFg: #111111;")]);
+        let t = parse_tdesktop_theme_zip("Telegram Day", &palette).unwrap();
+        assert!(!t.dark && t.colors[0] == 0xfafafa);
+        assert!(parse_tdesktop_theme_zip("Empty", &make(&[("readme.txt", b"x")])).is_err());
+    }
+
+    #[test]
+    fn attheme_imports_signed_argb_colors() {
+        let dark = "\
+windowBackgroundWhite=-15066598
+actionBarDefault=-14013910
+windowBackgroundWhiteBlackText=-2039584
+windowBackgroundWhiteGrayText=-6250336
+divider=-13421773
+listSelectorSDK21=-13619152
+windowBackgroundWhiteBlueText4=-10967297
+";
+        let t = parse_attheme("Android Dark", dark).unwrap();
+        assert!(t.dark);
+        assert_eq!(t.colors, [0x1a1a1a, 0x2a2a2a, 0xe0e0e0, 0xa0a0a0, 0x333333, 0x303030]);
+        assert_eq!(t.accent, Some(0x58a6ff));
+
+        let light = "\
+windowBackgroundWhite=-657931
+actionBarDefault=-11890462
+windowBackgroundWhiteBlackText=-15658735
+windowBackgroundWhiteGrayText=-11184811
+divider=-2236963
+listSelectorSDK21=-1513240
+windowBackgroundWhiteBlueText4=-14784779
+";
+        let t = parse_attheme("Android Light", light).unwrap();
+        assert!(!t.dark);
+        assert_eq!(t.colors, [0xf5f5f5, 0x4a90e2, 0x111111, 0x555555, 0xdddddd, 0xe8e8e8]);
+        assert_eq!(t.accent, Some(0x1e66f5));
+        assert!(parse_attheme("Empty", "unknown=1").is_err());
     }
 
     #[test]

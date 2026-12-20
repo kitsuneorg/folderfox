@@ -86,6 +86,7 @@ enum Content {
     Video(VideoState),
     Document { doc: viewers::office::Doc, sheet: usize },
     Email(viewers::eml::ParsedEmail),
+    Torrent(viewers::torrent::TorrentInfo),
     /// Raw bytes of a local file as a hex + ASCII dump.
     Hex { text: SharedString, total: u64, truncated: bool },
     /// Explorer's preview handler, started at the next render (it needs the window).
@@ -170,6 +171,20 @@ struct VideoState {
     bar_box: Rc<std::cell::Cell<Bounds<Pixels>>>,
     scrubbing: bool,
     volume: f64,
+}
+
+/// Unix timestamp from a `.torrent` creation date, within a safe calendar range.
+fn torrent_time(secs: i64) -> Option<SystemTime> {
+    const MIN: i64 = -62_135_596_800;
+    const MAX: i64 = 253_402_300_799;
+    if !(MIN..=MAX).contains(&secs) {
+        return None;
+    }
+    if secs >= 0 {
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
+    } else {
+        SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
+    }
 }
 
 /// Volume of the last video, for the next one (0-100).
@@ -1389,6 +1404,15 @@ impl Preview {
                         this.set_content(Content::Email(email));
                         this.refresh_find(cx, false);
                     }
+                    Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
+                },
+                cx,
+            ),
+            Kind::Torrent => self.load(
+                true,
+                move || viewers::torrent::load(&path),
+                |this, loaded, _cx| match loaded {
+                    Ok(info) => this.set_content(Content::Torrent(info)),
                     Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
                 },
                 cx,
@@ -2619,11 +2643,11 @@ impl Render for Preview {
                             .pt_1()
                             .border_t_1()
                             .border_color(border)
-                            .child(div().text_xs().text_color(muted).truncate().child(format!(
+                            .child(div().text_xs().text_color(muted).truncate().child(fs::archive::single_line_name(&format!(
                                 "{}/{}",
                                 self.entry.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
                                 view.inner
-                            )))
+                            ))))
                             .when(!view.inner.is_empty(), |d| {
                                 let up = view.inner.rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
                                 d.child(
@@ -2649,7 +2673,8 @@ impl Render for Preview {
                                 };
                                 let is_dir = e.is_dir;
                                 let open_path = path.clone();
-                                let label: SharedString = e.name.clone().into();
+                                let shown_name = fs::archive::single_line_name(&e.name);
+                                let label: SharedString = shown_name.clone().into();
                                 let selected = view.selected == Some(i);
                                 h_flex()
                                     .id(("archive-row", i))
@@ -2665,7 +2690,7 @@ impl Render for Preview {
                                             .size_3()
                                             .text_color(muted),
                                     )
-                                    .child(div().flex_1().min_w_0().truncate().text_color(fg).child(e.name.clone()))
+                                    .child(div().flex_1().min_w_0().truncate().text_color(fg).child(shown_name))
                                     .when(!is_dir, |d| {
                                         let preview_path = open_path.clone();
                                         d.child(div().flex_shrink_0().text_color(muted).child(fs::format_size(e.size)))
@@ -2791,6 +2816,135 @@ impl Render for Preview {
                     .child(card)
                     .when_some(attachments, |d, a| d.child(a))
                     .child(body)
+                    .into_any_element()
+            }
+            Content::Torrent(info) => {
+                const ROWS: usize = 2000;
+                let mut rows: Vec<(&'static str, String)> = vec![
+                    (tr("Общий размер"), fs::format_size(info.total_size)),
+                    (tr("Файлов"), info.files.len().to_string()),
+                    (
+                        tr("Части"),
+                        format!("{} × {}", info.piece_count, fs::format_size(info.piece_length)),
+                    ),
+                ];
+                if let Some(created) = info
+                    .creation_date
+                    .and_then(torrent_time)
+                    .map(|t| fs::format_time(Some(t)))
+                    .filter(|s| !s.is_empty())
+                {
+                    rows.push((tr("Дата создания"), created));
+                }
+                if !info.created_by.is_empty() {
+                    rows.push((tr("Создано программой"), info.created_by.clone()));
+                }
+                if !info.comment.is_empty() {
+                    rows.push((tr("Комментарий"), info.comment.clone()));
+                }
+                if !info.trackers.is_empty() {
+                    let shown = info.trackers.iter().take(3).cloned().collect::<Vec<_>>().join("\n");
+                    let extra = info.trackers.len().saturating_sub(3);
+                    let text = if extra > 0 {
+                        format!("{shown}\n{}", trf("… и ещё {}", &[&extra]))
+                    } else {
+                        shown
+                    };
+                    rows.push((tr("Трекеры"), text));
+                }
+                let magnet = info.magnet.clone();
+                let mut card = v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(theme.secondary)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(fg)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(info.name.clone()),
+                            )
+                            .when(info.private, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(primary)
+                                        .text_color(theme.primary_foreground)
+                                        .text_xs()
+                                        .child(tr("Приватный")),
+                                )
+                            }),
+                    );
+                for (label, value) in rows {
+                    card = card.child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .text_xs()
+                            .child(div().w(crate::ui::s(88.)).flex_shrink_0().text_color(muted).child(label))
+                            .child(div().flex_1().min_w_0().text_color(fg).child(value)),
+                    );
+                }
+                card = card.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .child(div().w(crate::ui::s(88.)).flex_shrink_0().text_color(muted).child(tr("Инфо-хэш")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(fg)
+                                .child(info.info_hash.clone()),
+                        )
+                        .child(
+                            Button::new("torrent-copy-magnet")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .label(tr("Копировать magnet"))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(magnet.clone()));
+                                }),
+                        ),
+                );
+                let mut list = v_flex()
+                    .gap_0p5()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(border)
+                    .children(info.files.iter().take(ROWS).enumerate().map(|(i, file)| {
+                        h_flex()
+                            .id(("torrent-row", i))
+                            .gap_2()
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .child(Icon::new(IconName::File).size_3().text_color(muted))
+                            .child(div().flex_1().min_w_0().truncate().text_color(fg).child(file.path.clone()))
+                            .child(div().flex_shrink_0().text_color(muted).child(fs::format_size(file.size)))
+                    }));
+                if info.files.len() > ROWS {
+                    list = list.child(note(&trf("… и ещё {}", &[&(info.files.len() - ROWS)])));
+                }
+                v_flex()
+                    .gap_2()
+                    .w_full()
+                    .child(card)
+                    .child(list)
                     .into_any_element()
             }
             Content::Hex { text, total, truncated } => v_flex()
@@ -3013,7 +3167,7 @@ impl Render for Preview {
                     h_flex()
                         .gap_1()
                         .child(fold("fold-details", open, next, cx))
-                        .child(div().min_w_0().truncate().text_sm().text_color(fg).child(e.name.clone())),
+                        .child(div().min_w_0().truncate().text_sm().text_color(fg).child(fs::archive::single_line_name(&e.name))),
                 )
                 .when(open, |d| {
                     d.child(line(tr("Тип"), e.type_label()))
@@ -3023,7 +3177,7 @@ impl Render for Preview {
         });
 
         let back: Option<AnyElement> = self.back.as_ref().map(|(_, e, inner)| {
-            let label = if inner.is_empty() { e.name.clone() } else { format!("{}/{}", e.name, inner) };
+            let label = fs::archive::single_line_name(&if inner.is_empty() { e.name.clone() } else { format!("{}/{}", e.name, inner) });
             h_flex()
                 .id("preview-back")
                 .gap_2()
@@ -3222,14 +3376,14 @@ impl Render for Preview {
         if quick && fills {
             let has = info.is_some() || details.is_some();
             let below = v_flex().px_3().pb_2().gap_2().flex_shrink_0().children(info).children(details);
-            let content = div().flex_1().min_h_0().w_full().child(body);
+            let content = v_flex().flex_1().min_h_0().w_full().child(body);
             return crate::motion::fade("preview-in", root.overflow_hidden().child(content).when(has, |d| d.child(below)));
         }
         // Pictures, pages and the handler's window take the free height;
         // nothing scrolls. Text-like content scrolls inside a tracked body so
         // the find bar stays put and an external reload can keep the offset.
         let content = if fills {
-            div().flex_1().min_h_0().w_full().child(body).into_any_element()
+            v_flex().flex_1().min_h_0().w_full().child(body).into_any_element()
         } else {
             div()
                 .id("preview-scroll")
@@ -4993,6 +5147,18 @@ mod tests {
         assert_eq!(out[3].1.background_color, Some(blue));
         assert_eq!(out[4].1.background_color, None);
         assert_eq!(out[2].1.color, Some(blue));
+    }
+
+    #[test]
+    fn single_line_name_collapses_line_breaks() {
+        assert_eq!(fs::archive::single_line_name("one line"), "one line");
+        assert_eq!(fs::archive::single_line_name("a\nb"), "a b");
+        assert_eq!(fs::archive::single_line_name("a\r\nb"), "a b");
+        assert_eq!(fs::archive::single_line_name("a\n\nb"), "a b");
+        assert_eq!(fs::archive::single_line_name("a\tb"), "a b");
+        assert_eq!(fs::archive::single_line_name("a  \tb"), "a   b");
+        assert_eq!(fs::archive::single_line_name("\r\n"), " ");
+        assert_eq!(fs::archive::single_line_name("строка\nвторая"), "строка вторая");
     }
 
     #[test]

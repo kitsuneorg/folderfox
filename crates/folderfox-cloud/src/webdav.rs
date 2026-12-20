@@ -67,11 +67,44 @@ fn redirect_target(from: &Uri, location: &str) -> Option<Uri> {
     (secure && next.authority()? == authority && !authority.as_str().contains('@')).then_some(next)
 }
 
+/// Replaces the userinfo part of every URL in a message with `***` so a
+/// username or password typed into an endpoint never reaches an error text
+/// (and from there a log or report).
+fn redact_url_credentials(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .char_indices()
+            .find(|&(_, c)| {
+                c == '/' || c == '?' || c == '#' || c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .map_or(tail.len(), |(j, _)| j);
+        let authority = &tail[..end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("***");
+            out.push_str(&authority[at..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn dav_error(prefix: &str, e: impl std::fmt::Display) -> String {
+    redact_url_credentials(&format!("{prefix}: {e}"))
+}
+
 fn follow_redirects(
     url: &str,
     mut send: impl FnMut(&Uri) -> Result<Response<ureq::Body>, String>,
 ) -> Result<Response<ureq::Body>, String> {
-    let mut uri = url.parse::<Uri>().map_err(|e| format!("WebDAV build error: {e}"))?;
+    let mut uri = url.parse::<Uri>().map_err(|e| dav_error("WebDAV build error", e))?;
     for hop in 0..=5 {
         let response = send(&uri)?;
         if !response.status().is_redirection() {
@@ -190,15 +223,15 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
         }
         let req = builder
             .body(propfind_body)
-            .map_err(|e| format!("WebDAV build error: {e}"))?;
+            .map_err(|e| dav_error("WebDAV build error", e))?;
         agent
             .run(req)
-            .map_err(|e| format!("WebDAV PROPFIND error: {e}"))
+            .map_err(|e| dav_error("WebDAV PROPFIND error", e))
     })?;
     let xml = resp
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("WebDAV read error: {e}"))?;
+        .map_err(|e| dav_error("WebDAV read error", e))?;
     parse_multistatus(&xml, rel_path, &url_path(&url))
 }
 
@@ -273,15 +306,42 @@ pub fn parse_multistatus(xml: &str, rel_path: &str, self_path: &str) -> Result<V
         }
     }
 
-    let want = self_path.trim_matches('/');
-    let self_ix = raws
-        .iter()
-        .position(|r| url_path(&r.href) == want)
-        .or_else(|| raws.first().filter(|r| r.is_dir).map(|_| 0));
+    // `self_path` is already decoded (`url_path` of the asked URL); hrefs are
+    // decoded here, so scheme/host case, percent escapes and edge slashes do
+    // not matter.
+    let want = self_path.trim_matches('/').to_string();
+    let paths: Vec<String> = raws.iter().map(|r| url_path(&r.href)).collect();
+    let exact_self = |i: usize| paths[i] == want;
+    let has_exact_self = (0..raws.len()).any(&exact_self);
+    // Behind a reverse proxy the server may rewrite the href prefix, so the
+    // exact path does not match. The folder itself is still the collection
+    // whose path contains every other href (and it need not be the first
+    // response).
+    let prefix_self = if !has_exact_self && raws.len() > 1 {
+        (0..raws.len()).find(|&i| {
+            if !raws[i].is_dir || paths[i].is_empty() {
+                return false;
+            }
+            let p = paths[i].as_str();
+            raws.iter().enumerate().all(|(j, _)| {
+                j == i || {
+                    let o = paths[j].as_str();
+                    o.is_empty() || o == p || o.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+                }
+            })
+        })
+    } else {
+        None
+    };
+    // Last resort: a server that rewrites hrefs and sends a single answer,
+    // or whose collection href has a shape we cannot relate to the others.
+    // Dropping a leading folder response keeps every file.
+    let fallback_self = raws.first().filter(|r| r.is_dir).map(|_| 0);
+    let self_ix = prefix_self.or(fallback_self);
     let rel_prefix = rel_path.trim_matches('/');
     let mut entries = Vec::new();
     for (i, r) in raws.into_iter().enumerate() {
-        if Some(i) == self_ix {
+        if exact_self(i) || Some(i) == self_ix {
             continue;
         }
         let href = r.href.split(['?', '#']).next().unwrap_or("");
@@ -320,7 +380,7 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
         if let Some(auth) = auth_header(p) {
             req = req.header("Authorization", &auth);
         }
-        req.call().map_err(|e| format!("WebDAV GET error: {e}"))
+        req.call().map_err(|e| dav_error("WebDAV GET error", e))
     })?;
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -378,7 +438,7 @@ pub fn put(
             req = req.header("Authorization", &auth);
         }
         req.send(ureq::SendBody::from_reader(&mut reader)).map_err(|e| {
-            if progress.cancelled() { CANCELLED.into() } else { format!("WebDAV PUT error: {e}") }
+            if progress.cancelled() { CANCELLED.into() } else { dav_error("WebDAV PUT error", e) }
         })
     }).map(|_| ())
 }
@@ -399,10 +459,10 @@ fn dav_call(p: &CloudProfile, method: &str, url: &str, extra: &[(&str, String)])
         for (k, v) in extra {
             builder = builder.header(*k, v.as_str());
         }
-        let req = builder.body(()).map_err(|e| format!("WebDAV build error: {e}"))?;
+        let req = builder.body(()).map_err(|e| dav_error("WebDAV build error", e))?;
         agent
             .run(req)
-            .map_err(|e| format!("WebDAV {method} error: {e}"))
+            .map_err(|e| dav_error(&format!("WebDAV {method} error"), e))
     }).map(|_| ())
 }
 
@@ -644,5 +704,55 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert!(items[0].is_dir && items[0].name == "Photos");
         assert!(!items[1].is_dir && items[1].name == "hello world.txt" && items[1].size == 1234);
+    }
+
+    #[test]
+    fn self_entry_stays_out_with_trailing_slash_and_percent_encoding() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>HTTPS://Example.COM/dav/a%20b/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+          <d:response><d:href>/dav/a%20b/one.txt</d:href><d:propstat><d:prop><d:getcontentlength>1</d:getcontentlength></d:prop></d:propstat></d:response>
+          <d:response><d:href>/dav/a%20b</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+        </d:multistatus>"#;
+        let items = parse_multistatus(xml, "a b", "dav/a b").unwrap();
+        let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["one.txt"]);
+    }
+
+    #[test]
+    fn self_entry_stays_out_behind_a_rewritten_prefix() {
+        // The proxy rewrote the href prefix and the folder answer is not first.
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/proxy/team/x/one.txt</d:href><d:propstat><d:prop><d:getcontentlength>1</d:getcontentlength></d:prop></d:propstat></d:response>
+          <d:response><d:href>/proxy/team/x/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+          <d:response><d:href>/proxy/team/x/sub%20dir/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+        </d:multistatus>"#;
+        let items = parse_multistatus(xml, "x", "dav/x").unwrap();
+        let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["one.txt", "sub dir"]);
+        // A proxy that strips a prefix instead of adding one.
+        let stripped = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/x/one.txt</d:href><d:propstat><d:prop><d:getcontentlength>1</d:getcontentlength></d:prop></d:propstat></d:response>
+          <d:response><d:href>/x/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+        </d:multistatus>"#;
+        let items = parse_multistatus(stripped, "x", "dav/x").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "one.txt");
+    }
+
+    #[test]
+    fn credentials_in_urls_are_redacted_from_messages() {
+        assert_eq!(
+            redact_url_credentials("WebDAV PROPFIND error: https://alice:s3cret@dav.example/path?x=1 failed"),
+            "WebDAV PROPFIND error: https://***@dav.example/path?x=1 failed"
+        );
+        assert_eq!(
+            redact_url_credentials("http://user@host/a and https://u:p@h:8443/b"),
+            "http://***@host/a and https://***@h:8443/b"
+        );
+        let plain = "WebDAV GET error: https://dav.example/a b";
+        assert_eq!(redact_url_credentials(plain), plain);
+        let err = dav_error("WebDAV PUT error", "PUT https://user:pass@dav.example/f: 500");
+        assert!(!err.contains("user") && !err.contains("pass"), "{err}");
+        assert!(err.contains("https://***@dav.example/f"), "{err}");
     }
 }

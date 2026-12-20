@@ -2611,3 +2611,32 @@ Folder Time Machine использует теневые копии Windows (VSS 
 Закрыть панель	Close pane
 Устройство доступно только для чтения	The device is read-only
 Недостаточно места на устройстве	Not enough space on the device
+нет массива "themes"	no "themes" array
+в файле нет тем	no themes in file
+в теме нет "style"	theme has no "style"
+в теме нет имени	theme has no name
+"appearance" должно быть dark или light	appearance must be dark or light
+в палитре нет цветов	no colors in palette
+нет известных цветов	no known colors
+в архиве темы нет файла цветов	no colors file in theme archive
+файл цветов слишком большой	colors file is too large
+нет известных цветов темы Android	no known Android theme colors
+неподдерживаемый файл темы	unsupported theme file
+слишком много тем с одинаковым именем	too many themes with the same name
+Поиск темы…	Search themes…
+Сообщество	Community
+Пользовательские	User themes
+Импортировать…	Import…
+Импортировано тем: {}	Imported themes: {}
+Не удалось импортировать: {}	Could not import: {}
+Файл .torrent повреждён	The .torrent file is damaged
+Общий размер	Total size
+Файлов	Files
+Части	Pieces
+Дата создания	Creation date
+Создано программой	Created by
+Комментарий	Comment
+Трекеры	Trackers
+Приватный	Private
+Инфо-хэш	Info-hash
+Копировать magnet	Copy magnet

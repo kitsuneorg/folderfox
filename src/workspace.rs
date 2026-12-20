@@ -123,6 +123,10 @@ const SIDEBAR_W: f32 = 210.;
 const SIDEBAR_MIN_W: f32 = 170.;
 const PREVIEW_W: f32 = 320.;
 const PREVIEW_H: f32 = 280.;
+/// Height of the vertical tab list in the sidebar (design px).
+const VERTICAL_TABS_H: f32 = 220.;
+const VERTICAL_TABS_MIN_H: f32 = 80.;
+const VERTICAL_TABS_MAX_H: f32 = 520.;
 /// Width a file list wants before the sidebar folds and the preview moves.
 const PANE_MIN_W: f32 = 240.;
 /// Height the lists keep above a preview under them: side header, column
@@ -550,6 +554,10 @@ pub struct Workspace {
     /// The preview sits under the panes instead of on the right.
     preview_bottom: bool,
     preview_h: f32,
+    /// Height of the vertical tabs section in the sidebar, and the drag that
+    /// resizes it: pointer y and height at the start (design px).
+    vertical_tabs_h: f32,
+    vertical_tabs_drag: Option<(f32, f32)>,
     last_bounds: Option<[f32; 4]>,
     last_maximized: bool,
     /// Folders completing what is typed in the address bar, and the
@@ -1031,6 +1039,8 @@ impl Workspace {
             wide_preview_off: false,
             glass_seen: None,
             preview_h: PREVIEW_H,
+            vertical_tabs_h: VERTICAL_TABS_H,
+            vertical_tabs_drag: None,
             last_bounds: None,
             last_maximized: false,
             suggest: Vec::new(),
@@ -5827,6 +5837,19 @@ impl Workspace {
         cx.notify()
     }
 
+    fn on_drag_vertical_tabs(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((start_y, start)) = self.vertical_tabs_drag else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.vertical_tabs_drag = None;
+            cx.notify();
+            return;
+        }
+        let sc = crate::ui::scale();
+        let y = f32::from(ev.position.y);
+        self.vertical_tabs_h = (start + (y - start_y) / sc).clamp(VERTICAL_TABS_MIN_H, VERTICAL_TABS_MAX_H);
+        cx.notify()
+    }
+
     /// One side in dual mode: path strip (classic highlight or Canvas-First 2px top accent bar).
     fn render_side(&self, pane: &Entity<FilePane>, active: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -6687,8 +6710,11 @@ impl Render for Workspace {
             .when_some(self.hop_status_banner(cx), |root, banner| root.child(banner))
             // Full-window capture shield while dragging any splitter so fast
             // mouse motion never drops the drag or triggers pane hover work.
-            .when_some(self.dragging.map(|d| d.0), |root, which| {
-                let horizontal = which == Splitter::PreviewBottom;
+            .when(self.dragging.is_some() || self.vertical_tabs_drag.is_some(), |root| {
+                let horizontal = match self.dragging {
+                    Some((which, ..)) => which == Splitter::PreviewBottom,
+                    None => true,
+                };
                 root.child(
                     div()
                         .id("splitter-drag-shield")
@@ -6696,11 +6722,22 @@ impl Render for Workspace {
                         .inset_0()
                         .when(!horizontal, |d| d.cursor_col_resize())
                         .when(horizontal, |d| d.cursor_row_resize())
-                        .on_mouse_move(cx.listener(Self::on_drag_splitter))
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                            if this.vertical_tabs_drag.is_some() {
+                                this.on_drag_vertical_tabs(ev, cx);
+                            } else {
+                                this.on_drag_splitter(ev, window, cx);
+                            }
+                        }))
                         .on_mouse_up(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                if this.dragging.take().is_some() {
+                                let tabs_done = this.vertical_tabs_drag.take().is_some();
+                                let split_done = this.dragging.take().is_some();
+                                if tabs_done {
+                                    cx.notify();
+                                }
+                                if split_done {
                                     this.schedule_save(cx);
                                     cx.notify();
                                 }
@@ -6709,7 +6746,12 @@ impl Render for Workspace {
                         .on_mouse_up_out(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                if this.dragging.take().is_some() {
+                                let tabs_done = this.vertical_tabs_drag.take().is_some();
+                                let split_done = this.dragging.take().is_some();
+                                if tabs_done {
+                                    cx.notify();
+                                }
+                                if split_done {
                                     this.schedule_save(cx);
                                     cx.notify();
                                 }

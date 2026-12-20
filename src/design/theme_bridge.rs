@@ -26,7 +26,10 @@ pub fn apply_palette(t: &mut Theme, a: &Appearance, accent: Option<u32>) {
         themes::apply(t, base);
     }
 
-    let mut theme_accent = user.as_ref().and_then(|u| u.accent);
+    let mut theme_accent = user
+        .as_ref()
+        .and_then(|u| u.accent)
+        .or_else(|| builtin.and_then(|p| p.accent));
     if dark && key == Some("carbon") {
         let c = DesignTokens::CARBON;
         theme_accent = Some(c.accent);

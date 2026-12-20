@@ -3484,10 +3484,10 @@ impl FilePane {
         point(pos.x - b.origin.x - off.x, pos.y - b.origin.y - off.y)
     }
 
-    fn arm_band(&mut self, pos: Point<Pixels>, additive: bool) {
+    fn arm_band(&mut self, pos: Point<Pixels>, ctrl: bool, shift: bool) {
         let at = self.to_content(pos);
-        let base = if additive { self.selected.iter().cloned().collect() } else { HashSet::new() };
-        self.band = Some(Band { start: at, cur: at, base, live: false });
+        let base = self.selected.iter().cloned().collect();
+        self.band = Some(Band { start: at, cur: at, base, ctrl, shift, live: false });
     }
 
     fn drag_band(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -3556,14 +3556,14 @@ impl FilePane {
                 }
             }
         }
-        let mut sel = band.base;
-        for &r in &rows {
-            if let Some(e) = self.listing.entry(r)
-                && !is_parent_entry(e)
-            {
-                sel.insert(e.key());
-            }
-        }
+        let in_band: Vec<String> = rows
+            .iter()
+            .filter_map(|&r| {
+                let e = self.listing.entry(r)?;
+                (!is_parent_entry(e)).then(|| e.key())
+            })
+            .collect();
+        let sel = apply_band_selection(&band.base, &in_band, band.ctrl, band.shift);
         if sel != self.selected {
             self.selected = sel;
             self.refresh_sel_stats();
@@ -6617,7 +6617,8 @@ impl FilePane {
                 // name itself drags the files), as in Explorer.
                 let on_name = std::mem::take(&mut this.press_on_name);
                 if ev.click_count == 1 && !on_name && this.level().kind == ViewKind::Details {
-                    this.arm_band(ev.position, ev.modifiers.control || ev.modifiers.shift);
+                    let ctrl = ev.modifiers.control || ev.modifiers.secondary(cx);
+                    this.arm_band(ev.position, ctrl, ev.modifiers.shift);
                 }
                 if ev.click_count == 2 {
                     this.open_row(row, window, cx);
@@ -7932,8 +7933,10 @@ fn empty_area<E: InteractiveElement>(el: E, cx: &mut Context<FilePane>) -> E {
             MouseButton::Left,
             cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 this.focus(window, cx);
-                this.arm_band(ev.position, ev.modifiers.control || ev.modifiers.shift);
-                if ev.modifiers.control || ev.modifiers.shift {
+                let ctrl = ev.modifiers.control || ev.modifiers.secondary(cx);
+                let shift = ev.modifiers.shift;
+                this.arm_band(ev.position, ctrl, shift);
+                if ctrl || shift {
                     return;
                 }
                 this.selected.clear();
@@ -8030,9 +8033,33 @@ struct Gesture {
 struct Band {
     start: Point<Pixels>,
     cur: Point<Pixels>,
-    /// Ctrl held at the press: the band adds to the selection made before.
+    /// Selection before the press: additive with Shift, XOR-flipped with Ctrl.
     base: HashSet<String>,
+    /// Ctrl held at the press: items in the band toggle membership in `base`.
+    ctrl: bool,
+    /// Shift held at the press: items in the band are added to `base`.
+    shift: bool,
     live: bool,
+}
+
+/// Selection the band leaves behind: plain replaces the selection, Shift adds
+/// to `base`, Ctrl toggles every item in the band relative to `base`.
+fn apply_band_selection(base: &HashSet<String>, in_band: &[String], ctrl: bool, shift: bool) -> HashSet<String> {
+    if ctrl {
+        let mut sel = base.clone();
+        for key in in_band {
+            if !sel.remove(key) {
+                sel.insert(key.clone());
+            }
+        }
+        sel
+    } else if shift {
+        let mut sel = base.clone();
+        sel.extend(in_band.iter().cloned());
+        sel
+    } else {
+        in_band.iter().cloned().collect()
+    }
 }
 
 /// Renames or makes the item of a name dialog (any thread): the file
@@ -8249,8 +8276,37 @@ fn name_el_with(e: &Entry, display_override: Option<&str>, show_target: bool, tr
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, Pending, WATCH_PATCH_MAX, classify, git_status, glob_match};
+    use super::{Change, Pending, WATCH_PATCH_MAX, apply_band_selection, classify, git_status, glob_match};
     use std::collections::HashSet;
+
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn band_selection_plain_replaces_selection() {
+        let base = set(&["a", "b"]);
+        let in_band = vec!["b".to_string(), "c".to_string()];
+        assert_eq!(apply_band_selection(&base, &in_band, false, false), set(&["b", "c"]));
+    }
+
+    #[test]
+    fn band_selection_shift_adds_to_base() {
+        let base = set(&["a", "b"]);
+        let in_band = vec!["b".to_string(), "c".to_string()];
+        assert_eq!(apply_band_selection(&base, &in_band, false, true), set(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn band_selection_ctrl_flips_items_in_band() {
+        let base = set(&["a", "b"]);
+        let in_band = vec!["b".to_string(), "c".to_string()];
+        let got = apply_band_selection(&base, &in_band, true, false);
+        assert_eq!(got, set(&["a", "c"]), "already selected items in the band must be removed");
+        assert!(got.contains("c"), "unselected items in the band must be added");
+        assert!(got.contains("a"), "items outside the band keep their base state");
+        assert!(!got.contains("b"));
+    }
 
     #[test]
     fn sanitize_filename_replaces_invalid_characters() {

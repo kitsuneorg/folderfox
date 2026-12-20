@@ -172,6 +172,25 @@ fn clean(p: &str) -> String {
     p.replace('\\', "/").trim_start_matches("./").trim_matches('/').to_string()
 }
 
+/// A name safe to draw on one line: control characters (newlines, tabs and
+/// the like) become a single space. Only for display; paths keep the raw name.
+pub fn single_line_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_break = false;
+    for c in s.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            if !in_break {
+                out.push(' ');
+                in_break = true;
+            }
+        } else {
+            in_break = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn safe_archive_rel(s: &str) -> Option<&Path> {
     if s.is_empty() || s.contains('\0') {
         return None;

@@ -190,6 +190,8 @@ pub struct SettingsView {
     /// Name for "Export theme", the result line of the buttons below the
     /// palettes, user languages and the theme/language files rejected.
     theme_name: Entity<InputState>,
+    /// Filter over the palette presets on the appearance page.
+    theme_filter: Entity<InputState>,
     look_note: Option<SharedString>,
     i18n_note: Option<SharedString>,
     langs: Vec<(String, String)>,
@@ -238,11 +240,17 @@ impl SettingsView {
             st
         });
         let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск настроек…")));
+        let theme_filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск темы…")));
         let view = cx.entity().downgrade();
         let subs = vec![
             cx.subscribe(&query_input, |this, _, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     this.search_scroll.set_offset(Default::default());
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&theme_filter, |_, _, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
                     cx.notify();
                 }
             }),
@@ -288,6 +296,7 @@ impl SettingsView {
 
             cx.observe_global_in::<General>(window, |this, window, cx| {
                 this.query_input.update(cx, |f, cx| f.set_placeholder(tr("Поиск настроек…"), window, cx));
+                this.theme_filter.update(cx, |f, cx| f.set_placeholder(tr("Поиск темы…"), window, cx));
                 this.filter.update(cx, |f, cx| f.set_placeholder(tr("Найти команду"), window, cx));
             }),
             cx.subscribe(&filter, |_, _, ev: &InputEvent, cx| {
@@ -410,6 +419,7 @@ impl SettingsView {
             body_scroll: Default::default(),
             smooth: Default::default(),
             theme_name,
+            theme_filter,
             look_note: None,
             i18n_note: None,
             langs,
@@ -904,6 +914,30 @@ impl SettingsView {
                             cx.notify();
                         },
                     )))
+                    .child(Button::new("theme-import").small().label(tr("Импортировать…")).on_click(cx.listener(
+                        |_, _, window, cx| {
+                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some(tr("Выбрать").into()),
+                            });
+                            cx.spawn_in(window, async move |this, cx| {
+                                let Ok(Ok(Some(paths))) = rx.await else { return };
+                                let Some(from) = paths.into_iter().next() else { return };
+                                let result = cx.background_spawn(async move { crate::themes::import_file(&from) }).await;
+                                let _ = this.update_in(cx, |this, _, cx| {
+                                    this.look_note = Some(match result {
+                                        Ok(list) => trf("Импортировано тем: {}", &[&list.len()]).into(),
+                                        Err(e) => trf("Не удалось импортировать: {}", &[&crate::i18n::say(&e)]).into(),
+                                    });
+                                    this.scan_errors = crate::themes::scan_user();
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        },
+                    )))
                     .child(Button::new("theme-folder").small().ghost().label(tr("Открыть папку тем")).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.open_folder(crate::themes::user_dir(), window, cx);
@@ -944,59 +978,102 @@ impl SettingsView {
             a.colors.retain(|k, _| !k.starts_with(&format!("{mode_key}.")));
             a
         };
-        let mut palettes = h_flex().gap_2().flex_wrap();
+        let filter = self.theme_filter.read(cx).value().trim().to_lowercase();
+        let matches_theme = |raw: &str, shown: &str| -> bool {
+            filter.is_empty() || raw.to_lowercase().contains(&filter) || shown.to_lowercase().contains(&filter)
+        };
         type Choice = (Option<String>, SharedString, Option<[u32; 6]>, bool);
-        let choices: Vec<Choice> = std::iter::once((None, tr("Стандартная").into(), None, false))
-            .chain(
-                crate::themes::PRESETS
-                    .iter()
-                    .filter(|p| p.dark == dark)
-                    .map(|p| (Some(p.key.to_string()), tr(p.name).into(), Some(p.colors), false)),
-            )
-            .chain(crate::themes::user_themes(dark).into_iter().map(|t| {
-                (Some(format!("{}{}", crate::themes::USER_PREFIX, t.name)), t.name.into(), Some(t.colors), t.accent.is_some())
-            }))
-            .collect();
-        for (i, (key, name, colors, theme_accent)) in choices.into_iter().enumerate() {
-            let on = current.preset_of(dark) == key.as_deref();
-            let mut next = own_colors(&current);
-            if dark {
-                next.dark_preset = key;
-            } else {
-                next.light_preset = key;
-            }
-            if theme_accent {
-                next.accent = None;
-            }
-            let stripes: Vec<Hsla> = match colors {
-                Some(c) => vec![c[0], c[1], c[2], c[5]].into_iter().map(crate::themes::color).collect(),
-                None => Vec::new(),
-            };
-            palettes = palettes.child(
-                v_flex()
-                    .id(("palette", i))
-                    .w(crate::ui::s(104.))
-                    .rounded_md()
-                    .overflow_hidden()
-                    .border_2()
-                    .border_color(if on { primary } else { border })
-                    .cursor_pointer()
-                    .child(
-                        h_flex()
-                            .h(crate::ui::s(26.))
-                            .when(stripes.is_empty(), |d| d.bg(base[0]))
-                            .children(stripes.into_iter().map(|c| div().flex_1().h_full().bg(c))),
-                    )
-                    .child(div().px_1p5().py_0p5().text_xs().truncate().child(name))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if on {
-                            return;
-                        }
-                        this.pickers.clear();
-                        apply_appearance(next.clone(), Some(window), cx)
-                    })),
-            );
+        let mut groups: Vec<(&'static str, Vec<Choice>)> = Vec::new();
+        let mut builtin = Vec::new();
+        if matches_theme("Стандартная", tr("Стандартная")) {
+            builtin.push((None, tr("Стандартная").into(), None, false));
         }
+        for p in crate::themes::PRESETS.iter().filter(|p| !p.community && p.dark == dark) {
+            let shown = tr(p.name);
+            if matches_theme(p.name, shown) {
+                builtin.push((Some(p.key.to_string()), shown.into(), Some(p.colors), p.accent.is_some()));
+            }
+        }
+        if !builtin.is_empty() {
+            groups.push(("Встроенные", builtin));
+        }
+        let mut community_choices = Vec::new();
+        for p in crate::themes::PRESETS.iter().filter(|p| p.community && p.dark == dark) {
+            let shown = tr(p.name);
+            if matches_theme(p.name, shown) {
+                community_choices.push((Some(p.key.to_string()), shown.into(), Some(p.colors), p.accent.is_some()));
+            }
+        }
+        if !community_choices.is_empty() {
+            groups.push(("Сообщество", community_choices));
+        }
+        let mut user_choices = Vec::new();
+        for t in crate::themes::user_themes(dark) {
+            if matches_theme(&t.name, &t.name) {
+                user_choices.push((
+                    Some(format!("{}{}", crate::themes::USER_PREFIX, t.name)),
+                    t.name.into(),
+                    Some(t.colors),
+                    t.accent.is_some(),
+                ));
+            }
+        }
+        if !user_choices.is_empty() {
+            groups.push(("Пользовательские", user_choices));
+        }
+        let mut palettes = v_flex().gap_3();
+        let mut idx = 0usize;
+        for (title, choices) in groups {
+            let mut row = h_flex().gap_2().flex_wrap();
+            for (key, name, colors, theme_accent) in choices {
+                let i = idx;
+                idx += 1;
+                let on = current.preset_of(dark) == key.as_deref();
+                let mut next = own_colors(&current);
+                if dark {
+                    next.dark_preset = key;
+                } else {
+                    next.light_preset = key;
+                }
+                if theme_accent {
+                    next.accent = None;
+                }
+                let stripes: Vec<Hsla> = match colors {
+                    Some(c) => vec![c[0], c[1], c[2], c[5]].into_iter().map(crate::themes::color).collect(),
+                    None => Vec::new(),
+                };
+                row = row.child(
+                    v_flex()
+                        .id(("palette", i))
+                        .w(crate::ui::s(104.))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_2()
+                        .border_color(if on { primary } else { border })
+                        .cursor_pointer()
+                        .child(
+                            h_flex()
+                                .h(crate::ui::s(26.))
+                                .when(stripes.is_empty(), |d| d.bg(base[0]))
+                                .children(stripes.into_iter().map(|c| div().flex_1().h_full().bg(c))),
+                        )
+                        .child(div().px_1p5().py_0p5().text_xs().truncate().child(name))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if on {
+                                return;
+                            }
+                            this.pickers.clear();
+                            apply_appearance(next.clone(), Some(window), cx)
+                        })),
+                );
+            }
+            palettes = palettes
+                .child(v_flex().gap_1().child(div().text_xs().text_color(muted).child(tr(title))).child(row));
+        }
+        let palette_filter = h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().w(crate::ui::s(240.)).child(Input::new(&self.theme_filter)));
 
         // Own colours over the palette, with a full colour picker each.
         let mut own = v_flex().gap_1();
@@ -1252,6 +1329,7 @@ impl SettingsView {
                 v_flex()
                     .gap_3()
                     .child(modes)
+                    .child(palette_filter)
                     .child(palettes)
                     .child(theme_files),
                 cx,
