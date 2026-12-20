@@ -3,6 +3,15 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.6.1] - 2026-12-20
+
+### Fixes & New Features
+
+- **Preview & Quick Look fixes:** fixed images, videos, and PDFs collapsing to minimum height after the first rendered frame (`div` → `v_flex` container in `preview.rs` and `look.rs`), and fixed the Quick Look (`Space`) title-bar close button (`×`) getting clipped on narrow windows or high DPI.
+- **Native `.torrent` preview:** added a pure-Rust Bencode `.torrent` viewer with file list (up to 2,000 rows), trackers, piece info, private badge, creation metadata, RFC 3174 SHA-1 `info_hash`, and a **Copy magnet** button.
+- **Community themes + Zed & Telegram import:** added 31 curated community palettes (Catppuccin, Tokyo Night, Dracula, Nord, Gruvbox, One Dark/Light, Rosé Pine, Kanagawa, Everforest, Solarized, Monokai Pro, Ayu, GitHub, Flexoki, Vesper) grouped under Built-in / Community / User themes with live search, plus local import for **Zed (`.json`)** and **Telegram (`.tdesktop-theme`, `.tdesktop-palette`, `.attheme`)** themes.
+- **UX & robustness polish:** added a draggable height resize handle under vertical tabs in the sidebar, `Ctrl` + marquee drag to flip (XOR) selection, single-line sanitization for archive entry names containing line breaks, and WebDAV reverse-proxy self-entry filtering with URL credential redaction in error messages.
+
 ## [0.6.0] - 2026-12-20
 
 ### New Features & UX Improvements
