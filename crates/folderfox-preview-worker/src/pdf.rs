@@ -5,13 +5,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::font::GlyphRun;
+use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::{
+    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    InterpreterCache, InterpreterSettings, RectExt, RenderContent, SoftMask, TransformExt,
+    interpret_page,
+};
 use hayro::hayro_syntax::Pdf;
+use hayro::kurbo::BezPath;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use folderfox_preview_protocol::MAX_PDF_TEXT_BYTES;
 
 const MAX_PDF_BYTES: u64 = 256 << 20;
 const DETAIL_SIDE: u32 = 4096;
+const MAX_TEXT_PAGES: usize = 500;
 
 pub type Bgra = (u32, u32, Vec<u8>);
 pub type Info = Vec<(String, String)>;
@@ -182,6 +191,181 @@ pub fn render_region_bgra(
     Ok((pixmap.width() as u32, pixmap.height() as u32, px))
 }
 
+struct TextCollector {
+    out: String,
+    max_bytes: usize,
+    truncated: bool,
+    last: Option<(f64, f64, f64)>,
+}
+
+impl TextCollector {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            out: String::new(),
+            max_bytes: max_bytes.min(MAX_PDF_TEXT_BYTES),
+            truncated: false,
+            last: None,
+        }
+    }
+
+    fn push_char(&mut self, c: char) {
+        if self.truncated {
+            return;
+        }
+        let c = match c {
+            '\r' => '\n',
+            '\t' => ' ',
+            c if c.is_control() && c != '\n' => return,
+            c => c,
+        };
+        if self.out.len() + c.len_utf8() > self.max_bytes {
+            self.truncated = true;
+            return;
+        }
+        self.out.push(c);
+    }
+
+    fn push_str(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
+        let remaining = self.max_bytes.saturating_sub(self.out.len());
+        if s.len() <= remaining {
+            self.out.push_str(s);
+            return;
+        }
+        let mut end = remaining.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.out.push_str(&s[..end]);
+        self.truncated = true;
+    }
+
+    fn end_page(&mut self) {
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.push_char('\n');
+        }
+        self.last = None;
+    }
+}
+
+impl<'a> Device<'a> for TextCollector {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        glyph_run: &GlyphRun<'_, 'a>,
+        _: DrawProps<'a>,
+        draw_mode: &DrawMode,
+    ) {
+        // Fill-stroke text draws the same run twice; keep one copy.
+        if matches!(draw_mode, DrawMode::Stroke(_)) || self.truncated {
+            return;
+        }
+        for glyph in glyph_run.glyphs() {
+            let [a, b, c, d, e, f] = glyph.transform().as_coeffs();
+            // Glyph transforms include the 1/1000 em scale, so multiply the
+            // linear norm back to get the approximate font size in user units.
+            let norm = (a * a + b * b).sqrt().max((c * c + d * d).sqrt());
+            let font_size = if norm.is_finite() && norm > 0.0 {
+                norm * 1000.0
+            } else {
+                12.0
+            };
+            let (x, y) = (e, f);
+            if let Some((px, py, psize)) = self.last {
+                let size = font_size.max(psize);
+                if (y - py).abs() > 0.5 * size {
+                    if !self.out.ends_with('\n') {
+                        self.push_char('\n');
+                    }
+                } else if x - px > 1.1 * size {
+                    let need_space = !self
+                        .out
+                        .chars()
+                        .next_back()
+                        .is_some_and(|ch| ch.is_whitespace());
+                    if need_space {
+                        self.push_char(' ');
+                    }
+                } else if px - x > 2.0 * size {
+                    if !self.out.ends_with('\n') {
+                        self.push_char('\n');
+                    }
+                }
+            }
+            self.last = Some((x, y, font_size));
+            if let Some(unicode) = glyph.as_unicode() {
+                match unicode {
+                    BfString::Char(ch) => self.push_char(ch),
+                    BfString::String(s) => self.push_str(&s),
+                }
+            }
+            if self.truncated {
+                return;
+            }
+        }
+    }
+
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+
+    fn pop_clip(&mut self) {}
+
+    fn pop_transparency_group(&mut self) {}
+}
+
+fn extract_text_inner(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let pdf = open(path)?;
+    let pages = pdf.pages();
+    let total = pages.len().min(MAX_TEXT_PAGES);
+    let mut collector = TextCollector::new(max_bytes);
+    let cache = InterpreterCache::new();
+    let settings = InterpreterSettings {
+        render_content: RenderContent::PAGE,
+        ..Default::default()
+    };
+    for index in 0..total {
+        if collector.truncated {
+            break;
+        }
+        let Some(page) = pages.get(index) else {
+            break;
+        };
+        let mut ctx = Context::new(
+            page.initial_transform(true).to_kurbo(),
+            page.intersected_crop_box().to_kurbo(),
+            &cache,
+            page.xref(),
+            settings.clone(),
+        );
+        interpret_page(&page, &mut ctx, &mut collector);
+        collector.end_page();
+    }
+    Ok(collector.out)
+}
+
+/// Extracts bounded plain text from a PDF for content search. Runs inside the
+/// worker so malformed PDFs cannot crash the main process.
+pub fn extract_text(path: &Path, max_bytes: usize) -> Result<String, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_text_inner(path, max_bytes))) {
+        Ok(res) => res,
+        Err(_) => Err("Не PDF или файл повреждён".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +421,50 @@ mod tests {
         let at = |x: u32, y: u32| px[((y * w + x) * 4) as usize..][..4].to_vec();
         assert_eq!(at(50, 100), vec![255, 0, 0, 255]);
         assert_eq!(at(5, 195), vec![255, 255, 255, 255]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn tiny_text_pdf(content: &str) -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", i + 1, body).as_bytes());
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for o in offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn extracts_text_from_pdf() {
+        let dir = std::env::temp_dir().join(format!("folderfox-w-pdftext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("text.pdf");
+        let content = "BT /F1 12 Tf 20 100 Td (Hello FolderFox) Tj ET";
+        std::fs::write(&path, tiny_text_pdf(content)).unwrap();
+        let text = extract_text(&path, 1024 * 1024).unwrap();
+        assert!(text.contains("Hello FolderFox"), "extracted text: {text:?}");
+        // Respects the byte cap.
+        let short = extract_text(&path, 5).unwrap();
+        assert!(short.len() <= 5, "short text: {short:?}");
+        // Corrupt input returns an error rather than panicking.
+        let bad = dir.join("bad.pdf");
+        std::fs::write(&bad, b"not a pdf").unwrap();
+        assert!(extract_text(&bad, 1024).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 }

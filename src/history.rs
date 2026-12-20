@@ -52,6 +52,10 @@ pub enum UndoEntry {
         files: Vec<CopiedFile>,
         dirs: Vec<PathBuf>,
     },
+    /// Renaming an entry inside a writable archive from `from` to `to`.
+    ArchiveRename { archive: PathBuf, from: String, to: String },
+    /// Top-level entries added into a writable archive; undo removes them again.
+    ArchiveAdd { archive: PathBuf, entries: Vec<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -394,6 +398,36 @@ fn collect_dirs(paths: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
     dirs
 }
 
+/// Folders to refresh after an edit inside `archive`: the archive file and its
+/// parent folder on disk, plus the archive-joined paths and parent folders of
+/// the touched entries (panes browse an archive by joining its path and inner path).
+fn archive_dirs<'a>(archive: &Path, inners: impl IntoIterator<Item = &'a str>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut dirs = Vec::new();
+    let mut add = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+    add(archive.to_path_buf());
+    if let Some(parent) = archive.parent() {
+        add(parent.to_path_buf());
+    }
+    for inner in inners {
+        let inner = inner.trim_matches('/');
+        if inner.is_empty() {
+            continue;
+        }
+        add(archive.join(inner));
+        if let Some((parent, _)) = inner.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            add(archive.join(parent));
+        }
+    }
+    dirs
+}
+
 /// Track even newly created ancestors so a failed merge can unwind them.
 fn recreate_dir(path: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
     use std::io::ErrorKind;
@@ -544,6 +578,28 @@ fn apply_inverse_with(
         }
         UndoEntry::MoveMergeBack { moves, created_dirs, pruned_dirs } => {
             apply_move_merge(moves.clone(), created_dirs, pruned_dirs, is_redo, fixed, relocate)
+        }
+        UndoEntry::ArchiveRename { archive, from, to } => {
+            let from_name = from.rsplit('/').next().unwrap_or(from.as_str());
+            crate::fs::archive::rename_inner_no_record(archive, to, from_name, &folderfox_archive::NoObserver)?;
+            let dirs = archive_dirs(archive, [from.as_str(), to.as_str()]);
+            crate::ops::note_changed_dirs(dirs.clone());
+            let msg = if is_redo {
+                trf("Повторено переименование: {}", &[from])
+            } else {
+                trf("Отменено переименование: {}", &[from])
+            };
+            Ok((
+                Some(UndoEntry::ArchiveRename { archive: archive.clone(), from: to.clone(), to: from.clone() }),
+                UndoResult { message: msg, affected_dirs: dirs },
+            ))
+        }
+        UndoEntry::ArchiveAdd { archive, entries } => {
+            crate::fs::archive::remove_observed(archive, entries, &folderfox_archive::NoObserver)?;
+            let dirs = archive_dirs(archive, entries.iter().map(String::as_str));
+            crate::ops::note_changed_dirs(dirs.clone());
+            let msg = trf("Удалено: {}", &[&entries.join(", ")]);
+            Ok((None, UndoResult { message: msg, affected_dirs: dirs }))
         }
         UndoEntry::Copy(created) => {
             let existing: Vec<PathBuf> = created.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
@@ -1079,6 +1135,85 @@ mod tests {
         std::os::unix::fs::symlink("target_b", &link).unwrap();
         assert!(!cf.unchanged_on_disk());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn archive_rename_undo_redo_renames_back_and_forward() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ff-arc-rename-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("r.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("top.txt", b"t"), ("d/a.txt", b"a")]).unwrap();
+        let names = || -> Vec<String> {
+            let mut v: Vec<String> =
+                folderfox_archive::zip_arc::list(&zip).unwrap().into_iter().map(|i| i.path).collect();
+            v.sort();
+            v
+        };
+
+        // Simulate the forward rename of a nested file inside the archive.
+        crate::fs::archive::rename_inner_no_record(&zip, "d/a.txt", "b.txt", &folderfox_archive::NoObserver).unwrap();
+        assert_eq!(names(), ["d/b.txt", "top.txt"]);
+        let entry = UndoEntry::ArchiveRename {
+            archive: zip.clone(),
+            from: "d/a.txt".into(),
+            to: "d/b.txt".into(),
+        };
+        let (redo, res) = apply_inverse(&entry, false, &mut None).unwrap();
+        assert!(res.affected_dirs.iter().any(|p| p == &dir), "{:?}", res.affected_dirs);
+        assert_eq!(names(), ["d/a.txt", "top.txt"]);
+        let Some(UndoEntry::ArchiveRename { archive, from, to }) = redo else {
+            panic!("undo must return the inverse ArchiveRename");
+        };
+        assert_eq!(archive, zip);
+        assert_eq!(from, "d/b.txt");
+        assert_eq!(to, "d/a.txt");
+        let (back, _) = apply_inverse(&UndoEntry::ArchiveRename { archive, from, to }, true, &mut None).unwrap();
+        assert!(back.is_some());
+        assert_eq!(names(), ["d/b.txt", "top.txt"]);
+
+        // Folder rename: undo moves the whole subtree back, redo forward again.
+        crate::fs::archive::rename_inner_no_record(&zip, "d", "e", &folderfox_archive::NoObserver).unwrap();
+        let entry = UndoEntry::ArchiveRename { archive: zip.clone(), from: "d".into(), to: "e".into() };
+        let (redo, _) = apply_inverse(&entry, false, &mut None).unwrap();
+        assert_eq!(names(), ["d/b.txt", "top.txt"]);
+        apply_inverse(&redo.unwrap(), true, &mut None).unwrap();
+        assert_eq!(names(), ["e/b.txt", "top.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_add_undo_removes_added_entries_and_keeps_existing() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ff-arc-add-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder/sub")).unwrap();
+        std::fs::write(dir.join("added.txt"), "new").unwrap();
+        std::fs::write(dir.join("folder/sub/inner.txt"), "inside").unwrap();
+        let zip = dir.join("add.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("keep.txt", b"keep")]).unwrap();
+        let sources = [dir.join("added.txt"), dir.join("folder")];
+        let entries = crate::fs::archive::add_observed(&zip, "in", &sources, &folderfox_archive::NoObserver).unwrap();
+        assert_eq!(entries, ["in/added.txt", "in/folder"]);
+        let all_names = || -> Vec<String> {
+            let mut v: Vec<String> =
+                folderfox_archive::zip_arc::list(&zip).unwrap().into_iter().map(|i| i.path).collect();
+            v.sort();
+            v
+        };
+        let before = all_names();
+        assert!(before.contains(&"keep.txt".to_string()));
+        assert!(before.contains(&"in/added.txt".to_string()));
+        assert!(before.contains(&"in/folder/sub/inner.txt".to_string()));
+        let entry = UndoEntry::ArchiveAdd { archive: zip.clone(), entries };
+        let (redo, res) = apply_inverse(&entry, false, &mut None).unwrap();
+        assert!(redo.is_none(), "archive add has no redo");
+        assert!(res.affected_dirs.iter().any(|p| p == &dir), "{:?}", res.affected_dirs);
+        assert_eq!(all_names(), ["keep.txt"]);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let kept = crate::fs::archive::extract(&zip, "keep.txt", &out).unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

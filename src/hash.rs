@@ -1,17 +1,20 @@
-//! Streaming cryptographic and integrity hashes (SHA-256, MD5, CRC32) for
-//! Properties checksums and the Duplicate File Finder.
+//! Streaming cryptographic and integrity hashes (SHA-256, SHA-384, SHA-512,
+//! MD5, CRC32) for Properties checksums and the Duplicate File Finder.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use md5::Digest as _;
+use sha2::{Sha384, Sha512};
 
-/// All three checksums computed in a single streaming pass.
+/// All checksums computed in a single streaming pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHashes {
     pub md5: String,
     pub sha256: String,
+    pub sha384: String,
+    pub sha512: String,
     pub crc32: String,
     pub bytes: u64,
 }
@@ -172,11 +175,13 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Computes MD5, SHA-256 and CRC32 for `path` in one streaming pass.
+/// Computes MD5, SHA-256, SHA-384, SHA-512 and CRC32 for `path` in one streaming pass.
 pub fn compute_file_hashes(path: &Path, cancel: &AtomicBool, progress: &AtomicU64) -> Result<FileHashes, String> {
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut md5 = md5::Md5::new();
     let mut sha = Sha256::new();
+    let mut sha384 = Sha384::new();
+    let mut sha512 = Sha512::new();
     let mut crc = Crc32::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
@@ -191,13 +196,19 @@ pub fn compute_file_hashes(path: &Path, cancel: &AtomicBool, progress: &AtomicU6
         let chunk = &buf[..n];
         md5.update(chunk);
         sha.update(chunk);
+        sha384.update(chunk);
+        sha512.update(chunk);
         crc.update(chunk);
         total += n as u64;
         progress.store(total, Ordering::Relaxed);
     }
+    let sha384_out = sha384.finalize();
+    let sha512_out = sha512.finalize();
     Ok(FileHashes {
         md5: hex_lower(&md5.finalize()),
         sha256: hex_lower(&sha.finalize()),
+        sha384: hex_lower(sha384_out.as_slice()),
+        sha512: hex_lower(sha512_out.as_slice()),
         crc32: format!("{:08x}", crc.finalize()),
         bytes: total,
     })
@@ -245,7 +256,11 @@ pub fn match_hash(hashes: &FileHashes, input: &str) -> Option<&'static str> {
     if q.is_empty() {
         return None;
     }
-    if q.eq_ignore_ascii_case(&hashes.sha256) {
+    if q.eq_ignore_ascii_case(&hashes.sha512) {
+        Some("SHA-512")
+    } else if q.eq_ignore_ascii_case(&hashes.sha384) {
+        Some("SHA-384")
+    } else if q.eq_ignore_ascii_case(&hashes.sha256) {
         Some("SHA-256")
     } else if q.eq_ignore_ascii_case(&hashes.md5) {
         Some("MD5")
@@ -266,6 +281,18 @@ mod tests {
         hex_lower(&s.finalize())
     }
 
+    fn sha384_hex(data: &[u8]) -> String {
+        let mut s = Sha384::new();
+        s.update(data);
+        hex_lower(s.finalize().as_slice())
+    }
+
+    fn sha512_hex(data: &[u8]) -> String {
+        let mut s = Sha512::new();
+        s.update(data);
+        hex_lower(s.finalize().as_slice())
+    }
+
     #[test]
     fn sha256_and_crc32_vectors() {
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -280,6 +307,34 @@ mod tests {
     }
 
     #[test]
+    fn sha384_and_sha512_vectors() {
+        assert_eq!(
+            sha384_hex(b""),
+            "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+        );
+        assert_eq!(
+            sha384_hex(b"abc"),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+        assert_eq!(
+            sha384_hex(b"The quick brown fox jumps over the lazy dog"),
+            "ca737f1014a48f4c0b6dd43cb177b0afd9e5169367544c494011e3317dbf9a509cb1e5dc1e85a941bbee3d7f2afbc9b1"
+        );
+        assert_eq!(
+            sha512_hex(b""),
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        );
+        assert_eq!(
+            sha512_hex(b"abc"),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+        assert_eq!(
+            sha512_hex(b"The quick brown fox jumps over the lazy dog"),
+            "07e547d9586f6a73f73fbac0435ed76951218fb7d0c8d788a309d785436bbb642e93a252a954f23912547d1e8a3b5ed6e1bfd7097821233fa0538f3db854fee6"
+        );
+    }
+
+    #[test]
     fn file_hashes_and_match() {
         let dir = std::env::temp_dir().join(format!("folderfox-hash-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -291,9 +346,21 @@ mod tests {
         assert_eq!(h.bytes, 43);
         assert_eq!(h.sha256, "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592");
         assert_eq!(h.md5, "9e107d9d372bb6826bd81d3542a419d6");
+        assert_eq!(
+            h.sha384,
+            "ca737f1014a48f4c0b6dd43cb177b0afd9e5169367544c494011e3317dbf9a509cb1e5dc1e85a941bbee3d7f2afbc9b1"
+        );
+        assert_eq!(
+            h.sha512,
+            "07e547d9586f6a73f73fbac0435ed76951218fb7d0c8d788a309d785436bbb642e93a252a954f23912547d1e8a3b5ed6e1bfd7097821233fa0538f3db854fee6"
+        );
         assert_eq!(h.crc32, "414fa339");
         assert_eq!(match_hash(&h, " 9E107D9D372BB6826BD81D3542A419D6 "), Some("MD5"));
         assert_eq!(match_hash(&h, &h.sha256.to_uppercase()), Some("SHA-256"));
+        assert_eq!(match_hash(&h, &h.sha384.to_uppercase()), Some("SHA-384"));
+        assert_eq!(match_hash(&h, &format!("  {}  ", h.sha384.to_uppercase())), Some("SHA-384"));
+        assert_eq!(match_hash(&h, &h.sha512.to_uppercase()), Some("SHA-512"));
+        assert_eq!(match_hash(&h, &format!("\t{}\n", h.sha512.to_uppercase())), Some("SHA-512"));
         assert_eq!(match_hash(&h, &h.crc32), Some("CRC32"));
         assert_eq!(match_hash(&h, "deadbeef"), None);
         let _ = std::fs::remove_dir_all(&dir);

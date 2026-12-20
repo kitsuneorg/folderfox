@@ -74,6 +74,8 @@ impl Workspace {
             let (alias_p, alias_def) = (drive.path.clone(), def_title);
             let mut row = h_flex()
                 .id(("home-drive", tag + i))
+                .role(Role::Button)
+                .aria_label(shown_title.clone())
                 .w_full()
                 .px_3()
                 .py_2()
@@ -150,6 +152,8 @@ impl Workspace {
             storage_rows = storage_rows.child(
                 h_flex()
                     .id(("home-idle", tag + i))
+                    .role(Role::Button)
+                    .aria_label(drive.title())
                     .w_full()
                     .px_3()
                     .py_2()
@@ -169,37 +173,16 @@ impl Workspace {
 
         // Left column: Places + Pins + Clouds (calm monochrome flat rows)
         let mut left_col = v_flex().flex_1().min_w(crate::ui::s(280.)).gap_4();
-        let mut places_list = v_flex().gap_0p5();
-        for (i, place) in self.places.iter().enumerate().filter(|(_, p)| !fs::is_home(&p.path)) {
-            let shown = crate::place_names::display_or(&place.path, place.label.to_string(), cx);
-            places_list = places_list.child(
-                h_flex()
-                    .id(("home-place", tag + i))
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_2p5()
-                    .items_center()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(accent))
-                    .on_click(open(pane, place.path.clone()))
-                    .child(Icon::new(place.icon).size_4().text_color(muted))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(shown)),
-            );
-        }
-        left_col = left_col.child(v_flex().child(section_hdr(tr("Быстрый доступ"))).child(places_list));
-
-        let mut pins_list = v_flex().gap_0p5();
-        if self.pins.is_empty() {
-            pins_list = pins_list.child(
-                div().px_2p5().py_1().text_xs().text_color(muted).child(tr("Нет закреплённых папок — нажмите Ctrl+D")),
-            );
-        } else {
-            for (i, pin) in self.pins.iter().enumerate() {
-                let shown = crate::place_names::display_or(pin, fs::display_name(pin), cx);
-                pins_list = pins_list.child(
+        let mut left_any = false;
+        if ui.home_quick_access {
+            let mut places_list = v_flex().gap_0p5();
+            for (i, place) in self.places.iter().enumerate().filter(|(_, p)| !fs::is_home(&p.path)) {
+                let shown = crate::place_names::display_or(&place.path, place.label.to_string(), cx);
+                places_list = places_list.child(
                     h_flex()
-                        .id(("home-pin", tag + i))
+                        .id(("home-place", tag + i))
+                        .role(Role::Button)
+                        .aria_label(shown.clone())
                         .px_2p5()
                         .py_1p5()
                         .gap_2p5()
@@ -207,103 +190,158 @@ impl Workspace {
                         .rounded_sm()
                         .cursor_pointer()
                         .hover(move |d| d.bg(accent))
-                        .on_click(open(pane, pin.clone()))
-                        .child(Icon::new(Lucide::Pin).size_3p5().text_color(primary))
+                        .on_click(open(pane, place.path.clone()))
+                        .child(Icon::new(place.icon).size_4().text_color(muted))
                         .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(shown)),
                 );
             }
+            left_col = left_col.child(v_flex().child(section_hdr(tr("Быстрый доступ"))).child(places_list));
+            left_any = true;
         }
-        left_col = left_col.child(v_flex().child(section_hdr(tr("Закреплённые"))).child(pins_list));
 
-        let cloud_profiles = crate::cloud_ui::load_profiles_light().profiles;
-        if !cloud_profiles.is_empty() || !self.sync_roots.is_empty() {
-            let mut cloud_list = v_flex().gap_0p5();
-            for (i, prof) in cloud_profiles.into_iter().enumerate() {
-                let id_open = prof.id.clone();
-                let (id_del, name_del) = (prof.id.clone(), prof.name.clone());
-                let kind_lbl = prof.kind.label();
-                cloud_list = cloud_list.child(
-                    h_flex()
-                        .id(("home-cloud", tag + i))
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(accent))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let root = crate::cloud_vfs::root_of(&id_open);
-                            this.pane().update(cx, |p, cx| p.navigate(root, window, cx));
-                        }))
-                        .child(Icon::new(Lucide::Cloud).size_4().text_color(muted))
-                        .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(prof.name))
-                        .child(div().text_xs().text_color(muted).child(kind_lbl))
-                        .child(
-                            Button::new(("home-cloud-del", tag + i))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .named_tooltip(tr("Отключить"))
-                                .on_click(cx.listener(move |_, _, window, cx| {
-                                    cx.stop_propagation();
-                                    crate::cloud_ui::remove_asking(id_del.clone(), &name_del, window, cx);
-                                })),
-                        ),
+        if ui.home_pinned {
+            let mut pins_list = v_flex().gap_0p5();
+            if self.pins.is_empty() {
+                pins_list = pins_list.child(
+                    div().px_2p5().py_1().text_xs().text_color(muted).child(tr("Нет закреплённых папок — нажмите Ctrl+D")),
                 );
+            } else {
+                for (i, pin) in self.pins.iter().enumerate() {
+                    let shown = crate::place_names::display_or(pin, fs::display_name(pin), cx);
+                    pins_list = pins_list.child(
+                        h_flex()
+                            .id(("home-pin", tag + i))
+                            .role(Role::Button)
+                            .aria_label(shown.clone())
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2p5()
+                            .items_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(accent))
+                            .on_click(open(pane, pin.clone()))
+                            .child(Icon::new(Lucide::Pin).size_3p5().text_color(primary))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(shown)),
+                    );
+                }
             }
-            for (i, (label, path)) in self.sync_roots.iter().enumerate() {
-                cloud_list = cloud_list.child(
-                    h_flex()
-                        .id(("home-sync", tag + i))
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2p5()
-                        .items_center()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(accent))
-                        .on_click(open(pane, path.clone()))
-                        .child(Icon::new(IconName::Globe).size_4().text_color(muted))
-                        .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(label.clone())),
-                );
+            left_col = left_col.child(v_flex().child(section_hdr(tr("Закреплённые"))).child(pins_list));
+            left_any = true;
+        }
+
+        if ui.home_clouds {
+            let cloud_profiles = crate::cloud_ui::load_profiles_light().profiles;
+            if !cloud_profiles.is_empty() || !self.sync_roots.is_empty() {
+                let mut cloud_list = v_flex().gap_0p5();
+                for (i, prof) in cloud_profiles.into_iter().enumerate() {
+                    let id_open = prof.id.clone();
+                    let (id_del, name_del) = (prof.id.clone(), prof.name.clone());
+                    let kind_lbl = prof.kind.label();
+                    cloud_list = cloud_list.child(
+                        h_flex()
+                            .id(("home-cloud", tag + i))
+                            .role(Role::Button)
+                            .aria_label(prof.name.clone())
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let root = crate::cloud_vfs::root_of(&id_open);
+                                this.pane().update(cx, |p, cx| p.navigate(root, window, cx));
+                            }))
+                            .child(Icon::new(Lucide::Cloud).size_4().text_color(muted))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(prof.name))
+                            .child(div().text_xs().text_color(muted).child(kind_lbl))
+                            .child(
+                                Button::new(("home-cloud-del", tag + i))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .named_tooltip(tr("Отключить"))
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        cx.stop_propagation();
+                                        crate::cloud_ui::remove_asking(id_del.clone(), &name_del, window, cx);
+                                    })),
+                            ),
+                    );
+                }
+                for (i, (label, path)) in self.sync_roots.iter().enumerate() {
+                    cloud_list = cloud_list.child(
+                        h_flex()
+                            .id(("home-sync", tag + i))
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2p5()
+                            .items_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(accent))
+                            .on_click(open(pane, path.clone()))
+                            .child(Icon::new(IconName::Globe).size_4().text_color(muted))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(label.clone())),
+                    );
+                }
+                left_col = left_col.child(v_flex().child(section_hdr(tr("Облака и сеть"))).child(cloud_list));
+                left_any = true;
             }
-            left_col = left_col.child(v_flex().child(section_hdr(tr("Облака и сеть"))).child(cloud_list));
         }
 
         // Right column: Recent folders (tabular, clean path hierarchy)
-        let mut recent_list = v_flex().gap_0p5();
-        let recents: Vec<&PathBuf> = self.recent.iter().filter(|p| !fs::is_home(p)).take(14).collect();
-        if recents.is_empty() {
-            recent_list = recent_list.child(div().px_2p5().py_1().text_xs().text_color(muted).child(tr("Нет недавних папок")));
-        } else {
-            for (i, dir) in recents.into_iter().enumerate() {
-                let parent = dir
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                recent_list = recent_list.child(
-                    h_flex()
-                        .id(("home-recent", tag + i))
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(accent))
-                        .on_click(open(pane, dir.clone()))
-                        .child(Icon::new(IconName::Folder).size_4().text_color(muted))
-                        .child(div().w(crate::ui::s(170.)).flex_shrink_0().truncate().text_sm().text_color(fg).child(fs::display_name(dir)))
-                        .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(parent)),
-                );
+        let mut right_any = false;
+        let mut right_col = v_flex().flex_1().min_w(crate::ui::s(320.));
+        if ui.home_recent {
+            let mut recent_list = v_flex().gap_0p5();
+            let recents: Vec<&PathBuf> = self.recent.iter().filter(|p| !fs::is_home(p)).take(14).collect();
+            if recents.is_empty() {
+                recent_list = recent_list.child(div().px_2p5().py_1().text_xs().text_color(muted).child(tr("Нет недавних папок")));
+            } else {
+                for (i, dir) in recents.into_iter().enumerate() {
+                    let parent = dir
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let name = fs::display_name(dir);
+                    recent_list = recent_list.child(
+                        h_flex()
+                            .id(("home-recent", tag + i))
+                            .role(Role::Button)
+                            .aria_label(name.clone())
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(accent))
+                            .on_click(open(pane, dir.clone()))
+                            .child(Icon::new(IconName::Folder).size_4().text_color(muted))
+                            .child(div().w(crate::ui::s(170.)).flex_shrink_0().truncate().text_sm().text_color(fg).child(name))
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(parent)),
+                    );
+                }
             }
+            right_col = right_col.child(section_hdr(tr("Недавние папки"))).child(recent_list);
+            right_any = true;
         }
-        let right_col = v_flex()
-            .flex_1()
-            .min_w(crate::ui::s(320.))
-            .child(section_hdr(tr("Недавние папки")))
-            .child(recent_list);
+        let mut columns = h_flex().w_full().items_start().gap_6().flex_wrap();
+        if left_any {
+            columns = columns.child(left_col);
+        }
+        if right_any {
+            columns = columns.child(right_col);
+        }
+        let all_home_sections_hidden = !ui.home_quick_access
+            && !ui.home_pinned
+            && !ui.home_clouds
+            && !ui.home_recent
+            && !ui.home_storage;
 
         let focus = pane.read(cx).focus_handle();
         let content = v_flex()
@@ -336,6 +374,8 @@ impl Workspace {
                             .child(
                                 h_flex()
                                     .id("home-quick-search")
+                                    .role(Role::Button)
+                                    .aria_label(search_hint(cx))
                                     .h(crate::ui::s(32.))
                                     .px_3()
                                     .gap_2()
@@ -357,6 +397,8 @@ impl Workspace {
                             .child(
                                 h_flex()
                                     .id("home-quick-palette")
+                                    .role(Role::Button)
+                                    .aria_label(tr("Палитра команд"))
                                     .h(crate::ui::s(32.))
                                     .px_3()
                                     .gap_2()
@@ -379,9 +421,22 @@ impl Workspace {
                     ),
             )
             // Storage Table Strip
-            .child(v_flex().w_full().child(section_hdr(tr("Хранилище"))).child(storage_rows))
+            .when(ui.home_storage, |d| {
+                d.child(v_flex().w_full().child(section_hdr(tr("Хранилище"))).child(storage_rows))
+            })
             // Two-column Navigation & Recents split
-            .child(h_flex().w_full().items_start().gap_6().flex_wrap().child(left_col).child(right_col))
+            .when(left_any || right_any, |d| d.child(columns))
+            .when(all_home_sections_hidden, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .py_6()
+                        .text_center()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(tr("Все разделы скрыты в настройках")),
+                )
+            })
             // Subtle bottom utility strip (monochrome, understated)
             .child(
                 h_flex()
@@ -634,11 +689,19 @@ impl Workspace {
                         .on_click(move |_, window, cx| {
                             nav_ws.update(cx, |this, cx| this.navigate(path.clone(), window, cx));
                         })
-                        .child(
+                        .child({
+                            let toggle_label: SharedString =
+                                if row.open { tr("Свернуть").into() } else { tr("Развернуть").into() };
                             div()
                                 .id(("tree-toggle", i))
+                                .role(Role::Button)
+                                .aria_label(toggle_label.clone())
+                                .cursor_pointer()
                                 .w(crate::ui::s(14.))
                                 .flex_shrink_0()
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(toggle_label.clone()).build(window, cx)
+                                })
                                 .when(row.has_children != Some(false), |d| {
                                     d.child(
                                         Icon::new(if row.open { IconName::ChevronDown } else { IconName::ChevronRight })
@@ -652,8 +715,8 @@ impl Workspace {
                                         this.tree.toggle(&toggle_path, open);
                                         cx.notify();
                                     });
-                                }),
-                        )
+                                })
+                        })
                         .child(icon)
                         .child(div().flex_1().min_w_0().truncate().child(row.label.clone()))
                 })
@@ -863,6 +926,201 @@ impl Workspace {
 
     pub(super) fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         self.render_sidebar_as(false, window, cx)
+    }
+
+    /// Vertical tabs at the top of the sidebar (`ui.tab_style == "vertical"`).
+    /// `compact` draws only the icons for the collapsed sidebar strip and rail.
+    pub(super) fn render_vertical_tabs_section(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (accent, hover_bg, muted, fg, primary, drop_bg) = (
+            theme.accent,
+            theme.list_hover,
+            theme.muted_foreground,
+            theme.foreground,
+            theme.primary,
+            theme.drag_border,
+        );
+        let mut list = v_flex()
+            .id("sidebar-tabs-list")
+            .w_full()
+            .flex_shrink_0()
+            .px_1()
+            .pb_1()
+            .gap_0p5()
+            .overflow_y_scroll()
+            .max_h(crate::ui::s(if compact { 132. } else { 180. }));
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let active = ix == self.active;
+            let title = tab.display_title(cx);
+            let tip_title = title.clone();
+            let is_pinned = tab.pinned;
+            let active_pane = tab.active();
+            let is_search_tab = active_pane.read(cx).is_search();
+            let tab_path = active_pane.read(cx).path.clone();
+            let is_home = fs::is_home(&tab_path);
+            let is_analysis = crate::disk_usage::is_page(&tab_path);
+            let is_downloads = crate::downloads_ui::is_page(&tab_path);
+            let (drop_p1, drop_p2) = (tab_path.clone(), tab_path);
+            let group: SharedString = format!("sidebar-tab-{ix}").into();
+            let row = h_flex()
+                .id(("sidebar-tab", ix))
+                .group(group.clone())
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .rounded_md()
+                .items_center()
+                .cursor_pointer()
+                .text_color(if active { fg } else { muted })
+                .when(active, move |d| d.bg(accent).font_weight(FontWeight::MEDIUM))
+                .when(!active, move |d| d.hover(move |s| s.bg(accent).text_color(fg)))
+                .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
+                .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                    if !active && ev.bounds.contains(&ev.event.position) {
+                        this.arm_spring_tab(ix, window, cx);
+                    } else if this.spring_tab == Some(ix) {
+                        this.clear_spring();
+                    }
+                }))
+                .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    if !active && ev.bounds.contains(&ev.event.position) {
+                        this.arm_spring_tab(ix, window, cx);
+                    } else if this.spring_tab == Some(ix) {
+                        this.clear_spring();
+                    }
+                }))
+                .on_drop(cx.listener(move |this, d: &DraggedFiles, window, cx| {
+                    cx.stop_propagation();
+                    this.clear_spring();
+                    pane::drop_files(d.paths.to_vec(), drop_p1.clone(), window, cx);
+                }))
+                .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    this.clear_spring();
+                    pane::drop_files(d.paths().to_vec(), drop_p2.clone(), window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        window.prevent_default();
+                        this.settings_view = None;
+                        this.activate(ix, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.close_tab(ix, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.open_tab_menu(ix, ev.position, window, cx)
+                    }),
+                )
+                .child({
+                    let icon_name = if is_search_tab {
+                        Lucide::Search
+                    } else if is_downloads {
+                        Lucide::Download
+                    } else if is_analysis {
+                        Lucide::ChartPie
+                    } else if is_home {
+                        Lucide::House
+                    } else {
+                        Lucide::Folder
+                    };
+                    Icon::new(icon_name)
+                        .size_3p5()
+                        .flex_shrink_0()
+                        .text_color(if active { primary } else { muted })
+                })
+                .when(compact, move |d| {
+                    d.tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip_title.clone()).build(window, cx)
+                    })
+                })
+                .when(!compact, move |d| d.child(div().flex_1().min_w_0().truncate().child(title)))
+                .when(!compact && is_pinned, move |d| {
+                    d.child(Icon::new(Lucide::Pin).size_3().flex_shrink_0().text_color(if active { primary } else { muted }))
+                })
+                .when(!compact && !is_pinned, |d| {
+                    d.child(
+                        h_flex()
+                            .id(("sidebar-close-tab", ix))
+                            .role(Role::Button)
+                            .aria_label(tr("Закрыть вкладку"))
+                            .when(!active, |d| d.invisible().group_hover(group.clone(), |s| s.visible()))
+                            .size(crate::ui::s(18.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(muted)
+                            .hover(move |s| s.bg(hover_bg).text_color(fg))
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tr("Закрыть вкладку")).build(window, cx)
+                            })
+                            .child(Icon::new(IconName::Close).size_3())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    this.close_tab(ix, window, cx);
+                                }),
+                            ),
+                    )
+                });
+            list = list.child(row);
+        }
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .child(
+                h_flex()
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .items_center()
+                    .justify_between()
+                    .when(!compact, move |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(tr("Вкладки")),
+                        )
+                    })
+                    .child(
+                        Button::new("sidebar-new-tab")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .named_tooltip(tr("Новая вкладка"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings_view = None;
+                                this.on_new_tab(&NewTab, window, cx);
+                            })),
+                    ),
+            )
+            .child(list)
+            .into_any_element()
     }
 
     /// `compact`: the same layout with every text made invisible (headings,
@@ -1236,6 +1494,9 @@ impl Workspace {
                 })
         });
 
+        let vertical_tabs_section = (crate::settings::General::get(cx).ui.tab_style == "vertical"
+            && !self.per_pane)
+            .then(|| self.render_vertical_tabs_section(compact, cx));
         if tree_mode {
             let tags_section = self.tag_section(compact, cx);
             return v_flex()
@@ -1247,6 +1508,7 @@ impl Workspace {
                 .border_color(border)
                 .text_sm()
                 .child(switch)
+                .when_some(vertical_tabs_section, |d, tabs| d.child(tabs))
                 .child(self.render_tree(&current, cx))
                 .when_some(tags_section, |d, tags| d.child(div().px_1().child(tags)))
                 .children(shelf_card)
@@ -1649,6 +1911,7 @@ impl Workspace {
             .text_sm()
             .when(!compact, |d| d.track_focus(&self.sidebar_focus))
             .child(switch)
+            .when_some(vertical_tabs_section, |d, tabs| d.child(tabs))
             .child(div().id("sidebar").flex_1().min_h_0().overflow_y_scroll().child(list.pb_2()))
             .children(shelf_card)
             .children(tools_dock)

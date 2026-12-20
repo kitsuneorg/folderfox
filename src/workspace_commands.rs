@@ -88,6 +88,7 @@ impl Workspace {
         let (any, empty) = (pane.selection_count() > 0, pane.is_empty());
         let folder = !home && !trash && !pane.is_search();
         let ui = General::get(cx).ui;
+        let toolbar_items = self.render_toolbar_items(folder, cx);
         // Words next to the icons only where they fit.
         let words = f32::from(window.viewport_size().width) / crate::ui::scale() >= 1000.;
         let border = cx.theme().border;
@@ -156,16 +157,264 @@ impl Workspace {
             .child(sep())
             .child(self.render_more_menu(cx))
             .child(div().flex_1())
-            .child(
-                Button::new("cb-preview")
-                    .ghost()
-                    .small()
-                    .icon(if self.preview_bottom { IconName::PanelBottom } else { IconName::PanelRight })
-                    .selected(self.preview.is_some())
-                    .when(words, |b| b.label(tr("Просмотр")))
-                    .tooltip(tip(tr("Предпросмотр"), "TogglePreview", cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.on_toggle_preview(&TogglePreview, window, cx))),
-            )
+            .child(toolbar_items)
+    }
+
+    /// Configurable action buttons of the toolbar, in the order of
+    /// `General.ui.toolbar.items`. Navigation, the address bar and search stay
+    /// anchored in the main toolbar and are skipped here.
+    fn render_toolbar_items(&self, folder: bool, cx: &mut Context<Self>) -> Div {
+        use folderfox_core::toolbar::ToolbarItem;
+
+        let ui = General::get(cx).ui;
+        let dual = self.tabs[self.active].right.is_some();
+        let previewing = self.preview.is_some();
+        let border = cx.theme().border;
+        let tip = |text: &'static str, action: &str, cx: &App| {
+            let key = keymap::shortcut(action, cx);
+            if key.is_empty() { text.to_string() } else { format!("{text}  {key}") }
+        };
+        let mut row = h_flex().gap_0p5().items_center().flex_shrink_0();
+        let mut has_item = false;
+        let mut pending_sep = false;
+        for (ix, item) in ui.toolbar.items.iter().enumerate() {
+            if matches!(item, ToolbarItem::Separator) {
+                if has_item {
+                    pending_sep = true;
+                }
+                continue;
+            }
+            let visible = match item {
+                ToolbarItem::NavButtons | ToolbarItem::AddressBar | ToolbarItem::SearchBox | ToolbarItem::Separator => false,
+                ToolbarItem::DiskUsage => ui.feat_disk_usage,
+                ToolbarItem::Shelf => ui.feat_shelf,
+                ToolbarItem::Duplicates => ui.feat_dupes,
+                ToolbarItem::Terminal => ui.feat_terminal,
+                ToolbarItem::LocalSend => ui.feat_localsend,
+                _ => true,
+            };
+            if !visible {
+                continue;
+            }
+            if pending_sep {
+                row = row.child(div().w(px(1.)).h(crate::ui::s(16.)).mx_1().flex_shrink_0().bg(border));
+                pending_sep = false;
+            }
+            has_item = true;
+            match item {
+                ToolbarItem::NavButtons | ToolbarItem::AddressBar | ToolbarItem::SearchBox | ToolbarItem::Separator => {}
+                ToolbarItem::NewFolder => {
+                    row = row.child(
+                        Button::new(("toolbar-new-folder", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::FolderPlus)
+                            .named_tooltip(tip(tr("Новая папка"), "NewFolder", cx))
+                            .disabled(!folder)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let pane = this.pane().clone();
+                                pane.update(cx, |p, cx| p.on_new_folder(&pane::NewFolder, window, cx));
+                            })),
+                    );
+                }
+                ToolbarItem::DualPane => {
+                    row = row.child(
+                        Button::new(("toolbar-dual", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Columns2)
+                            .selected(dual)
+                            .named_tooltip(tip(tr("Две панели"), "ToggleDual", cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.on_toggle_dual(&ToggleDual, window, cx))),
+                    );
+                }
+                ToolbarItem::Preview => {
+                    row = row.child(
+                        Button::new(("toolbar-preview", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Eye)
+                            .selected(previewing)
+                            .named_tooltip(tip(tr("Предпросмотр"), "TogglePreview", cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.on_toggle_preview(&TogglePreview, window, cx))),
+                    );
+                }
+                ToolbarItem::DiskUsage if ui.feat_disk_usage => {
+                    row = row.child(
+                        Button::new(("toolbar-disk-usage", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::ChartPie)
+                            .named_tooltip(tip(tr("Анализ диска"), "OpenDiskUsage", cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.on_open_disk_usage(&OpenDiskUsage, window, cx))),
+                    );
+                }
+                ToolbarItem::Shelf if ui.feat_shelf => {
+                    row = row.child(
+                        Button::new(("toolbar-shelf", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Layers)
+                            .named_tooltip(tip(tr("Полка"), "OpenShelf", cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.on_open_shelf(&OpenShelf, window, cx))),
+                    );
+                }
+                ToolbarItem::Duplicates if ui.feat_dupes => {
+                    row = row.child(
+                        Button::new(("toolbar-duplicates", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Files)
+                            .named_tooltip(tip(tr("Поиск дубликатов"), "FindDuplicates", cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.on_find_duplicates(&FindDuplicates, window, cx))),
+                    );
+                }
+                ToolbarItem::Terminal if ui.feat_terminal => {
+                    row = row.child(
+                        Button::new(("toolbar-terminal", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Terminal)
+                            .named_tooltip(tip(tr("Терминал"), "OpenTerminal", cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.on_open_terminal(&OpenTerminal, window, cx))),
+                    );
+                }
+                ToolbarItem::OpenEditor => {
+                    row = row.child(
+                        Button::new(("toolbar-editor", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Code)
+                            .named_tooltip(tr("Открыть в редакторе"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let command = General::get(cx).editor;
+                                if command.trim().is_empty() {
+                                    window.push_notification(tr("Редактор не задан"), cx);
+                                    return;
+                                }
+                                let (path, selected) = {
+                                    let p = this.pane().read(cx);
+                                    (p.path.clone(), p.selected_paths())
+                                };
+                                cx.spawn_in(window, async move |_, cx| {
+                                    let result = cx
+                                        .background_spawn(async move {
+                                            let targets = if selected.is_empty() {
+                                                match fs::local_folder(&path) {
+                                                    Some(folder) => vec![folder],
+                                                    None => {
+                                                        return Err(tr(
+                                                            "Команда запускается только в папках на этом компьютере",
+                                                        )
+                                                        .to_string());
+                                                    }
+                                                }
+                                            } else {
+                                                selected
+                                            };
+                                            crate::devtools::open_editor(&command, &targets)
+                                        })
+                                        .await;
+                                    if let Err(e) = result {
+                                        let _ = cx.update(|window, cx| {
+                                            window.push_notification(crate::i18n::say(&e), cx)
+                                        });
+                                    }
+                                })
+                                .detach();
+                            })),
+                    );
+                }
+                ToolbarItem::LocalSend if ui.feat_localsend => {
+                    row = row.child(
+                        Button::new(("toolbar-localsend", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Send)
+                            .named_tooltip(tr("LocalSend (LAN)"))
+                            .on_click(cx.listener(|this, _, window, cx| this.on_open_localsend(&OpenLocalSend, window, cx))),
+                    );
+                }
+                ToolbarItem::Settings => {
+                    row = row.child(
+                        Button::new(("toolbar-settings", ix))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings)
+                            .named_tooltip(tip(tr("Настройки"), "OpenSettings", cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.on_open_settings(&OpenSettings, window, cx))),
+                    );
+                }
+                ToolbarItem::Custom(btn) => {
+                    let btn = btn.clone();
+                    let label: SharedString = if btn.label.trim().is_empty() {
+                        tr("Своя кнопка").into()
+                    } else {
+                        btn.label.clone().into()
+                    };
+                    let tooltip = if btn.command.trim().is_empty() {
+                        tr("Своя кнопка").to_string()
+                    } else {
+                        format!("{} — {}", label, btn.command)
+                    };
+                    row = row.child(
+                        Button::new(("toolbar-custom", ix))
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Terminal)
+                            .label(label)
+                            .named_tooltip(tooltip)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let (path, selected) = {
+                                    let p = this.pane().read(cx);
+                                    (p.path.clone(), p.selected_paths())
+                                };
+                                let program = btn.command.trim().to_string();
+                                if program.is_empty() {
+                                    window.push_notification(tr("Укажите команду"), cx);
+                                    return;
+                                }
+                                let btn_args = btn.args.clone();
+                                cx.spawn_in(window, async move |_, cx| {
+                                    let result = cx
+                                        .background_spawn(async move {
+                                            let Some(folder) = fs::local_folder(&path) else {
+                                                return Err(tr(
+                                                    "Команда запускается только в папках на этом компьютере",
+                                                )
+                                                .to_string());
+                                            };
+                                            let args = folderfox_core::toolbar::ToolbarLayout::expand_button_args(
+                                                &btn_args,
+                                                &folder,
+                                                &selected,
+                                            );
+                                            let mut cmd = std::process::Command::new(&program);
+                                            cmd.args(&args).current_dir(&folder);
+                                            let mut child = cmd.spawn().map_err(|e| {
+                                                trf(
+                                                    "Не удалось запустить «{}»: {}",
+                                                    &[&program, &crate::i18n::say(&e)],
+                                                )
+                                            })?;
+                                            std::thread::spawn(move || {
+                                                let _ = child.wait();
+                                            });
+                                            Ok::<(), String>(())
+                                        })
+                                        .await;
+                                    if let Err(e) = result {
+                                        let _ = cx.update(|window, cx| window.push_notification(e, cx));
+                                    }
+                                })
+                                .detach();
+                            })),
+                    );
+                }
+                _ => {}
+            }
+        }
+        row
     }
 
     fn render_new_menu(&self, on: bool, words: bool, files: bool) -> impl IntoElement {

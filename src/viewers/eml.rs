@@ -2,8 +2,6 @@
 //! external dependencies. It is bounded by [`MAX_EML_BYTES`] and must never
 //! panic on malformed or non-UTF-8 input.
 
-#![allow(dead_code)]
-
 use std::path::Path;
 
 /// Largest `.eml` file accepted by [`load`].

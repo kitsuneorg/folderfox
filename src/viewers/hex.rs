@@ -1,7 +1,5 @@
 //! Hex + ASCII dump formatter for the preview pane. Pure and UI-free.
 
-#![allow(dead_code)]
-
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;

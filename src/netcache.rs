@@ -100,6 +100,7 @@ impl CachedEntry {
             system: false,
             link: self.link,
             broken: self.broken,
+            encrypted: false,
             size: self.size,
             modified: self
                 .modified_unix
@@ -217,6 +218,7 @@ mod tests {
             system: false,
             link: false,
             broken: false,
+            encrypted: false,
             size,
             modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             extra: None,

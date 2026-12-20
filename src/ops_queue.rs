@@ -672,9 +672,26 @@ pub(super) fn start_extract_job(
         }
         job.total_bytes.store(bytes, Ordering::Relaxed);
         job.total_files.store(files, Ordering::Relaxed);
+        let on_conflict = |name: &str, _target: &Path| -> crate::fs::archive::ExtractConflict {
+            use crate::fs::archive::ExtractConflict;
+            match job.decide(name) {
+                // Cancelling while asking (or after "Skip for all") ends the job as cancelled.
+                Conflict::Skip if job.cancel.load(Ordering::Relaxed) => ExtractConflict::Cancel,
+                Conflict::Skip => ExtractConflict::Skip,
+                Conflict::Replace => ExtractConflict::Replace,
+                Conflict::Rename => ExtractConflict::Rename,
+            }
+        };
         for (i, arc) in archives.iter().enumerate() {
             let subfolder = subfolder || (tidy && crate::fs::archive::many_tops(arc));
-            match crate::fs::archive::extract_all_observed(arc, &dest, subfolder, password.as_deref(), &*job) {
+            match crate::fs::archive::extract_all_interactive(
+                arc,
+                &dest,
+                subfolder,
+                password.as_deref(),
+                &*job,
+                Some(&on_conflict),
+            ) {
                 Ok(got) => outcome.made.push(got),
                 Err(e) => {
                     let e = if folderfox_archive::is_cancelled(&e) {
@@ -869,7 +886,14 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
                 None => paths.push(src.clone()),
             }
         }
-        crate::fs::archive::add_observed(arc, inner, &paths, job)
+        let added = crate::fs::archive::add_observed(arc, inner, &paths, job)?;
+        if !added.is_empty() {
+            record_transfer(crate::history::UndoEntry::ArchiveAdd {
+                archive: arc.to_path_buf(),
+                entries: added,
+            });
+        }
+        Ok(())
     })();
     if let Some(d) = staging {
         let _ = std::fs::remove_dir_all(d);

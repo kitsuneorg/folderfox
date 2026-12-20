@@ -431,6 +431,13 @@ struct TabMenu {
     _sub: Subscription,
 }
 
+/// The Back / Forward history popup and where it is anchored.
+struct HistoryMenu {
+    menu: Entity<PopupMenu>,
+    pos: Point<Pixels>,
+    _sub: Subscription,
+}
+
 /// Main windows of this process, the most recently active last.
 #[derive(Default)]
 struct Mains(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
@@ -469,6 +476,7 @@ pub struct Workspace {
     /// Tab being dragged, set while the drag moves.
     tab_drag: Option<usize>,
     tab_menu: Option<TabMenu>,
+    history_menu: Option<HistoryMenu>,
     tabs: Vec<TabPanes>,
     /// Horizontal scroll offset of the main tab strip.
     tabs_scroll: ScrollHandle,
@@ -977,6 +985,7 @@ impl Workspace {
             owner,
             tab_drag: None,
             tab_menu: None,
+            history_menu: None,
             tabs: Vec::new(),
             tabs_scroll: ScrollHandle::new(),
             tab_position: Cell::new(None),
@@ -1419,6 +1428,7 @@ impl Workspace {
         };
         self.settings_view = None;
         self.tab_menu = None;
+        self.history_menu = None;
         self.spring_tab = None;
         self.spring_crumb = None;
         self.spring_side = None;
@@ -2641,6 +2651,72 @@ impl Workspace {
         });
         menu.focus_handle(cx).focus(window, cx);
         self.tab_menu = Some(TabMenu { menu, pos: at, _sub: sub });
+        cx.notify();
+    }
+
+    /// Right-click on Back / Forward: a compact popup of recent history
+    /// folders; clicking an entry jumps that many steps and closes the menu.
+    fn open_history_menu(&mut self, forward: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.pane().clone();
+        let entries = {
+            let p = pane.read(cx);
+            if forward { p.forward_history() } else { p.back_history() }
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let mut menu = menu.min_w(crate::ui::s(340.)).max_w(crate::ui::s(520.));
+            for (ix, path) in entries.iter().enumerate() {
+                let name: SharedString = fs::shown_name(path).into();
+                let full: SharedString = path.to_string_lossy().into_owned().into();
+                let pane = pane.clone();
+                let steps = ix + 1;
+                let item = PopupMenuItem::element(move |_, cx| {
+                    let theme = cx.theme();
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(Lucide::Folder)
+                                .size(crate::ui::s(14.))
+                                .flex_shrink_0()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .child(div().text_sm().truncate().child(name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(full.clone()),
+                                ),
+                        )
+                })
+                .on_click(move |_, window, cx| {
+                    let _ = pane.update(cx, |p, cx| {
+                        p.clear_filter_now(window, cx);
+                        if forward { p.jump_forward(steps, cx); } else { p.jump_back(steps, cx); }
+                        p.focus(window, cx);
+                    });
+                });
+                menu = menu.item(item);
+            }
+            menu
+        });
+        let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.history_menu = None;
+            this.focus_active(window, cx);
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.tab_menu = None;
+        self.history_menu = Some(HistoryMenu { menu, pos: at, _sub: sub });
         cx.notify();
     }
 
@@ -4570,15 +4646,26 @@ impl Workspace {
             theme.accent,
         );
         type PaneFn = fn(&mut FilePane, &mut Window, &mut Context<FilePane>);
-        let nav = move |id: &'static str, icon: IconName, tip: &'static str, enabled: bool, f: PaneFn| {
+        let ws_nav = cx.entity().downgrade();
+        let nav = move |id: &'static str, icon: IconName, tip: &'static str, enabled: bool, f: PaneFn, history: Option<bool>| {
             let pane = pane.clone();
-            Button::new(id)
+            let ws = ws_nav.clone();
+            let button = Button::new(id)
                 .ghost()
                 .small()
                 .icon(icon)
                 .named_tooltip(tip)
                 .disabled(!enabled)
-                .on_click(move |_, window, cx| pane.update(cx, |pane, cx| f(pane, window, cx)))
+                .on_click(move |_, window, cx| pane.update(cx, |pane, cx| f(pane, window, cx)));
+            if let Some(forward) = history {
+                button.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    let _ = ws.update(cx, |ws, cx| ws.open_history_menu(forward, ev.position, window, cx));
+                })
+            } else {
+                button
+            }
         };
         let ws_handle = cx.entity().downgrade();
         let address_for_paste = self.address.clone();
@@ -4590,10 +4677,10 @@ impl Workspace {
             .border_b_1()
             .border_color(border)
             .items_center()
-            .child(nav("back", IconName::ArrowLeft, tr("Назад"), back, FilePane::go_back))
-            .child(nav("forward", IconName::ArrowRight, tr("Вперёд"), forward, FilePane::go_forward))
-            .child(nav("up", IconName::ArrowUp, tr("Вверх"), up, FilePane::go_up))
-            .child(nav("refresh", IconName::RefreshCw, tr("Обновить"), true, |pane, _, cx| pane.refresh(cx)))
+            .child(nav("back", IconName::ArrowLeft, tr("Назад"), back, FilePane::go_back, Some(false)))
+            .child(nav("forward", IconName::ArrowRight, tr("Вперёд"), forward, FilePane::go_forward, Some(true)))
+            .child(nav("up", IconName::ArrowUp, tr("Вверх"), up, FilePane::go_up, None))
+            .child(nav("refresh", IconName::RefreshCw, tr("Обновить"), true, |pane, _, cx| pane.refresh(cx), None))
             .child(div().w(px(1.)).h(crate::ui::s(16.)).mx_0p5().bg(border))
             .child({
                 let path = current_path;
@@ -5395,11 +5482,16 @@ impl Workspace {
                             .child(
                                 div()
                                     .id(("split-close", id as usize))
+                                    .role(Role::Button)
+                                    .aria_label(tr("Закрыть панель"))
                                     .cursor_pointer()
                                     .p(px(2.))
                                     .rounded_sm()
                                     .text_color(muted)
                                     .hover(move |s| s.text_color(fg))
+                                    .tooltip(|window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(tr("Закрыть панель")).build(window, cx)
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, window, cx| {
@@ -5595,6 +5687,8 @@ impl Workspace {
                     .child(
                         h_flex()
                             .id(("close-side-tab", side * 1000 + ix))
+                            .role(Role::Button)
+                            .aria_label(tr("Закрыть вкладку"))
                             .size(crate::ui::s(16.))
                             .flex_shrink_0()
                             .items_center()
@@ -5603,6 +5697,9 @@ impl Workspace {
                             .cursor_pointer()
                             .text_color(muted)
                             .hover(move |s| s.bg(hover_bg).text_color(fg))
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tr("Закрыть вкладку")).build(window, cx)
+                            })
                             .child(Icon::new(IconName::Close).size_3())
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -5897,6 +5994,21 @@ impl Render for Workspace {
             )
             .with_priority(gpui_kit::base::POPUP_PRIORITY)
         });
+        let history_menu = self.history_menu.as_ref().map(|m| {
+            let win = window.bounds().size;
+            deferred(
+                anchored().child(
+                    div().w(win.width).h(win.height).on_scroll(|_, _, cx| cx.stop_propagation()).child(
+                        anchored()
+                            .position(m.pos)
+                            .snap_to_window_with_margin(crate::ui::s(8.))
+                            .anchor(Anchor::TopLeft)
+                            .child(crate::motion::pop(("history-menu-in", m.menu.entity_id()), div().child(m.menu.clone()))),
+                    ),
+                ),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+        });
 
         if self.owner {
             let wb = window.window_bounds();
@@ -6131,7 +6243,9 @@ impl Render for Workspace {
             .child(TitleBar::new().pl_1().map(|bar| {
                 // Browser-style tabs need a darker strip for the active sheet
                 // to stand out from, with no line between it and the toolbar.
-                let browser = crate::settings::General::get(cx).ui.tab_style != "pills";
+                let style = crate::settings::General::get(cx).ui.tab_style;
+                let vertical = style == "vertical";
+                let browser = style != "pills" && !vertical;
                 let bar = if browser && !self.per_pane {
                     // Taller than the stock 34 px so the sheet has air above it.
                     bar.h(crate::ui::s(40.)).bg(crate::glass::title(chrome_bg(cx.theme().background), cx)).border_b_0()
@@ -6140,7 +6254,7 @@ impl Render for Workspace {
                 } else {
                     bar
                 };
-                if self.per_pane {
+                if self.per_pane || vertical {
                     bar.child(div().px_2().text_sm().text_color(muted).child("FolderFox"))
                 } else {
                     bar.child(self.render_tabs(window, cx))
@@ -6160,12 +6274,25 @@ impl Render for Workspace {
                 let width = f32::from(window.viewport_size().width) / crate::ui::scale();
                 let lists = if self.tabs[self.active].right.is_some() { 2. } else { 1. };
                 let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
+                let vertical_tabs = ui.tab_style == "vertical" && !self.per_pane;
                 let sidebar = ui.show_sidebar && !focus;
+                // Vertical tabs stay reachable when the sidebar is off.
+                let tabs_rail_alone = vertical_tabs && !sidebar && !focus;
                 let preview_right = self.preview.is_some() && !self.preview_bottom;
                 let preview_w = if preview_right { self.preview_w + SPLITTER_W } else { 0. };
-                let narrow = width < 720. || (sidebar && width - (self.sidebar_w + SPLITTER_W) - preview_w < need);
+                let narrow = width < 720.
+                    || (sidebar && width - (self.sidebar_w + SPLITTER_W) - preview_w < need)
+                    || (tabs_rail_alone && width - 48. - preview_w < need);
                 let effective_rail = self.rail_collapsed || narrow;
-                let left_w = if !sidebar { 0. } else if effective_rail { 48. } else { self.sidebar_w + SPLITTER_W };
+                let left_w = if tabs_rail_alone {
+                    48.
+                } else if !sidebar {
+                    0.
+                } else if effective_rail {
+                    48.
+                } else {
+                    self.sidebar_w + SPLITTER_W
+                };
                 let preview_down = self.preview_bottom || (preview_right && width - left_w - preview_w < need);
                 // The strip/peek can vanish under the pointer (Alt+Shift+R, focus
                 // mode, window width) without a hover-out event; forget the hover
@@ -6188,6 +6315,27 @@ impl Render for Workspace {
                             .child({
                                 let body_box = self.body_box.clone();
                                 canvas(move |b, _, _| body_box.set(b), |_, _, _, _| {}).absolute().size_full()
+                            })
+                            .when(tabs_rail_alone, |row| {
+                                row.child(
+                                    v_flex()
+                                        .id("vertical-tabs-rail")
+                                        .w(crate::ui::s(48.))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .bg(status_bg)
+                                        .border_r_1()
+                                        .border_color(border)
+                                        .items_center()
+                                        .pt_2()
+                                        .child(
+                                            div()
+                                                .w(crate::ui::s(31.))
+                                                .flex_shrink_0()
+                                                .overflow_hidden()
+                                                .child(self.render_vertical_tabs_section(true, cx)),
+                                        ),
+                                )
                             })
                             .when(ui.show_sidebar && !focus && effective_rail && ui.sidebar_hover, |row| {
                                 row.relative().child(self.render_sidebar_strip(window, cx))
@@ -6223,6 +6371,17 @@ impl Render for Workspace {
                                                         cx.notify();
                                                     })),
                                             )
+                                            .when(vertical_tabs, |d| {
+                                                d.child(div().w(crate::ui::s(20.)).h(px(1.)).my_1().bg(border))
+                                                    .child(
+                                                        div()
+                                                            .w(crate::ui::s(31.))
+                                                            .flex_shrink_0()
+                                                            .overflow_hidden()
+                                                            .child(self.render_vertical_tabs_section(true, cx)),
+                                                    )
+                                                    .child(div().w(crate::ui::s(20.)).h(px(1.)).my_1().bg(border))
+                                            })
                                             .child(
                                                 div()
                                                     .w_full()
@@ -6524,6 +6683,7 @@ impl Render for Workspace {
                     })
             })
             .children(tab_menu)
+            .children(history_menu)
             .when_some(self.hop_status_banner(cx), |root, banner| root.child(banner))
             // Full-window capture shield while dragging any splitter so fast
             // mouse motion never drops the drag or triggers pane hover work.

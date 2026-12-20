@@ -165,6 +165,12 @@ SVGZ не распаковался: {}	Could not decompress the SVGZ: {}
 Сущностей	Entities
 Схема	Schema
 Тема	Subject
+От	From
+Кому	To
+Копия	Cc
+Вложения	Attachments
+Показать в Hex	Show in Hex
+Показаны первые {} из {}	Showing the first {} of {}
 Файл повреждён или это не документ Office	The file is damaged or is not an Office document
 Файл слишком большой для предпросмотра	The file is too large to preview
 Файл слишком большой для просмотра	The file is too large to view
@@ -1254,8 +1260,10 @@ SFTP: сервер (host, host:порт или алиас из ~/.ssh/config) и
 Свёрнутая панель раскрывается при наведении	Collapsed sidebar opens on hover
 Свёрнутая панель — полоса значков мест; при наведении полная панель выезжает поверх файлов. Булавка в панели закрепляет её. Выключено — свёрнутая панель показывает инструменты.	The collapsed sidebar is a strip of place icons; on hover the full panel slides out over the files. The pin in the panel keeps it open. Off: the collapsed sidebar shows tools.
 Вид вкладок	Tab style
+Вкладки	Tabs
 Как в браузере	Browser-like
 Капсулы	Pills
+Вертикальные	Vertical
 Закрепить панель (Alt+Shift+R)	Pin the sidebar (Alt+Shift+R)
 Открепить панель (Alt+Shift+R)	Unpin the sidebar (Alt+Shift+R)
 Шрифт интерфейса	Interface font
@@ -2572,3 +2580,32 @@ Folder Time Machine использует теневые копии Windows (VSS 
 {}: файл слишком большой для текстового сравнения	{}: file is too large for text comparison
 {}: файл больше не является текстом	{}: file is no longer text
 Файл изменился во время сравнения	The file changed during comparison
+Показывать строку «..» (вверх)	Show “..” parent row
+Строка «..» в начале списка открывает родительскую папку двойным щелчком или Enter; её нельзя выделить или удалить.	The “..” row at the top opens the parent folder on double-click or Enter; it cannot be selected or deleted.
+Файл получен из интернета (Mark of the Web)	File came from the Internet (Mark of the Web)
+Разблокировать	Unblock
+Файл разблокирован	File unblocked
+Не удалось разблокировать файл: {}	Could not unblock the file: {}
+Панель инструментов	Toolbar
+Порядок и видимость кнопок панели. Навигация, адресная строка и поиск закреплены в основной панели.	Order and visibility of the toolbar buttons. Navigation, address bar and search stay pinned in the main bar.
+Разделитель	Separator
+Своя кнопка	Custom button
+Доступные кнопки	Available buttons
+Добавить свою кнопку…	Add custom button…
+Убрать	Remove
+Укажите название кнопки	Enter a button label
+Укажите команду	Enter a command
+Название кнопки	Button label
+Команда (напр. ffmpeg)	Command (e.g. ffmpeg)
+Аргументы (необязательно)	Arguments (optional)
+Аргументы разделяются пробелами; {folder} — текущая папка, {file} — первый выбранный файл, {files} — все выбранные файлы, {name} — имя первого.	Arguments are separated by spaces; {folder} is the current folder, {file} the first selected file, {files} all selected files, {name} the name of the first.
+Своя кнопка панели инструментов	Custom toolbar button
+Команда запускается только в папках на этом компьютере	Commands can run only in folders on this computer
+Стартовая страница (Главная)	Start page (Home)
+Места и папки в левой колонке стартовой страницы.	Places and folders in the left column of the start page.
+Закреплённые папки (Ctrl+D).	Pinned folders (Ctrl+D).
+Подключённые облака и сетевые папки.	Connected clouds and network folders.
+Последние открытые папки.	Recently opened folders.
+Диски, объём и свободное место.	Drives, capacity and free space.
+Все разделы скрыты в настройках	All sections are hidden in settings
+Закрыть панель	Close pane

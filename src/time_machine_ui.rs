@@ -198,6 +198,7 @@ fn entry_paths(entry: &crate::history::UndoEntry) -> Vec<&Path> {
         E::CopyManifest { files, dirs } => {
             files.iter().map(|f| f.path.as_path()).chain(dirs.iter().map(PathBuf::as_path)).collect()
         }
+        E::ArchiveRename { archive, .. } | E::ArchiveAdd { archive, .. } => vec![archive.as_path()],
     }
 }
 
@@ -249,6 +250,14 @@ fn history_row(entry: &crate::history::UndoEntry, dir: &Path) -> Option<HistoryR
         E::CopyManifest { files, dirs } => HistoryRow {
             title: tr("Копирование").to_string(),
             detail: trf("объектов: {}", &[&(files.len() + dirs.len())]),
+        },
+        E::ArchiveRename { from, to, .. } => HistoryRow {
+            title: tr("Переименование").to_string(),
+            detail: format!("{from} → {to}"),
+        },
+        E::ArchiveAdd { entries, .. } => HistoryRow {
+            title: tr("Копирование").to_string(),
+            detail: trf("объектов: {}", &[&entries.len()]),
         },
     };
     Some(row)

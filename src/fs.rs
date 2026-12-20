@@ -43,6 +43,8 @@ pub struct Entry {
     pub link: bool,
     /// Symlink whose target does not exist.
     pub broken: bool,
+    /// Entry of an encrypted archive (needs a password to unpack).
+    pub encrypted: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub extra: Option<Box<EntryExtra>>,
@@ -403,7 +405,7 @@ impl Entry {
                 _ => String::new(),
             }
         };
-        Self { name, name_lower, ext, is_dir, hidden, system: false, link: false, broken: false, size, modified, extra: None }
+        Self { name, name_lower, ext, is_dir, hidden, system: false, link: false, broken: false, encrypted: false, size, modified, extra: None }
     }
 
     pub fn type_label(&self) -> String {

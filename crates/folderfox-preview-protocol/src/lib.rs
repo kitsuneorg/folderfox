@@ -13,10 +13,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 0;
+pub const PROTOCOL_MINOR: u32 = 1;
 
 /// Maximum JSON header size (1 MiB, accommodates code syntax span responses).
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
+/// Largest PDF text response. Kept well below `MAX_HEADER_BYTES` so the
+/// JSON-escaped text (up to 2x its raw UTF-8 length) always fits.
+pub const MAX_PDF_TEXT_BYTES: usize = 256 * 1024;
 /// Maximum binary payload size in a single IPC frame (128 MiB, covers BGRA frames and STEP meshes).
 pub const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum single raster dimension allowed over IPC.
@@ -149,6 +152,10 @@ pub enum Request {
         out_h: u32,
     },
     PdfClearCache,
+    PdfText {
+        path: NativePath,
+        max_bytes: usize,
+    },
     DocOpen {
         request_id: u64,
         generation: u64,
@@ -226,6 +233,9 @@ pub enum Response {
         page_count: u32,
         width: u32,
         height: u32,
+    },
+    PdfText {
+        text: String,
     },
     /// Binary frame payload holds tightly packed BGRA8 (`width * height * 4` bytes).
     BgraReady {

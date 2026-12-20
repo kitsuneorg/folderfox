@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -37,6 +37,8 @@ struct Facts {
     file_bytes: u64,
     index: Option<IndexInfo>,
     single_file: Option<(PathBuf, u64)>,
+    /// Windows: the single file carries a Mark-of-the-Web `Zone.Identifier`.
+    has_motw: bool,
 }
 
 pub struct Props {
@@ -44,6 +46,7 @@ pub struct Props {
     facts: Arc<Mutex<Option<Facts>>>,
     stats: Arc<Mutex<FolderStats>>,
     hashes: Arc<Mutex<Option<Result<crate::hash::FileHashes, String>>>>,
+    unblock_running: bool,
     hash_progress: Arc<AtomicU64>,
     hash_running: Arc<AtomicBool>,
     hash_cancel: Arc<AtomicBool>,
@@ -118,6 +121,7 @@ impl Props {
             facts,
             stats,
             hashes,
+            unblock_running: false,
             hash_progress,
             hash_running,
             hash_cancel: hash_cancel.clone(),
@@ -163,6 +167,36 @@ impl Props {
             }
         }));
         cx.notify();
+    }
+
+    fn unblock_motw(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unblock_running {
+            return;
+        }
+        self.unblock_running = true;
+        cx.notify();
+        let facts = self.facts.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let stream = ads_path(&path);
+            let res = cx.background_spawn(async move { std::fs::remove_file(stream) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.unblock_running = false;
+                match res {
+                    Ok(()) => {
+                        if let Some(f) = facts.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                            f.has_motw = false;
+                        }
+                        window.push_notification(tr("Файл разблокирован"), cx);
+                    }
+                    Err(e) => window.push_notification(
+                        trf("Не удалось разблокировать файл: {}", &[&crate::i18n::say(&e.to_string())]),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_index_info(&self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -225,11 +259,13 @@ impl Render for Props {
         let mut list = v_flex().gap_1();
         let mut index_info = None;
         let mut single_file = None;
+        let mut has_motw = false;
         match facts.as_ref() {
             None => list = list.child(div().text_sm().text_color(muted).child(tr("Читается…"))),
             Some(f) => {
                 index_info = f.index.clone();
                 single_file = f.single_file.clone();
+                has_motw = f.has_motw;
                 // The size goes after the name, type and location rows.
                 let (head, tail) = f.rows.split_at(f.rows.len().min(3));
                 for (label, value) in head.iter().cloned().chain(self.size_rows(f)).chain(tail.iter().cloned()) {
@@ -246,6 +282,22 @@ impl Render for Props {
         drop(facts);
 
         let index_row = index_info.map(|info| index_controls(info, muted, cx));
+        let motw_row = has_motw.then(|| {
+            let path = self.paths[0].clone();
+            let busy = self.unblock_running;
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().min_w_0().text_sm().child(tr("Файл получен из интернета (Mark of the Web)")))
+                .child(
+                    Button::new("props-unblock")
+                        .small()
+                        .disabled(busy)
+                        .label(tr("Разблокировать"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.unblock_motw(path.clone(), window, cx))),
+                )
+                .into_any_element()
+        });
         let hash_section = single_file.map(|(path, total)| self.render_hashes(path, total, cx));
 
         let paths = self.paths.clone();
@@ -261,6 +313,7 @@ impl Render for Props {
                     .overflow_y_scroll()
                     .gap_3()
                     .child(list)
+                    .children(motw_row)
                     .children(index_row)
                     .when_some(hash_section, |d, hs| {
                         d.child(div().h(px(1.)).bg(border)).child(hs)
@@ -366,6 +419,8 @@ impl Props {
             };
             let matched = crate::hash::match_hash(&h, &compare_val);
             box_el = box_el
+                .child(hash_row("copy-sha512", "SHA-512", h.sha512.clone()))
+                .child(hash_row("copy-sha384", "SHA-384", h.sha384.clone()))
                 .child(hash_row("copy-sha256", "SHA-256", h.sha256.clone()))
                 .child(hash_row("copy-md5", "MD5", h.md5.clone()))
                 .child(hash_row("copy-crc32", "CRC32", h.crc32.clone()))
@@ -454,6 +509,13 @@ fn group_digits(n: u64) -> String {
     out
 }
 
+/// The Mark-of-the-Web alternate data stream of a file.
+fn ads_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(":Zone.Identifier");
+    PathBuf::from(name)
+}
+
 /// Rows of facts about `paths` (stat, link target, owner...), in display order.
 fn read_facts(paths: &[PathBuf]) -> Facts {
     let mut f = Facts::default();
@@ -479,6 +541,7 @@ fn read_facts(paths: &[PathBuf]) -> Facts {
         let is_dir = meta.as_ref().is_ok_and(|m| m.is_dir());
         if !is_dir && !is_link && meta.as_ref().is_ok_and(|m| m.is_file()) {
             f.single_file = Some((p.clone(), meta.as_ref().map_or(0, |m| m.len())));
+            f.has_motw = folderfox_archive::read_motw(p).is_some();
         }
         if !is_link && is_dir {
             f.index = Some(read_index_info(p));

@@ -490,6 +490,7 @@ gpui_kit::assets::icon_assets!(
         List,
         ListChecks,
         ListFilter,
+        Lock,
         Monitor,
         Music,
         Package,

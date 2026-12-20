@@ -532,6 +532,28 @@ fn main() {
                 pdf::clear_cache();
                 let _ = write_frame(&mut writer, &Response::OkAck, &[]);
             }
+            Request::PdfText { path, max_bytes } => match path.to_path_buf() {
+                Ok(p) => match pdf::extract_text(&p, max_bytes) {
+                    Ok(text) => {
+                        let _ = write_frame(&mut writer, &Response::PdfText { text }, &[]);
+                    }
+                    Err(message) => {
+                        let _ = write_frame(
+                            &mut writer,
+                            &Response::Error {
+                                request_id: 0,
+                                generation: 0,
+                                code: ErrorCode::Corrupt,
+                                message,
+                            },
+                            &[],
+                        );
+                    }
+                },
+                Err(msg) => {
+                    let _ = write_frame(&mut writer, &invalid_path_err(0, 0, msg), &[]);
+                }
+            },
             Request::DocOpen { request_id, generation, path } => {
                 if cancelled.remove(&request_id) {
                     let _ = write_frame(&mut writer, &cancelled_err(request_id, generation), &[]);

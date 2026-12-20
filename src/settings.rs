@@ -1890,6 +1890,7 @@ impl SettingsView {
             "cut-names-in-middle" => |g| &mut g.cut_names_in_middle,
             "empty-hints" => |g| &mut g.empty_hints,
             "show-hidden" => |g| &mut g.show_hidden,
+            "show-parent-row" => |g| &mut g.show_parent_row,
             "show-system" => |g| &mut g.show_system,
             "localized-names" => |g| &mut g.localized_names,
             "show-link-targets" => |g| &mut g.show_link_targets,

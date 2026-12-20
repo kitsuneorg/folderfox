@@ -85,6 +85,9 @@ enum Content {
     Archive(ArchiveView),
     Video(VideoState),
     Document { doc: viewers::office::Doc, sheet: usize },
+    Email(viewers::eml::ParsedEmail),
+    /// Raw bytes of a local file as a hex + ASCII dump.
+    Hex { text: SharedString, total: u64, truncated: bool },
     /// Explorer's preview handler, started at the next render (it needs the window).
     HandlerPending(PathBuf),
     Handler(Rc<crate::prevhandler::Host>),
@@ -546,6 +549,10 @@ pub struct Preview {
     loaded_with: PreviewSettings,
     /// Folder to open in this archive once it is listed (back from a file).
     pending_inner: Option<(PathBuf, String)>,
+    /// Show the current local file as a hex dump instead of its normal preview.
+    hex_mode: bool,
+    /// Local file currently shown that can be inspected in hex mode.
+    hex_path: Option<PathBuf>,
     detail: Option<Detail>,
     detail_want: Option<DetailKey>,
     _detail_task: Option<Task<()>>,
@@ -642,6 +649,8 @@ impl Preview {
             back: None,
             loaded_with: PreviewSettings::get(cx),
             pending_inner: None,
+            hex_mode: false,
+            hex_path: None,
             detail: None,
             detail_want: None,
             _detail_task: None,
@@ -706,6 +715,8 @@ impl Preview {
         self.entry = None;
         self.back = None;
         self.pending_inner = None;
+        self.hex_mode = false;
+        self.hex_path = None;
         self.info.clear();
         self.find_open = false;
         self.find_query.clear();
@@ -1099,6 +1110,8 @@ impl Preview {
             self.shown = key;
             self.entry = Some(entry.clone());
             self.item = item;
+            self.hex_mode = false;
+            self.hex_path = None;
             return;
         }
         // An external edit of the file already shown keeps the reader in place
@@ -1130,6 +1143,8 @@ impl Preview {
             self.find_active = 0;
             self.find_follow = true;
             self.clear_find_input = true;
+            self.hex_mode = false;
+            self.hex_path = None;
         }
         self.back = None;
         self.pending_inner = None;
@@ -1141,6 +1156,7 @@ impl Preview {
         self._task = None;
         let Some((path, entry)) = item else {
             self.entry = None;
+            self.hex_path = None;
             self.set_content(Content::Empty);
             cx.notify();
             return;
@@ -1148,6 +1164,7 @@ impl Preview {
         #[cfg(windows)]
         if !entry.is_dir && folderfox_win::syncroots::is_placeholder_path(&path) {
             self.entry = Some(entry);
+            self.hex_path = None;
             self.set_content(Content::Note(
                 tr("Файл хранится только в облаке (плейсхолдер) — предпросмотр пропущен без скачивания").into(),
             ));
@@ -1165,6 +1182,17 @@ impl Preview {
         // unless archive files are unpacked for the preview.
         let packed = fs::archive::split(&path).filter(|(_, inner)| !inner.is_empty());
         let virtual_path = entry.full().is_some() || fs::is_shell_path(&path) || packed.is_some();
+        let can_hex = !entry.is_dir
+            && !virtual_path
+            && !fs::is_home(&path)
+            && !crate::gvfs::is_uri(&path)
+            && !crate::cloud_vfs::is_cloud(&path);
+        self.hex_path = can_hex.then(|| path.clone());
+        if self.hex_mode && can_hex {
+            self.load_hex(path, cx);
+            cx.notify();
+            return;
+        }
         let unpack = packed.filter(|_| settings.archive_files && !entry.is_dir && entry.full().is_none());
         if virtual_path && unpack.is_none() && !matches!(kind, Kind::Folder | Kind::Shell) {
             kind = Kind::Shell;
@@ -1353,6 +1381,18 @@ impl Preview {
                     self.load_document(path, ext, cx);
                 }
             }
+            Kind::Email => self.load(
+                true,
+                move || viewers::eml::load(&path),
+                |this, loaded, cx| match loaded {
+                    Ok(email) => {
+                        this.set_content(Content::Email(email));
+                        this.refresh_find(cx, false);
+                    }
+                    Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
+                },
+                cx,
+            ),
             Kind::Audio => {
                 // Played through mpv too when it is there; tags and cover first.
                 let play = settings.player && !virtual_path && crate::player::available();
@@ -1647,6 +1687,36 @@ impl Preview {
             },
             cx,
         );
+    }
+
+    /// Loads the start of the current local file as a hex + ASCII dump.
+    fn load_hex(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.load(
+            false,
+            move || viewers::hex::load_slice(&path, 0, viewers::hex::DEFAULT_LIMIT),
+            |this, loaded, _| match loaded {
+                Ok((text, total, truncated)) => {
+                    this.set_content(Content::Hex { text: text.into(), total, truncated });
+                }
+                Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
+            },
+            cx,
+        );
+    }
+
+    /// Switches the current local file between its normal preview and hex.
+    fn toggle_hex(&mut self, cx: &mut Context<Self>) {
+        if self.hex_path.is_none() {
+            return;
+        }
+        self.hex_mode = !self.hex_mode;
+        self.text_scroll.set_offset(Point::default());
+        self.force_reload = true;
+        let item = self.item.clone();
+        let back = self.back.take();
+        self.show_item(item, cx);
+        self.back = back;
+        cx.notify();
     }
 
     /// Shows a streamed text file; a task repaints it while it is indexed.
@@ -2646,6 +2716,100 @@ impl Render for Preview {
                 fills = matches!(doc, viewers::office::Doc::Sheets(_));
                 self.render_document(doc, *sheet, cx)
             }
+            Content::Email(email) => {
+                let rows = [
+                    (tr("Тема"), email.subject.as_str(), true),
+                    (tr("От"), email.from.as_str(), false),
+                    (tr("Кому"), email.to.as_str(), false),
+                    (tr("Копия"), email.cc.as_str(), false),
+                    (tr("Дата"), email.date.as_str(), false),
+                ];
+                let mut card = v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(theme.secondary);
+                for (label, value, bold) in rows {
+                    if value.is_empty() {
+                        continue;
+                    }
+                    card = card.child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .text_xs()
+                            .child(div().w(crate::ui::s(56.)).flex_shrink_0().text_color(muted).child(label))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(fg)
+                                    .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .child(value.to_string()),
+                            ),
+                    );
+                }
+                let attachments = (!email.attachments.is_empty()).then(|| {
+                    v_flex()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
+                        .bg(theme.secondary)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child(tr("Вложения")),
+                        )
+                        .children(email.attachments.iter().map(|a| {
+                            let detail = if a.content_type.is_empty() {
+                                fs::format_size(a.size_bytes as u64)
+                            } else {
+                                format!("{} · {}", fs::format_size(a.size_bytes as u64), a.content_type)
+                            };
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .text_xs()
+                                .child(div().flex_1().min_w_0().truncate().text_color(fg).child(a.name.clone()))
+                                .child(div().flex_shrink_0().text_color(muted).child(detail))
+                        }))
+                });
+                let body = div()
+                    .p_2()
+                    .text_sm()
+                    .text_color(fg)
+                    .child(self.selectable_text(email.body.clone().into(), Vec::new(), cx));
+                v_flex()
+                    .gap_2()
+                    .w_full()
+                    .child(card)
+                    .when_some(attachments, |d, a| d.child(a))
+                    .child(body)
+                    .into_any_element()
+            }
+            Content::Hex { text, total, truncated } => v_flex()
+                .gap_1()
+                .w_full()
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(fg)
+                        .child(self.selectable_text(text.clone(), Vec::new(), cx)),
+                )
+                .when(*truncated, |d| {
+                    d.child(note(&trf(
+                        "Показаны первые {} из {}",
+                        &[&fs::format_size(viewers::hex::DEFAULT_LIMIT as u64), &fs::format_size(*total)],
+                    )))
+                })
+                .into_any_element(),
             Content::Video(v) => {
                 fills = true;
                 self.render_video(v, hints, window, cx)
@@ -2715,8 +2879,32 @@ impl Render for Preview {
                     )
                     .into_any_element()
             }
-            Content::None => big_icon(IconName::File).into_any_element(),
-            Content::Note(text) => div().text_sm().text_color(muted).child(text.clone()).into_any_element(),
+            Content::None => {
+                let mut d = v_flex().gap_2().child(big_icon(IconName::File));
+                if self.hex_path.is_some() && !self.hex_mode {
+                    d = d.child(
+                        Button::new("preview-show-hex")
+                            .ghost()
+                            .xsmall()
+                            .label(tr("Показать в Hex"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_hex(cx))),
+                    );
+                }
+                d.into_any_element()
+            }
+            Content::Note(text) => {
+                let mut d = v_flex().gap_2().child(div().text_sm().text_color(muted).child(text.clone()));
+                if self.hex_path.is_some() && !self.hex_mode {
+                    d = d.child(
+                        Button::new("preview-show-hex")
+                            .ghost()
+                            .xsmall()
+                            .label(tr("Показать в Hex"))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_hex(cx))),
+                    );
+                }
+                d.into_any_element()
+            }
             Content::Model(m) => v_flex()
                 .gap_1()
                 .child(
@@ -2855,7 +3043,8 @@ impl Render for Preview {
                 .into_any_element()
         });
         let searchable = self.find_supported();
-        let header: Option<AnyElement> = if back.is_some() || (!quick && searchable) {
+        let hex_toggle = !quick && self.hex_path.is_some();
+        let header: Option<AnyElement> = if back.is_some() || hex_toggle || (!quick && searchable) {
             Some(
                 h_flex()
                     .gap_1()
@@ -2878,6 +3067,16 @@ impl Render for Preview {
                                         this.open_find(window, cx);
                                     }
                                 })),
+                        )
+                    })
+                    .when(hex_toggle, |d| {
+                        d.child(
+                            Button::new("preview-hex-toggle")
+                                .ghost()
+                                .xsmall()
+                                .label("Hex")
+                                .selected(self.hex_mode)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_hex(cx))),
                         )
                     })
                     .into_any_element(),
@@ -3409,7 +3608,7 @@ impl Preview {
     fn find_support(&self) -> FindSupport {
         use viewers::office::Doc;
         match &self.content {
-            Content::Text { .. } | Content::Document { doc: Doc::Text(_), .. } => FindSupport::Text,
+            Content::Text { .. } | Content::Document { doc: Doc::Text(_), .. } | Content::Email(_) => FindSupport::Text,
             Content::Markdown { .. } => FindSupport::Markdown,
             Content::Document { doc: Doc::Sheets(_), .. } => FindSupport::Table,
             Content::Stream(_) => FindSupport::Stream,
@@ -3533,6 +3732,7 @@ impl Preview {
             Content::Text { text, .. } => Some(text.to_string()),
             Content::Markdown { state, .. } => Some(state.read(cx).rendered_text().as_str().to_string()),
             Content::Document { doc: Doc::Text(text), .. } => Some(text.clone()),
+            Content::Email(email) => Some(email.body.clone()),
             _ => None,
         };
         if let Some(text) = text {

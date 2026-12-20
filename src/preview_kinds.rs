@@ -35,6 +35,7 @@ pub(super) enum Kind {
     Psd,
     Pdf,
     Office,
+    Email,
     Text,
     Markdown,
     Model,
@@ -57,7 +58,7 @@ impl Kind {
             Kind::Raw => "raw",
             Kind::Psd => "psd",
             Kind::Pdf => "pdf",
-            Kind::Office => "office",
+            Kind::Office | Kind::Email => "office",
             Kind::Text => "text",
             Kind::Markdown => "markdown",
             Kind::Model => "model",
@@ -77,6 +78,10 @@ impl Kind {
     }
 
     pub(super) fn size_limit(self, base_limit: u64) -> Option<u64> {
+        if self == Kind::Email {
+            let cap = viewers::eml::MAX_EML_BYTES as u64;
+            return Some(if base_limit == 0 { cap } else { base_limit.min(cap) });
+        }
         if base_limit == 0 {
             return None;
         }
@@ -113,6 +118,8 @@ impl Kind {
             Kind::Step
         } else if has(IMAGE_EXTS) || has(DECODED_EXTS) {
             Kind::Image
+        } else if ext == "eml" {
+            Kind::Email
         } else if has(viewers::office::EXTS) || has(HANDLER_EXTS) {
             Kind::Office
         } else if has(viewers::audio::EXTS) {
@@ -260,7 +267,7 @@ pub(super) const VIDEO_EXTS: &[&str] = &[
 ];
 /// Documents only Explorer's preview handlers show (besides `office::EXTS`).
 pub(super) const HANDLER_EXTS: &[&str] = &[
-    "doc", "dot", "rtf", "xls", "xlt", "xlsb", "ppt", "pps", "pot", "ppsx", "msg", "eml", "vsd", "vsdx", "pub",
+    "doc", "dot", "rtf", "xls", "xlt", "xlsb", "ppt", "pps", "pot", "ppsx", "msg", "vsd", "vsdx", "pub",
     "xps", "oxps",
 ];
 pub(super) const TEXT_EXTS: &[&str] = &[

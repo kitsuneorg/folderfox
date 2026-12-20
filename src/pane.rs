@@ -528,8 +528,11 @@ struct Listing {
     dir_sizes: HashMap<String, u64>,
     show_hidden: bool,
     show_system: bool,
+    parent_row: bool,
     sort_col: usize,
     sort_desc: bool,
+    /// Secondary sort column and direction (Shift+click in Details headers).
+    sort_secondary: Option<(usize, bool)>,
 }
 
 impl Listing {
@@ -558,8 +561,10 @@ impl Listing {
             dir_sizes: self.dir_sizes.clone(),
             show_hidden: self.show_hidden,
             show_system: self.show_system,
+            parent_row: self.parent_row,
             sort_col: self.sort_col,
             sort_desc: self.sort_desc,
+            sort_secondary: self.sort_secondary,
             freeze,
         }
     }
@@ -596,11 +601,62 @@ impl Listing {
     fn row_of(&self, name: &str) -> Option<usize> {
         self.row_index.get(name).copied()
     }
+
+    fn has_parent_row(&self) -> bool {
+        self.entry(0).is_some_and(is_parent_entry)
+    }
+}
+
+/// Applies a Details header click to the sort state.
+/// A plain click sets/toggles the primary column and clears the secondary;
+/// Shift+click toggles the primary if it is the same column, else flips or
+/// starts a secondary sort on that column.
+fn apply_header_sort(
+    sort_col: &mut usize,
+    sort_desc: &mut bool,
+    sort_secondary: &mut Option<(usize, bool)>,
+    col: usize,
+    shift: bool,
+) {
+    if !shift {
+        if *sort_col == col {
+            *sort_desc = !*sort_desc;
+        } else {
+            *sort_col = col;
+            *sort_desc = false;
+        }
+        *sort_secondary = None;
+    } else if *sort_col == col {
+        *sort_desc = !*sort_desc;
+    } else if let Some((sec_col, sec_desc)) = *sort_secondary {
+        if sec_col == col {
+            *sort_secondary = Some((col, !sec_desc));
+        } else {
+            *sort_secondary = Some((col, false));
+        }
+    } else {
+        *sort_secondary = Some((col, false));
+    }
 }
 
 /// Folders with at least this many entries are filtered and sorted on a
 /// background thread; smaller ones at once.
 const ASYNC_REBUILD_MIN: usize = 20_000;
+
+/// How many entries one history popup lists.
+const HISTORY_MENU_MAX: usize = 15;
+
+/// Synthetic parent-folder row name. It is never a real directory name.
+const PARENT_ROW_NAME: &str = "..";
+
+fn parent_row_entry() -> Entry {
+    Entry::new(PARENT_ROW_NAME.into(), true, false, 0, None)
+}
+
+/// True for the synthetic ".." row (never a real item).
+fn is_parent_entry(e: &Entry) -> bool {
+    e.is_dir && e.name == PARENT_ROW_NAME && e.dir().is_none() && e.full().is_none()
+}
 
 struct RebuildInput {
     entries: Arc<Vec<Entry>>,
@@ -614,8 +670,12 @@ struct RebuildInput {
     dir_sizes: HashMap<String, u64>,
     show_hidden: bool,
     show_system: bool,
+    /// Prepend the synthetic ".." row (never filtered or grouped).
+    parent_row: bool,
     sort_col: usize,
     sort_desc: bool,
+    /// Secondary sort column and direction (Shift+click in Details headers).
+    sort_secondary: Option<(usize, bool)>,
     /// Keep the entries' existing order instead of sorting.
     freeze: bool,
 }
@@ -662,60 +722,100 @@ fn compute_rows(input: RebuildInput) -> RebuildOutput {
         .collect();
 
     let (col, desc) = (input.sort_col, input.sort_desc);
+    let secondary = input.sort_secondary;
     let dir_sizes = &input.dir_sizes;
     if !input.freeze {
+        let sort_key = |col: usize, x: &Entry, y: &Entry| -> Ordering {
+            let size = |e: &Entry| if e.is_dir { dir_sizes.get(&e.key()).copied().unwrap_or(e.size) } else { e.size };
+            match col {
+                COL_MODIFIED => x.modified.cmp(&y.modified),
+                // The folder where the column shows one (search, Recycle Bin).
+                COL_TYPE => x.dir().cmp(&y.dir()).then_with(|| x.ext.cmp(&y.ext)),
+                COL_SIZE => size(x).cmp(&size(y)),
+                _ => Ordering::Equal,
+            }
+        };
         rows.sort_by(|&a, &b| {
             let (x, y) = (&entries[a], &entries[b]);
             // Folders always come first, as in Explorer.
             y.is_dir.cmp(&x.is_dir).then_with(|| {
-                let size = |e: &Entry| if e.is_dir { dir_sizes.get(&e.key()).copied().unwrap_or(e.size) } else { e.size };
-                let ord = match col {
-                    COL_MODIFIED => x.modified.cmp(&y.modified),
-                    // The folder where the column shows one (search, Recycle Bin).
-                    COL_TYPE => x.dir().cmp(&y.dir()).then_with(|| x.ext.cmp(&y.ext)),
-                    COL_SIZE => size(x).cmp(&size(y)),
-                    _ => Ordering::Equal,
+                if let Some((sec_col, sec_desc)) = secondary {
+                    let primary = sort_key(col, x, y);
+                    let primary = if desc { primary.reverse() } else { primary };
+                    let ord = primary.then_with(|| {
+                        let sec = sort_key(sec_col, x, y);
+                        if sec_desc { sec.reverse() } else { sec }
+                    });
+                    ord.then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()))
+                } else {
+                    let ord = sort_key(col, x, y).then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()));
+                    if desc { ord.reverse() } else { ord }
                 }
-                .then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()));
-                if desc { ord.reverse() } else { ord }
             })
         });
     }
 
     // Characters of the longest name, for the width of the name column.
-    let longest = rows.iter().map(|&i| entries[i].shown(true).chars().count()).max().unwrap_or(0);
+    let mut longest = rows.iter().map(|&i| entries[i].shown(true).chars().count()).max().unwrap_or(0);
     let (mut groups, mut display) = (Vec::new(), Vec::new());
+    let (mut out_rows, mut row_disp);
     if input.group == Group::None {
-        display = (0..rows.len()).map(Disp::Item).collect();
-        let row_disp = (0..rows.len()).collect();
-        let row_index = row_index(entries, &rows);
-        return RebuildOutput { view: input.entries.clone(), rows, display, row_disp, groups, row_index, longest };
-    }
-    // Stable sort by group keeps the column order inside each group.
-    let group = input.group;
-    let mut keyed: Vec<((u32, String), usize)> = rows.into_iter().map(|i| (group.key(&entries[i]), i)).collect();
-    if !input.freeze {
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-    let (mut out_rows, mut row_disp) = (Vec::new(), Vec::new());
-    let mut last: Option<(u32, String)> = None;
-    for (key, i) in keyed {
-        if last.as_ref() != Some(&key) {
-            let collapsed = input.collapsed.contains(&key.1);
-            groups.push(GroupInfo { title: key.1.clone(), count: 0, collapsed });
-            display.push(Disp::Header(groups.len() - 1));
-            last = Some(key);
+        out_rows = rows;
+        display = (0..out_rows.len()).map(Disp::Item).collect();
+        row_disp = (0..out_rows.len()).collect();
+    } else {
+        // Stable sort by group keeps the column order inside each group.
+        let group = input.group;
+        let mut keyed: Vec<((u32, String), usize)> = rows.into_iter().map(|i| (group.key(&entries[i]), i)).collect();
+        if !input.freeze {
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
         }
-        let g: &mut GroupInfo = groups.last_mut().unwrap();
-        g.count += 1;
-        if !g.collapsed {
-            row_disp.push(display.len());
-            display.push(Disp::Item(out_rows.len()));
-            out_rows.push(i);
+        row_disp = Vec::new();
+        out_rows = Vec::new();
+        let mut last: Option<(u32, String)> = None;
+        for (key, i) in keyed {
+            if last.as_ref() != Some(&key) {
+                let collapsed = input.collapsed.contains(&key.1);
+                groups.push(GroupInfo { title: key.1.clone(), count: 0, collapsed });
+                display.push(Disp::Header(groups.len() - 1));
+                last = Some(key);
+            }
+            let g: &mut GroupInfo = groups.last_mut().unwrap();
+            g.count += 1;
+            if !g.collapsed {
+                row_disp.push(display.len());
+                display.push(Disp::Item(out_rows.len()));
+                out_rows.push(i);
+            }
         }
     }
-    let row_index = row_index(entries, &out_rows);
-    RebuildOutput { view: input.entries.clone(), rows: out_rows, display, row_disp, groups, row_index, longest }
+    let view: Arc<Vec<Entry>> = if let Some(parent) = parent_row_entry_if(input.parent_row) {
+        let parent_ix = input.entries.len();
+        let mut v = (*input.entries).clone();
+        v.push(parent);
+        out_rows.insert(0, parent_ix);
+        // Rows are stored in display order: shift every existing row reference.
+        for d in &mut display {
+            if let Disp::Item(n) = d {
+                *n += 1;
+            }
+        }
+        display.insert(0, Disp::Item(0));
+        for d in &mut row_disp {
+            *d += 1;
+        }
+        row_disp.insert(0, 0);
+        longest = longest.max(PARENT_ROW_NAME.chars().count());
+        Arc::new(v)
+    } else {
+        input.entries.clone()
+    };
+    let row_index = row_index(view.as_slice(), &out_rows);
+    RebuildOutput { view, rows: out_rows, display, row_disp, groups, row_index, longest }
+}
+
+fn parent_row_entry_if(on: bool) -> Option<Entry> {
+    on.then(parent_row_entry)
 }
 
 /// Preserve intentional spacing except around a replaced colon.
@@ -1510,8 +1610,10 @@ impl FilePane {
                 dir_sizes: HashMap::new(),
                 show_hidden: crate::settings::General::get(cx).show_hidden,
                 show_system: crate::settings::General::get(cx).show_system,
+                parent_row: false,
                 sort_col: COL_NAME,
                 sort_desc: false,
+                sort_secondary: None,
             },
             selected: HashSet::new(),
             sel_stats: (0, 0, None),
@@ -1636,7 +1738,7 @@ impl FilePane {
         if !self.cursor_shown && self.selected.is_empty() {
             return None;
         }
-        self.cursor_entry().map(|e| (self.entry_path(e), e.clone()))
+        self.cursor_entry().filter(|e| !is_parent_entry(e)).map(|e| (self.entry_path(e), e.clone()))
     }
 
     pub fn filter_spec(&self) -> &FilterSpec {
@@ -1829,7 +1931,7 @@ impl FilePane {
             return;
         }
         // Only the size column depends on them.
-        if self.listing.sort_col == COL_SIZE {
+        if self.listing.sort_col == COL_SIZE || self.listing.sort_secondary.is_some_and(|(c, _)| c == COL_SIZE) {
             let keep = self.cursor_entry().map(|e| e.key());
             self.after_rebuild(keep, None, false, false, false, cx);
         } else {
@@ -1957,6 +2059,7 @@ impl FilePane {
         for key in &self.selected {
             if let Some(&row) = self.listing.row_index.get(key)
                 && let Some(e) = self.listing.entry(row)
+                && !is_parent_entry(e)
             {
                 count += 1;
                 if !e.is_dir {
@@ -1988,8 +2091,9 @@ impl FilePane {
             return tr("Загрузка…").to_string();
         }
         let label = if self.search.is_some() { tr("Найдено") } else { tr("Элементов") };
-        let mut s = format!("{label}: {}", l.rows.len());
-        if l.rows.len() != l.entries.len() {
+        let shown = l.rows.len().saturating_sub(usize::from(l.has_parent_row()));
+        let mut s = format!("{label}: {shown}");
+        if shown != l.entries.len() {
             s.push_str(&trf(" из {}", &[&l.entries.len()]));
         }
         // A filter on: what it is and how to drop it, next to the numbers.
@@ -2075,6 +2179,9 @@ impl FilePane {
         if let Some(full) = e.full() {
             return full.clone();
         }
+        if is_parent_entry(e) {
+            return fs::parent_of(&self.path).unwrap_or_else(|| self.path.clone());
+        }
         e.dir().unwrap_or(&self.path).join(&e.name)
     }
 
@@ -2108,6 +2215,7 @@ impl FilePane {
         } else {
             let already_searching = self.search.is_some();
             self.search = Some(query.clone());
+            self.listing.parent_row = false;
             // Results are not tied to the folder: stop watching it.
             self._watcher = None;
             self._watch_task = None;
@@ -2412,6 +2520,64 @@ impl FilePane {
         self.focus(window, cx);
     }
 
+    /// The Back menu: most recently visited folders first, capped for display.
+    pub fn back_history(&self) -> Vec<PathBuf> {
+        self.back.iter().rev().take(HISTORY_MENU_MAX).cloned().collect()
+    }
+
+    /// The Forward menu: the next folder to visit first, capped for display.
+    pub fn forward_history(&self) -> Vec<PathBuf> {
+        self.forward.iter().rev().take(HISTORY_MENU_MAX).cloned().collect()
+    }
+
+    /// Jumps `steps` entries back in history, preserving the exact stack
+    /// semantics of repeated `go_back` (skipped folders become Forward).
+    pub fn jump_back(&mut self, steps: usize, cx: &mut Context<Self>) {
+        let steps = steps.min(self.back.len());
+        if steps == 0 {
+            return;
+        }
+        self.listing.filter.clear();
+        self.listing.spec = Default::default();
+        let len = self.back.len();
+        let keep = len - steps;
+        let target = self.back[keep].clone();
+        let skipped = self.back.split_off(keep + 1);
+        self.back.truncate(keep);
+        let from = if steps == 1 { self.path.clone() } else { skipped[0].clone() };
+        self.forward.push(self.path.clone());
+        self.forward.extend(skipped.into_iter().rev());
+        self.load(target.clone(), true, cx);
+        if from.parent() == Some(target.as_path()) {
+            self.pending_select = Some(fs::display_name(&from));
+        }
+    }
+
+    /// Jumps `steps` entries forward in history, symmetric to `jump_back`.
+    pub fn jump_forward(&mut self, steps: usize, cx: &mut Context<Self>) {
+        let steps = steps.min(self.forward.len());
+        if steps == 0 {
+            return;
+        }
+        self.listing.filter.clear();
+        self.listing.spec = Default::default();
+        let len = self.forward.len();
+        let keep = len - steps;
+        let target = self.forward[keep].clone();
+        let skipped = self.forward.split_off(keep + 1);
+        self.forward.truncate(keep);
+        self.back.push(self.path.clone());
+        self.back.extend(skipped.into_iter().rev());
+        self.load(target, true, cx);
+    }
+
+    /// Clears the filter text field (needs a window); the history menu calls
+    /// this before `jump_back`/`jump_forward` so their stale text cannot apply
+    /// to the folder being opened.
+    pub(crate) fn clear_filter_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_filter(window, cx);
+    }
+
     /// Opens `dir` with the cursor on its item `name`.
     pub fn navigate_to_item(&mut self, dir: PathBuf, name: String, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate(dir, window, cx);
@@ -2509,6 +2675,7 @@ impl FilePane {
         self.search_snippets.clear();
         self.search = None;
         self.path = path.clone();
+        self.listing.parent_row = self.wants_parent_row(cx);
         self.archive_drops_enabled = fs::archive::split(&path).is_none()
             && on_disk(&path)
             && !fs::is_home(&path)
@@ -2561,8 +2728,14 @@ impl FilePane {
             if feed && self.sort_before_feed.is_none() {
                 self.sort_before_feed = Some((self.listing.sort_col, self.listing.sort_desc));
                 (self.listing.sort_col, self.listing.sort_desc) = (COL_MODIFIED, true);
+                if self.listing.sort_secondary.is_some_and(|(c, _)| c == COL_MODIFIED) {
+                    self.listing.sort_secondary = None;
+                }
             } else if !feed && let Some((col, desc)) = self.sort_before_feed.take() {
                 (self.listing.sort_col, self.listing.sort_desc) = (col, desc);
+                if self.listing.sort_secondary.is_some_and(|(c, _)| c == col) {
+                    self.listing.sort_secondary = None;
+                }
             }
             self.listing.group = match layout.group.as_deref() {
                 Some("date") => Group::Date,
@@ -2798,12 +2971,20 @@ impl FilePane {
         // Selection keys are names, or full paths for search results: the
         // index of the rows has them all already.
         let index = &self.listing.row_index;
-        self.selected.retain(|key| index.contains_key(key));
+        self.selected.retain(|key| index.contains_key(key) && key != PARENT_ROW_NAME);
 
         let count = self.listing.rows.len();
         let found = cursor_name.and_then(|name| self.listing.row_of(&name));
         let kept = found.or_else(|| fallback_row.map(|r| r.min(count.saturating_sub(1))));
-        let row = kept.or(select_first.then_some(0)).filter(|_| count > 0);
+        let mut row = kept.or(select_first.then_some(0)).filter(|_| count > 0);
+        // Never park the fresh cursor on the synthetic ".." row: the first
+        // real item is what the user expects to work with after opening.
+        if found.is_none()
+            && let Some(r) = row
+            && self.listing.entry(r).is_some_and(is_parent_entry)
+        {
+            row = (r + 1 < count).then_some(r + 1);
+        }
         // Keep the user's selection as is (also an empty one) unless the cursor
         // entry is gone (deleted, filtered out) or a folder was just opened.
         let reset = found.is_none() || (fresh && self.selected.is_empty());
@@ -2817,9 +2998,11 @@ impl FilePane {
                 // A folder just opened: the cursor waits on the first row
                 // without selecting it.
                 if kept.is_some()
-                    && let Some(e) = self.listing.entry(r) {
-                        self.selected.insert(e.key());
-                    }
+                    && let Some(e) = self.listing.entry(r)
+                    && !is_parent_entry(e)
+                {
+                    self.selected.insert(e.key());
+                }
                 self.cursor_shown = !self.selected.is_empty();
             }
             // The first row of the listing is not the top of a timeline.
@@ -3207,11 +3390,17 @@ impl FilePane {
         let l = &self.listing;
         let mut rows: Vec<usize> = self.selected.iter().filter_map(|k| l.row_index.get(k).copied()).collect();
         rows.sort_unstable();
-        rows.into_iter().filter_map(|r| l.entry(r)).collect()
+        rows.into_iter().filter_map(|r| l.entry(r)).filter(|e| !is_parent_entry(e)).collect()
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
-        self.selected_entries().iter().map(|e| self.entry_path(e)).collect()
+        // Never expose the synthetic ".." parent row as a file target: it is
+        // not a real item and must not reach copy, move, delete or drag-out.
+        self.selected_entries()
+            .into_iter()
+            .filter(|e| !is_parent_entry(e))
+            .map(|e| self.entry_path(e))
+            .collect()
     }
 
     /// Up to `max` selected non-directory local paths (purely from cached
@@ -3252,12 +3441,16 @@ impl FilePane {
             let rows = if self.in_timeline() { self.timeline_between(a, b) } else { (a..=b).collect() };
             self.selected = rows
                 .into_iter()
-                .filter_map(|r| self.listing.entry(r).map(|e| e.key()))
+                .filter_map(|r| self.listing.entry(r))
+                .filter(|e| !is_parent_entry(e))
+                .map(|e| e.key())
                 .collect();
         } else {
             self.anchor = Some(row);
             self.selected.clear();
-            if let Some(e) = self.listing.entry(row) {
+            if let Some(e) = self.listing.entry(row)
+                && !is_parent_entry(e)
+            {
                 self.selected.insert(e.key());
             }
         }
@@ -3365,7 +3558,9 @@ impl FilePane {
         }
         let mut sel = band.base;
         for &r in &rows {
-            if let Some(e) = self.listing.entry(r) {
+            if let Some(e) = self.listing.entry(r)
+                && !is_parent_entry(e)
+            {
                 sel.insert(e.key());
             }
         }
@@ -3811,7 +4006,11 @@ impl FilePane {
 
     /// Ctrl+click: toggles one row without touching the rest.
     fn toggle_row(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(name) = self.listing.entry(row).map(|e| e.key()) else { return };
+        let Some(entry) = self.listing.entry(row) else { return };
+        if is_parent_entry(entry) {
+            return;
+        }
+        let name = entry.key();
         if !self.selected.remove(&name) {
             self.selected.insert(name);
         }
@@ -3865,6 +4064,10 @@ impl FilePane {
 
     fn open_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.listing.entry(row).cloned() else { return };
+        if is_parent_entry(&entry) {
+            self.go_up(window, cx);
+            return;
+        }
         let target = self.entry_path(&entry);
         // A cloud file is downloaded to the cache, then opened.
         if crate::cloud_vfs::is_cloud(&target) {
@@ -4058,7 +4261,7 @@ impl FilePane {
     fn schedule_read_ahead(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
         let target = row
             .and_then(|r| self.listing.entry(r))
-            .filter(|e| e.is_dir && !e.link && !self.in_trash())
+            .filter(|e| e.is_dir && !e.link && !is_parent_entry(e) && !self.in_trash())
             .map(|e| self.entry_path(e))
             .filter(|p| self.is_read_ahead_dir(p));
         let target = target.filter(|_| self.is_read_ahead_dir(&self.path));
@@ -4113,10 +4316,12 @@ impl FilePane {
             self.reload(cx);
         }
         let (on, system) = (general.show_hidden, general.show_system);
-        if self.listing.show_hidden != on || self.listing.show_system != system {
+        let parent_row = self.wants_parent_row(cx);
+        if self.listing.show_hidden != on || self.listing.show_system != system || self.listing.parent_row != parent_row {
             let keep = self.cursor_entry().map(|e| e.key());
             self.listing.show_hidden = on;
             self.listing.show_system = system;
+            self.listing.parent_row = parent_row;
             self.after_rebuild(keep, None, true, true, false, cx);
         }
     }
@@ -4176,7 +4381,9 @@ impl FilePane {
             .listing
             .rows
             .iter()
-            .map(|&i| self.listing.view[i].key())
+            .map(|&i| &self.listing.view[i])
+            .filter(|e| !is_parent_entry(e))
+            .map(|e| e.key())
             .collect();
         self.refresh_sel_stats();
         cx.emit(PaneEvent::Changed);
@@ -4189,7 +4396,9 @@ impl FilePane {
             .listing
             .rows
             .iter()
-            .map(|&i| self.listing.view[i].key())
+            .map(|&i| &self.listing.view[i])
+            .filter(|e| !is_parent_entry(e))
+            .map(|e| e.key())
             .filter(|k| !prev.contains(k))
             .collect();
         self.refresh_sel_stats();
@@ -4204,6 +4413,9 @@ impl FilePane {
             .map(|i| &self.listing.view[i])
             .or_else(|| self.selected_entries().into_iter().next());
         let Some(anchor) = anchor else { return };
+        if is_parent_entry(anchor) {
+            return;
+        }
         let want_dir = anchor.is_dir;
         let want_ext = anchor.ext.to_lowercase();
         self.selected = self
@@ -4211,6 +4423,7 @@ impl FilePane {
             .rows
             .iter()
             .map(|&i| &self.listing.view[i])
+            .filter(|e| !is_parent_entry(e))
             .filter(|e| {
                 if want_dir {
                     e.is_dir
@@ -4455,9 +4668,12 @@ impl FilePane {
             }
         }
         // Prefer the active keyboard cursor; fall back to hovered row when no cursor is set.
-        let target = self
-            .cursor_item()
-            .or_else(|| self.hovered_row.and_then(|r| self.listing.entry(r).map(|e| (self.entry_path(e), e.clone()))));
+        let target = self.cursor_item().or_else(|| {
+            self.hovered_row
+                .and_then(|r| self.listing.entry(r))
+                .filter(|e| !is_parent_entry(e))
+                .map(|e| (self.entry_path(e), e.clone()))
+        });
         let Some((path, entry)) = target else {
             return;
         };
@@ -4809,6 +5025,17 @@ impl FilePane {
         crate::trash::is_trash(&self.path) && self.search.is_none()
     }
 
+    /// Whether the synthetic ".." row belongs in this pane: enabled in
+    /// settings, not while showing search results, Home or the Recycle Bin,
+    /// and only where there is a parent folder.
+    fn wants_parent_row(&self, cx: &App) -> bool {
+        crate::settings::General::get(cx).show_parent_row
+            && self.search.is_none()
+            && !fs::is_home(&self.path)
+            && !crate::trash::is_trash(&self.path)
+            && fs::parent_of(&self.path).is_some()
+    }
+
     /// Puts the selected items of the Recycle Bin (or all of them) back.
     pub fn trash_restore(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<PathBuf> = if all {
@@ -4906,7 +5133,10 @@ impl FilePane {
             self.on_batch_rename(&BatchRenameOpen, window, cx);
             return;
         }
-        if let Some(path) = self.cursor_entry().map(|e| self.entry_path(e)) {
+        if let Some(entry) = self.cursor_entry()
+            && !is_parent_entry(entry)
+        {
+            let path = self.entry_path(entry);
             if crate::cloud_vfs::is_cloud(&path) && !crate::cloud_vfs::allows(&path, folderfox_cloud::Op::Rename) {
                 window.push_notification(tr("Облако не поддерживает это действие здесь"), cx);
                 return;
@@ -5871,12 +6101,12 @@ impl FilePane {
             return;
         }
         let prefix = self.typeahead.as_str();
-        let hit = l.rows.iter().position(|&i| l.view[i].starts_with(prefix)).or_else(|| {
+        let hit = l.rows.iter().position(|&i| l.view[i].starts_with(prefix) && !is_parent_entry(&l.view[i])).or_else(|| {
             if same_char_repeat {
                 let start = self.cursor.map(|c| (c + 1) % count).unwrap_or(0);
                 (0..count)
                     .map(|off| (start + off) % count)
-                    .find(|&r| l.view[l.rows[r]].starts_with(&low))
+                    .find(|&r| l.view[l.rows[r]].starts_with(&low) && !is_parent_entry(&l.view[l.rows[r]]))
             } else {
                 None
             }
@@ -6023,6 +6253,9 @@ impl FilePane {
         if col <= COL_SIZE && (self.listing.sort_col != col || self.listing.sort_desc != desc) {
             self.listing.sort_col = col;
             self.listing.sort_desc = desc;
+            if self.listing.sort_secondary.is_some_and(|(c, _)| c == col) {
+                self.listing.sort_secondary = None;
+            }
             self.freeze_order = false;
             let keep = self.cursor_entry().map(|e| e.key());
             self.after_rebuild(keep, None, false, true, false, cx);
@@ -6036,18 +6269,26 @@ impl FilePane {
 
     pub fn sort_as(&mut self, col: usize, desc: bool, cx: &mut Context<Self>) {
         (self.listing.sort_col, self.listing.sort_desc) = (col, desc);
+        if self.listing.sort_secondary.is_some_and(|(c, _)| c == col) {
+            self.listing.sort_secondary = None;
+        }
         self.freeze_order = false;
         let keep = self.cursor_entry().map(|e| e.key());
         self.after_rebuild(keep, None, false, true, false, cx);
     }
 
     fn sort_by(&mut self, col: usize, cx: &mut Context<Self>) {
-        if self.listing.sort_col == col {
-            self.listing.sort_desc = !self.listing.sort_desc;
-        } else {
-            self.listing.sort_col = col;
-            self.listing.sort_desc = false;
-        }
+        self.sort_by_with_shift(col, false, cx);
+    }
+
+    fn sort_by_with_shift(&mut self, col: usize, shift: bool, cx: &mut Context<Self>) {
+        apply_header_sort(
+            &mut self.listing.sort_col,
+            &mut self.listing.sort_desc,
+            &mut self.listing.sort_secondary,
+            col,
+            shift,
+        );
         self.freeze_order = false;
         let keep = self.cursor_entry().map(|e| e.key());
         self.after_rebuild(keep, None, false, true, false, cx);
@@ -6059,7 +6300,7 @@ impl FilePane {
         let theme = cx.theme();
         let (fg, muted, border) = (theme.foreground, theme.muted_foreground, theme.border);
         let title = self.title();
-        let total = self.listing.rows.len();
+        let total = self.listing.rows.len().saturating_sub(usize::from(self.listing.has_parent_row()));
         let hidden_on = crate::settings::General::get(cx).show_hidden;
         let is_grid = self.level().kind != ViewKind::Details;
         let is_search = self.search.is_some();
@@ -6207,6 +6448,7 @@ impl FilePane {
         let theme = cx.theme();
         let (muted, border) = (theme.muted_foreground, theme.border);
         let (sort_col, desc) = (self.listing.sort_col, self.listing.sort_desc);
+        let sort_secondary = self.listing.sort_secondary;
         let shown = self.shown_cols(cx);
         let cols = self.columns(cx);
         let name_w = self.name_col_w(&cols, shown, cx);
@@ -6254,7 +6496,28 @@ impl FilePane {
                                 .size_3(),
                         )
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| this.sort_by(c, cx)))
+                    .when(c != sort_col && sort_secondary.is_some_and(|(sc, _)| sc == c), |d| {
+                        let sec_desc = sort_secondary.is_some_and(|(_, d)| d);
+                        d.child(
+                            h_flex()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    Icon::new(if sec_desc { IconName::ChevronDown } else { IconName::ChevronUp })
+                                        .size(crate::ui::s(9.))
+                                        .text_color(muted.opacity(0.65)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::ui::s(8.))
+                                        .text_color(muted.opacity(0.75))
+                                        .child("2"),
+                                ),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        this.sort_by_with_shift(c, ev.modifiers().shift, cx)
+                    }))
                     // A header dropped on another one takes its place.
                     .when(c != COL_NAME, |d| {
                         d.on_drag(DraggedColumn(c), |col, _, _, cx| {
@@ -6309,8 +6572,9 @@ impl FilePane {
     #[allow(clippy::too_many_arguments)]
     /// What dragging entry `e` carries: the whole selection when it is selected.
     fn dragged_for(&self, e: &Entry, selected: bool, selection: &Arc<[PathBuf]>) -> DraggedFiles {
-        // Taking something out of the Recycle Bin is "Restore".
-        if self.in_trash() {
+        // Taking something out of the Recycle Bin is "Restore". The synthetic
+        // ".." parent row is never dragged out as a real folder.
+        if self.in_trash() || is_parent_entry(e) {
             return DraggedFiles { paths: Arc::from([]) };
         }
         DraggedFiles {
@@ -6332,7 +6596,7 @@ impl FilePane {
         let path = self.entry_path(e);
         let dragged = self.dragged_for(e, selected, selection);
         // Nothing is put into a folder that lies in the Recycle Bin.
-        let is_dir = e.is_dir && !self.in_trash();
+        let is_dir = e.is_dir && !self.in_trash() && !is_parent_entry(e);
         // Writable archive files (zip, 7z, tar) accept dropped files too.
         let accepts_archive_drop = self.archive_drops_enabled
             && !e.is_dir
@@ -6491,6 +6755,10 @@ impl FilePane {
             self.clear_hover_card(cx);
             return;
         };
+        if is_parent_entry(&entry) {
+            self.clear_hover_card(cx);
+            return;
+        }
         let path = self.entry_path(&entry);
         let was_visible = self.hover_card.as_ref().is_some_and(|h| h.visible);
         self.hover_card = Some(HoverCard {
@@ -6748,6 +7016,7 @@ impl FilePane {
                             let is_cursor = focused && self.cursor_shown && self.cursor == Some(row);
                             let mark = self.mark_color(&e, cx);
                             let badge = self.git_badge(&e, cx);
+                            let lock = lock_badge(&e, muted);
                             let ignored = self.git_ignored(&e);
                             let cut = self.is_cut(&e, cx);
                             let size_text = self.size_label(&e);
@@ -6776,6 +7045,7 @@ impl FilePane {
                                 base.flex().flex_row().items_center().gap_2().px_2().py_0()
                                     .child(div().size(visual).flex_shrink_0().flex().items_center().justify_center().child(pic))
                                     .child(name_el(&e, false, true, cx))
+                                    .children(lock)
                                     .children(badge)
                             } else if level.kind == ViewKind::Tiles {
                                 base.flex().flex_row().items_center().gap_2().child(
@@ -6788,6 +7058,7 @@ impl FilePane {
                                             h_flex()
                                                 .gap_1()
                                                 .child(name_el(&e, show_targets, true, cx).text_size(crate::ui::s(LIST_TEXT * 0.875)))
+                                                .children(lock)
                                                 .children(badge),
                                         )
                                         .child(div().text_size(crate::ui::s(LIST_SMALL)).text_color(muted).truncate().child(e.type_label()))
@@ -6821,15 +7092,23 @@ impl FilePane {
                                     .gap_1()
                                     .child(div().size(visual).flex_shrink_0().flex().items_end().justify_center().child(pic))
                                     .child(
-                                        div()
+                                        h_flex()
                                             .w_full()
-                                            .h(crate::ui::s(30.))
-                                            .overflow_hidden()
-                                            .text_size(crate::ui::s(LIST_SMALL))
-                                            .line_height(crate::ui::s(15.))
-                                            .text_center()
-                                            .when(e.broken, |d| d.text_color(cx.theme().danger))
-                                            .child(label_str),
+                                            .justify_center()
+                                            .items_start()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .h(crate::ui::s(30.))
+                                                    .overflow_hidden()
+                                                    .text_size(crate::ui::s(LIST_SMALL))
+                                                    .line_height(crate::ui::s(15.))
+                                                    .text_center()
+                                                    .when(e.broken, |d| d.text_color(cx.theme().danger))
+                                                    .child(label_str),
+                                            )
+                                            .children(lock),
                                     )
                             };
                             row_el = row_el.child(self.item_handlers(cell, row, &e, selected, &selection, drop_bg, true, cx));
@@ -6926,6 +7205,7 @@ impl FilePane {
                 let is_cursor = focused && self.cursor_shown && self.cursor == Some(row);
                 let mark = self.mark_color(&e, cx);
                 let badge = self.git_badge(&e, cx);
+                let lock = lock_badge(&e, muted);
                 let ignored = self.git_ignored(&e);
                 let cut = self.is_cut(&e, cx);
                 let size_text = self.size_label(&e);
@@ -7016,6 +7296,7 @@ impl FilePane {
                                             None => name.into_any_element(),
                                         }
                                     })
+                                    .children(lock)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _: &MouseDownEvent, _, _| this.press_on_name = true),
@@ -7920,6 +8201,17 @@ fn disambiguate_middle_name(name: &str, visible: &[&str], budget: usize) -> Opti
     Some(out)
 }
 
+/// Small muted lock badge shown next to entries inside encrypted archives.
+fn lock_badge(e: &Entry, color: Hsla) -> Option<AnyElement> {
+    e.encrypted.then(|| {
+        Icon::new(Lucide::Lock)
+            .size_3()
+            .flex_shrink_0()
+            .text_color(color)
+            .into_any_element()
+    })
+}
+
 /// The name of an entry; symlinks get an arrow, optionally " → target", and
 /// broken ones the error colour.
 fn name_el(e: &Entry, show_target: bool, truncate_name: bool, cx: &App) -> Div {
@@ -8056,6 +8348,7 @@ mod tests {
             is_dir: false,
             link: false,
             broken: false,
+            encrypted: false,
             size,
             modified: None,
             hidden: false,
@@ -8086,6 +8379,7 @@ mod tests {
             is_dir: false,
             link: false,
             broken: false,
+            encrypted: false,
             size,
             modified: None,
             hidden: false,
@@ -8142,8 +8436,10 @@ mod tests {
             dir_sizes: HashMap::new(),
             show_hidden: false,
             show_system: false,
+            parent_row: false,
             sort_col: COL_NAME,
             sort_desc: false,
+            sort_secondary: None,
             freeze: false,
         });
         // Folders first, then by name; hidden left out and not indexed.
@@ -8151,6 +8447,76 @@ mod tests {
         assert_eq!(names, ["dir", "a.txt", "b.txt"]);
         assert_eq!(out.row_index.get("a.txt"), Some(&1));
         assert!(!out.row_index.contains_key(".hidden"));
+    }
+
+    #[test]
+    fn multi_sort_orders_by_primary_then_secondary() {
+        use super::*;
+        let entries: Vec<Entry> = vec![
+            Entry::new("a.txt".into(), false, false, 10, None),
+            Entry::new("b.txt".into(), false, false, 30, None),
+            Entry::new("c.log".into(), false, false, 20, None),
+            Entry::new("d.log".into(), false, false, 5, None),
+            Entry::new("folder".into(), true, false, 1, None),
+        ];
+        let rows_for = |sort_col: usize, sort_desc: bool, sort_secondary: Option<(usize, bool)>| {
+            let out = compute_rows(RebuildInput {
+                entries: Arc::new(entries.clone()),
+                filter: String::new(),
+                tag_query: None,
+                tags: None,
+                base_path: PathBuf::new(),
+                spec: FilterSpec::default(),
+                group: Group::None,
+                collapsed: HashSet::new(),
+                dir_sizes: HashMap::new(),
+                show_hidden: false,
+                show_system: false,
+                parent_row: false,
+                sort_col,
+                sort_desc,
+                sort_secondary,
+                freeze: false,
+            });
+            out.rows.iter().map(|&i| out.view[i].name.clone()).collect::<Vec<_>>()
+        };
+        // Type ascending, then Size descending (not name order inside a type).
+        let desc_size = rows_for(COL_TYPE, false, Some((COL_SIZE, true)));
+        assert_eq!(desc_size, ["folder", "c.log", "d.log", "b.txt", "a.txt"]);
+        // Flipping the secondary direction reverses the tie-break.
+        let asc_size = rows_for(COL_TYPE, false, Some((COL_SIZE, false)));
+        assert_eq!(asc_size, ["folder", "d.log", "c.log", "a.txt", "b.txt"]);
+        // Without the secondary the ties fall back to natural name order.
+        let name_ties = rows_for(COL_TYPE, false, None);
+        assert_eq!(name_ties, ["folder", "c.log", "d.log", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn header_clicks_toggle_and_clear_secondary_sort() {
+        use super::*;
+        let (mut col, mut desc, mut secondary) = (COL_NAME, false, None);
+        let click = |col: usize, shift: bool, sort_col: &mut usize, sort_desc: &mut bool, sec: &mut Option<(usize, bool)>| {
+            apply_header_sort(sort_col, sort_desc, sec, col, shift);
+        };
+        // Shift+click on a second column starts a secondary sort.
+        click(COL_SIZE, true, &mut col, &mut desc, &mut secondary);
+        assert_eq!((col, desc, secondary), (COL_NAME, false, Some((COL_SIZE, false))));
+        // Shift+click on that secondary column flips its direction.
+        click(COL_SIZE, true, &mut col, &mut desc, &mut secondary);
+        assert_eq!((col, desc, secondary), (COL_NAME, false, Some((COL_SIZE, true))));
+        // Shift+click on a third column replaces the secondary sort.
+        click(COL_TYPE, true, &mut col, &mut desc, &mut secondary);
+        assert_eq!((col, desc, secondary), (COL_NAME, false, Some((COL_TYPE, false))));
+        // Shift+click on the primary toggles it and keeps the secondary.
+        click(COL_NAME, true, &mut col, &mut desc, &mut secondary);
+        assert_eq!((col, desc, secondary), (COL_NAME, true, Some((COL_TYPE, false))));
+        // Plain click on the primary toggles it and clears the secondary.
+        click(COL_NAME, false, &mut col, &mut desc, &mut secondary);
+        assert_eq!((col, desc, secondary), (COL_NAME, false, None));
+        // Plain click on another column makes it primary ascending, no secondary.
+        click(COL_SIZE, true, &mut col, &mut desc, &mut secondary);
+        click(COL_MODIFIED, false, &mut col, &mut desc, &mut secondary);
+        assert_eq!((col, desc, secondary), (COL_MODIFIED, false, None));
     }
 
     #[test]
@@ -8578,5 +8944,117 @@ mod grid_cache_tests {
         pane.read_with(vcx, |p, _| {
             assert!(p.name_dialog.is_none(), "dialog must close after folder creation");
         });
+    }
+
+    #[::gpui::test]
+    fn parent_row_is_never_selected_or_a_file_target(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(|cx| {
+            cx.set_global(crate::settings::General {
+                show_parent_row: true,
+                ..crate::settings::General::default()
+            })
+        });
+        let root = std::env::temp_dir().join(format!("folderfox-parent-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let child = root.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("a.txt"), "x").unwrap();
+        let win = cx.add_window(|window, cx| FilePane::new(child.clone(), window, cx));
+        cx.run_until_parked();
+        win.update(cx, |pane, window, cx| {
+            use super::*;
+            assert!(pane.listing.has_parent_row(), "parent row must be at the top");
+            let first = pane.listing.entry(0).expect("parent row");
+            assert_eq!(first.name, PARENT_ROW_NAME);
+            assert!(is_parent_entry(first));
+            // SelectAll must skip the synthetic parent row.
+            pane.on_select_all(&SelectAll, window, cx);
+            let paths = pane.selected_paths();
+            assert_eq!(paths, vec![child.join("a.txt")]);
+            assert!(!paths.iter().any(|p| p.ends_with("..")));
+            // Clicking or extending onto the parent row never selects it.
+            pane.set_cursor(0, false, cx);
+            assert!(!pane.selected.contains(PARENT_ROW_NAME));
+            assert!(pane.selected_paths().is_empty());
+            assert!(pane.selected_entries().is_empty());
+            assert!(pane.cursor_item().is_none());
+            pane.toggle_row(0, cx);
+            assert!(pane.selected_paths().is_empty());
+            pane.set_cursor(0, true, cx);
+            assert!(!pane.selected.contains(PARENT_ROW_NAME));
+            // Enter on ".." navigates to the parent folder.
+            pane.set_cursor(0, false, cx);
+            assert_eq!(pane.path, child);
+            pane.on_open(&Open, window, cx);
+            assert_eq!(pane.path, root);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[::gpui::test]
+    fn history_jump_transitions_stacks_and_cap_history(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let root = std::env::temp_dir().join(format!("folderfox-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs: Vec<PathBuf> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| root.join(name))
+            .collect();
+        for d in &dirs {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (a, b, c, d) = (dirs[0].clone(), dirs[1].clone(), dirs[2].clone(), dirs[3].clone());
+        let win = cx.add_window(|window, cx| FilePane::new(a.clone(), window, cx));
+        cx.run_until_parked();
+        win.update(cx, |pane, window, cx| {
+            use super::*;
+            pane.navigate(b.clone(), window, cx);
+            pane.navigate(c.clone(), window, cx);
+            pane.navigate(d.clone(), window, cx);
+            assert_eq!(pane.path, d);
+            assert_eq!(pane.back_history(), vec![c.clone(), b.clone(), a.clone()]);
+            assert!(pane.forward_history().is_empty());
+
+            pane.jump_back(2, cx);
+            assert_eq!(pane.path, b);
+            assert_eq!(pane.back_history(), vec![a.clone()]);
+            assert_eq!(pane.forward_history(), vec![c.clone(), d.clone()]);
+            assert_eq!(pane.forward, vec![d.clone(), c.clone()]);
+
+            pane.jump_forward(1, cx);
+            assert_eq!(pane.path, c);
+            assert_eq!(pane.back_history(), vec![b.clone(), a.clone()]);
+            assert_eq!(pane.forward_history(), vec![d.clone()]);
+            assert_eq!(pane.forward, vec![d.clone()]);
+
+            pane.jump_forward(1, cx);
+            assert_eq!(pane.path, d);
+            assert_eq!(pane.back_history(), vec![c.clone(), b.clone(), a.clone()]);
+            assert!(pane.forward_history().is_empty());
+
+            // Jumping past the start clamps at the oldest and preserves order.
+            pane.jump_back(99, cx);
+            assert_eq!(pane.path, a);
+            assert!(pane.back_history().is_empty());
+            assert_eq!(pane.forward_history(), vec![b.clone(), c.clone(), d.clone()]);
+
+            // The menu helper caps what it lists, most recent first.
+            pane.back = (0..HISTORY_MENU_MAX + 5).map(|i| PathBuf::from(format!("/back/{i}"))).collect();
+            let back = pane.back_history();
+            assert_eq!(back.len(), HISTORY_MENU_MAX);
+            assert_eq!(back[0], PathBuf::from(format!("/back/{}", HISTORY_MENU_MAX + 4)));
+            pane.forward = (0..HISTORY_MENU_MAX + 5)
+                .map(|i| PathBuf::from(format!("/fwd/{i}")))
+                .collect();
+            let fwd = pane.forward_history();
+            assert_eq!(fwd.len(), HISTORY_MENU_MAX);
+            assert_eq!(fwd[0], PathBuf::from(format!("/fwd/{}", HISTORY_MENU_MAX + 4)));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

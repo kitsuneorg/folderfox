@@ -31,8 +31,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use folderfox_preview_protocol::{
-    CodeSpan, NativePath, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, checked_rgba_len,
-    read_frame, write_frame,
+    CodeSpan, MAX_PDF_TEXT_BYTES, NativePath, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response,
+    checked_rgba_len, read_frame, write_frame,
 };
 
 pub type BgraWithInfo = ((u32, u32, Vec<u8>), Vec<(String, String)>);
@@ -482,6 +482,18 @@ impl PreviewWorkerClient {
         }
     }
 
+    fn pdf_text_inner(&mut self, path: &Path, max_bytes: usize) -> Result<String, CallError> {
+        let (resp, _) = self.exchange(&Request::PdfText {
+            path: NativePath::from_path(path),
+            max_bytes: max_bytes.min(MAX_PDF_TEXT_BYTES),
+        })?;
+        match resp {
+            Response::PdfText { text } => Ok(text),
+            Response::Error { message, .. } => Err(CallError::Domain(message)),
+            other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
+        }
+    }
+
     fn pdf_info_inner(&mut self, path: &Path) -> Result<(usize, Vec<(String, String)>), CallError> {
         let rid = self.next_request_id();
         self.doc_opened_call(
@@ -774,6 +786,12 @@ pub fn pdf_info(path: &Path) -> Result<(usize, Vec<(String, String)>), String> {
 /// Page count only, on the metadata slot (never blocked by a heavy render).
 pub fn pdf_page_count_light(path: &Path) -> Result<usize, String> {
     run(&META, Some(path), LIGHT_TIMEOUT, |c| c.pdf_info_inner(path)).map(|(pages, _)| pages)
+}
+
+/// Extracts bounded text from a PDF for content search. Uses the metadata
+/// slot with a short deadline so preview rendering is never blocked.
+pub fn extract_pdf_text(path: &Path, max_bytes: usize) -> Result<String, String> {
+    run(&META, Some(path), LIGHT_TIMEOUT, |c| c.pdf_text_inner(path, max_bytes))
 }
 
 pub fn pdf_render_page_rgba(path: &Path, page_index: usize, side: u32) -> Result<(u32, u32, Vec<u8>), String> {

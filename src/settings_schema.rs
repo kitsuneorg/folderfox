@@ -242,8 +242,9 @@ pub struct UiConfig {
     pub show_sidebar: bool,
     /// Show the compact tool-icon dock at the bottom of the Sidebar.
     pub show_sidebar_tools: bool,
-    /// Title-bar tab look: "browser" (rounded tab grown out of the toolbar)
-    /// or "pills" (capsules).
+    /// Tab look: "browser" (rounded tab grown out of the toolbar), "pills"
+    /// (capsules) or "vertical" (a tab list at the top of the sidebar, no top
+    /// tab strip).
     pub tab_style: String,
     /// A collapsed sidebar is a strip of place icons that slides the full
     /// panel out over the files on hover; off = the classic tool rail.
@@ -304,6 +305,24 @@ pub struct UiConfig {
     pub feat_run_as_admin: bool,
     /// "Pin to Start" in the context menu (Windows).
     pub feat_pin_start: bool,
+    /// Toolbar action buttons: order, visibility, separators and custom commands.
+    #[serde(default)]
+    pub toolbar: folderfox_core::toolbar::ToolbarLayout,
+    /// Home page: "Quick access" section.
+    #[serde(default = "default_true")]
+    pub home_quick_access: bool,
+    /// Home page: "Pinned" section.
+    #[serde(default = "default_true")]
+    pub home_pinned: bool,
+    /// Home page: "Clouds & network" section.
+    #[serde(default = "default_true")]
+    pub home_clouds: bool,
+    /// Home page: "Recent folders" section.
+    #[serde(default = "default_true")]
+    pub home_recent: bool,
+    /// Home page: "Storage" section.
+    #[serde(default = "default_true")]
+    pub home_storage: bool,
 }
 
 
@@ -354,6 +373,12 @@ impl UiConfig {
             disk_by_age: false,
             feat_run_as_admin: true,
             feat_pin_start: true,
+            toolbar: folderfox_core::toolbar::ToolbarLayout::default(),
+            home_quick_access: true,
+            home_pinned: true,
+            home_clouds: true,
+            home_recent: true,
+            home_storage: true,
         }
     }
 
@@ -397,6 +422,12 @@ impl UiConfig {
             disk_by_age: false,
             feat_run_as_admin: true,
             feat_pin_start: true,
+            toolbar: folderfox_core::toolbar::ToolbarLayout::default(),
+            home_quick_access: true,
+            home_pinned: true,
+            home_clouds: true,
+            home_recent: true,
+            home_storage: true,
         }
     }
 
@@ -440,6 +471,12 @@ impl UiConfig {
             disk_by_age: false,
             feat_run_as_admin: true,
             feat_pin_start: true,
+            toolbar: folderfox_core::toolbar::ToolbarLayout::default(),
+            home_quick_access: true,
+            home_pinned: true,
+            home_clouds: true,
+            home_recent: true,
+            home_storage: true,
         }
     }
 }
@@ -467,6 +504,9 @@ pub struct General {
     pub show_link_targets: bool,
     /// Hidden files (dot files, Windows hidden attribute) in every pane; Ctrl+H flips it.
     pub show_hidden: bool,
+    /// A synthetic ".." row at the top of the file list opens the parent folder.
+    #[serde(default)]
+    pub show_parent_row: bool,
     /// Replace Windows-invalid characters when confirming a single rename.
     #[serde(default = "default_true")]
     pub sanitize_rename: bool,
@@ -569,6 +609,7 @@ impl Default for General {
             fields_open: false,
             show_link_targets: false,
             show_hidden: false,
+            show_parent_row: false,
             sanitize_rename: default_true(),
             copy_path_format: "raw".into(),
             size_in_kb: false,
@@ -774,5 +815,77 @@ mod appearance_default_tests {
         let a = a.with_defaults(Some(raw));
         assert_eq!(a.preset_of(true), Some("graphite"));
         assert_eq!(a.preset_of(false), Some("x"));
+    }
+}
+
+#[cfg(test)]
+mod tab_style_tests {
+    use super::{General, UiConfig};
+
+    #[test]
+    fn vertical_tab_style_round_trips() {
+        assert_eq!(UiConfig::default().tab_style, "browser");
+        let mut general = General::default();
+        general.ui.tab_style = "vertical".into();
+        let json = serde_json::to_string(&general).unwrap();
+        let back: General = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ui.tab_style, "vertical");
+        assert_eq!(back, general);
+
+        let ui = UiConfig { tab_style: "vertical".into(), ..UiConfig::default() };
+        let ui_back: UiConfig = serde_json::from_str(&serde_json::to_string(&ui).unwrap()).unwrap();
+        assert_eq!(ui_back, ui);
+    }
+}
+
+#[cfg(test)]
+mod toolbar_settings_tests {
+    use super::{General, UiConfig};
+    use folderfox_core::toolbar::{ToolbarItem, ToolbarLayout};
+
+    #[test]
+    fn missing_toolbar_falls_back_to_default_layout() {
+        // Settings files from before the toolbar customization have no key.
+        let raw_ui = r#"{"tab_style":"pills","command_bar":false}"#;
+        let ui: UiConfig = serde_json::from_str(raw_ui).unwrap();
+        assert_eq!(ui.toolbar, ToolbarLayout::default());
+
+        let raw_general = r#"{"search":"auto","ui":{"tab_style":"browser"}}"#;
+        let general: General = serde_json::from_str(raw_general).unwrap();
+        assert_eq!(general.ui.toolbar, ToolbarLayout::default());
+
+        // A saved layout with a custom button survives a round trip.
+        let mut custom = UiConfig::default();
+        custom.toolbar.items.push(ToolbarItem::Separator);
+        let json = serde_json::to_string(&custom).unwrap();
+        let back: UiConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.toolbar, custom.toolbar);
+    }
+
+    #[test]
+    fn old_settings_default_all_home_sections_on() {
+        // Older settings files have no home_* keys at all.
+        let raw_ui = r#"{"tab_style":"pills","show_sidebar":false}"#;
+        let ui: UiConfig = serde_json::from_str(raw_ui).unwrap();
+        assert!(ui.home_quick_access);
+        assert!(ui.home_pinned);
+        assert!(ui.home_clouds);
+        assert!(ui.home_recent);
+        assert!(ui.home_storage);
+
+        let raw_general = r#"{"search":"auto","ui":{"tab_style":"browser"}}"#;
+        let general: General = serde_json::from_str(raw_general).unwrap();
+        assert!(general.ui.home_quick_access);
+        assert!(general.ui.home_pinned);
+        assert!(general.ui.home_clouds);
+        assert!(general.ui.home_recent);
+        assert!(general.ui.home_storage);
+
+        // Explicitly disabled sections survive a round trip.
+        let mut custom = UiConfig::default();
+        custom.home_pinned = false;
+        custom.home_storage = false;
+        let back: UiConfig = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert!(back.home_quick_access && !back.home_pinned && back.home_clouds && back.home_recent && !back.home_storage);
     }
 }

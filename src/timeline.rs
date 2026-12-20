@@ -606,7 +606,12 @@ impl FilePane {
     fn toggle_day(&mut self, cells: Range<usize>, cx: &mut Context<Self>) {
         let l = self.timeline.layout.clone();
         let Some(cells) = l.cells.get(cells) else { return };
-        let keys: Vec<String> = cells.iter().filter_map(|c| self.listing.entry(c.row)).map(|e| e.key()).collect();
+        let keys: Vec<String> = cells
+            .iter()
+            .filter_map(|c| self.listing.entry(c.row))
+            .filter(|e| !is_parent_entry(e))
+            .map(|e| e.key())
+            .collect();
         if keys.iter().all(|k| self.selected.contains(k)) {
             for k in &keys {
                 self.selected.remove(k);

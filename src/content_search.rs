@@ -22,6 +22,8 @@ pub const MAX_OFFICE_SIZE: u64 = 32 * 1024 * 1024;
 pub const MAX_HITS: usize = 2_000;
 /// Bytes checked for NUL when telling text from binary.
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
+/// Largest extracted PDF text scanned (bytes).
+const PDF_TEXT_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Folders that never hold user content worth searching.
 const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target"];
 const SNIPPET_BEFORE: usize = 36;
@@ -32,7 +34,7 @@ const SNIPPET_MAX: usize = 160;
 /// text even though they are not Office documents.
 const BINARY_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic", "heif", "jxl",
-    "psd", "pdf", "eps", "mp3", "mp4", "m4a", "m4v", "mkv", "avi", "mov", "wmv", "flv", "webm",
+    "psd", "eps", "mp3", "mp4", "m4a", "m4v", "mkv", "avi", "mov", "wmv", "flv", "webm",
     "wav", "flac", "ogg", "opus", "aac", "wma", "zip", "gz", "tgz", "bz2", "xz", "zst", "tar",
     "7z", "rar", "iso", "cab", "dmg", "exe", "dll", "so", "dylib", "msi", "class", "pyc", "o", "a",
     "obj", "lib", "wasm", "ttf", "otf", "woff", "woff2", "eot", "db", "sqlite", "sqlite3", "doc",
@@ -231,6 +233,43 @@ fn scan_text_lines<'a>(
     }
 }
 
+/// Scans already-extracted document text with the same line/snippet/regex
+/// rules as plain text files.
+fn scan_extracted_text(
+    path: &Path,
+    text: &str,
+    matcher: &Matcher,
+    options: &SearchOptions,
+    cancel: &AtomicBool,
+    state: &mut ScanState,
+    tx: &UnboundedSender<ContentHit>,
+) {
+    scan_text_lines(path, text.lines(), matcher, options, cancel, state, tx);
+}
+
+fn scan_pdf(
+    path: &Path,
+    matcher: &Matcher,
+    options: &SearchOptions,
+    cancel: &AtomicBool,
+    state: &mut ScanState,
+    tx: &UnboundedSender<ContentHit>,
+) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.len() > MAX_OFFICE_SIZE {
+        return;
+    }
+    if cancel.load(Ordering::Relaxed) || tx.is_closed() {
+        return;
+    }
+    let Ok(text) = crate::preview_client::extract_pdf_text(path, PDF_TEXT_MAX_BYTES) else {
+        return;
+    };
+    scan_extracted_text(path, &text, matcher, options, cancel, state, tx);
+}
+
 fn scan_office(
     path: &Path,
     ext: &str,
@@ -254,7 +293,7 @@ fn scan_office(
     };
     match doc {
         Doc::Text(text) => {
-            scan_text_lines(path, text.lines(), matcher, options, cancel, state, tx);
+            scan_extracted_text(path, &text, matcher, options, cancel, state, tx);
         }
         Doc::Sheets(sheets) => {
             let mut lines: Vec<String> = Vec::new();
@@ -369,7 +408,9 @@ fn scan_file(
         return;
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if office::EXTS.contains(&ext.as_str()) {
+    if ext == "pdf" {
+        scan_pdf(path, matcher, options, cancel, state, tx);
+    } else if office::EXTS.contains(&ext.as_str()) {
         scan_office(path, &ext, matcher, options, cancel, state, tx);
     } else {
         scan_text_file(path, matcher, options, cancel, state, tx);
@@ -543,6 +584,53 @@ mod tests {
         let hits = hits_in(dir.path(), "needle", false);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].path, keep);
+    }
+
+    #[test]
+    fn pdf_is_not_binary_and_extracted_text_matches() {
+        assert!(!BINARY_EXTS.contains(&"pdf"));
+        let dir = tempfile::tempdir().unwrap();
+        // A NUL-free .pdf is no longer rejected by the binary filter.
+        let plain = dir.path().join("raw.pdf");
+        std::fs::write(&plain, "hello pdf needle\n").unwrap();
+        let matcher = Matcher::new("needle", false).unwrap();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let cancel = AtomicBool::new(false);
+        let mut state = ScanState { hits: 0 };
+        scan_text_file(&plain, &matcher, &SearchOptions::default(), &cancel, &mut state, &tx);
+        drop(tx);
+        let mut raw_hits = Vec::new();
+        while let Ok(hit) = rx.try_recv() {
+            raw_hits.push(hit);
+        }
+        assert_eq!(raw_hits.len(), 1);
+        assert_eq!(raw_hits[0].path, plain);
+        assert_eq!(raw_hits[0].line_no, 1);
+
+        // Extracted PDF text reuses the same line/snippet logic as Office.
+        let pdf = dir.path().join("doc.pdf");
+        let extracted = "First page line\n  find PDF NEEDLE here  \nLast line\n";
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let cancel = AtomicBool::new(false);
+        let mut state = ScanState { hits: 0 };
+        scan_extracted_text(
+            &pdf,
+            extracted,
+            &matcher,
+            &SearchOptions::default(),
+            &cancel,
+            &mut state,
+            &tx,
+        );
+        drop(tx);
+        let mut found = Vec::new();
+        while let Ok(hit) = rx.try_recv() {
+            found.push(hit);
+        }
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, pdf);
+        assert_eq!(found[0].line_no, 2);
+        assert_eq!(found[0].snippet, "find PDF NEEDLE here");
     }
 
     #[test]

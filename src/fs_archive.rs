@@ -136,6 +136,7 @@ struct Item {
     is_dir: bool,
     size: u64,
     modified: Option<SystemTime>,
+    encrypted: bool,
 }
 
 type Index = Arc<Vec<Item>>;
@@ -210,11 +211,11 @@ fn index(arc: &Path) -> Result<Index, String> {
         Kind::SevenZ => read_7z(arc)?,
         Kind::Rar => folderfox_archive::rar::list(arc, None)?
             .into_iter()
-            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified })
+            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified, encrypted: i.encrypted })
             .collect(),
         Kind::Iso => folderfox_archive::iso::list(arc)?
             .into_iter()
-            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified })
+            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified, encrypted: false })
             .collect(),
         Kind::Tar(comp) => read_tar(arc, comp)?,
         Kind::Single(comp) => vec![Item {
@@ -222,6 +223,7 @@ fn index(arc: &Path) -> Result<Index, String> {
             is_dir: false,
             size: single_size(arc, comp),
             modified: mtime,
+            encrypted: false,
         }],
     };
     for it in &mut items {
@@ -236,7 +238,7 @@ fn index(arc: &Path) -> Result<Index, String> {
         while let Some(i) = p.rfind('/') {
             p = &p[..i];
             if dirs.insert(p.to_string()) {
-                implied.push(Item { path: p.to_string(), is_dir: true, size: 0, modified: None });
+                implied.push(Item { path: p.to_string(), is_dir: true, size: 0, modified: None, encrypted: false });
             }
         }
     }
@@ -255,7 +257,7 @@ fn read_zip(arc: &Path) -> Result<Vec<Item>, String> {
     folderfox_archive::zip_arc::list(arc).map(|items| {
         items
             .into_iter()
-            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified })
+            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: f.encrypted })
             .collect()
     })
 }
@@ -264,7 +266,7 @@ fn read_7z(arc: &Path) -> Result<Vec<Item>, String> {
     folderfox_archive::sevenz::list(arc).map(|items| {
         items
             .into_iter()
-            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified })
+            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: f.encrypted })
             .collect()
     })
 }
@@ -273,7 +275,7 @@ fn read_tar(arc: &Path, comp: Comp) -> Result<Vec<Item>, String> {
     folderfox_archive::tar_arc::list(arc, comp).map(|items| {
         items
             .into_iter()
-            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified })
+            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: false })
             .collect()
     })
 }
@@ -311,7 +313,10 @@ pub fn list(arc: &Path, inner: &str) -> io::Result<Vec<Entry>> {
             continue;
         }
         seen.entry(rest.to_string()).or_insert_with(|| {
-            Entry::new(rest.to_string(), it.is_dir, rest.starts_with('.'), if it.is_dir { 0 } else { it.size }, it.modified)
+            let mut entry =
+                Entry::new(rest.to_string(), it.is_dir, rest.starts_with('.'), if it.is_dir { 0 } else { it.size }, it.modified);
+            entry.encrypted = it.encrypted;
+            entry
         });
     }
     Ok(seen.into_values().collect())
@@ -418,6 +423,7 @@ fn extract_limited_observed(
         None,
         motw.as_deref(),
         obs,
+        None,
     )?;
     Ok(target)
 }
@@ -528,6 +534,186 @@ pub fn extract_all_with_password(
     extract_all_observed(arc, dest, subfolder, password, &NoObserver)
 }
 
+/// What to do when an extracted target already exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtractConflict {
+    /// Overwrite an existing regular file atomically. Symlinks and folders are
+    /// never replaced; they get a free name instead.
+    Replace,
+    /// Do not extract this entry.
+    Skip,
+    /// Keep the existing target and extract under a free name (" (1)", ...).
+    Rename,
+    /// Stop extraction with `folderfox_archive::CANCELLED`.
+    Cancel,
+}
+
+/// State of an interactive extraction: answers conflicts, remaps entries
+/// below renamed folders, and remembers files waiting for their atomic replace.
+struct ExtractResolver<'a> {
+    on_conflict: &'a dyn Fn(&str, &Path) -> ExtractConflict,
+    pending: Mutex<Vec<(PathBuf, PathBuf)>>,
+    dirs: Mutex<HashMap<PathBuf, PathBuf>>,
+    skipped: Mutex<std::collections::HashSet<PathBuf>>,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> ExtractResolver<'a> {
+    fn new(on_conflict: &'a dyn Fn(&str, &Path) -> ExtractConflict) -> Self {
+        Self {
+            on_conflict,
+            pending: Mutex::new(Vec::new()),
+            dirs: Mutex::new(HashMap::new()),
+            skipped: Mutex::new(std::collections::HashSet::new()),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Maps a logical destination path through renamed/skipped parent folders.
+    fn remap(&self, logical: &Path) -> Option<PathBuf> {
+        let skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+        if skipped.iter().any(|p| logical.starts_with(p)) {
+            return None;
+        }
+        drop(skipped);
+        let dirs = self.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut best: Option<(&PathBuf, &PathBuf, usize)> = None;
+        for (from, to) in dirs.iter() {
+            if logical.starts_with(from) {
+                let depth = from.components().count();
+                if best.is_none_or(|(_, _, d)| depth > d) {
+                    best = Some((from, to, depth));
+                }
+            }
+        }
+        match best {
+            Some((from, to, _)) => {
+                let rest = logical.strip_prefix(from).unwrap_or_else(|_| Path::new(""));
+                if rest.as_os_str().is_empty() {
+                    Some(to.clone())
+                } else {
+                    Some(to.join(rest))
+                }
+            }
+            None => Some(logical.to_path_buf()),
+        }
+    }
+
+    /// Resolves an existing destination for `logical`; `None` means skip it.
+    fn resolve(&self, logical: &Path, is_dir: bool) -> Result<Option<PathBuf>, String> {
+        if self.is_cancelled() {
+            return Err(folderfox_archive::CANCELLED.into());
+        }
+        let Some(actual) = self.remap(logical) else { return Ok(None) };
+        // A hidden replacement temp is reserved for its own entry.
+        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(tmp, _)| tmp == &actual) {
+            return Ok(Some(actual));
+        }
+        let meta = match std::fs::symlink_metadata(&actual) {
+            Ok(m) => m,
+            Err(_) => return Ok(Some(actual)),
+        };
+        let choice = (self.on_conflict)(&crate::fs::display_name(&actual), &actual);
+        match choice {
+            ExtractConflict::Cancel => {
+                self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                Err(folderfox_archive::CANCELLED.into())
+            }
+            ExtractConflict::Skip => {
+                if is_dir {
+                    self.skipped.lock().unwrap_or_else(|e| e.into_inner()).insert(logical.to_path_buf());
+                }
+                Ok(None)
+            }
+            ExtractConflict::Rename => {
+                let renamed = free_name(actual);
+                if is_dir {
+                    self.dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(logical.to_path_buf(), renamed.clone());
+                }
+                Ok(Some(renamed))
+            }
+            ExtractConflict::Replace => {
+                // Only an existing regular file may be replaced: a symlink or
+                // folder (or a folder entry colliding with a file) is renamed.
+                if is_dir || !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                    let renamed = free_name(actual);
+                    if is_dir {
+                        self.dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(logical.to_path_buf(), renamed.clone());
+                    }
+                    Ok(Some(renamed))
+                } else {
+                    let tmp = hidden_temp_for(&actual);
+                    self.pending.lock().unwrap_or_else(|e| e.into_inner()).push((tmp.clone(), actual));
+                    Ok(Some(tmp))
+                }
+            }
+        }
+    }
+
+    fn cleanup(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (tmp, _) in pending.drain(..) {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+
+    /// Atomically moves finished replacement temps over their targets. Any
+    /// leftover temp is removed on error, so the old files stay untouched.
+    fn finalize(&self, motw: Option<&[u8]>) -> Result<(), String> {
+        let pending: Vec<(PathBuf, PathBuf)> =
+            std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        for (i, (tmp, target)) in pending.iter().enumerate() {
+            // Never follow or replace a symlink/folder that appeared meanwhile.
+            let target_now = match std::fs::symlink_metadata(target) {
+                Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => target.clone(),
+                Ok(_) => free_name(target.clone()),
+                Err(_) => target.clone(),
+            };
+            if let Err(e) = replace_file(tmp, &target_now) {
+                let _ = std::fs::remove_file(tmp);
+                for (rest, _) in pending.iter().skip(i + 1) {
+                    let _ = std::fs::remove_file(rest);
+                }
+                return Err(e);
+            }
+            if let Some(data) = motw {
+                folderfox_archive::write_motw(&target_now, data);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A fresh hidden temp path next to `target`, for an atomic replacement.
+fn hidden_temp_for(target: &Path) -> PathBuf {
+    let mut tmp = part_of(target, "part");
+    while std::fs::symlink_metadata(&tmp).is_ok() {
+        tmp = part_of(target, "part");
+    }
+    tmp
+}
+
+/// Atomically renames `from` over `to` (retrying briefly on Windows, where an
+/// indexer or antivirus may hold the existing file).
+fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
+    let mut last = None;
+    for attempt in 0..8u32 {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && attempt < 7 => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(last.map(|e| e.to_string()).unwrap_or_else(|| "rename".into()))
+}
+
 /// `extract_all_with_password` that reports progress to `obs` and stops with
 /// `folderfox_archive::CANCELLED` when it asks to. Files written completely stay;
 /// the one being written is removed.
@@ -538,6 +724,37 @@ pub fn extract_all_observed(
     password: Option<&str>,
     obs: &dyn Observer,
 ) -> Result<PathBuf, String> {
+    extract_all_interactive(arc, dest, subfolder, password, obs, None)
+}
+
+/// Like `extract_all_observed`, but asks `on_conflict(name, target)` whenever
+/// a target already exists (with `None`: rename to a free name, as before).
+pub fn extract_all_interactive(
+    arc: &Path,
+    dest: &Path,
+    subfolder: bool,
+    password: Option<&str>,
+    obs: &dyn Observer,
+    on_conflict: Option<&dyn Fn(&str, &Path) -> ExtractConflict>,
+) -> Result<PathBuf, String> {
+    let resolver = on_conflict.map(ExtractResolver::new);
+    let result = extract_all_with_resolver(arc, dest, subfolder, password, obs, resolver.as_ref());
+    if result.is_err()
+        && let Some(r) = &resolver
+    {
+        r.cleanup();
+    }
+    result
+}
+
+fn extract_all_with_resolver(
+    arc: &Path,
+    dest: &Path,
+    subfolder: bool,
+    password: Option<&str>,
+    obs: &dyn Observer,
+    resolver: Option<&ExtractResolver<'_>>,
+) -> Result<PathBuf, String> {
     if obs.cancelled() {
         return Err(folderfox_archive::CANCELLED.into());
     }
@@ -546,18 +763,46 @@ pub fn extract_all_observed(
     }
     match kind_of(arc) {
         Kind::Rar => {
-            let target = if subfolder { free_name(dest.join(stem(arc))) } else { dest.to_path_buf() };
+            let base = dest.join(stem(arc));
+            let target = if subfolder {
+                match resolver {
+                    Some(r) => match r.resolve(&base, true)? {
+                        Some(p) => p,
+                        None => return Ok(base),
+                    },
+                    None => free_name(base),
+                }
+            } else {
+                dest.to_path_buf()
+            };
             std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
             if let Err(e) = folderfox_archive::rar::extract(arc, "", &target, password, MAX_EXTRACT_BYTES, obs) {
                 drop_if_password_error(&e, &target);
                 return Err(e);
             }
+            if let Some(r) = resolver {
+                r.finalize(None)?;
+            }
             return Ok(target);
         }
         Kind::Iso => {
-            let target = if subfolder { free_name(dest.join(stem(arc))) } else { dest.to_path_buf() };
+            let base = dest.join(stem(arc));
+            let target = if subfolder {
+                match resolver {
+                    Some(r) => match r.resolve(&base, true)? {
+                        Some(p) => p,
+                        None => return Ok(base),
+                    },
+                    None => free_name(base),
+                }
+            } else {
+                dest.to_path_buf()
+            };
             std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
             folderfox_archive::iso::extract_limited(arc, "", &target, MAX_EXTRACT_BYTES)?;
+            if let Some(r) = resolver {
+                r.finalize(None)?;
+            }
             return Ok(target);
         }
         _ => {}
@@ -574,7 +819,14 @@ pub fn extract_all_observed(
         let arc_stem = stem(arc);
         let single_root = single_root_dir(arc)
             .filter(|r| crate::util::name_key(r) == crate::util::name_key(&arc_stem));
-        let target = free_name(dest.join(single_root.as_deref().unwrap_or(&arc_stem)));
+        let base = dest.join(single_root.as_deref().unwrap_or(&arc_stem));
+        let target = match resolver {
+            Some(r) => match r.resolve(&base, true)? {
+                Some(p) => p,
+                None => return Ok(base),
+            },
+            None => free_name(base),
+        };
         std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
         let place_smart = |p: &str| -> Option<PathBuf> {
             if let Some(root_name) = single_root.as_deref() {
@@ -596,21 +848,59 @@ pub fn extract_all_observed(
             password,
             motw.as_deref(),
             obs,
+            resolver,
         ) {
             drop_if_password_error(&e, &target);
             return Err(e);
+        }
+        if let Some(r) = resolver {
+            if r.is_cancelled() {
+                return Err(folderfox_archive::CANCELLED.into());
+            }
+            r.finalize(motw.as_deref())?;
         }
         return Ok(target);
     }
     // Each top-level item gets a free name next to the existing files
     // (case-keyed on Windows so "foo.txt" and "FOO.txt" don't collide).
     let mut tops: HashMap<String, PathBuf> = HashMap::new();
+    let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
     // If listing encrypted 7z headers fails without password, fall back to direct extraction into dest.
     if let Ok(items) = index(arc) {
+        let mut order: Vec<(String, String)> = Vec::new();
+        let mut top_is_dir: HashMap<String, bool> = HashMap::new();
         for item in items.iter() {
             let top = item.path.split('/').next().unwrap_or_default();
+            if top.is_empty() || safe_rel(top).is_none() {
+                continue;
+            }
             let key = crate::util::name_key(top);
-            if !top.is_empty() && !tops.contains_key(&key) && safe_rel(top).is_some() {
+            if !top_is_dir.contains_key(&key) {
+                order.push((key.clone(), top.to_string()));
+                top_is_dir.insert(key.clone(), false);
+            }
+            if item.is_dir || item.path.contains('/') {
+                top_is_dir.insert(key, true);
+            }
+        }
+        for (key, top) in &order {
+            let is_dir = top_is_dir.get(key).copied().unwrap_or(false);
+            let target = dest.join(top);
+            if let Some(r) = resolver {
+                match r.resolve(&target, is_dir)? {
+                    Some(mut place) => {
+                        let mut n = 1;
+                        while tops.values().any(|v| crate::util::path_eq(v, &place)) {
+                            n += 1;
+                            place = free_name(dest.join(format!("{top} ({n})")));
+                        }
+                        tops.insert(key.clone(), place);
+                    }
+                    None => {
+                        skipped.insert(key.clone());
+                    }
+                }
+            } else {
                 let mut place = free_name(dest.join(top));
                 // Two tops may not get the same free name ("a (1)" and "a").
                 let mut n = 1;
@@ -618,19 +908,23 @@ pub fn extract_all_observed(
                     n += 1;
                     place = free_name(dest.join(format!("{top} ({n})")));
                 }
-                tops.insert(key, place);
+                tops.insert(key.clone(), place);
             }
         }
     }
     let place = |p: &str| {
         let (top, rest) = p.split_once('/').unwrap_or((p, ""));
-        if let Some(base) = tops.get(&crate::util::name_key(top)) {
+        let key = crate::util::name_key(top);
+        if skipped.contains(&key) {
+            return None;
+        }
+        if let Some(base) = tops.get(&key) {
             if rest.is_empty() { Some(base.clone()) } else { safe_rel(rest).map(|r| base.join(r)) }
         } else {
             safe_rel(p).map(|r| dest.join(r))
         }
     };
-    unpack_with_password(
+    match unpack_with_password(
         arc,
         dest,
         &wanted,
@@ -639,8 +933,19 @@ pub fn extract_all_observed(
         password,
         motw.as_deref(),
         obs,
-    )?;
-    Ok(dest.to_path_buf())
+        resolver,
+    ) {
+        Ok(()) => {
+            if let Some(r) = resolver {
+                if r.is_cancelled() {
+                    return Err(folderfox_archive::CANCELLED.into());
+                }
+                r.finalize(motw.as_deref())?;
+            }
+            Ok(dest.to_path_buf())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Returns `Some(name)` when every entry in `arc` resides inside one single
@@ -682,6 +987,7 @@ fn unpack_with_password(
     password: Option<&str>,
     motw: Option<&[u8]>,
     obs: &dyn Observer,
+    conflicts: Option<&ExtractResolver<'_>>,
 ) -> Result<(), String> {
     use std::io::{Read as _, Write as _};
     let written = std::cell::Cell::new(0u64);
@@ -690,6 +996,13 @@ fn unpack_with_password(
         if obs.cancelled() {
             return Err(folderfox_archive::CANCELLED.into());
         }
+        let out = match conflicts {
+            Some(r) => match r.resolve(&out, is_dir)? {
+                Some(p) => p,
+                None => return Ok(()),
+            },
+            None => out,
+        };
         if is_dir {
             return folderfox_archive::create_dir_all_no_symlink(root, &out).map_err(|e| e.to_string());
         }
@@ -722,18 +1035,39 @@ fn unpack_with_password(
     };
     let kind = kind_of(arc);
     if kind == Kind::Zip {
-        folderfox_archive::zip_arc::unpack(
+        let dir_entries: std::collections::HashSet<String> = if conflicts.is_some() {
+            index(arc)
+                .map(|items| items.iter().filter(|i| i.is_dir).map(|i| i.path.clone()).collect())
+                .unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let resolved_place = |p: &str| -> Option<PathBuf> {
+            let out = place(p)?;
+            match conflicts {
+                Some(r) => match r.resolve(&out, dir_entries.contains(&clean(p))) {
+                    Ok(v) => v,
+                    Err(_) => None,
+                },
+                None => Some(out),
+            }
+        };
+        let zip_res = folderfox_archive::zip_arc::unpack(
             arc,
             root,
             wanted,
-            place,
+            &resolved_place,
             limit,
             password,
             tr("распакованный файл больше допустимого"),
             tr("архив защищён паролем"),
             tr("неверный пароль"),
             obs,
-        )?;
+        );
+        if conflicts.is_some_and(ExtractResolver::is_cancelled) {
+            return Err(folderfox_archive::CANCELLED.into());
+        }
+        zip_res?;
     } else if kind == Kind::SevenZ {
         folderfox_archive::sevenz::for_each_entry(arc, password, |name, is_dir, data| {
             if let Some(p) = wanted(name) {
@@ -804,13 +1138,19 @@ pub fn accepts_file_drop(path: &Path) -> bool {
 /// `add_observed`; this is kept for tests.)
 #[cfg(test)]
 pub fn add(arc: &Path, inner_dir: &str, sources: &[PathBuf]) -> Result<(), String> {
-    add_observed(arc, inner_dir, sources, &NoObserver)
+    add_observed(arc, inner_dir, sources, &NoObserver).map(|_| ())
 }
 
 /// `add` that reports the bytes and files written to `obs` (see
 /// `tree_totals` for the expected totals) and stops with
 /// `folderfox_archive::CANCELLED` when it asks to; the archive stays untouched then.
-pub fn add_observed(arc: &Path, inner_dir: &str, sources: &[PathBuf], obs: &dyn Observer) -> Result<(), String> {
+/// Returns the top-level inner paths that were added (free names included).
+pub fn add_observed(
+    arc: &Path,
+    inner_dir: &str,
+    sources: &[PathBuf],
+    obs: &dyn Observer,
+) -> Result<Vec<String>, String> {
     add_with(arc, inner_dir, sources, Level::Normal, None, obs)
 }
 
@@ -872,8 +1212,14 @@ impl Level {
 
 /// What goes into an archive: (file on disk, name inside); names ending in '/'
 /// are folders. `taken` are the names in use, with the new ones added.
-fn plan_of(taken: &mut BTreeSet<String>, base: &str, sources: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, String> {
+/// Also returns the top-level inner paths actually planned for each source.
+fn plan_of(
+    taken: &mut BTreeSet<String>,
+    base: &str,
+    sources: &[PathBuf],
+) -> Result<(Vec<(PathBuf, String)>, Vec<String>), String> {
     let mut plan: Vec<(PathBuf, String)> = Vec::new();
+    let mut tops: Vec<String> = Vec::new();
     for src in sources {
         let name = src.file_name().ok_or_else(|| tr("не архив").to_string())?.to_string_lossy().into_owned();
         let target = free_inner(taken, base, &name);
@@ -882,8 +1228,11 @@ fn plan_of(taken: &mut BTreeSet<String>, base: &str, sources: &[PathBuf]) -> Res
         for (_, n) in &plan[first..] {
             taken.insert(n.trim_end_matches('/').to_string());
         }
+        if plan.len() > first {
+            tops.push(target);
+        }
     }
-    Ok(plan)
+    Ok((plan, tops))
 }
 
 fn add_with(
@@ -893,7 +1242,7 @@ fn add_with(
     level: Level,
     password: Option<&str>,
     obs: &dyn Observer,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let kind = kind_of(arc);
     if !writable(arc) {
         return Err(tr("в архив этого формата добавлять нельзя: только zip и tar").into());
@@ -917,14 +1266,15 @@ fn add_with(
     // A missing archive is a new, empty one (see `create`).
     let mut taken: BTreeSet<String> =
         if arc.exists() { index(arc)?.iter().map(|i| i.path.clone()).collect() } else { BTreeSet::new() };
-    let plan = plan_of(&mut taken, &clean(inner_dir), sources)?;
+    let (plan, tops) = plan_of(&mut taken, &clean(inner_dir), sources)?;
     let tmp = part_of(arc, "part");
     let result = match kind {
         Kind::Zip => add_zip(arc, &tmp, &plan, level, password, obs),
         Kind::Tar(comp) => add_tar(arc, &tmp, comp, &plan, level, obs),
         _ => unreachable!(),
     };
-    replace_archive(arc, result)
+    replace_archive(arc, result)?;
+    Ok(tops)
 }
 
 /// Observer of a re-created 7z that forwards progress for the newly added
@@ -997,7 +1347,7 @@ fn add_sevenz(
     level: Level,
     password: Option<&str>,
     obs: &dyn Observer,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     if obs.cancelled() {
         return Err(folderfox_archive::CANCELLED.into());
     }
@@ -1009,12 +1359,12 @@ fn add_sevenz(
         None
     };
     let staging = part_of(arc, "sevenzadd");
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<Vec<String>, String> {
         let mut taken: BTreeSet<String> = existing
             .as_ref()
             .map(|items| items.iter().map(|i| i.path.trim_end_matches('/').to_string()).collect())
             .unwrap_or_default();
-        let new_plan = plan_of(&mut taken, &clean(inner_dir), sources)?;
+        let (new_plan, new_tops) = plan_of(&mut taken, &clean(inner_dir), sources)?;
         let new_names: std::collections::HashSet<String> =
             new_plan.iter().filter(|(_, n)| !n.ends_with('/')).map(|(_, n)| n.clone()).collect();
         let mut plan: Vec<(PathBuf, String)> = Vec::new();
@@ -1037,6 +1387,7 @@ fn add_sevenz(
                 password,
                 None,
                 &CancelOnly(obs),
+                None,
             )
             .map_err(|e| if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e })?;
             for item in items.iter() {
@@ -1073,7 +1424,8 @@ fn add_sevenz(
         let tmp = part_of(arc, "part");
         let packing = folderfox_archive::sevenz::Packing { level: level.number(), dict: None, password };
         let created = folderfox_archive::sevenz::create_observed(&tmp, &plan, packing, &progress);
-        replace_archive(arc, created)
+        replace_archive(arc, created)?;
+        Ok(new_tops)
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
@@ -1333,7 +1685,29 @@ fn remove_with(arc: &Path, inners: &[String], obs: &dyn Observer, drop: folderfo
 
 /// Renames the entry `inner` (a file, or a folder with everything in it) to
 /// `new_name` within its folder. Returns the new path inside the archive.
+/// Records an undo entry; use [`rename_inner_no_record`] for undo/redo itself.
 pub fn rename_inner(arc: &Path, inner: &str, new_name: &str, obs: &dyn Observer) -> Result<String, String> {
+    let from = clean(inner);
+    let new_path = rename_inner_no_record(arc, inner, new_name, obs)?;
+    if from != new_path && !from.is_empty() {
+        #[cfg(test)]
+        let _history_guard = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        crate::history::record(crate::history::UndoEntry::ArchiveRename {
+            archive: arc.to_path_buf(),
+            from,
+            to: new_path.clone(),
+        });
+    }
+    Ok(new_path)
+}
+
+/// [`rename_inner`] without recording history (for undo/redo itself).
+pub(crate) fn rename_inner_no_record(
+    arc: &Path,
+    inner: &str,
+    new_name: &str,
+    obs: &dyn Observer,
+) -> Result<String, String> {
     if !rewritable(arc) {
         return Err(read_only_error());
     }
@@ -1592,7 +1966,7 @@ pub fn create_with(arc: &Path, sources: &[PathBuf], how: &Packing, obs: &dyn Obs
     let (bytes, files) = tree_totals(sources);
     obs.set_total(bytes, files);
     if lower.ends_with(".7z") {
-        let plan = plan_of(&mut BTreeSet::new(), "", sources)?;
+        let (plan, _) = plan_of(&mut BTreeSet::new(), "", sources)?;
         let tmp = part_of(arc, "part");
         let packing = folderfox_archive::sevenz::Packing {
             level: how.level.number(),
@@ -1999,6 +2373,212 @@ mod tests {
         std::fs::write(out.join("a.txt"), "old").unwrap();
         extract_all(&zip_path, &out, false).unwrap();
         assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn single_file_archive(dir: &Path, ext: &str, name: &str, body: &str) -> PathBuf {
+        let stamp = name.replace(['.', '/'], "_");
+        let src = dir.join(format!("src-{ext}-{stamp}"));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(name), body).unwrap();
+        let arc = dir.join(format!("arc-{ext}-{stamp}.{ext}"));
+        create(&arc, &[src.join(name)], Level::Store).unwrap();
+        arc
+    }
+
+    #[test]
+    fn extraction_conflict_replace_overwrites_regular_file_atomically() {
+        for ext in ["zip", "tar", "7z"] {
+            let dir = scratch(&format!("conflict-replace-{ext}"));
+            let arc = single_file_archive(&dir, ext, "a.txt", "new");
+            let out = dir.join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("a.txt"), "old").unwrap();
+            std::fs::write(out.join("keep.txt"), "keep").unwrap();
+            let asked = std::sync::Mutex::new(Vec::new());
+            let cb = |name: &str, target: &Path| {
+                asked.lock().unwrap().push((name.to_string(), target.to_path_buf()));
+                ExtractConflict::Replace
+            };
+            extract_all_interactive(&arc, &out, false, None, &NoObserver, Some(&cb)).unwrap();
+            assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "new", "{ext}");
+            assert_eq!(std::fs::read_to_string(out.join("keep.txt")).unwrap(), "keep", "{ext}");
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 1, "{ext}");
+            assert_eq!(asked[0].1, out.join("a.txt"), "{ext}");
+            let names: Vec<String> =
+                std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            assert_eq!(names.len(), 2, "{ext}: temp left behind: {names:?}");
+            assert!(names.iter().all(|n| !n.starts_with('.')), "{ext}: {names:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn extraction_conflict_skip_leaves_existing_file_untouched() {
+        for ext in ["zip", "tar"] {
+            let dir = scratch(&format!("conflict-skip-{ext}"));
+            let src = dir.join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("a.txt"), "new-a").unwrap();
+            std::fs::write(src.join("b.txt"), "new-b").unwrap();
+            let arc = dir.join(format!("mix.{ext}"));
+            create(&arc, &[src.join("a.txt"), src.join("b.txt")], Level::Store).unwrap();
+            let out = dir.join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("a.txt"), "old-a").unwrap();
+            let cb = |_name: &str, target: &Path| {
+                if target.ends_with("a.txt") { ExtractConflict::Skip } else { ExtractConflict::Rename }
+            };
+            extract_all_interactive(&arc, &out, false, None, &NoObserver, Some(&cb)).unwrap();
+            assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old-a", "{ext}");
+            assert_eq!(std::fs::read_to_string(out.join("b.txt")).unwrap(), "new-b", "{ext}");
+            assert!(!out.join("a.txt (1)").exists(), "{ext}: skipped entry must not be extracted");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn extraction_conflict_rename_keeps_existing_and_both() {
+        for ext in ["zip", "tar", "7z"] {
+            let dir = scratch(&format!("conflict-rename-{ext}"));
+            let arc = single_file_archive(&dir, ext, "a.txt", "new");
+            let out = dir.join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("a.txt"), "old").unwrap();
+            let asked = std::sync::Mutex::new(Vec::new());
+            let cb = |name: &str, target: &Path| {
+                asked.lock().unwrap().push((name.to_string(), target.to_path_buf()));
+                ExtractConflict::Rename
+            };
+            extract_all_interactive(&arc, &out, false, None, &NoObserver, Some(&cb)).unwrap();
+            assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old", "{ext}");
+            assert_eq!(std::fs::read_to_string(out.join("a.txt (1)")).unwrap(), "new", "{ext}");
+            assert_eq!(asked.lock().unwrap().len(), 1, "{ext}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn extraction_conflict_cancel_stops_without_touching_destination() {
+        for ext in ["zip", "tar"] {
+            let dir = scratch(&format!("conflict-cancel-{ext}"));
+            let arc = single_file_archive(&dir, ext, "a.txt", "new");
+            let out = dir.join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("a.txt"), "old").unwrap();
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let cb = |_name: &str, _target: &Path| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ExtractConflict::Cancel
+            };
+            let err = extract_all_interactive(&arc, &out, false, None, &NoObserver, Some(&cb)).unwrap_err();
+            assert!(folderfox_archive::is_cancelled(&err), "{ext}: {err}");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1, "{ext}");
+            assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), "old", "{ext}");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "{ext}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_conflict_replace_never_overwrites_symlink_or_directory() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("conflict-symlink");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let outside = dir.join("outside.txt");
+        std::fs::write(&outside, "outside").unwrap();
+        let cb = |_name: &str, _target: &Path| ExtractConflict::Replace;
+
+        let link_arc = single_file_archive(&dir, "zip", "a.txt", "new");
+        symlink(&outside, out.join("a.txt")).unwrap();
+        extract_all_interactive(&link_arc, &out, false, None, &NoObserver, Some(&cb)).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside");
+        assert!(
+            std::fs::symlink_metadata(out.join("a.txt")).unwrap().file_type().is_symlink(),
+            "replace must never follow or overwrite a symlink"
+        );
+        assert_eq!(std::fs::read_to_string(out.join("a.txt (1)")).unwrap(), "new");
+
+        std::fs::create_dir_all(out.join("b.txt")).unwrap();
+        let dir_arc = single_file_archive(&dir, "zip", "b.txt", "bnew");
+        extract_all_interactive(&dir_arc, &out, false, None, &NoObserver, Some(&cb)).unwrap();
+        assert!(out.join("b.txt").is_dir(), "replace must never replace a directory");
+        assert_eq!(std::fs::read_to_string(out.join("b.txt (1)")).unwrap(), "bnew");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_target_conflicts_replace_atomically() {
+        for ext in ["zip", "tar"] {
+            let dir = scratch(&format!("conflict-nested-{ext}"));
+            let arc = single_file_archive(&dir, ext, "nested.txt", "new");
+            let out = dir.join("out");
+            std::fs::create_dir_all(out.join("sub")).unwrap();
+            std::fs::write(out.join("sub/nested.txt"), "old").unwrap();
+            let cb = |_name: &str, _target: &Path| ExtractConflict::Replace;
+            let resolver = ExtractResolver::new(&cb);
+            let wanted = |p: &str| {
+                let c = clean(p);
+                safe_archive_rel(&c).is_some().then_some(c)
+            };
+            let place = |p: &str| safe_rel(p).map(|r| out.join("sub").join(r));
+            unpack_with_password(
+                &arc,
+                &out,
+                &wanted,
+                &place,
+                MAX_EXTRACT_BYTES,
+                None,
+                None,
+                &NoObserver,
+                Some(&resolver),
+            )
+            .unwrap();
+            resolver.finalize(None).unwrap();
+            assert_eq!(std::fs::read_to_string(out.join("sub/nested.txt")).unwrap(), "new", "{ext}");
+            assert_eq!(std::fs::read_dir(out.join("sub")).unwrap().count(), 1, "{ext}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn extraction_conflict_subfolder_dir_is_renamed_or_skipped() {
+        let dir = scratch("conflict-subfolder");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("x.txt"), "new").unwrap();
+        let arc = dir.join("pack.zip");
+        create(&arc, &[src.join("x.txt")], Level::Store).unwrap();
+        let out = dir.join("out");
+        std::fs::create_dir_all(out.join("pack")).unwrap();
+        std::fs::write(out.join("pack/old.txt"), "old").unwrap();
+        let cb = |_name: &str, _target: &Path| ExtractConflict::Skip;
+        extract_all_interactive(&arc, &out, true, None, &NoObserver, Some(&cb)).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("pack/old.txt")).unwrap(), "old");
+        assert!(!out.join("pack/x.txt").exists() && !out.join("pack (1)").exists());
+        let cb = |_name: &str, _target: &Path| ExtractConflict::Replace;
+        extract_all_interactive(&arc, &out, true, None, &NoObserver, Some(&cb)).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("pack/old.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(out.join("pack (1)/x.txt")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_archive_entries_are_marked_in_listing() {
+        let dir = scratch("list-encrypted");
+        let enc = dir.join("enc.zip");
+        folderfox_archive::zip_arc::write_aes256_entry(&enc, "secret.txt", b"hidden", "pw").unwrap();
+        let root = list(&enc, "").unwrap();
+        let item = root.iter().find(|e| e.name == "secret.txt").unwrap();
+        assert!(item.encrypted, "AES ZIP entry must carry the lock flag");
+        let plain = dir.join("plain.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&plain, &[("plain.txt", b"ok")]).unwrap();
+        let root = list(&plain, "").unwrap();
+        assert!(root.iter().all(|e| !e.encrypted), "plain ZIP entry must not carry the lock flag");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
