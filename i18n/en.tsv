@@ -2609,3 +2609,5 @@ Folder Time Machine использует теневые копии Windows (VSS 
 Диски, объём и свободное место.	Drives, capacity and free space.
 Все разделы скрыты в настройках	All sections are hidden in settings
 Закрыть панель	Close pane
+Устройство доступно только для чтения	The device is read-only
+Недостаточно места на устройстве	Not enough space on the device

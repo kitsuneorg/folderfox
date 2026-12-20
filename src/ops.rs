@@ -541,10 +541,15 @@ fn run_inner(
             return rx;
         }
     }
-    // Copies and moves on the file system go through FolderFox's own queue with
-    // its progress panel; deletes and phones (MTP) through the shell.
-    if let (FileOp::Copy | FileOp::Move, Some(dest), false) = (op, &dest, shell) {
-        start_job(op, sources, dest.clone(), tx);
+    // Copies and moves go through FolderFox's own progress panel; local paths
+    // use the native copy worker, while phones (MTP) use IFileOperation with a
+    // progress sink and preflight safety checks.
+    if let (FileOp::Copy | FileOp::Move, Some(dest)) = (op, &dest) {
+        if shell {
+            queue::start_shell_transfer_job(op, sources, dest.clone(), tx);
+        } else {
+            start_job(op, sources, dest.clone(), tx);
+        }
         return rx;
     }
     // Plain deletes and trashing are jobs too (progress, pause, cancel); the
@@ -665,6 +670,134 @@ pub fn shell_rename(item: &Path, name: &str) -> std::io::Result<()> {
 /// Creates a folder in a shell namespace folder (MTP).
 pub fn shell_new_folder(parent: &Path, name: &str) -> std::io::Result<()> {
     imp::shell_new_folder(parent, name).map_err(std::io::Error::other)
+}
+
+const MTP_SCAN_MAX_ENTRIES: usize = 200_000;
+const MTP_SCAN_MAX_DEPTH: usize = 64;
+
+/// Checks whether an MTP destination reports enough free space for `required` bytes.
+/// When the device does not report free space (`None`), the transfer is allowed to proceed.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn check_mtp_space(required: u64, free: Option<u64>) -> Result<(), String> {
+    if let Some(avail) = free
+        && required > avail
+    {
+        return Err(tr("Недостаточно места на устройстве").into());
+    }
+    Ok(())
+}
+
+/// Computes `(total_bytes, total_files)` for local (non-shell) source paths with a bounded
+/// recursive walk, stopping early if `cancel` is set.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn scan_local_source_totals(
+    sources: &[PathBuf],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (u64, u64) {
+    let mut total_bytes = 0u64;
+    let mut total_files = 0u64;
+    let mut visited = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = sources
+        .iter()
+        .filter(|p| !crate::fs::is_shell_path(p))
+        .map(|p| (p.clone(), 0))
+        .collect();
+    while let Some((path, depth)) = stack.pop() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) || visited >= MTP_SCAN_MAX_ENTRIES {
+            break;
+        }
+        visited += 1;
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            total_files = total_files.saturating_add(1);
+        } else if meta.is_dir() && !meta.file_type().is_symlink() && depth < MTP_SCAN_MAX_DEPTH {
+            if let Ok(rd) = std::fs::read_dir(&path) {
+                for entry in rd.flatten() {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        || visited + stack.len() >= MTP_SCAN_MAX_ENTRIES
+                    {
+                        break;
+                    }
+                    stack.push((entry.path(), depth + 1));
+                }
+            }
+        }
+    }
+    (total_bytes, total_files)
+}
+
+/// Maps `IFileOperationProgressSink::UpdateProgress(work_total, work_sofar)` into
+/// `(done_bytes, total_bytes)` for `Job`, scaling against `known_total_bytes` when known.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn map_shell_progress(
+    known_total_bytes: u64,
+    work_total: u32,
+    work_sofar: u32,
+) -> Option<(u64, u64)> {
+    if work_total == 0 {
+        return None;
+    }
+    let clamped = work_sofar.min(work_total) as u128;
+    let total_u = work_total as u128;
+    if known_total_bytes > 0 {
+        let done = ((known_total_bytes as u128) * clamped / total_u) as u64;
+        Some((done.min(known_total_bytes), known_total_bytes))
+    } else {
+        Some((clamped as u64, work_total as u64))
+    }
+}
+
+/// Tracks the item currently being written during a shell/MTP transfer so that
+/// newly created partial items can be cleaned up on abort/failure without ever
+/// deleting pre-existing destination files.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) struct MtpPartialTracker<T> {
+    in_flight: Option<(T, bool)>,
+    cleanup: Vec<T>,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl<T> Default for MtpPartialTracker<T> {
+    fn default() -> Self {
+        Self { in_flight: None, cleanup: Vec::new() }
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl<T> MtpPartialTracker<T> {
+    /// Records the start of a copy/move item. `existed_before` must be `true`
+    /// whenever the destination item already existed or its existence could not be confirmed.
+    pub(crate) fn on_pre_item(&mut self, target: T, existed_before: bool) {
+        self.in_flight = Some((target, existed_before));
+    }
+
+    /// Records completion of the current item. When `!succeeded` and the item did not
+    /// exist beforehand, queues `newly_created` (or the pre-recorded target) for cleanup.
+    pub(crate) fn on_post_item(&mut self, succeeded: bool, newly_created: Option<T>) {
+        if let Some((fallback, existed_before)) = self.in_flight.take()
+            && !succeeded
+            && !existed_before
+        {
+            self.cleanup.push(newly_created.unwrap_or(fallback));
+        }
+    }
+
+    /// Finishes tracking after `PerformOperations()` returns. When `aborted` is true and
+    /// an item was still in flight without pre-existing, it is also queued for cleanup.
+    pub(crate) fn finish(&mut self, aborted: bool) -> Vec<T> {
+        if aborted
+            && let Some((fallback, existed_before)) = self.in_flight.take()
+            && !existed_before
+        {
+            self.cleanup.push(fallback);
+        } else {
+            self.in_flight = None;
+        }
+        std::mem::take(&mut self.cleanup)
+    }
 }
 
 /// Opens a terminal in `dir`. `custom` is the user's command from settings:
@@ -1300,6 +1433,375 @@ use std::path::{Path, PathBuf};
         unsafe { SHCreateItemFromIDList(pidl.as_const()) }.map_err(|e| e.message())
     }
 
+    const HRESULT_ERROR_CANCELLED: u32 = 0x8007_04C7;
+    const HRESULT_E_ABORT: u32 = 0x8000_4004;
+
+    /// Checks whether an MTP destination item is read-only before starting `IFileOperation`.
+    fn check_mtp_writable(item: &windows::Win32::UI::Shell::IShellItem) -> Result<(), String> {
+        use windows::Win32::System::SystemServices::{SFGAO_FLAGS, SFGAO_READONLY};
+        if let Ok(attrs) = unsafe { item.GetAttributes(SFGAO_READONLY) }
+            && (attrs & SFGAO_READONLY) != SFGAO_FLAGS(0)
+        {
+            return Err(tr("Устройство доступно только для чтения").into());
+        }
+        Ok(())
+    }
+
+    /// Walks up `dest`'s shell parent chain until a storage root reports `PKEY_FreeSpace`.
+    fn query_mtp_free_space(dest: &windows::Win32::UI::Shell::IShellItem) -> Option<u64> {
+        use windows::Win32::Storage::EnhancedStorage::PKEY_FreeSpace;
+        use windows::Win32::UI::Shell::{IShellItem2, SICHINT_CANONICAL};
+        use windows::core::Interface as _;
+        let mut cur = dest.clone();
+        for _ in 0..32 {
+            if let Ok(item2) = cur.cast::<IShellItem2>()
+                && let Ok(free) = unsafe { item2.GetUInt64(&PKEY_FreeSpace) }
+            {
+                return Some(free);
+            }
+            let Ok(parent) = (unsafe { cur.GetParent() }) else {
+                break;
+            };
+            if unsafe { cur.Compare(&parent, SICHINT_CANONICAL.0 as u32) } == Ok(0) {
+                break;
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    fn shell_item_display_name(item: &windows::Win32::UI::Shell::IShellItem) -> Option<String> {
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::SIGDN_NORMALDISPLAY;
+        unsafe {
+            let pwstr = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+            let s = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            s
+        }
+    }
+
+    /// Checks whether `name` already exists inside `folder`.
+    /// Returns `Some(true)` if found, `Some(false)` only when confirmed absent,
+    /// and `None` if the shell folder does not support probing.
+    fn shell_child_exists(folder: &windows::Win32::UI::Shell::IShellItem, name: &str) -> Option<bool> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{BHID_SFObject, IShellFolder};
+        let sf: IShellFolder = unsafe { folder.BindToHandler(None, &BHID_SFObject) }.ok()?;
+        let wname: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let mut pidl = std::ptr::null_mut();
+        match unsafe {
+            sf.ParseDisplayName(
+                HWND::default(),
+                None,
+                PCWSTR(wname.as_ptr()),
+                None,
+                &mut pidl,
+                std::ptr::null_mut(),
+            )
+        } {
+            Ok(()) => {
+                if !pidl.is_null() {
+                    unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+                }
+                Some(true)
+            }
+            Err(e) if matches!(e.code().0 as u32, 0x8007_0002 | 0x8007_0003) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    fn resolve_shell_child(
+        folder: &windows::Win32::UI::Shell::IShellItem,
+        name: &str,
+    ) -> Option<windows::Win32::UI::Shell::IShellItem> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::CoTaskMemFree;
+        use windows::Win32::UI::Shell::{BHID_SFObject, IShellFolder, IShellItem, SHCreateItemWithParent};
+        let sf: IShellFolder = unsafe { folder.BindToHandler(None, &BHID_SFObject) }.ok()?;
+        let wname: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let mut pidl = std::ptr::null_mut();
+        unsafe {
+            sf.ParseDisplayName(
+                HWND::default(),
+                None,
+                PCWSTR(wname.as_ptr()),
+                None,
+                &mut pidl,
+                std::ptr::null_mut(),
+            )
+        }
+        .ok()?;
+        if pidl.is_null() {
+            return None;
+        }
+        let item: Option<IShellItem> = unsafe { SHCreateItemWithParent(None, &sf, pidl as *const _) }.ok();
+        unsafe { CoTaskMemFree(Some(pidl as *const _)) };
+        item
+    }
+
+    #[derive(Clone)]
+    struct PartialTarget {
+        item: Option<windows_core::AgileReference<windows::Win32::UI::Shell::IShellItem>>,
+        dest_folder: Option<windows_core::AgileReference<windows::Win32::UI::Shell::IShellItem>>,
+        name: Option<String>,
+    }
+
+    impl PartialTarget {
+        fn resolve(self) -> Option<windows::Win32::UI::Shell::IShellItem> {
+            if let Some(item) = self.item
+                && let Ok(resolved) = item.resolve()
+            {
+                return Some(resolved);
+            }
+            let folder = self.dest_folder?.resolve().ok()?;
+            let name = self.name?;
+            resolve_shell_child(&folder, &name)
+        }
+    }
+
+    /// Best-effort silent deletion of newly created partial MTP items left behind after abort/cancel.
+    fn cleanup_partial_shell_items(targets: Vec<PartialTarget>) {
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+        use windows::Win32::UI::Shell::{
+            FILEOPERATION_FLAGS, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FileOperation, IFileOperation,
+        };
+        let items: Vec<_> = targets.into_iter().filter_map(PartialTarget::resolve).collect();
+        if items.is_empty() {
+            return;
+        }
+        unsafe {
+            let Ok(op): windows::core::Result<IFileOperation> =
+                CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
+            else {
+                return;
+            };
+            let _ = op.SetOperationFlags(FILEOPERATION_FLAGS(
+                FOF_SILENT.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0,
+            ));
+            for item in &items {
+                let _ = op.DeleteItem(item, None);
+            }
+            let _ = op.PerformOperations();
+        }
+    }
+
+    #[windows_core::implement(windows::Win32::UI::Shell::IFileOperationProgressSink)]
+    struct ShellProgressSink {
+        job: std::sync::Arc<super::Job>,
+        known_total_bytes: u64,
+        tracker: std::sync::Mutex<super::MtpPartialTracker<PartialTarget>>,
+    }
+
+    impl ShellProgressSink {
+        fn check_cancel(&self) -> windows_core::Result<()> {
+            if self.job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(windows::Win32::Foundation::E_ABORT.into());
+            }
+            Ok(())
+        }
+
+        fn on_pre_transfer(
+            &self,
+            dwflags: u32,
+            psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            psidestinationfolder: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            use windows::Win32::UI::Shell::TSF_OVERWRITE_EXIST;
+            self.check_cancel()?;
+            let explicit_name = if !psznewname.is_null() {
+                unsafe { psznewname.to_string().ok() }.filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let item_name = psiitem.as_ref().and_then(shell_item_display_name);
+            let target_name = explicit_name.or(item_name);
+            if let Some(ref name) = target_name {
+                *self.job.current.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
+            }
+            let overwrite_flag = (dwflags & TSF_OVERWRITE_EXIST.0 as u32) != 0;
+            let existed_before = if overwrite_flag {
+                true
+            } else if let (Some(folder), Some(name)) = (psidestinationfolder.as_ref(), target_name.as_deref()) {
+                // Only treat as new when confirmed absent; unknown defaults to true (never delete pre-existing).
+                shell_child_exists(folder, name).unwrap_or(true)
+            } else {
+                true
+            };
+            let target = PartialTarget {
+                item: None,
+                dest_folder: psidestinationfolder
+                    .as_ref()
+                    .and_then(|f| windows_core::AgileReference::new(f).ok()),
+                name: target_name,
+            };
+            self.tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_pre_item(target, existed_before);
+            Ok(())
+        }
+
+        fn on_post_transfer(
+            &self,
+            hr: windows_core::HRESULT,
+            psinewlycreated: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+        ) -> windows_core::Result<()> {
+            let ok = hr.is_ok();
+            if ok {
+                self.job.done_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let created = psinewlycreated
+                .as_ref()
+                .and_then(|item| windows_core::AgileReference::new(item).ok())
+                .map(|item| PartialTarget { item: Some(item), dest_folder: None, name: None });
+            self.tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .on_post_item(ok, created);
+            Ok(())
+        }
+    }
+
+    impl windows::Win32::UI::Shell::IFileOperationProgressSink_Impl for ShellProgressSink_Impl {
+        fn StartOperations(&self) -> windows_core::Result<()> {
+            self.check_cancel()
+        }
+
+        fn FinishOperations(&self, _hrresult: windows_core::HRESULT) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PreRenameItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PostRenameItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrrename: windows_core::HRESULT,
+            _psinewlycreated: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PreMoveItem(
+            &self,
+            dwflags: u32,
+            psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            psidestinationfolder: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            self.on_pre_transfer(dwflags, psiitem, psidestinationfolder, psznewname)
+        }
+
+        fn PostMoveItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _psidestinationfolder: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _psznewname: &PCWSTR,
+            hrmove: windows_core::HRESULT,
+            psinewlycreated: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+        ) -> windows_core::Result<()> {
+            self.on_post_transfer(hrmove, psinewlycreated)
+        }
+
+        fn PreCopyItem(
+            &self,
+            dwflags: u32,
+            psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            psidestinationfolder: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            self.on_pre_transfer(dwflags, psiitem, psidestinationfolder, psznewname)
+        }
+
+        fn PostCopyItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _psidestinationfolder: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _psznewname: &PCWSTR,
+            hrcopy: windows_core::HRESULT,
+            psinewlycreated: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+        ) -> windows_core::Result<()> {
+            self.on_post_transfer(hrcopy, psinewlycreated)
+        }
+
+        fn PreDeleteItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PostDeleteItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _hrdelete: windows_core::HRESULT,
+            _psinewlycreated: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PreNewItem(
+            &self,
+            _dwflags: u32,
+            _psidestinationfolder: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PostNewItem(
+            &self,
+            _dwflags: u32,
+            _psidestinationfolder: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+            _psznewname: &PCWSTR,
+            _psztemplatename: &PCWSTR,
+            _dwfileattributes: u32,
+            _hrnew: windows_core::HRESULT,
+            _psinewitem: windows_core::Ref<windows::Win32::UI::Shell::IShellItem>,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> windows_core::Result<()> {
+            self.check_cancel()?;
+            if let Some((done, total)) =
+                super::map_shell_progress(self.known_total_bytes, iworktotal, iworksofar)
+            {
+                self.job.total_bytes.store(total, std::sync::atomic::Ordering::Relaxed);
+                self.job.done_bytes.store(done, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        fn ResetTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn PauseTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+
+        fn ResumeTimer(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+    }
+
     /// Runs `f` on a new IFileOperation and performs it: the shell shows its
     /// own progress and conflict dialogs.
     fn with_file_operation_flags(
@@ -1319,8 +1821,10 @@ use std::path::{Path, PathBuf};
                 // Success may still mean the user stopped some of it.
                 Ok(()) if op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) => Err(tr("отменено").into()),
                 Ok(()) => Ok(()),
-                // Cancelled in the shell's dialog.
-                Err(e) if e.code().0 as u32 == 0x8007_04C7 => Err(tr("отменено").into()),
+                // Cancelled in the shell's dialog or via progress sink E_ABORT.
+                Err(e) if matches!(e.code().0 as u32, HRESULT_ERROR_CANCELLED | HRESULT_E_ABORT) => {
+                    Err(tr("отменено").into())
+                }
                 Err(e) => Err(e.message()),
             }
         }
@@ -1332,12 +1836,136 @@ use std::path::{Path, PathBuf};
         with_file_operation_flags(FOF_ALLOWUNDO.0, f)
     }
 
+    /// Runs a shell/MTP copy or move inside FolderFox's Job panel with preflight
+    /// read-only & free-space checks, live progress, cancellation, and partial cleanup.
+    pub fn shell_transfer_job(
+        job: &std::sync::Arc<super::Job>,
+        op: FileOp,
+        sources: &[PathBuf],
+        dest: &Path,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+        use windows::Win32::UI::Shell::{
+            FILEOPERATION_FLAGS, FOF_NOCONFIRMMKDIR, FOF_SILENT, FOFX_NOMINIMIZEBOX, FileOperation,
+            IFileOperation, IFileOperationProgressSink,
+        };
+        let _com = crate::winutil::ComGuard::sta();
+        let dest_item = shell_item(dest)?;
+        let mut known_total_bytes = 0u64;
+        let mut known_total_files = 0u64;
+
+        if crate::fs::is_shell_path(dest) {
+            check_mtp_writable(&dest_item)?;
+            *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
+            let (local_bytes, local_files) = super::scan_local_source_totals(sources, &job.cancel);
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(tr("отменено").into());
+            }
+            if local_bytes > 0 {
+                let free = query_mtp_free_space(&dest_item);
+                super::check_mtp_space(local_bytes, free)?;
+            }
+            known_total_bytes = local_bytes;
+            known_total_files = local_files;
+        }
+
+        if known_total_bytes > 0 {
+            job.total_bytes.store(known_total_bytes, Ordering::Relaxed);
+        }
+        job.total_files.store(
+            if known_total_files > 0 { known_total_files } else { sources.len() as u64 },
+            Ordering::Relaxed,
+        );
+
+        let mut items = Vec::with_capacity(sources.len());
+        for p in sources {
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(tr("отменено").into());
+            }
+            items.push(shell_item(p)?);
+        }
+
+        let sink_obj = windows_core::ComObject::new(ShellProgressSink {
+            job: job.clone(),
+            known_total_bytes,
+            tracker: std::sync::Mutex::new(super::MtpPartialTracker::default()),
+        });
+        let sink: IFileOperationProgressSink = sink_obj.to_interface();
+
+        let (result, aborted) = unsafe {
+            let fo: IFileOperation =
+                CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.message())?;
+            let flags = FOF_ALLOWUNDO.0 | FOF_SILENT.0 | FOF_NOCONFIRMMKDIR.0 | FOFX_NOMINIMIZEBOX.0;
+            fo.SetOperationFlags(FILEOPERATION_FLAGS(flags)).map_err(|e| e.message())?;
+            let cookie = fo.Advise(&sink).map_err(|e| e.message())?;
+            let queue_res = (|| -> windows::core::Result<()> {
+                for item in &items {
+                    match op {
+                        FileOp::Copy => fo.CopyItem(item, &dest_item, PCWSTR::null(), None)?,
+                        FileOp::Move => fo.MoveItem(item, &dest_item, PCWSTR::null(), None)?,
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })();
+            let out = match queue_res {
+                Err(e) => (Err(e.message()), false),
+                Ok(()) => match fo.PerformOperations() {
+                    Ok(()) if fo.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) => {
+                        (Err(tr("отменено").into()), true)
+                    }
+                    Ok(()) => (Ok(()), false),
+                    Err(e)
+                        if job.cancel.load(Ordering::Relaxed)
+                            || matches!(e.code().0 as u32, HRESULT_ERROR_CANCELLED | HRESULT_E_ABORT) =>
+                    {
+                        (Err(tr("отменено").into()), true)
+                    }
+                    Err(e) => (Err(e.message()), true),
+                },
+            };
+            let _ = fo.Unadvise(cookie);
+            out
+        };
+
+        let cleanup_targets = sink_obj
+            .tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(aborted || job.cancel.load(Ordering::Relaxed));
+        if !cleanup_targets.is_empty() {
+            cleanup_partial_shell_items(cleanup_targets);
+        }
+
+        if result.is_ok() {
+            let total = job.total_bytes.load(Ordering::Relaxed);
+            if total > 0 {
+                job.done_bytes.store(total, Ordering::Relaxed);
+            }
+        }
+        result
+    }
+
     pub fn shell_op(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Result<(), String> {
+        let _com = crate::winutil::ComGuard::sta();
+        let dest_item = dest.map(shell_item).transpose()?;
+        if matches!(op, FileOp::Copy | FileOp::Move)
+            && let (Some(dest_path), Some(di)) = (dest, dest_item.as_ref())
+            && crate::fs::is_shell_path(dest_path)
+        {
+            check_mtp_writable(di)?;
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let (local_bytes, _) = super::scan_local_source_totals(sources, &cancel);
+            if local_bytes > 0 {
+                let free = query_mtp_free_space(di);
+                super::check_mtp_space(local_bytes, free)?;
+            }
+        }
         let items: Vec<_> = sources.iter().map(|p| shell_item(p)).collect::<Result<_, _>>()?;
-        let dest = dest.map(shell_item).transpose()?;
         with_file_operation(|fo| unsafe {
             for item in &items {
-                match (op, &dest) {
+                match (op, &dest_item) {
                     (FileOp::Copy, Some(d)) => fo.CopyItem(item, d, PCWSTR::null(), None)?,
                     (FileOp::Move, Some(d)) => fo.MoveItem(item, d, PCWSTR::null(), None)?,
                     // Phones have no Recycle Bin; the shell asks before deleting.
@@ -1356,7 +1984,11 @@ use std::path::{Path, PathBuf};
     }
 
     pub fn shell_new_folder(parent: &Path, name: &str) -> Result<(), String> {
+        let _com = crate::winutil::ComGuard::sta();
         let dest = shell_item(parent)?;
+        if crate::fs::is_shell_path(parent) {
+            check_mtp_writable(&dest)?;
+        }
         let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         with_file_operation(|fo| unsafe {
             fo.NewItem(&dest, 0x10, PCWSTR(name.as_ptr()), PCWSTR::null(), None)
@@ -2499,6 +3131,15 @@ mod imp {
         Err(tr("только в Windows").into())
     }
 
+    pub fn shell_transfer_job(
+        _: &std::sync::Arc<super::Job>,
+        _: FileOp,
+        _: &[PathBuf],
+        _: &Path,
+    ) -> Result<(), String> {
+        Err(tr("только в Windows").into())
+    }
+
     pub fn unique_name(path: &Path) -> PathBuf {
         super::unique_sibling(path)
     }
@@ -3348,5 +3989,79 @@ mod tests {
         drop(g3);
         let j2b = new_job(FileOp::Copy, &[], PathBuf::from("C:\\dest2"));
         assert!(sched.acquire(vec!["drive:C".into()], &j2b).is_some());
+    }
+
+    #[test]
+    fn mtp_space_precheck_handles_known_unknown_and_boundaries() {
+        assert!(super::check_mtp_space(0, None).is_ok());
+        assert!(super::check_mtp_space(1024, None).is_ok());
+        assert!(super::check_mtp_space(0, Some(0)).is_ok());
+        assert!(super::check_mtp_space(100, Some(100)).is_ok());
+        assert!(super::check_mtp_space(100, Some(101)).is_ok());
+        let err = super::check_mtp_space(101, Some(100)).unwrap_err();
+        assert!(
+            err.contains("Недостаточно места") || err.contains("Not enough space"),
+            "unexpected error: {err}"
+        );
+        assert!(super::check_mtp_space(1, Some(0)).is_err());
+    }
+
+    #[test]
+    fn mtp_scan_local_source_totals_sums_tree_and_respects_cancel() {
+        use std::sync::atomic::AtomicBool;
+        let d = tmp("mtp-scan");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a.bin"), vec![0u8; 120]).unwrap();
+        std::fs::write(d.join("sub/b.bin"), vec![0u8; 80]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let sources = vec![d.clone(), PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\phone")];
+        let (bytes, files) = super::scan_local_source_totals(&sources, &cancel);
+        assert_eq!(bytes, 200);
+        assert_eq!(files, 2);
+
+        let cancelled = AtomicBool::new(true);
+        let (bytes_c, files_c) = super::scan_local_source_totals(&sources, &cancelled);
+        assert_eq!((bytes_c, files_c), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mtp_map_shell_progress_scales_and_clamps() {
+        assert_eq!(super::map_shell_progress(1000, 0, 50), None);
+        assert_eq!(super::map_shell_progress(1000, 100, 25), Some((250, 1000)));
+        assert_eq!(super::map_shell_progress(1000, 100, 150), Some((1000, 1000)));
+        assert_eq!(super::map_shell_progress(0, 500, 125), Some((125, 500)));
+        assert_eq!(super::map_shell_progress(0, 500, 999), Some((500, 500)));
+    }
+
+    #[test]
+    fn mtp_partial_tracker_cleans_only_newly_created_aborted_items() {
+        let mut tracker = super::MtpPartialTracker::default();
+        // 1. Pre-existing file overwritten and cancelled -> NEVER cleaned up.
+        tracker.on_pre_item("existing.jpg", true);
+        tracker.on_post_item(false, Some("existing.jpg"));
+        assert!(tracker.finish(true).is_empty());
+
+        // 2. Pre-existing file still in-flight when aborted -> NEVER cleaned up.
+        tracker.on_pre_item("existing2.jpg", true);
+        assert!(tracker.finish(true).is_empty());
+
+        // 3. First new file succeeds, second new file fails with newly_created -> only second cleaned.
+        tracker.on_pre_item("done.jpg", false);
+        tracker.on_post_item(true, Some("done.jpg"));
+        tracker.on_pre_item("partial_fallback.jpg", false);
+        tracker.on_post_item(false, Some("partial_created.jpg"));
+        assert_eq!(tracker.finish(true), vec!["partial_created.jpg"]);
+
+        // 4. New file still in-flight when UpdateProgress returns E_ABORT -> cleaned up via fallback.
+        tracker.on_pre_item("mid_flight.mp4", false);
+        assert_eq!(tracker.finish(true), vec!["mid_flight.mp4"]);
+
+        // 5. Normal completion with no errors -> nothing cleaned up.
+        tracker.on_pre_item("clean.txt", false);
+        tracker.on_post_item(true, Some("clean.txt"));
+        assert!(tracker.finish(false).is_empty());
     }
 }

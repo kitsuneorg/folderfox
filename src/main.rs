@@ -148,6 +148,11 @@ fn main() {
         mft_build::run(args.next().map(std::path::PathBuf::from));
         return;
     }
+    // Isolated Windows shell context menu helper (IContextMenu in a child process).
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--shell-menu")) {
+        std::process::exit(shellmenu::run_helper());
+    }
     // Linux clipboard owner serving several MIME types (spawned by ops::clipboard_set).
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clipboard-serve")) {

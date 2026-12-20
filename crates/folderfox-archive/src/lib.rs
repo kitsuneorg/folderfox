@@ -137,7 +137,7 @@ pub fn read_motw(archive: &Path) -> Option<Vec<u8>> {
     if !meta.is_file() {
         return None;
     }
-    let mut file = std::fs::File::open(&path).ok()?;
+    let file = std::fs::File::open(&path).ok()?;
     let mut buf = Vec::new();
     file.take((MAX_MOTW_BYTES as u64).saturating_add(1)).read_to_end(&mut buf).ok()?;
     sanitize_motw(&buf)

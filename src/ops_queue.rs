@@ -612,6 +612,36 @@ pub(super) fn start_job(
     });
 }
 
+/// Starts a shell/MTP copy or move inside FolderFox's Job panel with live
+/// progress, cancellation, and preflight safety checks.
+pub(super) fn start_shell_transfer_job(
+    op: FileOp,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    done: futures::channel::oneshot::Sender<Result<(), String>>,
+) {
+    let job = Arc::new(new_job(op, &sources, dest.clone()));
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
+    std::thread::spawn(move || {
+        let _guard = FinishGuard(job.clone());
+        let disks = involved_disks(&sources, &dest);
+        let result = match disk_scheduler().acquire(disks, &job) {
+            Some(_slot) => super::imp::shell_transfer_job(&job, op, &sources, &dest),
+            None => Err(tr("отменено").into()),
+        };
+        let result = if job.cancel.load(Ordering::Relaxed) {
+            Err(tr("отменено").to_string())
+        } else {
+            if let Err(e) = &result {
+                crate::debug_log!("shell transfer {op:?} failed: {e:?}");
+                *job.error.lock().unwrap_or_else(|x| x.into_inner()) = Some(e.clone());
+            }
+            result
+        };
+        let _ = done.send(result);
+    });
+}
+
 impl folderfox_archive::Observer for Job {
     /// True once cancelled; blocks while the job is paused.
     fn cancelled(&self) -> bool {
