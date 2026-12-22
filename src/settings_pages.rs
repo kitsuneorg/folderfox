@@ -232,7 +232,6 @@ impl SettingsView {
             )
             .when_some(self.i18n_note.clone(), |d, n| d.child(div().text_xs().text_color(muted).child(n)));
 
-        let layouts_path = crate::util::config_dir().map(|d| d.join("layouts.json"));
         let date_groups_on = self.layouts_auto_group;
 
         let list_body = v_flex()
@@ -320,13 +319,7 @@ impl SettingsView {
                 move |this, cx| {
                     let next = !this.layouts_auto_group;
                     this.layouts_auto_group = next;
-                    if let Some(path) = layouts_path.clone() {
-                        let mut store: folderfox_core::layouts::LayoutStore = crate::util::load_json_resilient(&path);
-                        store.set_date_grouping(next);
-                        let _ = crate::util::write_json_atomic(&path, &store, false);
-                    }
-                    crate::pane::reload_layouts(cx);
-                    cx.refresh_windows();
+                    crate::pane::set_date_grouping_async(next, cx);
                 },
                 cx,
             ))
@@ -773,6 +766,22 @@ impl SettingsView {
                 cx,
             ));
 
+        let view_body = v_flex()
+            .child(self.switch(
+                "ui-zebra-rows",
+                "Чередование фона строк",
+                "Лёгкая заливка каждой второй строки в таблице и списке — легче следить за строкой на широком экране.",
+                |g| &mut g.ui.zebra_rows,
+                cx,
+            ))
+            .child(self.switch(
+                "ui-grid-hide-labels",
+                "Скрывать подписи под плитками",
+                "В сетке и фото: остаются только значки и миниатюры, имя файла видно в подсказке при наведении.",
+                |g| &mut g.ui.grid_hide_labels,
+                cx,
+            ));
+
         let home_body = v_flex()
             .child(self.switch(
                 "home-quick-access",
@@ -934,6 +943,7 @@ impl SettingsView {
             .gap_4()
             .child(self.settings_card("Пресеты интерфейса", presets_body, cx))
             .child(self.settings_card("Панели и элементы окна", panels_body, cx))
+            .child(self.settings_card("Вид списка и плитки", view_body, cx))
             .child(self.settings_card("Стартовая страница (Главная)", home_body, cx))
             .child(self.settings_card("Панель инструментов", toolbar_body, cx))
             .child(self.settings_card("Сверхширокие окна", wide_body, cx))

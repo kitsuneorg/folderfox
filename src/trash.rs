@@ -144,6 +144,99 @@ fn entry(item: Item) -> Entry {
     e
 }
 
+/// A cheap summary of the Recycle Bin used to notice changes made outside
+/// FolderFox: item count, newest deletion time and an order-independent hash
+/// of stored names and deletion times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Signature {
+    count: usize,
+    newest: Option<SystemTime>,
+    names: u64,
+}
+
+fn time_key(time: Option<SystemTime>) -> (u64, u32, bool) {
+    match time {
+        Some(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => (d.as_secs(), d.subsec_nanos(), false),
+            Err(e) => (e.duration().as_secs(), e.duration().subsec_nanos(), true),
+        },
+        None => (0, 0, false),
+    }
+}
+
+fn item_hash(name: &str, deleted: Option<SystemTime>) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut h);
+    time_key(deleted).hash(&mut h);
+    h.finish()
+}
+
+fn signature_of_pairs<I>(pairs: I) -> Signature
+where
+    I: IntoIterator<Item = (String, Option<SystemTime>)>,
+{
+    let (mut count, mut newest, mut names) = (0usize, None, 0u64);
+    for (name, deleted) in pairs {
+        count += 1;
+        if let Some(t) = deleted {
+            newest = Some(newest.map_or(t, |n: SystemTime| n.max(t)));
+        }
+        names = names.wrapping_add(item_hash(&name, deleted));
+    }
+    Signature { count, newest, names }
+}
+
+/// Signature built from a listing's entries (the same values `signature` reads).
+pub fn signature_of_entries(entries: &[Entry]) -> Signature {
+    signature_of_pairs(entries.iter().map(|e| {
+        let name = e
+            .full()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| e.name.clone());
+        (name, e.modified)
+    }))
+}
+
+/// Reads the Recycle Bin's signature on a worker thread. Linux scans the
+/// FreeDesktop trash folders; Windows uses the shell recycle-bin list.
+#[cfg(target_os = "linux")]
+pub fn signature() -> Option<Signature> {
+    let mut pairs = Vec::new();
+    for root in crate::linux_ext::trash_roots() {
+        let files = root.join("files");
+        let info_dir = root.join("info");
+        let Ok(rd) = std::fs::read_dir(&files) else { continue };
+        for e in rd.flatten() {
+            let fname = e.file_name();
+            let name = fname.to_string_lossy().into_owned();
+            let info = info_dir.join(format!("{name}.trashinfo"));
+            let deleted = std::fs::metadata(&info).and_then(|m| m.modified()).ok();
+            pairs.push((name, deleted));
+        }
+    }
+    Some(signature_of_pairs(pairs))
+}
+
+#[cfg(windows)]
+pub fn signature() -> Option<Signature> {
+    let items = items().ok()?;
+    Some(signature_of_pairs(items.into_iter().map(|i| {
+        let name = i
+            .stored
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or(i.name);
+        (name, i.deleted)
+    })))
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn signature() -> Option<Signature> {
+    None
+}
+
 /// The items stored at `paths`; anything that is not in the bin is dropped.
 fn find(paths: &[PathBuf]) -> Result<Vec<Item>, String> {
     Ok(items()?.into_iter().filter(|i| paths.contains(&i.stored)).collect())
@@ -268,6 +361,21 @@ mod tests {
     fn knows_the_bin() {
         assert!(is_trash(Path::new("trash:///")) && is_trash(Path::new("trash:")));
         assert!(!is_trash(Path::new("trash:///a")) && !is_trash(Path::new("/trash")));
+    }
+
+    #[test]
+    fn signature_notices_external_changes() {
+        let at = |s: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let item = |name: &str, deleted: Option<SystemTime>| {
+            let mut e = Entry::new(name.into(), false, false, 1, deleted);
+            e.set_full(Some(PathBuf::from("/trash/files").join(name)));
+            e
+        };
+        let base = signature_of_entries(&[item("a", Some(at(10)))]);
+        assert_eq!(base, signature_of_entries(&[item("a", Some(at(10)))]));
+        assert_ne!(base, signature_of_entries(&[item("a", Some(at(11)))]));
+        assert_ne!(base, signature_of_entries(&[item("a", Some(at(10))), item("b", None)]));
+        assert_ne!(base, signature_of_entries(&[item("b", Some(at(10)))]));
     }
 
     #[test]

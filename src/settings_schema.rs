@@ -266,6 +266,12 @@ pub struct UiConfig {
     pub download_notes: bool,
     /// Show file metadata hover card near the cursor.
     pub hover_cards: bool,
+    /// Subtle alternating row tint in the Details and List views.
+    #[serde(default)]
+    pub zebra_rows: bool,
+    /// Hide file names under tiles in Grid/Photo view; the tooltip still shows the name.
+    #[serde(default)]
+    pub grid_hide_labels: bool,
     /// Feature toggles (hide unwanted buttons across toolbar, sidebar, and RMB):
     pub feat_git: bool,
     /// Ask for names, passwords and key passphrases git needs.
@@ -348,6 +354,8 @@ impl UiConfig {
             downloads_tab: true,
             download_notes: true,
             hover_cards: true,
+            zebra_rows: false,
+            grid_hide_labels: false,
             feat_git: true,
             feat_git_ask: true,
             feat_disk_usage: true,
@@ -397,6 +405,8 @@ impl UiConfig {
             downloads_tab: true,
             download_notes: true,
             hover_cards: true,
+            zebra_rows: false,
+            grid_hide_labels: false,
             feat_git: true,
             feat_git_ask: true,
             feat_disk_usage: true,
@@ -446,6 +456,8 @@ impl UiConfig {
             downloads_tab: true,
             download_notes: true,
             hover_cards: true,
+            zebra_rows: false,
+            grid_hide_labels: false,
             feat_git: false,
             feat_git_ask: true,
             feat_disk_usage: false,

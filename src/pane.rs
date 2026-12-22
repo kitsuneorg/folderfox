@@ -29,7 +29,7 @@ use gpui_kit::assets::IconName as Lucide;
 use crate::ops::{self, FileOp};
 use crate::shellmenu;
 use crate::{apps, menu};
-use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 
 gpui_kit::actions!(
     folderfox,
@@ -282,14 +282,40 @@ pub fn zoom_to_old(z: f32) -> u8 {
 /// panes drop their date groups once (a later manual choice stays).
 static DATE_GROUPS_OFF_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Re-reads the layout settings that apply to panes already open.
-pub fn reload_layouts(_cx: &mut App) {
-    let off = crate::util::config_dir()
-        .map(|d| !crate::util::load_json_resilient::<folderfox_core::layouts::LayoutStore>(&d.join("layouts.json")).auto_group_downloads)
-        .unwrap_or(false);
-    if off {
+/// Updates `auto_group_downloads` in `layouts.json` off the UI thread under
+/// `LAYOUT_FILE_LOCK`, keeps the in-memory cache in sync, and notifies open panes.
+pub fn set_date_grouping_async(enabled: bool, cx: &mut App) {
+    if !enabled {
         DATE_GROUPS_OFF_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    {
+        let mut g = LAYOUTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = g.as_mut() {
+            c.store.set_date_grouping(enabled);
+            c.checked_at = Instant::now();
+        }
+    }
+    cx.refresh_windows();
+    let Some(file) = crate::util::config_dir().map(|d| d.join("layouts.json")) else {
+        return;
+    };
+    cx.background_spawn(async move {
+        let _guard = LAYOUT_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store: folderfox_core::layouts::LayoutStore =
+            crate::util::load_json_resilient(&file);
+        store.set_date_grouping(enabled);
+        let _ = crate::util::write_json_atomic(&file, &store, false);
+        let stamp = std::fs::metadata(&file)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        let mut g = LAYOUTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(LayoutsCache {
+            store,
+            stamp,
+            checked_at: Instant::now(),
+        });
+    })
+    .detach();
 }
 
 /// The UI scale set by the workspace (Ctrl+= / Ctrl+-), 1.0 by default.
@@ -337,7 +363,9 @@ mod helpers;
 #[path = "timeline.rs"]
 mod timeline;
 pub use helpers::{BatchRename, DateBand, FilterSpec, Group, SizeBand};
-pub(crate) use helpers::{COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE, COLUMNS};
+pub(crate) use helpers::{COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE};
+pub(crate) const COL_LINK_TARGET: usize = 4;
+pub(crate) const COLUMNS: [&str; 5] = ["Имя", "Изменён", "Тип", "Размер", "Цель ссылки"];
 use helpers::*;
 
 
@@ -497,6 +525,102 @@ fn cached_layouts() -> folderfox_core::layouts::LayoutStore {
         checked_at: Instant::now(),
     });
     store
+}
+
+/// Serializes read-modify-write updates of `layouts.json` from background threads.
+static LAYOUT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Keeps the in-memory layout cache in step with a change made in the UI, so
+/// navigating back to the folder before the debounced disk write still sees
+/// its saved view and grouping.
+fn remember_layout(
+    dir: &Path,
+    group: Option<String>,
+    view: Option<String>,
+    zoom: Option<usize>,
+) {
+    let mut g = LAYOUTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = g.as_mut() {
+        let mut layout = c.store.get(dir).unwrap_or_default();
+        layout.group = group;
+        layout.view = view;
+        layout.zoom = zoom;
+        c.store.set(dir, layout);
+        c.checked_at = Instant::now();
+    }
+}
+
+fn is_virtual_layout_dir(dir: &Path) -> bool {
+    fs::is_home(dir)
+        || crate::trash::is_trash(dir)
+        || crate::cloud_vfs::is_cloud(dir)
+        || crate::gvfs::is_uri(dir)
+        || crate::disk_usage::is_page(dir)
+        || crate::downloads_ui::is_page(dir)
+}
+
+/// Flushes a pending debounced layout write on drop (e.g. tab close) without
+/// blocking the UI thread.
+struct PendingLayoutSave(Option<(PathBuf, Option<String>, Option<String>, Option<usize>)>);
+
+impl Drop for PendingLayoutSave {
+    fn drop(&mut self) {
+        if let Some((dir, group, view, zoom)) = self.0.take() {
+            let _ = std::thread::Builder::new()
+                .name("layout-save".into())
+                .spawn(move || write_layout_fields(dir, group, view, zoom));
+        }
+    }
+}
+
+/// Writes one folder's view, zoom and grouping on a background thread.
+fn write_layout_fields(dir: PathBuf, group: Option<String>, view: Option<String>, zoom: Option<usize>) {
+    if is_virtual_layout_dir(&dir) {
+        return;
+    }
+    let Some(cfg) = crate::util::config_dir() else { return };
+    let file = cfg.join("layouts.json");
+    let _guard = LAYOUT_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store: folderfox_core::layouts::LayoutStore = crate::util::load_json_resilient(&file);
+    let mut layout = store.get(&dir).unwrap_or_default();
+    layout.group = group;
+    layout.view = view;
+    layout.zoom = zoom;
+    store.set(&dir, layout);
+    let _ = crate::util::write_json_atomic(&file, &store, false);
+}
+
+fn layout_group_name(group: Group) -> Option<String> {
+    match group {
+        Group::Date => Some("date".into()),
+        Group::Kind => Some("kind".into()),
+        Group::Size => Some("size".into()),
+        Group::Letter => Some("letter".into()),
+        Group::None => None,
+    }
+}
+
+fn parse_layout_view(view: &str) -> Option<ViewMode> {
+    match view {
+        "table" | "details" => Some(ViewMode::Details),
+        "compact" | "list" => Some(ViewMode::List),
+        "tiles" | "cards" => Some(ViewMode::Cards),
+        "icons" | "grid" => Some(ViewMode::Grid),
+        "columns" => Some(ViewMode::Columns),
+        "timeline" => Some(ViewMode::Timeline),
+        _ => None,
+    }
+}
+
+fn layout_view_name(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::Details => "table",
+        ViewMode::List => "compact",
+        ViewMode::Cards => "tiles",
+        ViewMode::Grid => "icons",
+        ViewMode::Columns => "columns",
+        ViewMode::Timeline => "timeline",
+    }
 }
 
 /// Every entry of the folder plus the visible, sorted row order.
@@ -732,6 +856,7 @@ fn compute_rows(input: RebuildInput) -> RebuildOutput {
                 // The folder where the column shows one (search, Recycle Bin).
                 COL_TYPE => x.dir().cmp(&y.dir()).then_with(|| x.ext.cmp(&y.ext)),
                 COL_SIZE => size(x).cmp(&size(y)),
+                COL_LINK_TARGET => x.target().cmp(&y.target()),
                 _ => Ordering::Equal,
             }
         };
@@ -1107,6 +1232,10 @@ impl Pending {
 const WATCH_RETRY: Duration = Duration::from_secs(10);
 /// A network folder is read again this often: shares may not tell.
 const WATCH_POLL: Duration = Duration::from_secs(30);
+/// How often the Recycle Bin checks for outside changes while shown.
+const TRASH_POLL: Duration = Duration::from_secs(6);
+/// Folders remembered for folded group headers.
+const COLLAPSED_FOLDERS_MAX: usize = 128;
 
 /// How long a watcher-changed entry counts as "changing now".
 const CHANGING_NOW_TTL: Duration = Duration::from_secs(5);
@@ -1394,6 +1523,17 @@ pub struct FilePane {
     scroll: UniformListScrollHandle,
     /// Columns while an edge is dragged; saved for all panes on release.
     col_live: Option<crate::columns::Columns>,
+    /// Folded group titles by folder path, capped in size, so Back/Up keeps them.
+    collapsed_groups: HashMap<PathBuf, HashSet<String>>,
+    /// Pending layout fields waiting for the 150 ms debounce; flushed if the
+    /// folder changes or the pane closes before the timer fires.
+    pending_layout_save: PendingLayoutSave,
+    /// Debounced background write of the current folder's layout.
+    _layout_save_task: Option<Task<()>>,
+    /// True while a saved per-folder view/zoom is being applied from disk.
+    restoring_layout: bool,
+    /// The folder already had a saved view or zoom, so adaptive view stays out.
+    layout_view_saved: bool,
     /// Sort order to return to after an Immich photo library.
     sort_before_feed: Option<(usize, bool)>,
     /// Column being resized: (column, mouse x at start, width at start).
@@ -1525,6 +1665,9 @@ pub struct FilePane {
     /// and failed subscriptions do not move it.
     polled: Option<PathBuf>,
     _poll_task: Option<Task<()>>,
+    /// Polls the Recycle Bin (no file watcher there) while it is shown.
+    _trash_task: Option<Task<()>>,
+    trash_sig: Option<crate::trash::Signature>,
     /// The last subscription failed: changes meanwhile were missed.
     watch_failed: bool,
     _load_task: Option<Task<()>>,
@@ -1629,6 +1772,11 @@ impl FilePane {
             scroll: UniformListScrollHandle::new(),
             // Name is flexible (this is its minimum); the rest fit their content.
             col_live: None,
+            collapsed_groups: HashMap::new(),
+            pending_layout_save: PendingLayoutSave(None),
+            _layout_save_task: None,
+            restoring_layout: false,
+            layout_view_saved: false,
             sort_before_feed: None,
             resizing: None,
             zoom: DEFAULT_ZOOM,
@@ -1696,6 +1844,8 @@ impl FilePane {
             _watch_task: None,
             polled: None,
             _poll_task: None,
+            _trash_task: None,
+            trash_sig: None,
             watch_failed: false,
             _load_task: None,
             typeahead: String::new(),
@@ -1755,27 +1905,43 @@ impl FilePane {
         let prev_group = self.listing.group;
         f(&mut self.listing.spec, &mut self.listing.group);
         if self.listing.group != prev_group && !fs::is_home(&self.path) {
-            let dir = self.path.clone();
-            let grp = match self.listing.group {
-                Group::Date => Some("date".to_string()),
-                Group::Kind => Some("kind".to_string()),
-                Group::Size => Some("size".to_string()),
-                Group::Letter => Some("letter".to_string()),
-                Group::None => None,
-            };
-            std::thread::spawn(move || {
-                if let Some(cfg) = crate::util::config_dir() {
-                    let path = cfg.join("layouts.json");
-                    let mut store: folderfox_core::layouts::LayoutStore =
-                        crate::util::load_json_resilient(&path);
-                    let mut layout = store.get(&dir).unwrap_or_default();
-                    layout.group = grp;
-                    store.set(&dir, layout);
-                    let _ = crate::util::write_json_atomic(&path, &store, false);
-                }
-            });
+            self.queue_layout_save(cx);
         }
         self.after_rebuild(keep, None, true, true, false, cx);
+    }
+
+    /// Flushes any pending debounced layout write immediately on a worker thread.
+    fn flush_pending_layout_save(&mut self, cx: &mut Context<Self>) {
+        self._layout_save_task = None;
+        if let Some((dir, group, view, zoom)) = self.pending_layout_save.0.take() {
+            cx.background_spawn(async move {
+                write_layout_fields(dir, group, view, zoom);
+            })
+            .detach();
+        }
+    }
+
+    /// Saves the current folder's view, zoom and grouping after a short pause
+    /// so a wheel zoom or repeated menu choice writes once, on a worker thread.
+    fn queue_layout_save(&mut self, cx: &mut Context<Self>) {
+        if self.restoring_layout || self.search.is_some() || is_virtual_layout_dir(&self.path) {
+            return;
+        }
+        let dir = self.path.clone();
+        if self.pending_layout_save.0.as_ref().is_some_and(|(prev_dir, _, _, _)| *prev_dir != dir) {
+            self.flush_pending_layout_save(cx);
+        }
+        let group = layout_group_name(self.listing.group);
+        let view = Some(layout_view_name(self.view_mode()).to_string());
+        let zoom = Some(self.zoom.round().clamp(0., ZOOM_MAX) as usize);
+        remember_layout(&dir, group.clone(), view.clone(), zoom);
+        self.pending_layout_save.0 = Some((dir, group, view, zoom));
+        self._layout_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.flush_pending_layout_save(cx);
+            });
+        }));
     }
 
     pub fn git_branch(&self) -> Option<String> {
@@ -2031,6 +2197,15 @@ impl FilePane {
         if !self.listing.collapsed.remove(title) {
             self.listing.collapsed.insert(title.to_string());
         }
+        let path = self.path.clone();
+        let folded = self.listing.collapsed.clone();
+        if !self.collapsed_groups.contains_key(&path)
+            && self.collapsed_groups.len() >= COLLAPSED_FOLDERS_MAX
+            && let Some(oldest) = self.collapsed_groups.keys().next().cloned()
+        {
+            self.collapsed_groups.remove(&oldest);
+        }
+        self.collapsed_groups.insert(path, folded);
         let keep = self.cursor_entry().map(|e| e.key());
         self.after_rebuild(keep, None, true, false, false, cx);
     }
@@ -2219,6 +2394,8 @@ impl FilePane {
             // Results are not tied to the folder: stop watching it.
             self._watcher = None;
             self._watch_task = None;
+            self._trash_task = None;
+            self.trash_sig = None;
             self.watched = None;
             self.polled = None;
             self._poll_task = None;
@@ -2744,6 +2921,7 @@ impl FilePane {
                 Some("letter") => Group::Letter,
                 _ => Group::None,
             };
+            self.listing.collapsed = self.collapsed_groups.get(&path).cloned().unwrap_or_default();
             // Drop the old folder's rows and any in-flight rebuild right away so
             // no stale search/folder rebuild can repopulate the new folder.
             self._rebuild_task = None;
@@ -2753,6 +2931,28 @@ impl FilePane {
             self.refresh_sel_stats();
             self.cursor = None;
             self.anchor = None;
+            // Per-folder view and zoom saved by the user (or the session).
+            let saved_view = layout.view.as_deref().and_then(parse_layout_view);
+            let saved_zoom = layout.zoom.map(|z| clamp_zoom(z as f32));
+            self.layout_view_saved = saved_view.is_some() || saved_zoom.is_some();
+            self.restoring_layout = true;
+            if let Some(mode) = saved_view {
+                self.set_view_mode(mode, cx);
+                if !matches!(mode, ViewMode::List | ViewMode::Columns | ViewMode::Timeline)
+                    && let Some(z) = saved_zoom
+                {
+                    self.set_zoom(z, cx);
+                }
+            } else if let Some(z) = saved_zoom {
+                let mode = match level_at(z).kind {
+                    ViewKind::Details => ViewMode::Details,
+                    ViewKind::Tiles => ViewMode::Cards,
+                    _ => ViewMode::Grid,
+                };
+                self.set_view_mode(mode, cx);
+                self.set_zoom(z, cx);
+            }
+            self.restoring_layout = false;
         }
         let had_cache = cached.is_some();
         if let Some(entries) = cached {
@@ -2810,6 +3010,7 @@ impl FilePane {
             });
         }));
         self.watch(cx);
+        self.watch_trash(cx);
         cx.emit(PaneEvent::Changed);
         cx.notify();
     }
@@ -2827,7 +3028,7 @@ impl FilePane {
             self.listing.dir_sizes.clear();
         }
         self.refresh_git(cx);
-        self.listing.entries = Arc::new(match result {
+        let entries = match result {
             Ok((entries, None)) => {
                 self.error = None;
                 self.offline_banner = None;
@@ -2873,7 +3074,11 @@ impl FilePane {
                 self.error = Some(trf("Не удалось открыть {}: {}", &[&self.path.display(), &crate::i18n::say(&e)]));
                 Vec::new()
             }
-        });
+        };
+        if crate::trash::is_trash(&self.path) && self.error.is_none() {
+            self.trash_sig = Some(crate::trash::signature_of_entries(&entries));
+        }
+        self.listing.entries = Arc::new(entries);
         let select = self.pending_select.take();
         let last_row = self.last_row.take();
         let (fresh, reveal) = (self.fresh, self.reveal);
@@ -2909,6 +3114,9 @@ impl FilePane {
                 self.offline_banner = banner;
                 let keep = self.cursor_entry().map(|e| e.key());
                 let last_row = self.cursor;
+                if crate::trash::is_trash(&self.path) && self.error.is_none() {
+                    self.trash_sig = Some(crate::trash::signature_of_entries(&entries));
+                }
                 self.listing.entries = Arc::new(entries);
                 self.after_rebuild(keep, last_row, false, false, false, cx);
                 self.compute_sizes(cx);
@@ -3021,6 +3229,16 @@ impl FilePane {
     /// events (inotify IN_OPEN: our own list_dir, previews, thumbnails) are
     /// ignored: they used to trigger a reload that opened the folder again.
     fn watch(&mut self, cx: &mut Context<Self>) {
+        if crate::trash::is_trash(&self.path) {
+            // The Recycle Bin has no usable watcher; `watch_trash` polls a
+            // lightweight signature instead.
+            self._watcher = None;
+            self._watch_task = None;
+            self.watched = None;
+            self.polled = None;
+            self._poll_task = None;
+            return;
+        }
         if self.watched.as_ref() == Some(&self.path) {
             return;
         }
@@ -3137,6 +3355,57 @@ impl FilePane {
                     })
                     .await;
                 if this.update(cx, |this, cx| this.patch_listing(&dir, read, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Watches the Recycle Bin while it is shown: a cheap background signature
+    /// every few seconds, reloading only when items changed outside FolderFox.
+    fn watch_trash(&mut self, cx: &mut Context<Self>) {
+        if !crate::trash::is_trash(&self.path) || self.search.is_some() {
+            self._trash_task = None;
+            self.trash_sig = None;
+            return;
+        }
+        if self._trash_task.is_some() {
+            return;
+        }
+        self._trash_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TRASH_POLL).await;
+                let should_poll = this
+                    .read_with(cx, |this, _| {
+                        crate::trash::is_trash(&this.path) && this.search.is_none() && !this.loading
+                    })
+                    .unwrap_or(false);
+                if !should_poll {
+                    let alive = this
+                        .read_with(cx, |this, _| crate::trash::is_trash(&this.path) && this.search.is_none())
+                        .unwrap_or(false);
+                    if !alive {
+                        return;
+                    }
+                    continue;
+                }
+                let sig = cx.background_spawn(async move { crate::trash::signature() }).await;
+                let Some(sig) = sig else { continue };
+                let keep_going = this.update(cx, |this, cx| {
+                    if !crate::trash::is_trash(&this.path) || this.search.is_some() {
+                        return false;
+                    }
+                    match this.trash_sig {
+                        None => this.trash_sig = Some(sig),
+                        Some(old) if old != sig => {
+                            this.trash_sig = Some(sig);
+                            this.reload(cx);
+                        }
+                        Some(_) => {}
+                    }
+                    true
+                });
+                if !keep_going.unwrap_or(false) {
                     break;
                 }
             }
@@ -6245,12 +6514,12 @@ impl FilePane {
 
     pub fn set_sort_state(&mut self, col: usize, desc: bool, cx: &mut Context<Self>) {
         if self.sort_before_feed.is_some() {
-            if col <= COL_SIZE {
+            if col <= COL_LINK_TARGET {
                 self.sort_before_feed = Some((col, desc));
             }
             return;
         }
-        if col <= COL_SIZE && (self.listing.sort_col != col || self.listing.sort_desc != desc) {
+        if col <= COL_LINK_TARGET && (self.listing.sort_col != col || self.listing.sort_desc != desc) {
             self.listing.sort_col = col;
             self.listing.sort_desc = desc;
             if self.listing.sort_secondary.is_some_and(|(c, _)| c == col) {
@@ -6396,14 +6665,15 @@ impl FilePane {
     /// Which columns stand next to the name (by column index). In a narrow
     /// pane whole columns go, Type first, then the date, then the size, so
     /// the name keeps its least width and is never cut to a few letters.
-    fn shown_cols(&self, cx: &App) -> [bool; 4] {
-        let mut shown = [true; 4];
+    fn shown_cols(&self, cx: &App) -> [bool; 5] {
+        let cols = self.columns(cx);
+        let mut shown = [true; 5];
+        shown[COL_LINK_TARGET] = cols.show_link_target;
         let avail = self.list_w.get();
         if avail <= 0. {
             return shown;
         }
-        let cols = self.columns(cx);
-        for drop in [COL_TYPE, COL_MODIFIED, COL_SIZE] {
+        for drop in [COL_LINK_TARGET, COL_TYPE, COL_MODIFIED, COL_SIZE] {
             if avail >= crate::ui::sf(cols.width(COL_NAME) + self.other_columns_w(&cols, shown, cx)) {
                 break;
             }
@@ -6422,14 +6692,14 @@ impl FilePane {
     }
 
     /// Everything in a row but the name column, in design px.
-    fn other_columns_w(&self, cols: &crate::columns::Columns, shown: [bool; 4], cx: &App) -> f32 {
+    fn other_columns_w(&self, cols: &crate::columns::Columns, shown: [bool; 5], cx: &App) -> f32 {
         let props: f32 = crate::prop_chooser::active_columns(cx).iter().map(|c| c.width).sum();
         let own: f32 = cols.order().iter().filter(|c| shown[**c]).map(|c| cols.width(*c)).sum();
         own + props + 14. + LIST_SCROLL_W
     }
 
     /// Fixed width of the name column in design px; None = it fills the row.
-    fn name_col_w(&self, cols: &crate::columns::Columns, shown: [bool; 4], cx: &App) -> Option<f32> {
+    fn name_col_w(&self, cols: &crate::columns::Columns, shown: [bool; 5], cx: &App) -> Option<f32> {
         let avail = self.list_w.get() / crate::ui::scale();
         cols.name_width(avail, self.other_columns_w(cols, shown, cx), self.listing.longest)
     }
@@ -6460,7 +6730,28 @@ impl FilePane {
         let prop_cols = crate::prop_chooser::active_columns(cx);
         let last_own = order.last().copied();
         let has_props = !prop_cols.is_empty();
+        let pane_entity = cx.entity();
+        let show_link_target = cols.show_link_target;
+        let columns_menu = Button::new("columns-menu")
+            .ghost()
+            .xsmall()
+            .icon(Lucide::Columns3)
+            .named_tooltip(tr("Колонки"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let pane_entity = pane_entity.clone();
+                menu.item(
+                    PopupMenuItem::new(tr(COLUMNS[COL_LINK_TARGET]))
+                        .checked(show_link_target)
+                        .on_click(move |_, _, cx| {
+                            let _ = pane_entity.update(cx, |_, cx| {
+                                change_columns(|c| c.show_link_target = !c.show_link_target, cx);
+                                cx.notify();
+                            });
+                        }),
+                )
+            });
         h_flex()
+            .relative()
             .h(crate::ui::s(28.))
             .flex_shrink_0()
             // As far in as the rows: list and row padding plus the row's mark.
@@ -6565,6 +6856,16 @@ impl FilePane {
                     .truncate()
                     .child(crate::i18n::label(&col.label).to_string())
             }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right(crate::ui::s(1.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(columns_menu),
+            )
     }
 
     /// Mouse selection, drag source and drop target behaviour shared by
@@ -6998,11 +7299,16 @@ impl FilePane {
         let name_w = if only_names { None } else { self.name_col_w(&cols, shown, cx) };
         let order = if only_names { Vec::new() } else { cols.order().to_vec() };
         let selection = self.selected_paths_arc();
-        let show_targets = crate::settings::General::get(cx).show_link_targets;
+        let general_cfg = cx.try_global::<crate::settings::General>().cloned();
+        let show_targets = general_cfg.as_ref().is_some_and(|g| g.show_link_targets);
+        let zebra_rows = general_cfg.as_ref().is_some_and(|g| g.ui.zebra_rows);
+        let grid_hide_labels = general_cfg.as_ref().is_some_and(|g| g.ui.grid_hide_labels);
+        let zebra_bg = theme.foreground.opacity(0.035);
 
         if level.kind != ViewKind::Details {
             let (cell_w, cell_h) = (px(level.cell_w), px(level.cell_h));
             let visual = px(level.visual);
+            let hide_labels = grid_hide_labels && level.kind == ViewKind::Icons;
             let lines = self.lines.clone();
             return range
                 .filter_map(|line| match lines.get(line)? {
@@ -7022,6 +7328,7 @@ impl FilePane {
                             let cut = self.is_cut(&e, cx);
                             let size_text = self.size_label(&e);
                             let pic = self.big_visual(&e, visual, cx);
+                            let zebra_here = zebra_rows && level.kind == ViewKind::List && line % 2 == 1;
                             let base = div()
                                 .id(("cell", row))
                                 .role(Role::ListItem)
@@ -7035,6 +7342,7 @@ impl FilePane {
                                 .rounded_md()
                                 .border_1()
                                 .border_color(if is_cursor { active_border } else { transparent_black() })
+                                .when(!selected && zebra_here, |d| d.bg(zebra_bg))
                                 .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
                                 .when(selected, |d| d.bg(active).text_color(active_fg))
                                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
@@ -7042,6 +7350,14 @@ impl FilePane {
                                 .when(ignored, |d| d.opacity(0.5))
                                 .when(cut, |d| d.opacity(0.45))
                                 .overflow_hidden();
+                            let base = if hide_labels {
+                                let tip: SharedString = e.name.clone().into();
+                                base.tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                            } else {
+                                base
+                            };
                             let cell = if level.kind == ViewKind::List {
                                 base.flex().flex_row().items_center().gap_2().px_2().py_0()
                                     .child(div().size(visual).flex_shrink_0().flex().items_center().justify_center().child(pic))
@@ -7065,15 +7381,22 @@ impl FilePane {
                                         .child(div().text_size(crate::ui::s(LIST_SMALL)).text_color(muted).truncate().child(e.type_label()))
                                         .child(div().text_size(crate::ui::s(LIST_SMALL)).text_color(muted).child(size_text)),
                                 )
+                            } else if hide_labels {
+                                base.flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().size(visual).flex_shrink_0().flex().items_end().justify_center().child(pic))
                             } else {
+                                let show_ext = general_cfg.as_ref().is_none_or(|g| g.show_extensions);
+                                let cut_middle = general_cfg.as_ref().is_none_or(|g| g.cut_names_in_middle);
                                 let label_str = {
-                                    let show_ext = crate::settings::General::get(cx).show_extensions;
                                     let shown = e.shown(show_ext);
                                     let full = if e.link { format!("↪ {shown}") } else { shown.to_owned() };
                                     let budget = ((level.cell_w / crate::ui::scale() / 6.5) * 2.0).max(16.0) as usize;
                                     let chars: Vec<char> = full.chars().collect();
                                     if chars.len() > budget {
-                                        if crate::settings::General::get(cx).cut_names_in_middle {
+                                        if cut_middle {
                                             let tail = (budget / 3).max(5);
                                             let head = budget.saturating_sub(tail + 1);
                                             let a: String = chars[..head].iter().collect();
@@ -7167,7 +7490,6 @@ impl FilePane {
                 .detach();
             }
         }
-        let general_cfg = cx.try_global::<crate::settings::General>().cloned();
         let hover_cards = general_cfg.as_ref().is_none_or(|g| g.ui.hover_cards);
         let show_ext = general_cfg.as_ref().is_none_or(|g| g.show_extensions);
         let middle_cut = general_cfg.as_ref().is_none_or(|g| g.cut_names_in_middle);
@@ -7232,6 +7554,7 @@ impl FilePane {
                     None
                 };
                 let mono = cx.theme().mono_font_family.clone();
+                let zebra_here = zebra_rows && d % 2 == 1;
                 let el = h_flex()
                     .id(("row", row))
                     // For screen readers: an item named by the file, its
@@ -7251,6 +7574,7 @@ impl FilePane {
                     .border_color(if is_cursor && side_active { active_border.opacity(0.65) } else { transparent_black() })
                     .border_l_2()
                     .when(selected && side_active, |d| d.border_color(active_border))
+                    .when(!selected && zebra_here, |d| d.bg(zebra_bg))
                     .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
                     .when(selected, |d| d.bg(active).text_color(active_fg))
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
@@ -7324,6 +7648,12 @@ impl FilePane {
                                 Some(dir) => dir.to_string_lossy().into_owned().into(),
                                 None => e.type_label().into(),
                             },
+                            COL_LINK_TARGET => e
+                                .target()
+                                .filter(|_| e.link)
+                                .map(|t| t.display().to_string())
+                                .unwrap_or_default()
+                                .into(),
                             _ => size_text.clone().into(),
                         };
                         cell(c)
@@ -7471,6 +7801,7 @@ impl FilePane {
             cx.new(|cx| crate::parent_columns::ParentColumns::new(&pane, path, cx))
         });
         self.ensure_grid_lines();
+        self.queue_layout_save(cx);
         cx.emit(PaneEvent::Changed);
         cx.notify();
     }
@@ -7478,7 +7809,7 @@ impl FilePane {
     /// The "adaptive view" setting: a folder of mostly pictures and videos
     /// opens as a grid, the next ordinary one as a table again.
     fn adapt_view(&mut self, cx: &mut Context<Self>) {
-        if !crate::settings::General::get(cx).adaptive_view || self.special.is_some() {
+        if !crate::settings::General::get(cx).adaptive_view || self.special.is_some() || self.layout_view_saved {
             return;
         }
         let files = self.listing.entries.iter().filter(|e| !e.is_dir && !e.hidden).count();
@@ -7489,12 +7820,15 @@ impl FilePane {
             .filter(|e| !e.hidden && matches!(fs::Category::of(e), fs::Category::Image | fs::Category::Video))
             .count();
         let want = files >= 4 && media * 10 >= files * 7;
+        let was_restoring = self.restoring_layout;
+        self.restoring_layout = true;
         if want && !self.is_grid() {
             self.show_grid(cx);
             self.auto_grid = true;
         } else if !want && std::mem::take(&mut self.auto_grid) {
             self.show_table(cx);
         }
+        self.restoring_layout = was_restoring;
     }
 
     pub fn is_grid(&self) -> bool {
@@ -7516,6 +7850,32 @@ impl FilePane {
         }
     }
 
+    /// Restores a tab's saved view, zoom and sort from `session.json` without
+    /// overwriting the folder's own entry in `layouts.json`.
+    pub fn restore_session_view(
+        &mut self,
+        zoom: Option<f32>,
+        view: Option<ViewMode>,
+        timeline: Option<&str>,
+        sort: Option<(usize, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let was_restoring = self.restoring_layout;
+        self.restoring_layout = true;
+        if let Some(z) = zoom {
+            self.set_zoom(z, cx);
+        }
+        if view == Some(ViewMode::Timeline) {
+            self.restore_timeline(timeline.unwrap_or_default(), cx);
+        } else if let Some(v) = view {
+            self.set_view_mode(v, cx);
+        }
+        if let Some((col, desc)) = sort {
+            self.set_sort_state(col, desc, cx);
+        }
+        self.restoring_layout = was_restoring;
+    }
+
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         let zoom = clamp_zoom(zoom);
         // The wheel leaves the list; the columns keep any table size.
@@ -7535,6 +7895,7 @@ impl FilePane {
             if let Some(r) = self.cursor {
                 self.reveal_row(r, cx);
             }
+            self.queue_layout_save(cx);
             cx.emit(PaneEvent::Changed);
             cx.notify();
         }

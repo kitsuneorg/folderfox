@@ -880,6 +880,43 @@ fn open_with_row(rows: &mut Rows, spec: &Spec, pane: &WeakEntity<FilePane>) {
                     }
                 }));
             }
+            // Linux: remember one of the applications as the system default
+            // for the file's MIME type through xdg-mime (off the UI thread).
+            #[cfg(target_os = "linux")]
+            if !apps.is_empty() {
+                let (spec_always, files_always) = (spec.clone(), files.clone());
+                sub = sub.separator().submenu(tr("Всегда открывать в…"), window, cx, move |mut list, _, _| {
+                    for app in &spec_always.apps {
+                        let (app, files) = (app.clone(), files_always.clone());
+                        list = list.item(app_item(&app, &spec_always.app_icons).on_click(move |_, window, cx| {
+                            let Some(path) = files.first().cloned() else { return };
+                            let id = app.id.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let res = cx
+                                        .background_spawn(async move { crate::apps::set_default_app(&path, &id) })
+                                        .await;
+                                    let _ = cx.update(|window, cx| {
+                                        let note = match res {
+                                            Ok(()) => {
+                                                gpui_kit::component::notification::Notification::success(tr(
+                                                    "Приложение по умолчанию обновлено",
+                                                ))
+                                            }
+                                            Err(e) => gpui_kit::component::notification::Notification::error(trf(
+                                                "Не удалось изменить приложение по умолчанию: {}",
+                                                &[&crate::i18n::say(&e)],
+                                            )),
+                                        };
+                                        gpui_kit::component::WindowExt::push_notification(window, note, cx);
+                                    });
+                                })
+                                .detach();
+                        }));
+                    }
+                    list
+                });
+            }
             sub
         })
     });

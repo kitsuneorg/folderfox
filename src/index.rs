@@ -242,6 +242,31 @@ fn write_changes(c: &Changes) {
 const NO_LIVE_WATCH: &[&str] =
     &["node_modules", ".cache", ".cargo", ".rustup", ".npm", ".gradle", ".m2", ".git", "__pycache__", ".venv", "Trash"];
 
+/// Largest watch budget accepted from `FOLDERFOX_MAX_INOTIFY_WATCHES`.
+#[cfg(target_os = "linux")]
+const MAX_INOTIFY_BUDGET: usize = 1_000_000;
+
+/// Linux inotify watch budget: an explicit positive `FOLDERFOX_MAX_INOTIFY_WATCHES`
+/// (capped at 1M), else at most a quarter of the system-wide limit, so FolderFox
+/// still leaves the rest of the desktop sessions room to watch their folders.
+#[cfg(target_os = "linux")]
+fn inotify_budget_from(env: Option<&str>, max_user_watches: Option<&str>) -> usize {
+    if let Some(n) = env.and_then(|s| s.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+        return n.min(MAX_INOTIFY_BUDGET);
+    }
+    max_user_watches
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|max| (max / 4).clamp(512, 16_384))
+        .unwrap_or(8192)
+}
+
+#[cfg(target_os = "linux")]
+fn inotify_watch_budget() -> usize {
+    let env = std::env::var("FOLDERFOX_MAX_INOTIFY_WATCHES").ok();
+    let max_watches = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok();
+    inotify_budget_from(env.as_deref(), max_watches.as_deref())
+}
+
 /// Direct child folders of `dir` in the snapshot (keys as in `index_changes::key`).
 fn base_child_dirs(idx: &mut Index, dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -513,9 +538,18 @@ fn add_watches(watcher: &mut notify::RecommendedWatcher) {
 fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
     use notify::{RecursiveMode, Watcher as _};
     let excluded = config().excluded;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    #[cfg(target_os = "linux")]
+    let budget = inotify_watch_budget();
+    // BFS so top-level folders across the tree get watches before one deep subtree
+    // consumes the entire inotify watch budget.
+    let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
         if WATCH_LIMIT.load(Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if WATCHED.load(Ordering::Relaxed) as usize >= budget {
+            WATCH_LIMIT.store(true, Ordering::Relaxed);
             return;
         }
         if excluded.iter().any(|e| crate::util::path_starts_with(&dir, e)) {
@@ -540,7 +574,7 @@ fn watch_tree(watcher: &mut notify::RecommendedWatcher, root: &Path) {
             if NO_LIVE_WATCH.iter().any(|n| name == *n) {
                 continue;
             }
-            stack.push(e.path());
+            queue.push_back(e.path());
         }
     }
 }
@@ -1700,6 +1734,30 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/g/old.dem")));
         assert!(!paths.contains(&PathBuf::from("/g/deleted.dem")));
         assert_eq!(paths.len(), 2);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod inotify_budget_tests {
+    use super::*;
+
+    #[test]
+    fn inotify_budget_env_and_limit() {
+        // Environment override wins when positive and is capped at 1M.
+        assert_eq!(inotify_budget_from(Some("1000"), Some("524288")), 1000);
+        assert_eq!(inotify_budget_from(Some("5000000"), Some("524288")), 1_000_000);
+        // Invalid env values fall back to the quarter-of-system-limit rule.
+        assert_eq!(inotify_budget_from(Some("0"), Some("65536")), 16_384);
+        assert_eq!(inotify_budget_from(Some("-5"), Some("65536")), 16_384);
+        assert_eq!(inotify_budget_from(Some("abc"), Some("65536")), 16_384);
+        // Quarter of max_user_watches, clamped to 512..=16384.
+        assert_eq!(inotify_budget_from(None, Some("65536")), 16_384);
+        assert_eq!(inotify_budget_from(None, Some("10000")), 2500);
+        assert_eq!(inotify_budget_from(None, Some("1000")), 512);
+        assert_eq!(inotify_budget_from(None, Some("524288")), 16_384);
+        // Unreadable/unparsable file falls back to 8192.
+        assert_eq!(inotify_budget_from(None, None), 8192);
+        assert_eq!(inotify_budget_from(None, Some("garbage")), 8192);
     }
 }
 

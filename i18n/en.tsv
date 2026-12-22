@@ -2674,3 +2674,17 @@ Folder Time Machine использует теневые копии Windows (VSS 
 название темы должно быть от 1 до 40 символов	theme name must be 1..=40 printable characters
 палитра файла не совпадает с карточкой каталога	downloaded theme palette does not match catalog card
 сервер вернул ошибку HTTP {}	server returned HTTP {}
+Цель ссылки	Link target
+Чередование фона строк	Alternate row shading
+Лёгкая заливка каждой второй строки в таблице и списке — легче следить за строкой на широком экране.	Subtle fill on every other row in table and list views makes it easier to follow a row across a wide screen.
+Скрывать подписи под плитками	Hide labels under tiles
+В сетке и фото: остаются только значки и миниатюры, имя файла видно в подсказке при наведении.	In grid and photo views only icons and thumbnails remain; the file name shows in the hover tooltip.
+Вид списка и плитки	List and tile view
+Всегда открывать в…	Always open with…
+Приложение по умолчанию обновлено	Default app updated
+Не удалось изменить приложение по умолчанию: {}	Could not change the default application: {}
+недопустимый идентификатор .desktop	invalid desktop file id
+недопустимый тип MIME для приложения по умолчанию: {}	unsafe MIME type for default app: {}
+неизвестная программа: {}	unknown application: {}
+ошибка xdg-mime: {}	xdg-mime: {}
+не удалось выполнить xdg-mime default: {}	xdg-mime default failed: {}

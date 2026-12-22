@@ -918,6 +918,9 @@ mod imp {
         let mut out = Vec::with_capacity(256);
         let result = loop {
             if let Some(mut entry) = convert(&data) {
+                if entry.link {
+                    entry.set_target(read_link_target(&path.join(&entry.name)));
+                }
                 if labels
                     && entry.is_dir
                     && data.dwFileAttributes & (ATTR_READONLY | ATTR_SYSTEM) != 0
@@ -961,7 +964,23 @@ mod imp {
         unsafe {
             let _ = FindClose(handle);
         }
-        convert(&data)
+        let mut entry = convert(&data)?;
+        if entry.link {
+            entry.set_target(read_link_target(path));
+        }
+        Some(entry)
+    }
+
+    fn read_link_target(path: &Path) -> Option<PathBuf> {
+        let target = std::fs::read_link(path).ok()?;
+        let s = target.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            Some(PathBuf::from(format!(r"\\{rest}")))
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            Some(PathBuf::from(rest))
+        } else {
+            Some(target)
+        }
     }
 
     /// Win32 error code out of an HRESULT_FROM_WIN32 value.

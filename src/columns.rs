@@ -5,12 +5,14 @@
 //! row stays empty; stretching the name instead would put the date and the
 //! size a whole screen away from it.
 
-use crate::pane::{COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE};
+use crate::pane::{COL_LINK_TARGET, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE};
 
 /// Least width of any column (design px).
 const MIN_W: f32 = 50.;
 /// Least width of the name column.
 const NAME_MIN: f32 = 160.;
+/// Default width of the optional link-target column.
+const LINK_DEFAULT: f32 = 160.;
 const DEFAULT: [f32; 4] = [0., 156., 130., 96.];
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -22,6 +24,12 @@ pub struct Columns {
     pub widths: [f32; 4],
     /// Order of the columns after the name.
     pub order: Vec<usize>,
+    /// Width of the link-target column in design px; 0 = default.
+    #[serde(default)]
+    pub link_width: f32,
+    /// The optional "Link target" column is shown (off by default).
+    #[serde(default)]
+    pub show_link_target: bool,
     /// Least width of the type column where it shows a folder (search
     /// results, the Recycle Bin). Set by the pane, never saved.
     #[serde(skip)]
@@ -33,23 +41,47 @@ pub struct Columns {
 
 impl Default for Columns {
     fn default() -> Self {
-        Self { compact: true, widths: DEFAULT, order: vec![COL_MODIFIED, COL_TYPE, COL_SIZE], type_min: 0., date_width: 0. }
+        Self {
+            compact: true,
+            widths: DEFAULT,
+            order: vec![COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET],
+            link_width: 0.,
+            show_link_target: false,
+            type_min: 0.,
+            date_width: 0.,
+        }
     }
 }
 
 impl Columns {
+    /// Whether `col` is part of the Details view. All built-in columns are
+    /// always on except the optional link-target column.
+    pub fn shown(&self, col: usize) -> bool {
+        col != COL_LINK_TARGET || self.show_link_target
+    }
+
     /// Columns after the name, each exactly once whatever the file says.
-    pub fn order(&self) -> [usize; 3] {
-        let mut out = [COL_MODIFIED, COL_TYPE, COL_SIZE];
+    /// Older files with only the three standard columns keep their order and
+    /// get the link-target column at the end.
+    pub fn order(&self) -> [usize; 4] {
+        const ALL: [usize; 4] = [COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET];
+        const OLD: [usize; 3] = [COL_MODIFIED, COL_TYPE, COL_SIZE];
+        let mut out = ALL;
         let mut sorted = self.order.clone();
         sorted.sort_unstable();
-        if sorted == out {
-            out.copy_from_slice(&self.order);
+        if sorted == OLD {
+            out[..3].copy_from_slice(&self.order[..3]);
+        } else if sorted == ALL {
+            out.copy_from_slice(&self.order[..4]);
         }
         out
     }
 
     pub fn width(&self, col: usize) -> f32 {
+        if col == COL_LINK_TARGET {
+            let w = self.link_width;
+            return if w.is_finite() && w >= MIN_W { w } else { LINK_DEFAULT };
+        }
         let w = self.widths[col];
         if col == COL_NAME {
             NAME_MIN
@@ -77,12 +109,20 @@ impl Columns {
     }
 
     pub fn resize(&mut self, col: usize, w: f32) {
-        self.widths[col] = w.max(if col == COL_NAME { NAME_MIN } else { MIN_W });
+        if col == COL_LINK_TARGET {
+            self.link_width = w.max(MIN_W);
+        } else {
+            self.widths[col] = w.max(if col == COL_NAME { NAME_MIN } else { MIN_W });
+        }
     }
 
     /// Double click on a column's edge.
     pub fn reset_width(&mut self, col: usize) {
-        self.widths[col] = DEFAULT[col];
+        if col == COL_LINK_TARGET {
+            self.link_width = 0.;
+        } else {
+            self.widths[col] = DEFAULT[col];
+        }
     }
 
     /// Puts `col` at the place of `target` (a drop on its header).
@@ -91,14 +131,12 @@ impl Columns {
             return;
         }
         let mut order = self.order().to_vec();
-        let from = order.iter().position(|c| *c == col);
+        let Some(from) = order.iter().position(|c| *c == col) else { return };
         let to = order.iter().position(|c| *c == target);
-        if let Some(from) = from {
-            order.remove(from);
-            // Dropped on the name: first after it.
-            order.insert(to.unwrap_or(0), col);
-            self.order = order;
-        }
+        order.remove(from);
+        // Dropped on the name: first after it.
+        order.insert(to.unwrap_or(0), col);
+        self.order = order;
     }
 }
 
@@ -153,12 +191,42 @@ mod tests {
     fn reordering_survives_bad_files() {
         let mut c = Columns::default();
         c.move_to(COL_SIZE, COL_MODIFIED);
-        assert_eq!(c.order(), [COL_SIZE, COL_MODIFIED, COL_TYPE]);
+        assert_eq!(c.order(), [COL_SIZE, COL_MODIFIED, COL_TYPE, COL_LINK_TARGET]);
         c.move_to(COL_SIZE, COL_TYPE);
-        assert_eq!(c.order(), [COL_MODIFIED, COL_TYPE, COL_SIZE]);
+        assert_eq!(c.order(), [COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET]);
         c.move_to(COL_TYPE, COL_NAME);
-        assert_eq!(c.order(), [COL_TYPE, COL_MODIFIED, COL_SIZE]);
+        assert_eq!(c.order(), [COL_TYPE, COL_MODIFIED, COL_SIZE, COL_LINK_TARGET]);
         c.order = vec![7, 7];
-        assert_eq!(c.order(), [COL_MODIFIED, COL_TYPE, COL_SIZE]);
+        assert_eq!(c.order(), [COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET]);
+        // Orders saved before the link-target column keep their own order.
+        c.order = vec![COL_SIZE, COL_MODIFIED, COL_TYPE];
+        assert_eq!(c.order(), [COL_SIZE, COL_MODIFIED, COL_TYPE, COL_LINK_TARGET]);
+    }
+
+    #[test]
+    fn link_target_column_is_opt_in_and_keeps_old_settings() {
+        let mut c = Columns::default();
+        assert!(!c.show_link_target && !c.shown(COL_LINK_TARGET));
+        assert_eq!(c.width(COL_LINK_TARGET), LINK_DEFAULT);
+        c.show_link_target = true;
+        assert!(c.shown(COL_LINK_TARGET));
+        c.resize(COL_LINK_TARGET, 10.);
+        assert_eq!(c.width(COL_LINK_TARGET), MIN_W);
+        c.resize(COL_LINK_TARGET, 220.);
+        assert_eq!(c.width(COL_LINK_TARGET), 220.);
+        c.reset_width(COL_LINK_TARGET);
+        assert_eq!(c.width(COL_LINK_TARGET), LINK_DEFAULT);
+
+        let mut ordered = Columns::default();
+        ordered.move_to(COL_LINK_TARGET, COL_MODIFIED);
+        assert_eq!(ordered.order(), [COL_LINK_TARGET, COL_MODIFIED, COL_TYPE, COL_SIZE]);
+        let json = serde_json::to_string(&ordered).unwrap();
+        let back: Columns = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ordered);
+
+        // A settings file from before the column existed still loads.
+        let old: Columns = serde_json::from_str(r#"{"widths":[0,120,140,90],"order":[3,1,2]}"#).unwrap();
+        assert!(!old.show_link_target);
+        assert_eq!(old.order(), [COL_SIZE, COL_MODIFIED, COL_TYPE, COL_LINK_TARGET]);
     }
 }

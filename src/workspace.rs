@@ -484,6 +484,10 @@ pub struct Workspace {
     tabs: Vec<TabPanes>,
     /// Horizontal scroll offset of the main tab strip.
     tabs_scroll: ScrollHandle,
+    /// Horizontal scroll offset of the address-bar breadcrumbs.
+    crumbs_scroll: ScrollHandle,
+    /// Path the breadcrumb scroll was last reset for.
+    crumbs_path: Option<PathBuf>,
     /// Reveal the current tab on a switch or resize, without fighting the wheel.
     tab_position: Cell<Option<(usize, usize, TabStripLayout)>>,
     closed_tabs: Vec<TabSpec>,
@@ -1005,6 +1009,8 @@ impl Workspace {
             history_menu: None,
             tabs: Vec::new(),
             tabs_scroll: ScrollHandle::new(),
+            crumbs_scroll: ScrollHandle::new(),
+            crumbs_path: None,
             tab_position: Cell::new(None),
             closed_tabs: Vec::new(),
             active: 0,
@@ -1338,17 +1344,13 @@ impl Workspace {
             let apply_view = |pane: &Entity<FilePane>, cx: &mut Context<Self>| {
                 if zoom.is_some() || sort_col.is_some() || view.is_some() {
                     pane.update(cx, |p, cx| {
-                        if let Some(z) = zoom {
-                            p.set_zoom(z, cx);
-                        }
-                        if view == Some(crate::pane::ViewMode::Timeline) {
-                            p.restore_timeline(tab.view.as_deref().unwrap_or_default(), cx);
-                        } else if let Some(v) = view {
-                            p.set_view_mode(v, cx);
-                        }
-                        if let Some(col) = sort_col {
-                            p.set_sort_state(col, sort_desc.unwrap_or(false), cx);
-                        }
+                        p.restore_session_view(
+                            zoom,
+                            view,
+                            tab.view.as_deref(),
+                            sort_col.map(|col| (col, sort_desc.unwrap_or(false))),
+                            cx,
+                        );
                     });
                 }
             };
@@ -3503,6 +3505,10 @@ impl Workspace {
 
     fn force_sync_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.pane().read(cx).path.clone();
+        if self.crumbs_path.as_deref() != Some(path.as_path()) {
+            self.crumbs_path = Some(path.clone());
+            self.crumbs_scroll.set_offset(point(px(0.), px(0.)));
+        }
         // The start page has no path to type.
         let text = if fs::is_home(&path) { String::new() } else { path.to_string_lossy().into_owned() };
         self.address.update(cx, |input, cx| input.set_value(text, window, cx));
@@ -4763,7 +4769,29 @@ impl Workspace {
                                 .hover(move |s| s.bg(accent.opacity(0.35)))
                                 .gap_0p5()
                                 .items_center()
-                                .overflow_hidden()
+                                .overflow_x_scroll()
+                                .restrict_scroll_to_axis()
+                                .track_scroll(&self.crumbs_scroll)
+                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                    let delta = ev.delta.pixel_delta(crate::ui::s(24.));
+                                    // Vertical wheel over the address bar scrolls the
+                                    // crumbs sideways; horizontal input is left to GPUI.
+                                    if f32::from(delta.x) != 0. {
+                                        return;
+                                    }
+                                    let dy = f32::from(delta.y);
+                                    if dy == 0. {
+                                        return;
+                                    }
+                                    let off = this.crumbs_scroll.offset();
+                                    let max = f32::from(this.crumbs_scroll.max_offset().x).max(0.);
+                                    let next = (f32::from(off.x) + dy).clamp(-max, 0.);
+                                    if next != f32::from(off.x) {
+                                        this.crumbs_scroll.set_offset(point(px(next), off.y));
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                }))
                                 .when_some(search_title.clone(), |bar, q_title| {
                                     let p_clear = self.pane().clone();
                                     bar.child(Icon::new(Lucide::Search).size_3p5().text_color(cx.theme().primary))

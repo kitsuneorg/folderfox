@@ -4,7 +4,7 @@
 //! {"active":0,"tabs":[{"left":"C:\\Users\\x","right":null,"right_active":false}],"preview":false}
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -149,8 +149,40 @@ fn file() -> Option<PathBuf> {
 }
 
 pub fn load() -> Option<Session> {
-    let text = std::fs::read_to_string(file()?).ok()?;
-    serde_json::from_str(&text).ok()
+    load_from(&file()?)
+}
+
+/// Loads `session.json`: missing -> `None`; unparsable/empty -> backed up as
+/// `.corrupt-<ms>` and `None`; unreadable -> marked so a later save cannot
+/// overwrite it with defaults.
+fn load_from(path: &Path) -> Option<Session> {
+    use folderfox_core::config;
+    let text = match config::read_config_retry(path) {
+        Ok(text) => {
+            config::clear_unreadable(path);
+            text
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => {
+            config::mark_unreadable(path);
+            return None;
+        }
+    };
+    if text.trim().is_empty() {
+        if config::backup_corrupt(path).is_none() && path.is_file() {
+            config::mark_unreadable(path);
+        }
+        return None;
+    }
+    match serde_json::from_str(&text) {
+        Ok(session) => Some(session),
+        Err(_) => {
+            if config::backup_corrupt(path).is_none() && path.is_file() {
+                config::mark_unreadable(path);
+            }
+            None
+        }
+    }
 }
 
 /// Writes atomically (temp file + rename) so a crash never leaves half a file.
@@ -166,7 +198,11 @@ pub fn save(session: &Session) -> std::io::Result<()> {
         return Ok(());
     }
     let path = file().ok_or_else(|| std::io::Error::other("no config dir"))?;
-    crate::util::write_json_atomic(&path, session, false)
+    save_to(&path, session)
+}
+
+fn save_to(path: &Path, session: &Session) -> std::io::Result<()> {
+    crate::util::write_json_atomic(path, session, false)
 }
 
 fn workspaces_file() -> Option<PathBuf> {
@@ -229,6 +265,51 @@ pub fn manual_scale(ui_scale: Option<f32>, auto: Option<bool>) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupt_session_is_backed_up_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("folderfox-session-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let broken = "{ not valid json";
+        std::fs::write(&path, broken).unwrap();
+
+        assert!(load_from(&path).is_none());
+        let backups: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("session.json.corrupt-")))
+            .collect();
+        assert_eq!(backups.len(), 1, "corrupt session must be backed up");
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), broken);
+        assert!(!path.exists());
+
+        // A later save writes a fresh file but never touches the backup.
+        let mut session = Session::default();
+        session.preview = true;
+        save_to(&path, &session).unwrap();
+        assert!(load_from(&path).unwrap().preview);
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_session_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("folderfox-session-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let raw = [0xff, 0xfe, 0x80];
+        std::fs::write(&path, raw).unwrap();
+
+        assert!(load_from(&path).is_none());
+        assert!(save_to(&path, &Session::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        folderfox_core::config::clear_unreadable(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scale_setting_compat() {

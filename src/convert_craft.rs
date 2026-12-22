@@ -27,6 +27,10 @@ const MAX_PIXELS: u64 = 100_000_000;
 /// Grid limits shared by xlsx / ods / csv.
 const MAX_ROWS: usize = 1_048_576;
 const MAX_COLS: usize = 16_384;
+/// Hard caps for spreadsheet-to-CSV export: a sparse sheet with cells at the
+/// far grid edge would otherwise materialise billions of empty fields.
+const MAX_CSV_FIELDS: usize = 10_000_000;
+const MAX_CSV_BYTES: usize = 128 << 20;
 /// Longest edge of an ICO entry.
 const ICO_MAX: u32 = 256;
 
@@ -411,7 +415,7 @@ fn convert_sheet(src: &Path, src_ext: &str, tmp: File, dst_ext: &str, cancel: &A
     let out = match dst_ext {
         "xlsx" => write_xlsx(&sheets)?,
         "ods" => write_ods(&sheets)?,
-        "csv" => write_csv(&sheets),
+        "csv" => write_csv(&sheets)?,
         "json" => write_json(&sheets)?,
         "md" => write_md(&sheets),
         "html" => write_html(&sheets),
@@ -709,8 +713,17 @@ th { background: #f2f2f2; }\n\
 }
 
 /// First sheet only, values only, UTF-8 with BOM (Excel needs it for Cyrillic).
-fn write_csv(sheets: &[Sheet]) -> Vec<u8> {
+fn write_csv(sheets: &[Sheet]) -> Result<Vec<u8>, String> {
+    write_csv_limited(sheets, MAX_CSV_FIELDS, MAX_CSV_BYTES)
+}
+
+fn write_csv_limited(sheets: &[Sheet], max_fields: usize, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let too_big = || tr("Книга слишком большая для конвертации").to_string();
     let mut out = String::from("\u{feff}");
+    if out.len() > max_bytes {
+        return Err(too_big());
+    }
+    let mut fields = 0usize;
     if let Some(sheet) = sheets.first() {
         let rows = sheet.cells.keys().map(|k| k.0).max().map_or(0, |m| m as usize + 1);
         let mut by_row: BTreeMap<u32, Vec<(u32, &Value)>> = BTreeMap::new();
@@ -720,6 +733,10 @@ fn write_csv(sheets: &[Sheet]) -> Vec<u8> {
         for r in 0..rows as u32 {
             let cols = by_row.get(&r).map(Vec::as_slice).unwrap_or(&[]);
             let width = cols.last().map_or(0, |(c, _)| *c as usize + 1);
+            if width > max_fields.saturating_sub(fields) {
+                return Err(too_big());
+            }
+            fields += width;
             let mut line = String::new();
             let mut ci = cols.iter().peekable();
             for c in 0..width as u32 {
@@ -729,15 +746,24 @@ fn write_csv(sheets: &[Sheet]) -> Vec<u8> {
                 if let Some((col, v)) = ci.peek()
                     && *col == c
                 {
-                    craft_csv::push_field(&mut line, &value_text(v), ',');
+                    let text = value_text(v);
+                    let used = out.len().saturating_add(line.len()).saturating_add(2);
+                    if text.len() > max_bytes.saturating_sub(used) {
+                        return Err(too_big());
+                    }
+                    craft_csv::push_field(&mut line, &text, ',');
                     ci.next();
+                }
+                let used = out.len().saturating_add(line.len()).saturating_add(2);
+                if used > max_bytes {
+                    return Err(too_big());
                 }
             }
             out.push_str(&line);
             out.push_str("\r\n");
         }
     }
-    out.into_bytes()
+    Ok(out.into_bytes())
 }
 
 /// XML text without characters XML 1.0 forbids.
@@ -1431,6 +1457,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&back2).unwrap().trim_start_matches('\u{feff}'), text);
         run(&ods, &dir.join("d.xlsx")).unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn csv_export_caps_sparse_sheet_fields_and_bytes() {
+        // Sparse sheet with cells at the far right edge: the default field cap
+        // must reject it cleanly instead of building gigabytes of commas.
+        let mut sparse = Sheet { name: "Sheet1".into(), cells: BTreeMap::new() };
+        for r in 0..700u32 {
+            sparse.cells.insert((r, MAX_COLS as u32 - 1), Value::text("x"));
+        }
+        let err = write_csv(&[sparse]).unwrap_err();
+        assert!(err.contains("большая") || err.contains("large"), "{err}");
+
+        // The byte cap also stops oversized output through the testable helper.
+        let wide = || {
+            let mut sheet = Sheet { name: "Sheet1".into(), cells: BTreeMap::new() };
+            sheet.cells.insert((0, 100), Value::text("0123456789"));
+            sheet
+        };
+        assert!(write_csv_limited(&[wide()], 1000, 64).is_err());
+        assert!(write_csv_limited(&[wide()], 100, 4096).is_err(), "field cap counts empty fields");
+        let ok = write_csv_limited(&[wide()], 101, 4096).unwrap();
+        assert!(String::from_utf8(ok).unwrap().contains("0123456789"));
     }
 
     #[test]

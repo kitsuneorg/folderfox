@@ -555,6 +555,83 @@ pub fn warm(path: &Path) {
     }
 }
 
+/// Whether `id` is a plain desktop file id that can be passed to `xdg-mime`
+/// as an argument: ends with `.desktop`, no path separators or NUL, never an
+/// option.
+#[cfg(target_os = "linux")]
+fn valid_desktop_id(id: &str) -> bool {
+    id.len() > ".desktop".len()
+        && id.ends_with(".desktop")
+        && !id.starts_with('-')
+        && !id.contains(['/', '\\', '\0'])
+}
+
+/// Generic or executable types that must never become a system default:
+/// choosing an app for them would change how the system opens unknown data,
+/// scripts, binaries, desktop entries or directories.
+#[cfg(target_os = "linux")]
+const UNSAFE_DEFAULT_MIMES: &[&str] = &[
+    "application/octet-stream",
+    "inode/directory",
+    "application/x-executable",
+    "application/x-shellscript",
+    "application/x-desktop",
+    "application/x-sharedlib",
+    "text/x-shellscript",
+    "application/x-pie-executable",
+];
+
+#[cfg(target_os = "linux")]
+fn default_mime_allowed(mime: &str) -> bool {
+    if mime.is_empty() || mime.starts_with('-') || mime.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let base = mime.split(';').next().unwrap_or("");
+    let Some((kind, subtype)) = base.split_once('/') else { return false };
+    if kind.is_empty() || subtype.is_empty() || subtype.contains('/') {
+        return false;
+    }
+    !UNSAFE_DEFAULT_MIMES.iter().any(|bad| base.eq_ignore_ascii_case(bad))
+}
+
+/// Makes the installed desktop application `desktop_id` the default for files
+/// of the same MIME type as `path`. Linux only: runs `xdg-mime default`
+/// directly (no shell). Blocks; call off the UI thread.
+#[cfg(target_os = "linux")]
+pub fn set_default_app(path: &Path, desktop_id: &str) -> Result<(), String> {
+    if !valid_desktop_id(desktop_id) {
+        return Err("invalid desktop file id".into());
+    }
+    let mime = mime_of(path);
+    if !default_mime_allowed(&mime) {
+        return Err(format!("unsafe MIME type for default app: {mime}"));
+    }
+    // Only an application that is installed and listed may be made the
+    // default, never an arbitrary id written into mimeapps.list.
+    if !db().apps.iter().any(|a| a.id == desktop_id) {
+        return Err(format!("unknown application: {desktop_id}"));
+    }
+    use std::process::{Command, Stdio};
+    let out = Command::new("xdg-mime")
+        .args(["default", desktop_id, &mime])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("xdg-mime: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("xdg-mime default failed: {}", out.status)
+        } else {
+            format!("xdg-mime default failed: {}", detail)
+        });
+    }
+    // The cached mimeapps.list is stale now: rebuild it on the next lookup.
+    let mut g = DB.lock().unwrap_or_else(|e| e.into_inner());
+    *g = None;
+    Ok(())
+}
+
 /// Programs registered for `ext`. Kept for a minute: asking Windows takes
 /// longer than a menu should.
 #[cfg(windows)]
@@ -802,5 +879,52 @@ mod tests {
         let r = expand_exec(&app("xed --flag"), &f);
         assert_eq!(r, vec![vec!["xed", "--flag", "/tmp/a.json", "/tmp/b.json"]]);
         assert_eq!(split_exec("ed 'a b' c"), vec!["ed", "a b", "c"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_id_validation() {
+        assert!(valid_desktop_id("org.gnome.gedit.desktop"));
+        assert!(valid_desktop_id("firefox.desktop"));
+        for bad in [
+            "",
+            "gedit",
+            "gedit.desktop.bak",
+            ".desktop",
+            "/usr/share/applications/gedit.desktop",
+            "a/gedit.desktop",
+            "a\\gedit.desktop",
+            "a\0gedit.desktop",
+            "-a.desktop",
+            "--help",
+            "--help.desktop",
+        ] {
+            assert!(!valid_desktop_id(bad), "{bad:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_mime_blacklist() {
+        for bad in UNSAFE_DEFAULT_MIMES {
+            assert!(!default_mime_allowed(bad), "{bad}");
+            assert!(!default_mime_allowed(&format!("{bad};charset=utf-8")), "{bad}");
+            assert!(!default_mime_allowed(&bad.to_ascii_uppercase()), "{bad}");
+        }
+        for good in ["text/plain", "image/png", "application/pdf", "video/mp4", "TEXT/PLAIN"] {
+            assert!(default_mime_allowed(good), "{good}");
+        }
+        for bad in ["", "text/plain\n", " text/plain", "text/plain; charset=utf-8", "-text/plain", "octet-stream"] {
+            assert!(!default_mime_allowed(bad), "{bad:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_default_app_rejects_bad_inputs_before_db_or_xdg_mime() {
+        assert!(set_default_app(Path::new("/tmp/a.txt"), "../evil.desktop").is_err());
+        assert!(set_default_app(Path::new("/tmp/a.txt"), "-evil.desktop").is_err());
+        assert!(set_default_app(Path::new("/tmp/a.txt"), "evil").is_err());
+        assert!(set_default_app(Path::new("/"), "gedit.desktop").is_err());
     }
 }
