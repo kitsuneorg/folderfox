@@ -2652,3 +2652,25 @@ Folder Time Machine использует теневые копии Windows (VSS 
 пик {}/с	peak {}/s
 осталось {}	{} left
 {} (готово {})	{} ({} done)
+Автор (необязательно)	Author (optional)
+Тема «{}» установлена	Theme "{}" installed
+Не удалось установить тему: {}	Failed to install theme: {}
+Тема отправлена на модерацию (PR #{})	Theme submitted for review (PR #{})
+Тема отправлена на модерацию	Theme submitted for review
+Не удалось опубликовать: {}	Failed to publish: {}
+Опубликовать…	Publish…
+Каталог тем	Theme catalog
+Отправка…	Submitting…
+Отправить в каталог	Submit to catalog
+Тема отправится как PR в kitsuneorg/folderfox-themes и появится у всех после апрува.	Your theme will be opened as a PR in kitsuneorg/folderfox-themes and appear for everyone after approval.
+Открыть PR	Open PR
+Каталог тем сообщества	Community theme catalog
+Тем не найдено	No themes found
+Переустановить	Reinstall
+некорректный JSON каталога: {}	invalid catalog JSON: {}
+ответ превышает допустимый размер	response exceeds size limit
+ссылка темы вне официального каталога	theme URL is outside the official catalog
+не совпал SHA-256 (ожидалось {}, получено {})	SHA-256 mismatch (expected {}, got {})
+название темы должно быть от 1 до 40 символов	theme name must be 1..=40 printable characters
+палитра файла не совпадает с карточкой каталога	downloaded theme palette does not match catalog card
+сервер вернул ошибку HTTP {}	server returned HTTP {}

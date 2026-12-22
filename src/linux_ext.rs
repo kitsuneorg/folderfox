@@ -217,10 +217,10 @@ pub fn restore_trash_item(item: &TrashItem) -> Result<(), String> {
 }
 
 /// Copies `src` to the missing `dst` with progress, then removes `src`. The
-/// copy is staged in a private sibling temp directory and published with
-/// `rename_no_replace`, so a racing file or symlink at `dst` is never
-/// overwritten or followed. A failed or cancelled copy removes only the
-/// staging directory and keeps `src`.
+/// copy is staged in a private sibling temp directory, verified against `src`
+/// by SHA-256, and published with `rename_no_replace`, so a racing file or
+/// symlink at `dst` is never overwritten or followed. A failed, mismatched or
+/// cancelled copy removes only the staging directory and keeps `src`.
 pub(crate) fn move_across_devices(src: &Path, dst: &Path, job: &crate::ops::Job) -> Result<(), String> {
     use std::sync::atomic::Ordering::Relaxed;
     let (bytes, files) = tree_totals(src, &|| !job.proceed());
@@ -232,6 +232,10 @@ pub(crate) fn move_across_devices(src: &Path, dst: &Path, job: &crate::ops::Job)
     let staged = stage_root.join("item");
     let copied = copy_tree_progress(src, &staged, job);
     if let Err(e) = copied {
+        let _ = std::fs::remove_dir_all(&stage_root);
+        return Err(e);
+    }
+    if let Err(e) = verify_copy_matches(src, &staged) {
         let _ = std::fs::remove_dir_all(&stage_root);
         return Err(e);
     }
@@ -368,11 +372,85 @@ fn copy_tree_progress(src: &Path, dst: &Path, job: &crate::ops::Job) -> Result<(
         if let Ok(t) = meta.modified() {
             let _ = w.set_modified(t);
         }
+        w.sync_all().map_err(|e| err(dst, e))?;
         drop(w);
         let _ = std::fs::set_permissions(dst, meta.permissions());
         job.done_files.fetch_add(1, Relaxed);
     }
     Ok(())
+}
+
+/// Checks that `dst` is an exact copy of `src`: same tree shape, same symlink
+/// targets, and identical SHA-256 for every regular file.
+fn verify_copy_matches(src: &Path, dst: &Path) -> Result<(), String> {
+    let err = |p: &Path, msg: String| format!("{}: {msg}", p.display());
+    let sm = std::fs::symlink_metadata(src).map_err(|e| err(src, e.to_string()))?;
+    let dm = std::fs::symlink_metadata(dst).map_err(|e| err(dst, e.to_string()))?;
+    if sm.file_type().is_symlink() {
+        if !dm.file_type().is_symlink() {
+            return Err(err(dst, "copy verification failed: expected a symlink".into()));
+        }
+        let sl = std::fs::read_link(src).map_err(|e| err(src, e.to_string()))?;
+        let dl = std::fs::read_link(dst).map_err(|e| err(dst, e.to_string()))?;
+        if sl != dl {
+            return Err(err(dst, "copy verification failed: symlink target differs".into()));
+        }
+        return Ok(());
+    }
+    if sm.is_dir() {
+        if !dm.is_dir() {
+            return Err(err(dst, "copy verification failed: expected a directory".into()));
+        }
+        let names = |dir: &Path| -> Result<Vec<std::ffi::OsString>, String> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(dir).map_err(|e| err(dir, e.to_string()))? {
+                names.push(entry.map_err(|e| err(dir, e.to_string()))?.file_name());
+            }
+            names.sort();
+            Ok(names)
+        };
+        let src_names = names(src)?;
+        let dst_names = names(dst)?;
+        if src_names != dst_names {
+            return Err(err(src, "copy verification failed: directory entries differ".into()));
+        }
+        for name in src_names {
+            verify_copy_matches(&src.join(&name), &dst.join(&name))?;
+        }
+        return Ok(());
+    }
+    if sm.is_file() {
+        if !dm.is_file() {
+            return Err(err(dst, "copy verification failed: expected a regular file".into()));
+        }
+        if sm.len() != dm.len() {
+            return Err(err(src, "copy verification failed: file size differs".into()));
+        }
+        if sha256_file(src)? != sha256_file(dst)? {
+            return Err(err(src, "copy verification failed: SHA-256 mismatch".into()));
+        }
+        return Ok(());
+    }
+    Err(err(src, "copy verification failed: unsupported file type".into()))
+}
+
+fn sha256_file(p: &Path) -> Result<[u8; 32], String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("{}: {e}", p.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// Empties the user's trash as a job: counts `files/` and `info/` first,
@@ -878,6 +956,40 @@ mod trash_job_tests {
         std::fs::write(root.join("t/a"), "a").unwrap();
         fast_delete_progress(&[root.join("t"), root.join("t/a"), root.join("t")], &|| false, None, None).unwrap();
         assert!(!root.join("t").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn run_move(src: &Path, dst: &Path) -> Result<(), String> {
+        let (src, dst) = (src.to_path_buf(), dst.to_path_buf());
+        let dest_dir = dst.parent().map(Path::to_path_buf).unwrap_or_default();
+        let rx = crate::ops::run_task_job(
+            crate::ops::JobKind::Restore,
+            crate::ops::FileOp::Move,
+            dest_dir,
+            move |job| move_across_devices(&src, &dst, job),
+        );
+        futures::executor::block_on(rx).unwrap_or_else(|_| Err("move job ended unexpectedly".into()))
+    }
+
+    #[test]
+    fn move_across_devices_copies_single_file_and_nested_directory() {
+        let root = scratch("move");
+        let src_file = root.join("single.txt");
+        std::fs::write(&src_file, b"hello move").unwrap();
+        let dst_file = root.join("single-moved.txt");
+        run_move(&src_file, &dst_file).unwrap();
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"hello move");
+        assert!(!src_file.exists());
+
+        let src_dir = root.join("tree");
+        std::fs::create_dir_all(src_dir.join("a/b")).unwrap();
+        std::fs::write(src_dir.join("top.txt"), b"top").unwrap();
+        std::fs::write(src_dir.join("a/b/deep.bin"), [0u8, 1, 2, 255]).unwrap();
+        let dst_dir = root.join("tree-moved");
+        run_move(&src_dir, &dst_dir).unwrap();
+        assert_eq!(std::fs::read(dst_dir.join("top.txt")).unwrap(), b"top");
+        assert_eq!(std::fs::read(dst_dir.join("a/b/deep.bin")).unwrap(), [0u8, 1, 2, 255]);
+        assert!(!src_dir.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

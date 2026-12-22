@@ -116,6 +116,7 @@ mod disk_cleanup;
 mod file_progress;
 mod speedtest;
 mod tags;
+mod theme_store;
 mod themes;
 mod tree;
 mod ui;

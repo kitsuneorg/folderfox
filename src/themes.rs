@@ -668,6 +668,39 @@ fn save_imported(dir: &std::path::Path, theme: &UserTheme) -> Result<UserTheme, 
     Ok(t)
 }
 
+/// Parses a FolderFox JSON theme string from the online catalog, saves it into
+/// `catalog-<id>.json` without ever overwriting an unrelated local user theme,
+/// and rescans the user themes folder.
+pub fn install_catalog_json(
+    json: &str,
+    catalog_id: &str,
+    expected_dark: bool,
+    expected_colors: [u32; 6],
+) -> Result<UserTheme, String> {
+    let mut parsed = parse_theme(json)?;
+    if parsed.dark != expected_dark || parsed.colors != expected_colors {
+        return Err(crate::i18n::tr("палитра файла не совпадает с карточкой каталога").into());
+    }
+    let dir = user_dir().ok_or("no config dir")?;
+    let slug = file_stem(catalog_id);
+    let path = dir.join(format!("catalog-{slug}.json"));
+    // If a different local file already uses the same (name, dark), keep both distinct.
+    let existing_conflict = USER
+        .read()
+        .ok()
+        .is_some_and(|u| u.iter().any(|t| t.dark == parsed.dark && t.name == parsed.name))
+        && !path.exists();
+    if existing_conflict {
+        let base: String = parsed.name.chars().take(28).collect();
+        parsed.name = format!("{base} (catalog)");
+    }
+    let accent = parsed.accent.unwrap_or_else(|| default_accent(parsed.dark));
+    let out = theme_json(&parsed.name, parsed.dark, parsed.colors, accent, parsed.states);
+    crate::util::write_bytes_atomic(&path, out.as_bytes(), false).map_err(|e| e.to_string())?;
+    let _ = scan_user();
+    Ok(parsed)
+}
+
 /// Imports a `.json` (FolderFox or Zed), `.tdesktop-theme`, `.tdesktop-palette`
 /// or `.attheme` file into the user themes folder and rescans it.
 pub fn import_file(path: &std::path::Path) -> Result<Vec<UserTheme>, String> {

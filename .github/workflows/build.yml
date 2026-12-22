@@ -269,7 +269,7 @@ jobs:
           sed 's/^Icon=.*/Icon=folderfox/' packaging/folderfox.desktop > "AppDir/usr/share/applications/$id.desktop"
           cp "AppDir/usr/share/applications/$id.desktop" "AppDir/$id.desktop"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          sed "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"$version\" date=\"$(date -u +%F)\"/>|" \
+          sed "0,/<release version=/s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"$version\" date=\"$(date -u +%F)\"/>|" \
             packaging/folderfox.appdata.xml > "AppDir/usr/share/metainfo/$id.appdata.xml"
           cp packaging/folderfox.png AppDir/folderfox.png
           cp packaging/folderfox.png AppDir/usr/share/icons/hicolor/256x256/apps/folderfox.png
@@ -418,7 +418,7 @@ jobs:
   # dev pre-releases go to kitsuneorg.FolderFox.Preview, releases to kitsuneorg.FolderFox.
   # Needs the WINGET_TOKEN secret (classic token, public_repo) and a fork of
   # winget-pkgs under the owner's account; the first version of each package
-  # is submitted by hand (packaging/winget). Skipped without the token.
+  # is submitted by hand. Skipped without the token.
   winget:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: release

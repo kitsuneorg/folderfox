@@ -33,9 +33,10 @@
 | Система | Пакет | Где взять |
 | --- | --- | --- |
 | **Windows** | Установщик (рекомендуется) | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64-setup.exe`) |
-| **Windows** | Портативный ZIP | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64.zip`) |
+| **Windows** | Портативный ZIP | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64.zip`, `*-windows-arm64.zip`) |
 | **Windows** | Winget | `winget install kitsuneorg.FolderFox` |
-| **Linux** | Архив / установщик | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-linux-x64.tar.gz`) |
+| **Linux** | Архив / установщик | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-linux-x64.tar.gz`, `*-linux-arm64.tar.gz`) |
+| **Linux** | DEB / RPM | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*.deb`, `*.rpm` для x64 и arm64) |
 | **Linux** | AppImage | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-x86_64.AppImage`) |
 
 [Все релизы и контрольные суммы](https://github.com/kitsuneorg/folderfox/releases) · [Подробности установки](#установка)

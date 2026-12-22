@@ -54,7 +54,7 @@ fi
 install -m 644 "$script_dir/folderfox.desktop" "$root/usr/share/applications/$id.desktop"
 install -m 644 "$script_dir/folderfox.png" "$root/usr/share/icons/hicolor/256x256/apps/folderfox.png"
 release_date=$(date -u +%F)
-sed "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"$version\" date=\"$release_date\"/>|" \
+sed "0,/<release version=/s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"$version\" date=\"$release_date\"/>|" \
     "$script_dir/folderfox.appdata.xml" > "$root/usr/share/metainfo/$id.appdata.xml"
 chmod 644 "$root/usr/share/metainfo/$id.appdata.xml"
 install -m 644 "$script_dir/folderfox.portal" "$root/usr/share/xdg-desktop-portal/portals/folderfox.portal"

@@ -33,9 +33,10 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 | Platform | Package | How to get it |
 | --- | --- | --- |
 | **Windows** | Installer (recommended) | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64-setup.exe`) |
-| **Windows** | Portable ZIP | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64.zip`) |
+| **Windows** | Portable ZIP | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64.zip`, `*-windows-arm64.zip`) |
 | **Windows** | Winget | `winget install kitsuneorg.FolderFox` |
-| **Linux** | Tarball / Installer | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-linux-x64.tar.gz`) |
+| **Linux** | Tarball / Installer | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-linux-x64.tar.gz`, `*-linux-arm64.tar.gz`) |
+| **Linux** | DEB / RPM | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*.deb`, `*.rpm` for x64 and arm64) |
 | **Linux** | AppImage | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-x86_64.AppImage`) |
 
 [All releases & checksums](https://github.com/kitsuneorg/folderfox/releases) · [Install notes](#install)

@@ -312,12 +312,35 @@ impl PackageKind {
 }
 
 /// `folderfox-v0.12.0-windows-x64.zip`, `folderfox-v0.12.0-linux-x64.tar.gz` or
-/// `folderfox-v0.12.0-x86_64.AppImage`, as CI names them.
+/// `folderfox-v0.12.0-x86_64.AppImage`, as CI names them for the running architecture.
 pub fn package_asset(kind: PackageKind, version: &str) -> String {
+    package_asset_for_arch(kind, version, std::env::consts::ARCH)
+}
+
+/// Release asset name for `arch` (`x86_64` or `aarch64`), as CI names them.
+pub fn package_asset_for_arch(kind: PackageKind, version: &str, arch: &str) -> String {
     match kind {
-        PackageKind::WindowsZip => format!("folderfox-v{version}-windows-x64.zip"),
-        PackageKind::LinuxTar => format!("folderfox-v{version}-linux-x64.tar.gz"),
-        PackageKind::AppImage => format!("folderfox-v{version}-x86_64.AppImage"),
+        PackageKind::WindowsZip => {
+            if arch == "aarch64" {
+                format!("folderfox-v{version}-windows-arm64.zip")
+            } else {
+                format!("folderfox-v{version}-windows-x64.zip")
+            }
+        }
+        PackageKind::LinuxTar => {
+            if arch == "aarch64" {
+                format!("folderfox-v{version}-linux-arm64.tar.gz")
+            } else {
+                format!("folderfox-v{version}-linux-x64.tar.gz")
+            }
+        }
+        PackageKind::AppImage => {
+            if arch == "aarch64" {
+                format!("folderfox-v{version}-aarch64.AppImage")
+            } else {
+                format!("folderfox-v{version}-x86_64.AppImage")
+            }
+        }
     }
 }
 
@@ -1268,6 +1291,34 @@ mod tests {
         assert_ne!(
             expected_comment(PackageKind::LinuxTar, "0.12.0"),
             expected_comment(PackageKind::LinuxTar, "0.12.1")
+        );
+    }
+
+    #[test]
+    fn package_asset_matches_x86_64_and_aarch64() {
+        assert_eq!(
+            package_asset_for_arch(PackageKind::WindowsZip, "0.12.0", "x86_64"),
+            "folderfox-v0.12.0-windows-x64.zip"
+        );
+        assert_eq!(
+            package_asset_for_arch(PackageKind::WindowsZip, "0.12.0", "aarch64"),
+            "folderfox-v0.12.0-windows-arm64.zip"
+        );
+        assert_eq!(
+            package_asset_for_arch(PackageKind::LinuxTar, "0.12.0", "x86_64"),
+            "folderfox-v0.12.0-linux-x64.tar.gz"
+        );
+        assert_eq!(
+            package_asset_for_arch(PackageKind::LinuxTar, "0.12.0", "aarch64"),
+            "folderfox-v0.12.0-linux-arm64.tar.gz"
+        );
+        assert_eq!(
+            package_asset_for_arch(PackageKind::AppImage, "0.12.0", "x86_64"),
+            "folderfox-v0.12.0-x86_64.AppImage"
+        );
+        assert_eq!(
+            package_asset_for_arch(PackageKind::AppImage, "0.12.0", "aarch64"),
+            "folderfox-v0.12.0-aarch64.AppImage"
         );
     }
 
