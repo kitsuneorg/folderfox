@@ -1020,15 +1020,129 @@ fn change_columns(f: impl FnOnce(&mut crate::columns::Columns), cx: &mut App) {
     crate::settings::set_general(g, cx);
 }
 
+/// Expected action shown on the second line of `DragPreview` while hovering a drop target.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct DragActionHint {
+    target: Option<PathBuf>,
+    text: SharedString,
+    forbidden: bool,
+}
+
+impl Global for DragActionHint {}
+
+fn same_drive_fast(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        match (a.components().next(), b.components().next()) {
+            (Some(Component::Prefix(pa)), Some(Component::Prefix(pb))) => {
+                pa.as_os_str().to_string_lossy().eq_ignore_ascii_case(&pb.as_os_str().to_string_lossy())
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mount_root = |p: &Path| -> Option<String> {
+            let s = p.to_string_lossy();
+            for prefix in ["/run/media/", "/media/", "/mnt/"] {
+                if let Some(rest) = s.strip_prefix(prefix) {
+                    let take = if prefix == "/run/media/" { 2 } else { 1 };
+                    let key: Vec<&str> = rest.split('/').take(take).collect();
+                    return Some(format!("{prefix}{}", key.join("/")));
+                }
+            }
+            None
+        };
+        mount_root(a) == mount_root(b)
+    }
+}
+
+/// Pure, zero-I/O preview of what dropping `sources` onto `dest` will do.
+fn drag_hint_text(sources: &[PathBuf], dest: &Path, shift: bool, ctrl: bool) -> (SharedString, bool) {
+    if sources.is_empty()
+        || fs::is_home(dest)
+        || crate::trash::is_trash(dest)
+        || crate::disk_usage::is_page(dest)
+        || crate::downloads_ui::is_page(dest)
+        || sources.iter().any(|s| crate::util::path_starts_with(dest, s))
+    {
+        return (tr("Сюда переместить нельзя").into(), true);
+    }
+    let dest_name = fs::display_name(dest);
+    let dest_lower = dest_name.to_lowercase();
+    let op = if fs::archive::writable_name(&dest_lower) && !fs::archive::is_inside(dest) {
+        FileOp::Copy
+    } else if sources.iter().any(|s| fs::archive::is_inside(s)) {
+        if shift { FileOp::Move } else { FileOp::Copy }
+    } else if crate::cloud_vfs::is_cloud(dest) || sources.iter().any(|s| crate::cloud_vfs::is_cloud(s)) {
+        crate::cloud_vfs::drop_op(crate::cloud_vfs::drop_is_same_account(sources, dest), shift, ctrl)
+    } else if shift {
+        FileOp::Move
+    } else if ctrl {
+        FileOp::Copy
+    } else if same_drive_fast(&sources[0], dest) {
+        FileOp::Move
+    } else {
+        FileOp::Copy
+    };
+    let all_here = sources.iter().all(|s| s.parent().is_some_and(|p| crate::util::path_eq(p, dest)));
+    if all_here && op == FileOp::Move {
+        return (tr("Уже в этой папке").into(), true);
+    }
+    let line = match op {
+        FileOp::Copy => trf("Копировать → {}", &[&dest_name]),
+        _ => trf("Переместить → {}", &[&dest_name]),
+    };
+    (line.into(), false)
+}
+
+/// Updates the drag preview action line when hovering or leaving a drop target.
+pub(crate) fn update_drag_hint(
+    sources: &[PathBuf],
+    dest: &Path,
+    inside: bool,
+    shift: bool,
+    ctrl: bool,
+    cx: &mut App,
+) {
+    if !crate::settings::General::get(cx).ui.drag_action_hint {
+        clear_drag_hint(cx);
+        return;
+    }
+    if inside {
+        let (text, forbidden) = drag_hint_text(sources, dest, shift, ctrl);
+        let next = DragActionHint { target: Some(dest.to_path_buf()), text, forbidden };
+        if cx.try_global::<DragActionHint>() != Some(&next) {
+            cx.set_global(next);
+        }
+    } else if cx.try_global::<DragActionHint>().is_some_and(|h| h.target.as_deref() == Some(dest)) {
+        cx.set_global(DragActionHint::default());
+    }
+}
+
+pub(crate) fn clear_drag_hint(cx: &mut App) {
+    if cx.try_global::<DragActionHint>().is_some_and(|h| h.target.is_some()) {
+        cx.set_global(DragActionHint::default());
+    }
+}
+
 /// The small label that follows the mouse during a drag.
 pub(crate) struct DragPreview {
     pub(crate) label: SharedString,
+    pub(crate) show_hint: bool,
 }
 
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        div()
+        let hint = (self.show_hint && crate::settings::General::get(cx).ui.drag_action_hint)
+            .then(|| cx.try_global::<DragActionHint>())
+            .flatten()
+            .filter(|h| h.target.is_some())
+            .cloned();
+        v_flex()
+            .gap_0p5()
             .px_2()
             .py_1()
             .rounded_md()
@@ -1039,6 +1153,14 @@ impl Render for DragPreview {
             .text_sm()
             .shadow_md()
             .child(self.label.clone())
+            .when_some(hint, |d, h| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(if h.forbidden { theme.danger } else { theme.muted_foreground })
+                        .child(h.text),
+                )
+            })
     }
 }
 
@@ -6813,7 +6935,7 @@ impl FilePane {
                     .when(c != COL_NAME, |d| {
                         d.on_drag(DraggedColumn(c), |col, _, _, cx| {
                             let label = tr(COLUMNS[col.0]).into();
-                            cx.new(|_| DragPreview { label })
+                            cx.new(|_| DragPreview { label, show_hint: false })
                         })
                     })
                     .drag_over::<DraggedColumn>(move |s, _, _, _| s.bg(drop_bg))
@@ -6905,8 +7027,8 @@ impl FilePane {
             && fs::archive::writable_name(&e.name_lower);
         let accepts_drop = is_dir || accepts_archive_drop;
         let hover_path = path.clone();
-        let (drop_dir, ext_dir, spring_dir1, spring_dir2) =
-            (path.clone(), path.clone(), path.clone(), path);
+        let (drop_dir, ext_dir, hint_dir, spring_dir1, spring_dir2) =
+            (path.clone(), path.clone(), path.clone(), path.clone(), path);
         el.on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -6949,6 +7071,12 @@ impl FilePane {
         .when(accepts_drop, |d| {
             d.drag_over::<DraggedFiles>(move |style, _, _, _| style.bg(drop_bg))
                 .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
+                .on_drag_move(cx.listener(move |_, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                    let inside = ev.bounds.contains(&ev.event.position);
+                    let mods = window.modifiers();
+                    let paths = ev.drag(cx).paths.clone();
+                    update_drag_hint(&paths, &hint_dir, inside, mods.shift, mods.control, cx);
+                }))
                 .when(is_dir, |d| {
                     d.on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
                         if ev.bounds.contains(&ev.event.position) {
@@ -6971,6 +7099,7 @@ impl FilePane {
                     cx.stop_propagation();
                     this.pending_collapse = None;
                     this.clear_spring();
+                    clear_drag_hint(cx);
                     drop_files(d.paths.to_vec(), drop_dir.clone(), window, cx);
                 }))
                 .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
@@ -8341,11 +8470,12 @@ fn empty_area<E: InteractiveElement>(el: E, cx: &mut Context<FilePane>) -> E {
 fn drag_source(el: Stateful<Div>, dragged: DraggedFiles) -> Stateful<Div> {
     el.on_drag(dragged, |dragged, _, _, cx| {
         crate::debug_log!("drag start {:?}", dragged.paths);
+        clear_drag_hint(cx);
         let label = match dragged.paths.as_ref() {
             [one] => fs::display_name(one),
             many => trf("Файлов: {}", &[&many.len()]),
         };
-        cx.new(|_| DragPreview { label: label.into() })
+        cx.new(|_| DragPreview { label: label.into(), show_hint: true })
     })
     .external_drag_payload(|d: &DraggedFiles, _, _| d.external_payload())
 }

@@ -583,6 +583,8 @@ pub struct Workspace {
     settings_view: Option<Entity<SettingsView>>,
     /// Spring-loaded tab / breadcrumb / sidebar / tree hover target (~600 ms during drag).
     spring_tab: Option<usize>,
+    /// Visual insertion marker during horizontal tab drag: `(target_ix, after)`.
+    tab_drop_indicator: Option<(usize, bool)>,
     spring_crumb: Option<PathBuf>,
     spring_side: Option<PathBuf>,
     spring_tree: Option<PathBuf>,
@@ -1068,6 +1070,7 @@ impl Workspace {
             side_active: [0, 0],
             settings_view: None,
             spring_tab: None,
+            tab_drop_indicator: None,
             spring_crumb: None,
             spring_side: None,
             spring_tree: None,
@@ -2582,8 +2585,10 @@ impl Workspace {
 
     /// Drops tab `from` onto the place of tab `to`.
     fn reorder_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.tab_drop_indicator = None;
         let len = self.tabs.len();
         if self.per_pane || from == to || from >= len || to >= len {
+            cx.notify();
             return;
         }
         let active = self.tabs[self.active].left.entity_id();
@@ -2598,12 +2603,16 @@ impl Workspace {
         let ws = cx.weak_entity();
         let is_pinned = self.tabs.get(ix).is_some_and(|t| t.pinned);
         let several = self.tabs.len() > 1 && !is_pinned;
+        let can_move_left = !self.per_pane && ix > 0;
+        let can_move_right = !self.per_pane && ix + 1 < self.tabs.len();
         let has_right = !self.per_pane && self.tabs.iter().skip(ix + 1).any(|t| !t.pinned);
         let can_close_others = !self.per_pane && self.tabs.iter().enumerate().any(|(i, t)| i != ix && !t.pinned);
         let has_dups = !self.per_pane && self.has_duplicate_tabs(cx);
         let has_closed = !self.closed_tabs.is_empty();
         let menu = PopupMenu::build(window, cx, move |menu, _, _| {
-            let (pin, ren, dup, to_window, close, close_others, close_right, close_dups, reopen) = (
+            let (pin, ren, move_l, move_r, dup, to_window, close, close_others, close_right, close_dups, reopen) = (
+                ws.clone(),
+                ws.clone(),
                 ws.clone(),
                 ws.clone(),
                 ws.clone(),
@@ -2624,6 +2633,20 @@ impl Workspace {
                 .item(PopupMenuItem::new(tr("Переименовать вкладку…")).on_click(move |_, window, cx| {
                     let _ = ren.update(cx, |this, cx| this.rename_tab_dialog(ix, window, cx));
                 }))
+                .item(
+                    PopupMenuItem::new(tr("Переместить влево"))
+                        .disabled(!can_move_left)
+                        .on_click(move |_, _, cx| {
+                            let _ = move_l.update(cx, |this, cx| this.reorder_tab(ix, ix.saturating_sub(1), cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("Переместить вправо"))
+                        .disabled(!can_move_right)
+                        .on_click(move |_, _, cx| {
+                            let _ = move_r.update(cx, |this, cx| this.reorder_tab(ix, ix + 1, cx));
+                        }),
+                )
                 .separator()
                 .item(PopupMenuItem::new(tr("Дублировать вкладку")).on_click(move |_, window, cx| {
                     let _ = dup.update(cx, |this, cx| this.duplicate_tab(ix, window, cx));
@@ -4407,12 +4430,19 @@ impl Workspace {
             let dragged = DraggedTab { ix, title: title.clone().into() };
             let hover_path = tab_path.clone();
             let hover_title = title.clone();
-            let (drop_p1, drop_p2) = (tab_path.clone(), tab_path);
+            let (drop_p1, drop_p2, hint_tab_p) = (tab_path.clone(), tab_path.clone(), tab_path);
             let drop_bg = primary.opacity(0.22);
+            let drop_side = cx
+                .has_active_drag()
+                .then_some(self.tab_drop_indicator)
+                .flatten()
+                .filter(|(i, _)| *i == ix)
+                .map(|(_, after)| after);
             row = row.child(
                 h_flex()
                     .id(("tab", ix))
                     .group("tab")
+                    .relative()
                     // Block window dragging (HTCAPTION) while letting the
                     // parent strip receive wheel events over a tab.
                     .block_mouse_except_scroll()
@@ -4483,7 +4513,11 @@ impl Workspace {
                     .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg).border_color(primary))
                     .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg).border_color(primary))
                     .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
-                        if !active && ev.bounds.contains(&ev.event.position) {
+                        let inside = ev.bounds.contains(&ev.event.position);
+                        let mods = window.modifiers();
+                        let paths = ev.drag(cx).paths.clone();
+                        pane::update_drag_hint(&paths, &hint_tab_p, inside, mods.shift, mods.control, cx);
+                        if !active && inside {
                             this.arm_spring_tab(ix, window, cx);
                         } else if this.spring_tab == Some(ix) {
                             this.clear_spring();
@@ -4499,6 +4533,7 @@ impl Workspace {
                     .on_drop(cx.listener(move |this, d: &DraggedFiles, window, cx| {
                         cx.stop_propagation();
                         this.clear_spring();
+                        pane::clear_drag_hint(cx);
                         pane::drop_files(d.paths.to_vec(), drop_p1.clone(), window, cx);
                     }))
                     .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
@@ -4530,8 +4565,34 @@ impl Workspace {
                             this.open_tab_menu(ix, ev.position, window, cx)
                         }),
                     )
-                    .on_drag(dragged, |d, _, _, cx| cx.new(|_| pane::DragPreview { label: d.title.clone() }))
+                    .on_drag(dragged, |d, _, _, cx| cx.new(|_| pane::DragPreview { label: d.title.clone(), show_hint: false }))
+                    .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedTab>, _, cx| {
+                        let from = ev.drag(cx).ix;
+                        if ev.bounds.contains(&ev.event.position) && from != ix {
+                            let after = from < ix;
+                            if this.tab_drop_indicator != Some((ix, after)) {
+                                this.tab_drop_indicator = Some((ix, after));
+                                cx.notify();
+                            }
+                        } else if this.tab_drop_indicator.is_some_and(|(i, _)| i == ix) {
+                            this.tab_drop_indicator = None;
+                            cx.notify();
+                        }
+                    }))
                     .on_drop(cx.listener(move |this, d: &DraggedTab, _, cx| this.reorder_tab(d.ix, ix, cx)))
+                    .when_some(drop_side, |d, after| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(crate::ui::s(4.))
+                                .bottom(crate::ui::s(4.))
+                                .w(px(2.))
+                                .rounded_full()
+                                .bg(primary)
+                                .when(!after, |d| d.left_0())
+                                .when(after, |d| d.right_0()),
+                        )
+                    })
                     .child(if is_search_tab {
                         Icon::new(Lucide::Search).size_3p5().text_color(if active { primary } else { muted })
                     } else if is_downloads {
@@ -4879,7 +4940,11 @@ impl Workspace {
                                                 .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
                                                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                                                 .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
-                                                    if i != last_ix && ev.bounds.contains(&ev.event.position) {
+                                                    let inside = ev.bounds.contains(&ev.event.position);
+                                                    let mods = window.modifiers();
+                                                    let paths = ev.drag(cx).paths.clone();
+                                                    pane::update_drag_hint(&paths, &spr_c1, inside, mods.shift, mods.control, cx);
+                                                    if i != last_ix && inside {
                                                         this.arm_spring_crumb(spr_c1.clone(), window, cx);
                                                     } else if this.spring_crumb.as_ref() == Some(&spr_c1) {
                                                         this.clear_spring();
@@ -4895,6 +4960,7 @@ impl Workspace {
                                                 .on_drop(cx.listener(move |this, d: &DraggedFiles, window, cx| {
                                                     cx.stop_propagation();
                                                     this.clear_spring();
+                                                    pane::clear_drag_hint(cx);
                                                     pane::drop_files(d.paths.to_vec(), drop_c1.clone(), window, cx);
                                                 }))
                                                 .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
@@ -7267,6 +7333,7 @@ pub struct QuickJump {
     has_semantic: bool,
     semantic_mode: bool,
     semantic_loading: bool,
+    semantic_searched: bool,
     semantic_error: String,
     semantic_results: Vec<folderfox_plugin::SearchHit>,
     _search_task: Option<Task<()>>,
@@ -7301,6 +7368,7 @@ impl QuickJump {
             has_semantic,
             semantic_mode: false,
             semantic_loading: false,
+            semantic_searched: false,
             semantic_error: String::new(),
             semantic_results: Vec::new(),
             _search_task: None,
@@ -7311,7 +7379,7 @@ impl QuickJump {
         }
     }
 
-    fn set_semantic_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+    fn set_semantic_mode(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_semantic || self.semantic_mode == on {
             return;
         }
@@ -7319,6 +7387,13 @@ impl QuickJump {
         self.selected = 0;
         self.scroll.scroll_to_item(0);
         self.semantic_error.clear();
+        self.semantic_searched = false;
+        let placeholder = if on {
+            tr("Поиск по смыслу: опишите содержимое файла")
+        } else {
+            tr("Папка или файл: часть пути или имени")
+        };
+        self.input.update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
         self.schedule_search(cx);
         cx.notify();
     }
@@ -7330,11 +7405,13 @@ impl QuickJump {
             self.file_results.clear();
             self.semantic_results.clear();
             self.semantic_loading = false;
+            self.semantic_searched = false;
             self.semantic_error.clear();
             return;
         }
         if self.semantic_mode {
             self.semantic_loading = true;
+            self.semantic_searched = false;
             self.semantic_error.clear();
             self._search_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
@@ -7346,6 +7423,7 @@ impl QuickJump {
                 if let Ok(res) = rx.await {
                     let _ = this.update(cx, |this, cx| {
                         this.semantic_loading = false;
+                        this.semantic_searched = true;
                         match res {
                             Ok(hits) => {
                                 this.semantic_results = hits;
@@ -7457,6 +7535,10 @@ impl QuickJump {
     }
 
     fn accept(&mut self, in_split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Avoid jumping to a stale semantic result while a new query is in flight.
+        if self.semantic_mode && self.semantic_loading {
+            return;
+        }
         let (rows, _) = self.rows(cx);
         let Some(row) = rows.get(self.selected).cloned() else { return };
         window.close_dialog(cx);
@@ -7514,13 +7596,18 @@ impl Render for QuickJump {
                         .into_any_element(),
                 );
             } else if rows.is_empty() {
+                let empty_msg = if self.semantic_searched {
+                    tr("Ничего не найдено по смыслу")
+                } else {
+                    tr("Введите запрос (от 2 символов) для поиска по смыслу")
+                };
                 list_children.push(
                     div()
                         .px_2()
                         .py_3()
                         .text_xs()
                         .text_color(muted)
-                        .child(tr("Введите запрос (от 2 символов) для поиска по смыслу"))
+                        .child(empty_msg)
                         .into_any_element(),
                 );
             }
@@ -7616,7 +7703,7 @@ impl Render for QuickJump {
                     cx.notify();
                 }
                 "tab" if this.has_semantic => {
-                    this.set_semantic_mode(!this.semantic_mode, cx);
+                    this.set_semantic_mode(!this.semantic_mode, window, cx);
                     cx.stop_propagation();
                 }
                 "enter" if ev.keystroke.modifiers.control => {
@@ -7635,7 +7722,7 @@ impl Render for QuickJump {
                                 .when(!semantic_mode, |b| b.primary())
                                 .when(semantic_mode, |b| b.ghost())
                                 .label(tr("Файлы и папки"))
-                                .on_click(cx.listener(|this, _, _, cx| this.set_semantic_mode(false, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.set_semantic_mode(false, window, cx))),
                         )
                         .child(
                             Button::new("jump-mode-sem")
@@ -7644,7 +7731,7 @@ impl Render for QuickJump {
                                 .when(!semantic_mode, |b| b.ghost())
                                 .icon(Lucide::Search)
                                 .label(tr("По смыслу"))
-                                .on_click(cx.listener(|this, _, _, cx| this.set_semantic_mode(true, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.set_semantic_mode(true, window, cx))),
                         )
                         .child(div().flex_1())
                         .child(
@@ -7662,7 +7749,18 @@ impl Render for QuickJump {
                         ),
                 )
             })
-            .child(Input::new(&self.input))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Icon::new(if semantic_mode { Lucide::Search } else { Lucide::Folder })
+                            .size_4()
+                            .flex_shrink_0()
+                            .text_color(if semantic_mode { primary } else { muted }),
+                    )
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input))),
+            )
             .child(
                 v_flex()
                     .id("jump-list")

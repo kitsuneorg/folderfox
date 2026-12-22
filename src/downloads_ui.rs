@@ -68,6 +68,9 @@ pub struct DownloadsView {
     missing: HashSet<Key>,
     /// Rows with expanded details panel.
     expanded: HashSet<Key>,
+    /// Row whose source link was just copied (short visual confirmation).
+    copied_link: Option<Key>,
+    _copy_flash_task: Option<Task<()>>,
     /// The download that gets a new link, and the field for it.
     relink: Option<(Key, Entity<InputState>)>,
     _watch: Task<()>,
@@ -110,9 +113,26 @@ impl DownloadsView {
             sums: HashMap::new(),
             missing: HashSet::new(),
             expanded: HashSet::new(),
+            copied_link: None,
+            _copy_flash_task: None,
             relink: None,
             _watch: watch,
         }
+    }
+
+    fn copy_link(&mut self, key: Key, link: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        self.copied_link = Some(key.clone());
+        self._copy_flash_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1200)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_link.as_ref() == Some(&key) {
+                    this.copied_link = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     fn with_pane(
@@ -293,6 +313,7 @@ impl DownloadsView {
         let live = !row.phase.is_over();
         let gone = row.phase == Phase::Done && self.missing.contains(&key);
         let is_expanded = self.expanded.contains(&key);
+        let link_copied = self.copied_link.as_ref() == Some(&key);
         let toggle_key = key.clone();
         let text = if row.phase == Phase::Failed { row.error.clone() } else { status(row, gone) };
         let relink = self.relink.as_ref().filter(|(k, _)| *k == key).map(|(_, i)| i.clone());
@@ -347,7 +368,24 @@ impl DownloadsView {
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().text_sm().truncate().child(row.title.clone()))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(div().text_sm().truncate().child(row.title.clone()))
+                                            .when(link_copied, |d| {
+                                                d.child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(success)
+                                                        .child(Icon::new(IconName::Check).size_3())
+                                                        .child(tr("Скопировано")),
+                                                )
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -362,7 +400,7 @@ impl DownloadsView {
                     })
                     .child(self.render_buttons(row, gone, cx)),
             )
-            .when(live, |d| d.child(progress(row, primary, border)))
+            .when(live, |d| d.child(progress(row, &key, primary, border)))
             .when(is_expanded, |d| d.child(self.render_details(row, gone, cx)))
             .when_some(sum, |d, (text, color)| d.child(div().text_xs().text_color(color).child(text)))
             .when_some(relink, |d, input| {
@@ -493,6 +531,8 @@ impl DownloadsView {
             })
             .when(!row.link.is_empty(), |d| {
                 let link = row.link.clone();
+                let copy_key = key.clone();
+                let copied = self.copied_link.as_ref() == Some(&key);
                 let copy_id = ElementId::Name(format!("dl-copy-link-{}-{}", key.0, key.1).into());
                 d.child(
                     h_flex()
@@ -505,11 +545,11 @@ impl DownloadsView {
                             Button::new(copy_id)
                                 .ghost()
                                 .xsmall()
-                                .icon(Lucide::Copy)
-                                .tooltip(tr("Скопировать ссылку"))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
-                                }),
+                                .icon(if copied { IconName::Check } else { IconName::Copy })
+                                .tooltip(if copied { tr("Скопировано") } else { tr("Скопировать ссылку") })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_link(copy_key.clone(), link.clone(), cx);
+                                })),
                         ),
                 )
             })
@@ -574,9 +614,11 @@ impl DownloadsView {
             Anchor::TopRight,
             move |mut menu, _, _| {
                 if !row.link.is_empty() {
-                    let link = row.link.clone();
+                    let (view, key, link) = (view.clone(), row.key(), row.link.clone());
                     menu = menu.item(PopupMenuItem::new(tr("Скопировать ссылку")).icon(Lucide::Copy).on_click(
-                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(link.clone())),
+                        move |_, _, cx| {
+                            let _ = view.update(cx, |v, cx| v.copy_link(key.clone(), link.clone(), cx));
+                        },
                     ));
                 }
                 if let Some(file) = row.file.clone().filter(|f| row.phase == Phase::Done && f.is_file()) {
@@ -641,6 +683,7 @@ fn status(row: &Row, gone: bool) -> String {
     let percent = row.share().filter(|_| !row.phase.is_over()).map(|s| format!("{}%", (s * 100.) as u32));
     let links = if row.links > 1 { trf("соединений: {}", &[&row.links]) } else { String::new() };
     let state = match row.phase {
+        Phase::Running if row.total == 0 => tr("Загрузка…"),
         Phase::Queued => tr("в очереди загрузок"),
         Phase::Paused => tr("пауза"),
         Phase::Cancelled => tr("отменено"),
@@ -656,15 +699,45 @@ fn status(row: &Row, gone: bool) -> String {
     parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
-/// The bar; with the parts of the file when they are known.
-fn progress(row: &Row, color: Hsla, track: Hsla) -> impl IntoElement {
+/// The bar; with the parts of the file when they are known, or an activity
+/// indicator while running with an unknown total size.
+fn progress(row: &Row, key: &Key, color: Hsla, track: Hsla) -> impl IntoElement {
     let bar = h_flex().w_full().h(crate::ui::s(5.)).gap_px().rounded_full().overflow_hidden();
     if row.map.len() > 1 {
         bar.children(row.map.iter().map(|p| {
             div().flex_1().h_full().bg(track).child(div().h_full().bg(color).w(relative(f32::from(*p) / 100.)))
         }))
+        .into_any_element()
+    } else if row.phase == Phase::Running && row.total == 0 {
+        let id = ElementId::Name(format!("dl-indet-{}-{}", key.0, key.1).into());
+        bar.relative()
+            .bg(track)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(relative(0.28))
+                    .rounded_full()
+                    .bg(color.opacity(0.85))
+                    .with_animation(
+                        id,
+                        Animation::new(Duration::from_millis(1200)).repeat().with_easing(ease_in_out),
+                        |d, t| {
+                            // With reduced motion GPUI jumps straight to t = 1.0: show a calm static bar.
+                            if t >= 1.0 {
+                                d.left(relative(0.)).w(relative(0.32)).opacity(0.65)
+                            } else {
+                                d.left(relative(t * 1.28 - 0.28))
+                            }
+                        },
+                    ),
+            )
+            .into_any_element()
     } else {
-        bar.bg(track).child(div().h_full().rounded_full().bg(color).w(relative(row.share().unwrap_or(0.))))
+        bar.bg(track)
+            .child(div().h_full().rounded_full().bg(color).w(relative(row.share().unwrap_or(0.))))
+            .into_any_element()
     }
 }
 

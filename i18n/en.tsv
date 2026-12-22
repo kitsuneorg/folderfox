@@ -2688,3 +2688,13 @@ Folder Time Machine использует теневые копии Windows (VSS 
 неизвестная программа: {}	unknown application: {}
 ошибка xdg-mime: {}	xdg-mime: {}
 не удалось выполнить xdg-mime default: {}	xdg-mime default failed: {}
+Переместить влево	Move left
+Переместить вправо	Move right
+Поиск по смыслу: опишите содержимое файла	Semantic search: describe file contents
+Ничего не найдено по смыслу	No semantic matches found
+Подсказка действия при перетаскивании	Drag action hint
+Показывает под курсором «Переместить» или «Копировать» и папку назначения.	Shows "Move" or "Copy" and the destination folder under the cursor.
+Сюда переместить нельзя	Cannot move here
+Уже в этой папке	Already in this folder
+Копировать → {}	Copy → {}
+Переместить → {}	Move → {}

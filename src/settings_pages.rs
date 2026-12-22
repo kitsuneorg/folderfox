@@ -339,6 +339,13 @@ impl SettingsView {
                 |g| &mut g.ui.hover_cards,
                 cx,
             ))
+            .child(self.switch(
+                "ui-drag-action-hint",
+                "Подсказка действия при перетаскивании",
+                "Показывает под курсором «Переместить» или «Копировать» и папку назначения.",
+                |g| &mut g.ui.drag_action_hint,
+                cx,
+            ))
             .child(self.switch("mouse-gestures", "Жесты мыши (правая кнопка)", "", |g| &mut g.mouse_gestures, cx))
             .child(
                 div()

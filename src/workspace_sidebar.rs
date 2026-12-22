@@ -651,10 +651,14 @@ impl Workspace {
                         .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
                         .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                         .on_drag_move(move |ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                            let inside = ev.bounds.contains(&ev.event.position);
+                            let mods = window.modifiers();
+                            let paths = ev.drag(cx).paths.clone();
+                            pane::update_drag_hint(&paths, &spring1_path, inside, mods.shift, mods.control, cx);
                             let ws = spring_ws1.clone();
                             ws.update(cx, |this, cx| {
-                                if ev.bounds.contains(&ev.event.position) {
-                                    if !ev.drag(cx).paths.iter().any(|p| crate::util::path_eq(p, &spring1_path)) {
+                                if inside {
+                                    if !paths.iter().any(|p| crate::util::path_eq(p, &spring1_path)) {
                                         this.arm_spring_tree(spring1_path.clone(), open, window, cx);
                                     }
                                 } else if this.spring_tree.as_ref() == Some(&clear1_path) {
@@ -673,6 +677,7 @@ impl Workspace {
                             });
                         })
                         .on_drop(move |d: &DraggedFiles, window, cx| {
+                            pane::clear_drag_hint(cx);
                             drop_ws1.update(cx, |this, cx| {
                                 this.clear_spring();
                                 cx.notify();
@@ -818,7 +823,7 @@ impl Workspace {
                 [one] => fs::display_name(one),
                 many => trf("Файлов: {}", &[&many.len()]),
             };
-            cx.new(|_| pane::DragPreview { label: label.into() })
+            cx.new(|_| pane::DragPreview { label: label.into(), show_hint: false })
         });
 
         let pane = self.pane().read(cx);
@@ -1198,8 +1203,12 @@ impl Workspace {
                 .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
                 .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_bg))
                 .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
-                    if ev.bounds.contains(&ev.event.position) {
-                        if !ev.drag(cx).paths.iter().any(|p| crate::util::path_eq(p, &spring1)) {
+                    let inside = ev.bounds.contains(&ev.event.position);
+                    let mods = window.modifiers();
+                    let paths = ev.drag(cx).paths.clone();
+                    pane::update_drag_hint(&paths, &spring1, inside, mods.shift, mods.control, cx);
+                    if inside {
+                        if !paths.iter().any(|p| crate::util::path_eq(p, &spring1)) {
                             this.arm_spring_side(spring1.clone(), window, cx);
                         }
                     } else if this.spring_side.as_ref() == Some(&leave1) {
@@ -1215,6 +1224,7 @@ impl Workspace {
                 }))
                 .on_drop(cx.listener(move |this, d: &DraggedFiles, window, cx| {
                     this.clear_spring();
+                    pane::clear_drag_hint(cx);
                     pane::drop_files(d.paths.to_vec(), drop_in.clone(), window, cx)
                 }))
                 .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {

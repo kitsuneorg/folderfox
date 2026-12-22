@@ -266,6 +266,8 @@ pub struct UiConfig {
     pub download_notes: bool,
     /// Show file metadata hover card near the cursor.
     pub hover_cards: bool,
+    /// Show the expected move/copy destination under the drag preview label.
+    pub drag_action_hint: bool,
     /// Subtle alternating row tint in the Details and List views.
     #[serde(default)]
     pub zebra_rows: bool,
@@ -354,6 +356,7 @@ impl UiConfig {
             downloads_tab: true,
             download_notes: true,
             hover_cards: true,
+            drag_action_hint: true,
             zebra_rows: false,
             grid_hide_labels: false,
             feat_git: true,
@@ -405,6 +408,7 @@ impl UiConfig {
             downloads_tab: true,
             download_notes: true,
             hover_cards: true,
+            drag_action_hint: true,
             zebra_rows: false,
             grid_hide_labels: false,
             feat_git: true,
@@ -456,6 +460,7 @@ impl UiConfig {
             downloads_tab: true,
             download_notes: true,
             hover_cards: true,
+            drag_action_hint: true,
             zebra_rows: false,
             grid_hide_labels: false,
             feat_git: false,
