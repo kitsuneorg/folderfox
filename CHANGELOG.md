@@ -3,6 +3,25 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.6.3] - 2026-12-22
+
+### New Features & UX Improvements
+
+- **Community Theme Market:** browse, preview, and one-click install community themes from `kitsuneorg/folderfox-themes` directly in **Settings → Themes**, with strict URL/redirect/SHA-256 verification, palette validation, and isolated `catalog-<id>.json` storage so user themes are never overwritten.
+- **Per-folder layouts & columns:** per-folder view mode, zoom, and grouping now persist cleanly in `layouts.json` (with background locked writes and safe session restore), collapsed group states are remembered per folder, and an opt-in **Link target** column (`Columns` button in the Details header) shows symlink/junction targets on both Windows and Linux.
+- **UI polish & feedback:**
+  - **Drag action hint:** file drag previews now show the expected operation and destination (`Move → …` / `Copy → …` / `Cannot move here`) with zero I/O on mouse move, toggleable in **Settings → Interface → Mouse & scrolling**.
+  - **Tabs & breadcrumbs:** horizontal tab drag shows a 2 px insertion marker and adds **Move left / Move right** to the tab menu; overflowing breadcrumbs now support horizontal wheel scrolling.
+  - **QuickJump (`Ctrl+P`):** standard/semantic mode toggle (`Tab`) now syncs the input icon, placeholder, and empty-state message and prevents `Enter` from jumping to a stale semantic result while loading.
+  - **Downloads:** copying a download link flashes a **Copied** confirmation in the row and details button, and running downloads with an unknown total size show an indeterminate activity bar + `Loading…` status instead of `0%`.
+  - **Optional list styling & live Recycle Bin:** added opt-in **Alternate row shading** and **Hide labels under tiles** toggles in **Settings → Interface**, plus live Recycle Bin refresh while open.
+- **Linux "Always open with…":** set default apps per MIME type directly from the context menu via `xdg-mime default` (no shell, strict `.desktop` ID validation, app allowlist, unsafe MIME blacklist, off the UI thread).
+
+### Safety, Reliability & Platform Fixes
+
+- **ARM64 auto-updater & Linux packaging:** fixed architecture-aware release asset selection (`windows-arm64.zip`, `linux-arm64.tar.gz`, `aarch64.AppImage`) in the updater and fixed AppStream metadata release replacement in CI/DEB/RPM packaging.
+- **Data safety & privacy:** added `sync_all()` + recursive SHA-256 verification to Linux cross-device moves, resilient `session.json` recovery with `.corrupt-<ms>` backup, hard field/byte caps on CSV export, Linux `inotify` watch budget with BFS traversal, and home-path redaction (including `Debug`-escaped Windows paths) in debug logs.
+
 ## [0.6.2] - 2026-12-20
 
 ### Fixes & UX Improvements
