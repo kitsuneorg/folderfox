@@ -333,11 +333,8 @@ pub fn put(
                 // before the rename, so the temporary upload never shadows a
                 // file that appeared while it was uploading.
                 let dir = remote_full(p, remote_dir);
-                let taken = c
-                    .list(Some(&dir))
-                    .map_err(|e| format!("FTP LIST error: {e}"))?
-                    .iter()
-                    .any(|l| FtpFile::try_from(l.as_str()).is_ok_and(|f| ftp_name_taken(f.name(), name, None)));
+                let lines = c.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}"))?;
+                let taken = ftp_list_check_taken(&lines, name, None)?;
                 if taken {
                     let _ = c.rm(&temp);
                     return Err(format!("FTP: «{name}» уже существует"));
@@ -385,6 +382,28 @@ fn ftp_name_taken(existing: &str, target: &str, ignore_self: Option<&str>) -> bo
     existing == target || existing.to_lowercase() == target.to_lowercase()
 }
 
+/// Checks an FTP `LIST` output for collisions with `target`. Fails closed if
+/// a non-header line cannot be parsed so `RNTO` never overwrites an entry that
+/// failed to parse.
+fn ftp_list_check_taken(lines: &[String], target: &str, ignore_self: Option<&str>) -> Result<bool, String> {
+    for l in lines {
+        let trimmed = l.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .strip_prefix("total ")
+                .is_some_and(|rest| !rest.is_empty() && rest.trim().chars().all(|c| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        let file = FtpFile::try_from(l.as_str())
+            .map_err(|e| format!("FTP LIST parse error: {e}"))?;
+        if ftp_name_taken(file.name(), target, ignore_self) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Server-side move (RNFR/RNTO) of `rel_path` into the folder `dest_dir` as
 /// `new_name`. Refuses to replace anything: a taken target is an error.
 pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str) -> Result<(), String> {
@@ -398,9 +417,14 @@ pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str)
     let (src_parent, src_name) = crate::split_rel(rel_path);
     let ignore_self = (src_parent.trim_matches('/') == dest_dir.trim_matches('/')).then_some(src_name);
     let (dir, name) = (remote_full(p, dest_dir), new_name.to_string());
-    let taken = on_conn!(&mut ftp, f => f.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}")))?
-        .iter()
-        .any(|l| FtpFile::try_from(l.as_str()).is_ok_and(|f| ftp_name_taken(f.name(), &name, ignore_self)));
+    let lines = on_conn!(&mut ftp, f => f.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}")))?;
+    let taken = match ftp_list_check_taken(&lines, &name, ignore_self) {
+        Ok(v) => v,
+        Err(e) => {
+            release(p, ftp);
+            return Err(e);
+        }
+    };
     if taken {
         release(p, ftp);
         return Err(format!("FTP: «{name}» уже существует"));

@@ -1453,10 +1453,28 @@ fn place_parent_is(src: &Place, dest: &Place) -> bool {
 }
 
 /// Whether uploading `name` into `dest_rel` would hit the very item at
-/// `src_rel` (same account). Remote paths are compared case-sensitively:
-/// SFTP, S3 and Linux WebDAV treat `Docs/a.txt` and `docs/a.txt` as different.
+/// `src_rel` (same account). For FTP (`case_insensitive = true`), paths
+/// differing only in case also count as the same item so moving `Docs/a.txt`
+/// into `docs` on a case-insensitive server cannot delete the only copy.
+fn same_remote_for(
+    src_acc: &str,
+    src_rel: &str,
+    dest_acc: &str,
+    dest_rel: &str,
+    name: &str,
+    case_insensitive: bool,
+) -> bool {
+    if src_acc != dest_acc {
+        return false;
+    }
+    let a = src_rel.trim_matches('/');
+    let b = join_rel(dest_rel, name);
+    a == b || (case_insensitive && a.to_lowercase() == b.to_lowercase())
+}
+
+#[cfg(test)]
 fn same_remote(src_acc: &str, src_rel: &str, dest_acc: &str, dest_rel: &str, name: &str) -> bool {
-    src_acc == dest_acc && src_rel.trim_matches('/') == join_rel(dest_rel, name)
+    same_remote_for(src_acc, src_rel, dest_acc, dest_rel, name, false)
 }
 
 /// Remote directory listing as exact name -> is-folder. Remote names are
@@ -1683,7 +1701,10 @@ impl Ctx<'_> {
         let fail = |e: String| format!("{name}: {}", describe_err(&e));
         // The item itself: a move is a no-op, a copy keeps both.
         let same = match (from, to) {
-            (Src::Remote { acc, entry }, Place::Remote { acc: dacc, rel }) => same_remote(acc, &entry.rel_path, dacc, rel, name),
+            (Src::Remote { acc, entry }, Place::Remote { acc: dacc, rel }) => {
+                let ci = acc == dacc && self.prof(acc)?.kind == CloudKind::Ftp;
+                same_remote_for(acc, &entry.rel_path, dacc, rel, name, ci)
+            }
             _ => false,
         };
         if same && self.moving {
@@ -1829,12 +1850,12 @@ impl Ctx<'_> {
         if !matches!(fix_name(&name, false), NameFix::Same) {
             return Ok(false);
         }
-        if same_remote(acc, &entry.rel_path, dacc, drel, &name) {
+        let ci = prof.kind == CloudKind::Ftp;
+        if same_remote_for(acc, &entry.rel_path, dacc, drel, &name, ci) {
             // Already there: a move is a no-op.
             self.job.done_files.fetch_add(1, Ordering::Relaxed);
             return Ok(true);
         }
-        let ci = prof.kind == CloudKind::Ftp;
         if folder_kind_for(self.existing(dacc, drel)?, &name, ci).is_some() {
             return Ok(false);
         }

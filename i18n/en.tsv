@@ -1786,6 +1786,7 @@ Cloudreve: нет URL удалённого узла	Cloudreve: no address of the
 Cloudreve загрузка части {}: {}	Cloudreve upload of part {}: {}
 Cloudreve, список папки: {}	Cloudreve list JSON: {}
 FTP, список папки: {}	FTP LIST error: {}
+FTP, разбор списка папки: {}	FTP LIST parse error: {}
 FTP, новая папка: {}	FTP MKD error: {}
 FTP, скачивание: {}	FTP RETR error: {}
 FTP, загрузка: {}	FTP STOR error: {}

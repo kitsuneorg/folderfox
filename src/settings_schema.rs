@@ -876,6 +876,7 @@ fn write_general_generation_locked(
     *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = saved.err().map(|e| e.to_string());
 }
 
+#[cfg(test)]
 fn write_general_generation(path: &std::path::Path, value: &General, generation: u64) {
     let guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     write_general_generation_locked(path, value, generation, &guard);

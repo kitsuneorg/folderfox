@@ -3,6 +3,22 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.7.0] - 2026-12-23
+
+### Major Framework & Dependency Upgrades
+
+- **GPUI Kit 1.1.0 & GPUI 0.3.0 (`wgpu` 31):** upgraded `gpui-kit` (`0.13.0 → 1.1.0`) and `gpui` (`=0.3.0`) across the main app and Windows setup wizard, fixing dialog resize-handle layering via `ResizeOverlay` (`RenderOnce` + `layer_priority`).
+- **Updated core libraries (zero CMake/NASM):** updated `storytold/*` document/design engines (`craft-libs`, `wordcraft`, `deckcraft`, `figcraft`), `moxcms 0.9`, `russh 0.67`, `hadris-*` 3.0.0-rc.5, `ureq 3.6.0`, and `rustls 0.23.49` using the `ring` crypto provider (no `aws-lc-rs`/`cmake` dependency).
+- **Isolated `folderfox-preview-worker` workspace:** separated the out-of-process preview worker into its own Cargo workspace while keeping shared release/dev optimization profiles and CI coverage.
+
+### Architecture, Reliability & Safety
+
+- **Unified split-pane model (`SplitLayout`) & session persistence:** replaced dual `left`/`right` + `split` tracking with a single tree-based `SplitLayout` using monotonic `PaneId`s; all split commands (`swap`, `sync`, `toggle`, `next`, `close`, `duplicate`) now work cleanly with 3+ panes, and full split trees + Back/Forward histories persist cleanly in `session.json` (backwards-compatible with `v0.6.x`).
+- **OS-locked auto-updater state machine:** replaced PID lock files with OS advisory file locks (`File::try_lock` on `update_state.oslock`), unified all state transitions under `with_state(...)`, introduced a typed `UpdateStage` enum, persisted `Idle` before deleting `.bak` backups (with background retry), and skipped `startup_guard` early in service modes.
+- **Archive safety & completeness:** added typed `ArchiveError` (eliminating substring-based password detection), materialized safe TAR hardlinks using actual written paths with `O_NOFOLLOW` / `(dev, ino)` / Windows reparse-point checks and `wanted` pre-filtering, surfaced skipped TAR entries as warnings, wired progress/cancel/byte-limit `Observer` into ISO extraction, preserved pre-existing directories in `drop_if_password_error`, preserved DST-ambiguous ZIP timestamps, and bounded the archive index cache (8 archives / 250k entries, always keeping the most recent archive).
+- **Cloud, FTP & Git hardening:** added per-phase `ureq` timeouts (connect/headers + idle read/write timeouts for large transfers), redacted `CloudProfile` secrets in `Debug`, made remote folder matching case-sensitive while protecting case-insensitive FTP servers against silent overwrites (`copy_file`, `try_server_move`, `free_name`, `ftp::put`, `ftp::move_to`, `same_remote`, and fail-closed `LIST` parsing), preserved Immich `SEEN` lookups across dirty invalidations, pruned orphaned `.stamp` files, scoped `git` subprocess timeouts to read-only queries (so `add`/`commit`/`checkout`/`push`/`pull` are never aborted mid-write), surfaced `git status` errors, fixed porcelain `-z` `R`/`C` rename parsing, and fixed progress double-counting on `AlreadyExists` retries.
+- **Settings, privacy & UI responsiveness:** serialized `general.json` generation checks, atomic writes, and `SAVE_ERROR` under `GENERAL_WRITE_LOCK` so `flush_general_save()` always waits for in-flight writes; masked `CustomButton` `command`/`label`/`args` in diagnostic reports; moved external-drag file checks and archive `is_file()` lookups off the UI thread; and debounced watcher-triggered `refresh_git` (300 ms with 2 s ceiling).
+
 ## [0.6.4] - 2026-12-23
 
 ### Reliability, Data Safety & Security

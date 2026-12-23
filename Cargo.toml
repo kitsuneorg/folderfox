@@ -20,7 +20,7 @@ exclude = ["crates/folderfox-preview-worker"]
 
 [package]
 name = "folderfox"
-version = "0.6.4"
+version = "0.7.0"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"
