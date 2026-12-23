@@ -3,10 +3,14 @@
 //! ```json
 //! {"active":0,"tabs":[{"left":"C:\\Users\\x","right":null,"right_active":false}],"preview":false}
 //! ```
+//!
+//! A tab also has its whole split tree in `layout`. `left` / `right` stay for
+//! older builds, and are what a file written by one is read from.
 
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use folderfox_core::split_tree::SplitAxis;
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Session {
@@ -132,9 +136,73 @@ pub struct SessionTab {
     pub pinned: bool,
     #[serde(default)]
     pub custom_title: Option<String>,
+    /// All panes of the tab; `None` in files of older builds. Read it with
+    /// [`SessionTab::layout_or_pair`].
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_layout")]
+    pub layout: Option<SessionLayout>,
+}
+
+/// The panes of a tab: the split tree and which leaf is active.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionLayout {
+    pub tree: SessionNode,
+    /// Index of the active leaf in tree order (left to right, top to bottom).
+    #[serde(default)]
+    pub active: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionNode {
+    Pane(SessionPane),
+    Split {
+        axis: SplitAxis,
+        /// Share of `first` (0..1).
+        ratio: f32,
+        first: Box<SessionNode>,
+        second: Box<SessionNode>,
+    },
+}
+
+/// One pane: its folder and the folders of Back / Forward, nearest first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionPane {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub back: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward: Vec<PathBuf>,
+}
+
+/// A layout this build cannot read (damaged, or of a newer version) must not
+/// cost the whole session: the tab then opens from `left` / `right`.
+fn lenient_layout<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SessionLayout>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl SessionTab {
+    /// The panes to open: the saved tree, else one or two panes from the
+    /// `left` / `right` of an older file, split at `ratio`.
+    pub fn layout_or_pair(&self, ratio: f32) -> SessionLayout {
+        if let Some(layout) = &self.layout {
+            return layout.clone();
+        }
+        let pane = |path: &PathBuf| SessionNode::Pane(SessionPane { path: path.clone(), ..Default::default() });
+        match &self.right {
+            Some(right) => SessionLayout {
+                tree: SessionNode::Split {
+                    axis: SplitAxis::Horizontal,
+                    ratio,
+                    first: Box::new(pane(&self.left)),
+                    second: Box::new(pane(right)),
+                },
+                active: usize::from(self.right_active),
+            },
+            None => SessionLayout { tree: pane(&self.left), active: 0 },
+        }
+    }
+
     /// The saved view zoom position: the new field, else the old index.
     pub fn zoom_level(&self) -> Option<f32> {
         self.zoom_f
@@ -354,6 +422,7 @@ mod tests {
             sort_desc: None,
             pinned: false,
             custom_title: None,
+            layout: None,
         })
         .unwrap();
         assert!(json.contains(&format!("\"zoom\":{}", crate::pane::zoom_to_old(4.5))), "{json}");
@@ -374,6 +443,68 @@ mod tests {
     }
 
     #[test]
+    fn old_two_pane_file_opens_as_a_tree() {
+        let s: Session = serde_json::from_str(
+            r#"{"active":0,"split":0.3,"tabs":[
+                {"left":"/a","right":"/b","right_active":true},
+                {"left":"/c","right":null,"right_active":false}]}"#,
+        )
+        .unwrap();
+        let pane = |p: &str| SessionNode::Pane(SessionPane { path: p.into(), ..Default::default() });
+        assert!(s.tabs.iter().all(|t| t.layout.is_none()));
+        let dual = SessionLayout {
+            tree: SessionNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.3,
+                first: Box::new(pane("/a")),
+                second: Box::new(pane("/b")),
+            },
+            active: 1,
+        };
+        assert_eq!(s.tabs[0].layout_or_pair(s.split.unwrap()), dual);
+        assert_eq!(s.tabs[1].layout_or_pair(0.3), SessionLayout { tree: pane("/c"), active: 0 });
+    }
+
+    #[test]
+    fn split_tree_roundtrip_and_older_builds() {
+        let json = r#"{"left":"/a","right":"/c","right_active":true,"layout":{"active":2,"tree":{"split":{
+            "axis":"Horizontal","ratio":0.25,
+            "first":{"pane":{"path":"/a","back":["/x","/"],"forward":["/a/b"]}},
+            "second":{"split":{"axis":"Vertical","ratio":0.5,
+                "first":{"pane":{"path":"/b"}},"second":{"pane":{"path":"/c"}}}}}}}}"#;
+        let tab: SessionTab = serde_json::from_str(json).unwrap();
+        let layout = tab.layout_or_pair(0.5);
+        assert_eq!(layout.active, 2);
+        let SessionNode::Split { axis: SplitAxis::Horizontal, ratio, first, second } = &layout.tree else { panic!() };
+        assert_eq!(*ratio, 0.25);
+        let SessionNode::Pane(a) = first.as_ref() else { panic!() };
+        assert_eq!((a.back.len(), a.forward.len()), (2, 1));
+        assert!(matches!(second.as_ref(), SessionNode::Split { axis: SplitAxis::Vertical, .. }));
+        let text = serde_json::to_string(&tab).unwrap();
+        assert_eq!(serde_json::from_str::<SessionTab>(&text).unwrap(), tab);
+
+        // What v0.6.4 reads: the same file, without the field it does not know.
+        #[derive(Deserialize)]
+        struct OldTab {
+            left: PathBuf,
+            right: Option<PathBuf>,
+            right_active: bool,
+        }
+        let old: OldTab = serde_json::from_str(&text).unwrap();
+        assert_eq!((old.left, old.right, old.right_active), ("/a".into(), Some("/c".into()), true));
+    }
+
+    #[test]
+    fn unreadable_layout_falls_back_to_the_pair() {
+        for layout in [r#"null"#, r#"{"tree":{"grid":[]}}"#, r#"{"active":-1}"#, r#"7"#] {
+            let json = format!(r#"{{"active":0,"tabs":[{{"left":"/a","right":"/b","layout":{layout}}}]}}"#);
+            let s: Session = serde_json::from_str(&json).unwrap();
+            assert_eq!(s.tabs[0].layout, None, "{layout}");
+            assert!(matches!(s.tabs[0].layout_or_pair(0.5).tree, SessionNode::Split { .. }));
+        }
+    }
+
+    #[test]
     fn named_workspace_roundtrip_and_defaults() {
         let ws = NamedWorkspace {
             name: "Work".into(),
@@ -389,6 +520,7 @@ mod tests {
                     sort_desc: Some(true),
                     pinned: true,
                     custom_title: Some("Project".into()),
+                    layout: None,
                 },
                 SessionTab {
                     left: "/work/c".into(),
@@ -401,6 +533,7 @@ mod tests {
                     sort_desc: None,
                     pinned: false,
                     custom_title: None,
+                    layout: None,
                 },
             ],
             active: 1,
@@ -448,6 +581,7 @@ mod tests {
             sort_desc: None,
             pinned: false,
             custom_title: None,
+            layout: None,
         }];
         let updated = NamedWorkspace { name: "Work".into(), tabs: tabs.clone(), split: Some(0.6), ..Default::default() };
         assert_eq!(upsert_workspace(&mut list, updated), Some(0));
@@ -487,6 +621,7 @@ mod tests {
                         sort_desc: None,
                         pinned: true,
                         custom_title: None,
+                        layout: None,
                     },
                 ],
                 split: Some(0.55),

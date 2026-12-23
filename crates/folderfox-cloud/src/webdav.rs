@@ -26,18 +26,28 @@ fn dav_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .max_redirects(0)
         .allow_non_standard_methods(true)
-        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+        .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
+        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+        .timeout_global(Some(crate::HTTP_API_TIMEOUT))
         .build()
         .into()
 }
 
-/// Agent for file bodies: no overall deadline, but a dead server is noticed.
+/// Agent for file bodies: no overall deadline (large files), only per-phase
+/// and per-read/write idle timeouts, so a dead server fails cleanly while an
+/// active transfer keeps streaming.
 fn transfer_agent() -> ureq::Agent {
     crate::ensure_tls_provider();
     ureq::Agent::config_builder()
         .max_redirects(0)
-        .timeout_connect(Some(std::time::Duration::from_secs(15)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(120)))
+        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+        .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
         .build()
         .into()
 }

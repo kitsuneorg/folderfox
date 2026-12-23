@@ -357,18 +357,72 @@ pub fn describe_err(e: &str) -> String {
 // ---------------------------------------------------------------- changes
 
 static DIRTY_REV: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_DIRTY_REV: AtomicU64 = AtomicU64::new(0);
+/// Last dirty revision of each account (canonical account id).
+static DIRTY_ACCOUNTS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
-/// Something on a cloud changed: panes showing clouds should reload.
-pub fn mark_dirty() {
-    LISTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *FRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    DIRTY_REV.fetch_add(1, Ordering::Release);
+/// Something in one cloud account changed. Only that account's cached
+/// listings are dropped; unrelated cloud panes keep their caches.
+pub fn mark_dirty_accounts(accounts: &[String]) {
+    if accounts.is_empty() {
+        mark_dirty();
+        return;
+    }
+    let normalized: Vec<String> = accounts.iter().map(|a| canonical(a)).collect();
+    let affected: HashSet<&str> = normalized.iter().map(String::as_str).collect();
+    LISTED.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|(k, _, _)| !affected.contains(k.0.as_str()));
+    // Keep `SEEN` intact: Immich relies on `seen_id` for ambiguous album names
+    // and queued operations; `FRESH` + `resolve_by_id` already handle staleness.
+    MEDIA.lock().unwrap_or_else(|e| e.into_inner())
+        .retain(|(k, _)| !affected.contains(k.0.as_str()));
+    let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+    if fresh.as_ref().is_some_and(|(k, _, _)| affected.contains(k.0.as_str())) {
+        *fresh = None;
+    }
+    drop(fresh);
+    let rev = DIRTY_REV.fetch_add(1, Ordering::Release) + 1;
+    let mut g = DIRTY_ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(acc, _)| !affected.contains(acc.as_str()));
+    for account in normalized {
+        g.push((account, rev));
+    }
+    // Keep the table bounded: old revisions are irrelevant once seen.
+    if g.len() > 256 {
+        let drop = g.len() - 256;
+        g.drain(..drop);
+    }
 }
 
-/// Monotonic revision bumped by [`mark_dirty`]. Each window tracks its own
+/// Something on any cloud changed: every cloud cache is dropped.
+pub fn mark_dirty() {
+    LISTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    MEDIA.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *FRESH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let rev = DIRTY_REV.fetch_add(1, Ordering::Release) + 1;
+    GLOBAL_DIRTY_REV.store(rev, Ordering::Release);
+    DIRTY_ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Monotonic revision bumped by a cloud change. Each window tracks its own
 /// seen revision so multiple windows all reload independently.
 pub fn dirty_revision() -> u64 {
     DIRTY_REV.load(Ordering::Acquire)
+}
+
+/// Revision for one account, so a window can reload only panes of the
+/// account that changed.
+#[allow(dead_code)] // windows still poll the global revision until wired
+pub fn dirty_revision_for(account: &str) -> u64 {
+    let id = canonical(account);
+    let global = GLOBAL_DIRTY_REV.load(Ordering::Acquire);
+    let per_account = DIRTY_ACCOUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(a, _)| a == &id)
+        .map_or(0, |(_, rev)| *rev);
+    per_account.max(global)
 }
 
 // ---------------------------------------------------------------- listing
@@ -947,6 +1001,20 @@ pub fn run_fetch(job: &Job, path: &Path) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+/// Whether a sibling cached copy still owns this `.stamp` note.
+fn stamp_has_copy(stamp: &Path) -> bool {
+    let Some(dir) = stamp.parent() else { return false };
+    let Ok(items) = std::fs::read_dir(dir) else { return false };
+    items.flatten().any(|item| {
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        if is_stamp(&name) || !item.file_type().is_ok_and(|t| t.is_file()) {
+            return false;
+        }
+        stamp_path(&item.path()) == stamp
+    })
+}
+
 /// Removes cached files not touched for a week (once per run, in the
 /// background). Edited copies stay.
 fn prune_cache_once() {
@@ -980,8 +1048,13 @@ fn prune_cache(root: &Path, limit: Duration) {
                 Ok(_) if !opened || name.ends_with(".part") => {
                     let _ = std::fs::remove_file(&p);
                 }
-                // The note goes with its file.
-                Ok(_) if is_stamp(&name) => {}
+                // The note goes with its file; an old note whose copy is
+                // gone is cleaned up too.
+                Ok(_) if is_stamp(&name) => {
+                    if old(&p) && !stamp_has_copy(&p) {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
                 Ok(_) if name.contains(EDITS_MARK) => {}
                 // The file has the time of the server, the note that of the
                 // last use.
@@ -1149,6 +1222,7 @@ pub fn clip_clear() {
 /// Progress: `step(Some(name))` runs before an item (false
 /// = stop here, reported as cancelled), `step(None)` after it was deleted.
 pub fn delete_paths_with(paths: &[PathBuf], step: &dyn Fn(Option<&str>) -> bool) -> Result<(), String> {
+    let mut touched = Vec::new();
     let result = (|| {
         // The keychain is read once per account, not once per item.
         let mut profs: HashMap<String, CloudProfile> = HashMap::new();
@@ -1158,6 +1232,9 @@ pub fn delete_paths_with(paths: &[PathBuf], step: &dyn Fn(Option<&str>) -> bool)
                 profs.insert(key.clone(), profile(&key)?);
             }
             let prof = profs[&key].clone();
+            if !touched.contains(&prof.id) {
+                touched.push(prof.id.clone());
+            }
             let name = folderfox_cloud::split_rel(&rel).1.to_string();
             if !step(Some(&name)) {
                 return Err(tr("отменено").to_string());
@@ -1168,7 +1245,7 @@ pub fn delete_paths_with(paths: &[PathBuf], step: &dyn Fn(Option<&str>) -> bool)
         }
         Ok(())
     })();
-    mark_dirty();
+    mark_dirty_accounts(&touched);
     result
 }
 
@@ -1182,7 +1259,7 @@ pub fn rename_path(path: &Path, new_name: &str) -> Result<(), String> {
     let result = resolve_entry(&prof, &rel)
         .and_then(|entry| folderfox_cloud::rename(&prof, &entry, new_name))
         .map_err(|e| describe_err(&e));
-    mark_dirty();
+    mark_dirty_accounts(std::slice::from_ref(&prof.id));
     result
 }
 
@@ -1194,7 +1271,7 @@ pub fn new_folder(dir: &Path, name: &str) -> Result<(), String> {
     let (key, rel) = parse(dir).ok_or_else(|| tr("Некорректный адрес облака").to_string())?;
     let prof = profile(&key)?;
     let result = folderfox_cloud::mkdir(&prof, &rel, name).map_err(|e| describe_err(&e));
-    mark_dirty();
+    mark_dirty_accounts(std::slice::from_ref(&prof.id));
     result
 }
 
@@ -1382,6 +1459,17 @@ fn same_remote(src_acc: &str, src_rel: &str, dest_acc: &str, dest_rel: &str, nam
     src_acc == dest_acc && src_rel.trim_matches('/') == join_rel(dest_rel, name)
 }
 
+/// Remote directory listing as exact name -> is-folder. Remote names are
+/// case-sensitive, unlike local Windows names.
+fn folder_names(entries: impl IntoIterator<Item = RemoteEntry>) -> HashMap<String, bool> {
+    entries.into_iter().map(|e| (e.name, e.is_dir)).collect()
+}
+
+/// Whether an exact remote name is present in a folder listing.
+fn folder_kind(names: &HashMap<String, bool>, name: &str) -> Option<bool> {
+    names.get(name).copied()
+}
+
 enum Src {
     Local(PathBuf),
     Remote { acc: String, entry: RemoteEntry },
@@ -1396,7 +1484,8 @@ struct Ctx<'a> {
     job: &'a Job,
     moving: bool,
     profiles: Option<folderfox_cloud::CloudProfiles>,
-    /// Names (lowercased) with is-folder known to exist in a cloud folder.
+    /// Exact remote names with is-folder known to exist in a cloud folder
+    /// (remote paths are case-sensitive: `Docs` and `docs` differ).
     names: HashMap<(String, String), HashMap<String, bool>>,
     /// Something was left behind: source folders must stay.
     skipped: bool,
@@ -1438,7 +1527,7 @@ impl Ctx<'_> {
             let mut map = HashMap::new();
             if (prof.kind != CloudKind::Immich || rel == "Albums")
                 && let Some(list) = folderfox_cloud::list_existing(&prof, rel).map_err(|e| describe_err(&e))? {
-                    map.extend(list.into_iter().map(|e| (e.name.to_lowercase(), e.is_dir)));
+                    map.extend(folder_names(list));
                 }
             self.names.insert(key.clone(), map);
         }
@@ -1550,14 +1639,14 @@ impl Ctx<'_> {
                 }
             }
             Place::Remote { acc, rel } => {
-                match self.existing(acc, rel)?.get(&name.to_lowercase()).copied() {
+                match folder_kind(self.existing(acc, rel)?, name) {
                     Some(true) => return Ok(()),
                     Some(false) => return Err(trf("«{}» уже существует и это не папка", &[&name])),
                     None => {}
                 }
                 let prof = self.prof(acc)?;
                 folderfox_cloud::mkdir(&prof, rel, name).map_err(|e| format!("{name}: {}", describe_err(&e)))?;
-                self.existing(acc, rel)?.insert(name.to_lowercase(), true);
+                self.existing(acc, rel)?.insert(name.to_string(), true);
                 self.names.insert((acc.clone(), join_rel(rel, name)), HashMap::new());
                 Ok(())
             }
@@ -1610,7 +1699,7 @@ impl Ctx<'_> {
         // None: free; Some(is_folder): taken.
         let taken: Option<bool> = match to {
             Place::Local(dir) => std::fs::symlink_metadata(dir.join(name)).ok().map(|m| m.is_dir()),
-            Place::Remote { acc, rel } => self.existing(acc, rel)?.get(&name.to_lowercase()).copied(),
+            Place::Remote { acc, rel } => folder_kind(self.existing(acc, rel)?, name),
         };
         if same {
             target = self.free_name(to, name)?;
@@ -1672,7 +1761,7 @@ impl Ctx<'_> {
             self.verify_upload(&acc, &rel, &target, len).map_err(|e| format!("{name}: {e}"))?;
         }
         if let Place::Remote { acc, rel } = to {
-            self.existing(acc, rel)?.insert(target.to_lowercase(), false);
+            self.existing(acc, rel)?.insert(target, false);
         }
         job.done_files.fetch_add(1, Ordering::Relaxed);
         if self.moving {
@@ -1728,7 +1817,7 @@ impl Ctx<'_> {
             self.job.done_files.fetch_add(1, Ordering::Relaxed);
             return Ok(true);
         }
-        if self.existing(dacc, drel)?.contains_key(&name.to_lowercase()) {
+        if self.existing(dacc, drel)?.contains_key(&name) {
             return Ok(false);
         }
         *self.job.current.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
@@ -1737,7 +1826,7 @@ impl Ctx<'_> {
             Err(e) if folderfox_cloud::is_unsupported(&e) => return Ok(false),
             Err(e) => return Err(format!("{name}: {}", describe_err(&e))),
         }
-        self.existing(dacc, drel)?.insert(name.to_lowercase(), entry.is_dir);
+        self.existing(dacc, drel)?.insert(name.to_string(), entry.is_dir);
         self.job.done_files.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
@@ -1748,7 +1837,7 @@ impl Ctx<'_> {
             Place::Local(dir) => unique_name(|n| std::fs::symlink_metadata(dir.join(n)).is_ok(), name),
             Place::Remote { acc, rel } => {
                 let taken = self.existing(acc, rel)?.clone();
-                unique_name(|n| taken.contains_key(&n.to_lowercase()), name)
+                unique_name(|n| taken.contains_key(n), name)
             }
         })
     }
@@ -1787,7 +1876,16 @@ impl Ctx<'_> {
 /// Copies or moves between local folders and clouds as the job's work.
 pub fn run_transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
     let result = transfer(job, sources, dest);
-    mark_dirty();
+    let mut touched = Vec::new();
+    for p in sources.iter().map(|p| p.as_path()).chain(std::iter::once(dest)) {
+        if let Some((acc, _)) = parse(p) {
+            let id = canonical(&acc);
+            if !touched.contains(&id) {
+                touched.push(id);
+            }
+        }
+    }
+    mark_dirty_accounts(&touched);
     result
 }
 
@@ -2217,6 +2315,60 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&edited).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(&aside).unwrap(), "three");
         assert!(recent.exists(), "opened a moment ago, though the file itself is old");
+    }
+
+    #[test]
+    fn remote_folder_names_are_case_sensitive() {
+        let entry = |name: &str, is_dir: bool| RemoteEntry {
+            name: name.into(),
+            rel_path: name.into(),
+            is_dir,
+            size: 0,
+            modified_unix: None,
+            remote_id: None,
+            thumbnail_url: None,
+            parent_id: None,
+            media: None,
+        };
+        let names = folder_names([entry("Docs", true), entry("readme.txt", false)]);
+        assert_eq!(folder_kind(&names, "Docs"), Some(true));
+        assert_eq!(folder_kind(&names, "readme.txt"), Some(false));
+        assert_eq!(folder_kind(&names, "docs"), None, "case-sensitive server names");
+        assert_eq!(folder_kind(&names, "README.txt"), None);
+        // Free-name lookup must not think `docs` collides with `Docs`.
+        let taken = folder_names([entry("Docs", true)]);
+        assert_eq!(unique_name(|n| taken.contains_key(n), "docs"), "docs");
+        assert_eq!(unique_name(|n| taken.contains_key(n), "Docs"), "Docs (2)");
+        let taken = folder_names([entry("A.txt", false)]);
+        assert_eq!(unique_name(|n| taken.contains_key(n), "a.txt"), "a.txt");
+    }
+
+    #[test]
+    fn pruning_removes_old_orphaned_stamps() {
+        let d = tempfile::tempdir().unwrap();
+        let (root, week) = (d.path(), Duration::from_secs(7 * 24 * 3600));
+        let sub = root.join("acc");
+        std::fs::create_dir_all(&sub).unwrap();
+        let long_ago = SystemTime::now() - week * 3;
+        // A stamp whose copy disappeared long ago.
+        let orphan = stamp_path(&sub.join("gone~1.txt"));
+        std::fs::write(&orphan, "1 100").unwrap();
+        set_time(&orphan, long_ago);
+        // A recent orphan is still kept until it is old too.
+        let recent_orphan = stamp_path(&sub.join("recent~1.txt"));
+        std::fs::write(&recent_orphan, "1 100").unwrap();
+        // An edited copy keeps its (old) note.
+        let edited = sub.join("edited~1.txt");
+        publish_copy(&downloaded(&sub, "one", 1000), &edited, true).unwrap();
+        edit(&edited, "two");
+        let edited_stamp = stamp_path(&edited);
+        set_time(&edited_stamp, long_ago);
+
+        prune_cache(root, week);
+        assert!(!orphan.exists(), "old orphaned stamp was not removed");
+        assert!(recent_orphan.exists(), "recent stamp must stay");
+        assert!(edited.exists(), "edited copy must stay");
+        assert!(edited_stamp.exists(), "stamp of an existing copy must stay");
     }
 
     #[test]

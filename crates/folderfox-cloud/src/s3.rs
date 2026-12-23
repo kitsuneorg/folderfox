@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{KeyInit as _, Mac as _};
 use quick_xml::Reader;
@@ -170,8 +170,13 @@ fn agent() -> &'static ureq::Agent {
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
-            .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(120)))
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            // No overall deadline: large uploads/downloads stream with idle
+            // per-read/per-write timeouts instead.
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
             .build()
             .new_agent()
     })

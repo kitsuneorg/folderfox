@@ -2966,6 +2966,13 @@ impl FilePane {
         self.forward.iter().rev().take(HISTORY_MENU_MAX).cloned().collect()
     }
 
+    /// Back / Forward of a saved session, nearest first like
+    /// `back_history` and `forward_history` give them.
+    pub fn restore_history(&mut self, back: &[PathBuf], forward: &[PathBuf]) {
+        self.back = back.iter().rev().cloned().collect();
+        self.forward = forward.iter().rev().cloned().collect();
+    }
+
     /// Jumps `steps` entries back in history, preserving the exact stack
     /// semantics of repeated `go_back` (skipped folders become Forward).
     pub fn jump_back(&mut self, steps: usize, cx: &mut Context<Self>) {

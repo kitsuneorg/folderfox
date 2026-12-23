@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 
 pub const MIN_PANE_RATIO: f32 = 0.15;
 pub const MAX_PANE_RATIO: f32 = 0.85;
+/// Splits inside each other. Keeps a saved tree far from the nesting limit of
+/// the JSON reader (128), past which the whole session would not load.
+pub const MAX_SPLIT_DEPTH: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitAxis {
@@ -50,23 +53,60 @@ impl SplitNode {
         }
     }
 
-    /// Splits the leaf `target_id` along `axis`, introducing `new_id`.
+    /// Splits the leaf `target_id` along `axis`, introducing `new_id` after it.
     pub fn split_pane(&mut self, target_id: u64, new_id: u64, axis: SplitAxis) -> bool {
+        self.split_pane_at(target_id, new_id, axis, false)
+    }
+
+    /// Like [`Self::split_pane`]; with `before` the new leaf comes first (left
+    /// or top). False, with the tree unchanged, when there is no such leaf,
+    /// `new_id` is taken or the leaf is [`MAX_SPLIT_DEPTH`] splits deep.
+    pub fn split_pane_at(&mut self, target_id: u64, new_id: u64, axis: SplitAxis, before: bool) -> bool {
+        !self.contains(new_id) && self.split_leaf(target_id, new_id, axis, before, MAX_SPLIT_DEPTH)
+    }
+
+    fn split_leaf(&mut self, target_id: u64, new_id: u64, axis: SplitAxis, before: bool, depth_left: usize) -> bool {
         match self {
-            Self::Pane { id } if *id == target_id => {
+            Self::Pane { id } if *id == target_id && depth_left > 0 => {
+                let (first, second) = if before { (new_id, target_id) } else { (target_id, new_id) };
                 *self = Self::Split {
                     axis,
                     ratio: 0.5,
-                    first: Box::new(Self::Pane { id: target_id }),
-                    second: Box::new(Self::Pane { id: new_id }),
+                    first: Box::new(Self::Pane { id: first }),
+                    second: Box::new(Self::Pane { id: second }),
                 };
                 true
             }
             Self::Pane { .. } => false,
             Self::Split { first, second, .. } => {
-                first.split_pane(target_id, new_id, axis)
-                    || second.split_pane(target_id, new_id, axis)
+                let depth_left = depth_left.saturating_sub(1);
+                first.split_leaf(target_id, new_id, axis, before, depth_left)
+                    || second.split_leaf(target_id, new_id, axis, before, depth_left)
             }
+        }
+    }
+
+    pub fn contains(&self, target_id: u64) -> bool {
+        match self {
+            Self::Pane { id } => *id == target_id,
+            Self::Split { first, second, .. } => first.contains(target_id) || second.contains(target_id),
+        }
+    }
+
+    /// The first leaf in tree order (leftmost / topmost).
+    pub fn first_id(&self) -> u64 {
+        match self {
+            Self::Pane { id } => *id,
+            Self::Split { first, .. } => first.first_id(),
+        }
+    }
+
+    /// The most panes next to each other in any row of the layout.
+    pub fn columns(&self) -> usize {
+        match self {
+            Self::Pane { .. } => 1,
+            Self::Split { axis: SplitAxis::Horizontal, first, second, .. } => first.columns() + second.columns(),
+            Self::Split { axis: SplitAxis::Vertical, first, second, .. } => first.columns().max(second.columns()),
         }
     }
 
@@ -92,7 +132,7 @@ impl SplitNode {
     /// so zero-width/zero-height panels can never occur.
     pub fn clamp_ratios(&mut self) {
         if let Self::Split { ratio, first, second, .. } = self {
-            *ratio = ratio.clamp(MIN_PANE_RATIO, MAX_PANE_RATIO);
+            *ratio = if ratio.is_nan() { 0.5 } else { ratio.clamp(MIN_PANE_RATIO, MAX_PANE_RATIO) };
             first.clamp_ratios();
             second.clamp_ratios();
         }
@@ -145,5 +185,60 @@ mod tests {
         if let SplitNode::Split { ratio, .. } = tree {
             assert_eq!(ratio, MIN_PANE_RATIO);
         }
+    }
+    fn ids(tree: &SplitNode) -> Vec<u64> {
+        let mut out = Vec::new();
+        tree.pane_ids(&mut out);
+        out
+    }
+
+    #[test]
+    fn split_before_or_after_the_target() {
+        let mut tree = SplitNode::single(1);
+        assert!(tree.split_pane_at(1, 2, SplitAxis::Horizontal, true));
+        assert_eq!((ids(&tree), tree.first_id()), (vec![2, 1], 2));
+        assert!(tree.split_pane_at(1, 3, SplitAxis::Vertical, false));
+        assert_eq!(ids(&tree), [2, 1, 3]);
+
+        let before = tree.clone();
+        assert!(!tree.split_pane(9, 4, SplitAxis::Vertical), "no such leaf");
+        assert!(!tree.split_pane(1, 3, SplitAxis::Vertical), "the id is taken");
+        assert_eq!(tree, before);
+    }
+
+    #[test]
+    fn closing_each_leaf_collapses_its_split() {
+        let mut full = SplitNode::from_dual(1, Some(2));
+        full.split_pane(2, 3, SplitAxis::Vertical);
+        for (gone, left) in [(1, [2, 3]), (2, [1, 3]), (3, [1, 2])] {
+            let mut tree = full.clone();
+            assert!(tree.close_pane(gone));
+            assert_eq!(ids(&tree), left);
+            assert!(!tree.contains(gone) && !tree.close_pane(gone));
+        }
+        assert!(!SplitNode::single(1).close_pane(1), "the last leaf stays");
+    }
+
+    #[test]
+    fn columns_count_only_side_by_side_panes() {
+        assert_eq!(SplitNode::single(1).columns(), 1);
+        let mut tree = SplitNode::from_dual(1, Some(2));
+        assert_eq!(tree.columns(), 2);
+        tree.split_pane(2, 3, SplitAxis::Vertical);
+        assert_eq!(tree.columns(), 2);
+        tree.split_pane(3, 4, SplitAxis::Horizontal);
+        assert_eq!(tree.columns(), 3);
+    }
+
+    #[test]
+    fn depth_is_limited_and_the_deepest_tree_survives_json() {
+        let mut tree = SplitNode::single(1);
+        let mut id = 1;
+        while tree.split_pane(id, id + 1, SplitAxis::Horizontal) {
+            id += 1;
+        }
+        assert_eq!(id as usize, MAX_SPLIT_DEPTH + 1);
+        let json = serde_json::to_string(&tree).unwrap();
+        assert_eq!(serde_json::from_str::<SplitNode>(&json).unwrap(), tree);
     }
 }

@@ -1933,6 +1933,13 @@ fn copy_file_via_checked(
         // read-only file.
         #[cfg(windows)]
         set_writable(&part);
+        // A caller retries after AlreadyExists by copying the file again, so a
+        // discarded partial attempt must not keep counting toward progress.
+        if e.kind() == std::io::ErrorKind::AlreadyExists && bytes_copied > 0 {
+            let _ = job.done_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |done| {
+                Some(done.saturating_sub(bytes_copied))
+            });
+        }
         // Said when the partial copy could not be removed either.
         if std::fs::remove_file(&part).is_err() && std::fs::symlink_metadata(&part).is_ok() {
             return Err(std::io::Error::new(e.kind(), format!("{e}; {} {}", tr("неполная копия осталась:"), part.display())));
@@ -2357,6 +2364,30 @@ mod copy_collision_tests {
         }
         #[cfg(windows)]
         set_writable(&part);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn retry_after_already_exists_does_not_count_bytes_twice() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("ff-retry-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let from = d.join("from.bin");
+        let to = d.join("to.bin");
+        std::fs::write(&from, b"12345").unwrap();
+        std::fs::write(&to, b"old").unwrap();
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&from), d.clone());
+        job.total_bytes.store(5, Ordering::Relaxed);
+        let mut buf = [0u8; 32];
+        // First tries hit an existing target and must roll the attempt's bytes back.
+        let err = copy_file_checked(&job, &from, &to, &mut buf, None).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(job.done_bytes.load(Ordering::Relaxed), 0, "failed attempt must not count");
+        // The retry copies to a free name and counts exactly the file's bytes once.
+        let retry = d.join("to (2).bin");
+        copy_file_checked(&job, &from, &retry, &mut buf, None).unwrap();
+        assert_eq!(job.done_bytes.load(Ordering::Relaxed), 5);
+        assert_eq!(std::fs::read(&retry).unwrap(), b"12345");
         std::fs::remove_dir_all(d).unwrap();
     }
 }

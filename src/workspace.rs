@@ -29,8 +29,12 @@ use crate::pane::{self, DraggedFiles, FilePane, PaneEvent};
 use crate::keymap;
 use crate::preview::Preview;
 use crate::settings::SettingsView;
-use crate::session::{self, NamedWorkspace, Session, SessionTab};
+use crate::session::{self, NamedWorkspace, Session, SessionLayout, SessionTab};
 use crate::tree::FolderTree;
+
+#[path = "workspace_split.rs"]
+mod split;
+use split::{PaneId, SplitLayout, TabPanes};
 
 gpui_kit::actions!(
     folderfox,
@@ -154,161 +158,6 @@ struct Place {
     label: SharedString,
     path: PathBuf,
     icon: Lucide,
-}
-
-/// Arbitrary nested horizontal/vertical split layout for a single tab,
-/// backed by `folderfox_core::split_tree::SplitNode`.
-struct SplitLayout {
-    tree: folderfox_core::split_tree::SplitNode,
-    panes: std::collections::HashMap<u64, Entity<FilePane>>,
-    active_id: u64,
-    /// Panes that were active before `active_id`, the latest one last.
-    recent: Vec<u64>,
-    next_id: u64,
-}
-
-impl SplitLayout {
-    fn from_tab(left: Entity<FilePane>, right: Option<Entity<FilePane>>, right_active: bool) -> Self {
-        let mut panes = std::collections::HashMap::new();
-        panes.insert(1, left);
-        let (tree, active_id, next_id) = match right {
-            Some(r) => {
-                panes.insert(2, r);
-                (
-                    folderfox_core::split_tree::SplitNode::from_dual(1, Some(2)),
-                    if right_active { 2 } else { 1 },
-                    3,
-                )
-            }
-            None => (folderfox_core::split_tree::SplitNode::single(1), 1, 2),
-        };
-        Self { tree, panes, active_id, recent: Vec::new(), next_id }
-    }
-
-    fn active_pane(&self) -> Option<&Entity<FilePane>> {
-        self.panes.get(&self.active_id).or_else(|| self.ids().iter().find_map(|id| self.panes.get(id)))
-    }
-
-    /// Pane ids in tree order (left to right, top to bottom).
-    fn ids(&self) -> Vec<u64> {
-        let mut ids = Vec::new();
-        self.tree.pane_ids(&mut ids);
-        ids
-    }
-
-    /// The id of a pane of this layout.
-    fn id_of(&self, pane: EntityId) -> Option<u64> {
-        self.panes.iter().find(|(_, p)| p.entity_id() == pane).map(|(&id, _)| id)
-    }
-
-    /// Makes `id` the active pane. False when it is already or is not here.
-    fn set_active(&mut self, id: u64) -> bool {
-        if self.active_id == id || !self.panes.contains_key(&id) {
-            return false;
-        }
-        self.recent = split_recent(&self.recent, self.active_id, id);
-        self.active_id = id;
-        true
-    }
-
-    /// The "other" pane (target of F5/F6): see `split_other`.
-    fn other_pane(&self) -> Option<&Entity<FilePane>> {
-        self.panes.get(&split_other(&self.ids(), &self.recent, self.active_id)?)
-    }
-
-    /// Removes a pane; when it was the active one, the "other" one takes over.
-    fn close(&mut self, id: u64) -> bool {
-        let next = split_other(&self.ids(), &self.recent, id);
-        if !self.tree.close_pane(id) {
-            return false;
-        }
-        self.panes.remove(&id);
-        if self.active_id == id
-            && let Some(next) = next
-        {
-            self.active_id = next;
-        }
-        let active = self.active_id;
-        self.recent.retain(|&r| r != id && r != active);
-        true
-    }
-}
-
-/// History of active panes after going from `from` to `to`.
-fn split_recent(recent: &[u64], from: u64, to: u64) -> Vec<u64> {
-    recent.iter().copied().filter(|&id| id != from && id != to).chain([from]).collect()
-}
-
-/// The pane next to work with `active`: the one that was active last, else
-/// the next one in tree order (the one before for the last pane).
-fn split_other(ids: &[u64], recent: &[u64], active: u64) -> Option<u64> {
-    if let Some(&id) = recent.iter().rev().find(|&&id| id != active && ids.contains(&id)) {
-        return Some(id);
-    }
-    let Some(pos) = ids.iter().position(|&id| id == active) else { return ids.first().copied() };
-    ids.get(pos + 1).or_else(|| ids.get(pos.checked_sub(1)?)).copied()
-}
-
-/// One tab: a pane, plus a second one in dual mode or an arbitrary nested split tree.
-struct TabPanes {
-    left: Entity<FilePane>,
-    right: Option<Entity<FilePane>>,
-    right_active: bool,
-    split: Option<SplitLayout>,
-    pinned: bool,
-    custom_title: Option<String>,
-}
-
-impl TabPanes {
-    fn active(&self) -> &Entity<FilePane> {
-        if let Some(split) = &self.split
-            && let Some(p) = split.active_pane()
-        {
-            return p;
-        }
-        match &self.right {
-            Some(right) if self.right_active => right,
-            _ => &self.left,
-        }
-    }
-
-    fn inactive(&self) -> Option<&Entity<FilePane>> {
-        if let Some(split) = &self.split {
-            return split.other_pane();
-        }
-        let right = self.right.as_ref()?;
-        Some(if self.right_active { &self.left } else { right })
-    }
-
-    fn display_title(&self, cx: &App) -> String {
-        if let Some(custom) = self.custom_title.as_deref().filter(|s| !s.trim().is_empty()) {
-            return custom.to_string();
-        }
-        if let Some(split) = &self.split {
-            let mut titles = Vec::new();
-            let mut stack = vec![&split.tree];
-            while let Some(node) = stack.pop() {
-                match node {
-                    folderfox_core::split_tree::SplitNode::Pane { id } => {
-                        if let Some(p) = split.panes.get(id) {
-                            titles.push(p.read(cx).title());
-                        }
-                    }
-                    folderfox_core::split_tree::SplitNode::Split { first, second, .. } => {
-                        stack.push(second);
-                        stack.push(first);
-                    }
-                }
-            }
-            if !titles.is_empty() {
-                return titles.join(" | ");
-            }
-        }
-        match &self.right {
-            Some(right) => format!("{} | {}", self.left.read(cx).title(), right.read(cx).title()),
-            None => self.left.read(cx).title(),
-        }
-    }
 }
 
 /// Maximum number of visible file rows offered as Hop mode targets.
@@ -460,12 +309,13 @@ struct WorkspacesModal {
     _sub: Subscription,
 }
 
-/// One tab to open: a folder (and the other pane's folder when split).
+/// One tab to open: a folder, or all panes of a split tab.
 #[derive(Clone, Debug, Default)]
 pub struct TabSpec {
+    /// The folder; the first pane's when there is a `layout`.
     pub left: PathBuf,
-    pub right: Option<PathBuf>,
-    pub right_active: bool,
+    /// The panes of a copied, moved or closed tab.
+    pub layout: Option<SessionLayout>,
     /// File to put the cursor on once the folder is listed.
     pub select: Option<String>,
     pub pinned: bool,
@@ -475,6 +325,16 @@ pub struct TabSpec {
 impl TabSpec {
     fn folder(path: PathBuf) -> Self {
         Self { left: path, ..Self::default() }
+    }
+
+    /// The tab as it is now, for another window or to open it again.
+    fn of_tab(tab: &TabPanes, cx: &App) -> Self {
+        Self {
+            left: tab.layout.first().read(cx).path.clone(),
+            layout: Some(tab.saved_layout(cx)),
+            custom_title: tab.custom_title.clone(),
+            ..Self::default()
+        }
     }
 }
 
@@ -600,7 +460,8 @@ pub struct Workspace {
     recent_net: Vec<PathBuf>,
     sidebar_w: f32,
     preview_w: f32,
-    /// Left pane share in dual mode.
+    /// Left pane share a new pair of panes starts with. The share shown is the
+    /// one in the split tree of the tab; dragging the divider sets both.
     split: f32,
     /// Divider being dragged: which, mouse position at start, value at start.
     dragging: Option<(Splitter, f32, f32)>,
@@ -1214,8 +1075,7 @@ impl Workspace {
     fn home_visible(&self, cx: &App) -> bool {
         let mut panes: Vec<&Entity<FilePane>> = Vec::new();
         if let Some(tab) = self.tabs.get(self.active) {
-            panes.push(&tab.left);
-            panes.extend(tab.right.as_ref());
+            panes.extend(tab.layout.all_panes());
         }
         if self.per_pane {
             for side in 0..2 {
@@ -1403,18 +1263,12 @@ impl Workspace {
                 self.side_active[side] = saved.side_active[side].min(self.side_tabs[side].len() - 1);
             }
             self.per_pane = true;
-            self.tabs = vec![TabPanes {
-                left: self.side_tabs[0][self.side_active[0]].clone(),
-                right: Some(self.side_tabs[1][self.side_active[1]].clone()),
-                right_active: saved.tabs.get(saved.active).is_some_and(|t| t.right_active),
-                split: None,
-                pinned: false,
-                custom_title: None,
-            }];
             self.restore_rest(&saved, window, cx);
+            self.show_sides(saved.tabs.get(saved.active).is_some_and(|t| t.right_active));
             self.activate(0, window, cx);
             return;
         }
+        let ratio = saved.split.unwrap_or(0.5);
         for tab in saved.tabs.clone() {
             let (zoom, sort_col, sort_desc) = (tab.zoom_level(), tab.sort_col, tab.sort_desc);
             let view = match tab.view.as_deref() {
@@ -1423,10 +1277,7 @@ impl Workspace {
                 Some(v) if v.starts_with("timeline") => Some(crate::pane::ViewMode::Timeline),
                 _ => None,
             };
-            self.add_tab(restore_session_path(tab.left), window, cx);
-            let ix = self.tabs.len() - 1;
-            self.tabs[ix].pinned = tab.pinned;
-            self.tabs[ix].custom_title = tab.custom_title.filter(|s| !s.trim().is_empty());
+            let layout = self.open_layout(&tab.layout_or_pair(ratio), restore_session_path, window, cx);
             let apply_view = |pane: &Entity<FilePane>, cx: &mut Context<Self>| {
                 if zoom.is_some() || sort_col.is_some() || view.is_some() {
                     pane.update(cx, |p, cx| {
@@ -1440,14 +1291,15 @@ impl Workspace {
                     });
                 }
             };
-            apply_view(&self.tabs[ix].left.clone(), cx);
-            if let Some(right) = tab.right {
-                self.open_right(ix, restore_session_path(right), window, cx);
-                if let Some(rpane) = self.tabs[ix].right.clone() {
-                    apply_view(&rpane, cx);
-                }
-                self.tabs[ix].right_active = tab.right_active;
+            for pane in layout.all_panes() {
+                apply_view(pane, cx);
             }
+            self.tabs.push(TabPanes {
+                layout,
+                pinned: tab.pinned,
+                custom_title: tab.custom_title.filter(|s| !s.trim().is_empty()),
+            });
+            self.activate(self.tabs.len() - 1, window, cx);
         }
         self.restore_rest(&saved, window, cx);
         self.activate(saved.active, window, cx);
@@ -1579,42 +1431,26 @@ impl Workspace {
                     Self::apply_saved_tab_view(pane, tab, cx);
                 }
             }
-            self.sync_sides();
-            if let Some(tab) = self.tabs.first_mut() {
-                tab.right_active = saved.tabs.get(saved.active).is_some_and(|t| t.right_active) && tab.right.is_some();
-            }
+            self.show_sides(saved.tabs.get(saved.active).is_some_and(|t| t.right_active));
             self.forget_closed_panes();
             self.activate(0, window, cx);
             return;
         }
 
         for tab in &saved.tabs {
-            let left = self.new_pane(existing(tab.left.clone()), window, cx);
-            Self::apply_saved_tab_view(&left, tab, cx);
-            let right = tab.right.as_ref().map(|right_path| {
-                let pane = self.new_pane(existing(right_path.clone()), window, cx);
-                Self::apply_saved_tab_view(&pane, tab, cx);
-                pane
-            });
+            let layout = self.open_layout(&tab.layout_or_pair(self.split), existing, window, cx);
+            for pane in layout.all_panes() {
+                Self::apply_saved_tab_view(pane, tab, cx);
+            }
             self.tabs.push(TabPanes {
-                left,
-                right,
-                right_active: tab.right_active,
-                split: None,
+                layout,
                 pinned: tab.pinned,
                 custom_title: tab.custom_title.clone().filter(|s| !s.trim().is_empty()),
             });
         }
         if self.tabs.is_empty() {
             let pane = self.new_pane(start_path(), window, cx);
-            self.tabs.push(TabPanes {
-                left: pane,
-                right: None,
-                right_active: false,
-                split: None,
-                pinned: false,
-                custom_title: None,
-            });
+            self.tabs.push(TabPanes::new(SplitLayout::single(pane)));
         }
         self.forget_closed_panes();
         let active = saved.active.min(self.tabs.len().saturating_sub(1));
@@ -1662,7 +1498,7 @@ impl Workspace {
         // Same layout rules as `render`: a narrow window folds the sidebar to
         // the rail, where the pinned rows are not visible.
         let width = f32::from(window.viewport_size().width) / crate::ui::scale();
-        let lists = if self.tabs.get(self.active).is_some_and(|t| t.right.is_some()) { 2. } else { 1. };
+        let lists = self.tabs.get(self.active).map_or(1, |t| t.layout.columns()) as f32;
         let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
         let preview_right = self.preview.is_some() && !self.preview_bottom;
         let preview_w = if preview_right { self.preview_w + SPLITTER_W } else { 0. };
@@ -2167,14 +2003,8 @@ impl Workspace {
             }
         };
         for t in &self.tabs {
-            push(t.left.clone());
-            if let Some(right) = &t.right {
-                push(right.clone());
-            }
-            if let Some(split) = &t.split {
-                for p in split.panes.values() {
-                    push(p.clone());
-                }
+            for p in t.layout.all_panes() {
+                push(p.clone());
             }
         }
         for side in &self.side_tabs {
@@ -2285,8 +2115,9 @@ impl Workspace {
         crate::dupes::open(dir, reveal, on_changed, window, cx);
     }
 
-    /// Marks entries that differ between the two panes and selects in each
-    /// what the other lacks or has older (F5 then copies them across).
+    /// Marks entries that differ between the active and the other pane and
+    /// selects in each what the other lacks or has older (F5 then copies them
+    /// across).
     fn on_compare(&mut self, _: &ComparePanes, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &self.tabs[self.active];
         let Some(right) = tab.right.clone() else {
@@ -2369,7 +2200,8 @@ impl Workspace {
                     SessionTab {
                         left: t.left.read(cx).path.clone(),
                         right: t.right.as_ref().map(|r| r.read(cx).path.clone()),
-                        right_active: t.right_active,
+                        right_active: t.right.as_ref() == Some(t.active()),
+                        layout: Some(t.saved_layout(cx)),
                         zoom: Some(crate::pane::zoom_to_old(p.zoom())),
                         zoom_f: Some(p.zoom()),
                         sort_col: Some(sort_col),
@@ -2425,9 +2257,19 @@ impl Workspace {
         }));
     }
 
-    fn open_right(&mut self, ix: usize, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let right = self.new_pane(path, window, cx);
-        self.tabs[ix].right = Some(right);
+    /// Opens the panes of a saved layout; `path_of` may replace a folder.
+    fn open_layout(
+        &mut self,
+        saved: &SessionLayout,
+        path_of: impl Fn(PathBuf) -> PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SplitLayout<Entity<FilePane>> {
+        SplitLayout::from_saved(saved, |p| {
+            let pane = self.new_pane(path_of(p.path.clone()), window, cx);
+            pane.update(cx, |pane, _| pane.restore_history(&p.back, &p.forward));
+            pane
+        })
     }
 
     /// Drops the subscriptions of panes no tab holds any more.
@@ -2594,10 +2436,8 @@ impl Workspace {
     /// The user went into the pane `id` of the open tab (a click or the focus).
     fn mark_active(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let split_changed = tab.split.as_mut().is_some_and(|s| s.id_of(id).is_some_and(|leaf| s.set_active(leaf)));
-        let right_active = tab.right.as_ref().is_some_and(|r| r.entity_id() == id);
-        if split_changed || right_active != tab.right_active {
-            tab.right_active = right_active;
+        let Some(leaf) = tab.layout.find(|p| p.entity_id() == id) else { return };
+        if tab.layout.set_active(leaf) {
             self.update_preview(cx);
             self.schedule_save(cx);
             // Forced: on a click the address bar may still hold the focus.
@@ -2611,22 +2451,25 @@ impl Workspace {
         self.add_tab(path, window, cx);
     }
 
-    /// Opens one tab as described (both panes when split, cursor on a file).
+    /// Opens one tab as described (all its panes, cursor on a file).
     fn open_spec(&mut self, spec: TabSpec, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_tab(spec.left, window, cx);
+        match &spec.layout {
+            Some(saved) if !self.per_pane => {
+                let layout = self.open_layout(saved, |p| p, window, cx);
+                self.tabs.push(TabPanes::new(layout));
+                self.activate(self.tabs.len() - 1, window, cx);
+            }
+            _ => self.add_tab(spec.left, window, cx),
+        }
         if self.per_pane {
             return;
         }
-        let ix = self.tabs.len() - 1;
+        let tab = &mut self.tabs[self.active];
+        tab.pinned = spec.pinned;
+        tab.custom_title = spec.custom_title;
         if let Some(name) = spec.select {
-            self.tabs[ix].left.update(cx, |p, _| p.select_name(name));
+            tab.active().update(cx, |p, _| p.select_name(name));
         }
-        if let Some(right) = spec.right {
-            self.open_right(ix, right, window, cx);
-            self.tabs[ix].right_active = spec.right_active;
-        }
-        self.tabs[ix].pinned = spec.pinned;
-        self.tabs[ix].custom_title = spec.custom_title;
     }
 
     /// Moves a tab into a window of its own and closes it here. A window's
@@ -2648,15 +2491,7 @@ impl Workspace {
             if ix >= self.tabs.len() {
                 return;
             }
-            let t = &self.tabs[ix];
-            let spec = TabSpec {
-                left: t.left.read(cx).path.clone(),
-                right: t.right.as_ref().map(|r| r.read(cx).path.clone()),
-                right_active: t.right_active,
-                select: None,
-                pinned: false,
-                custom_title: t.custom_title.clone(),
-            };
+            let spec = TabSpec::of_tab(&self.tabs[ix], cx);
             if self.tabs.len() > 1 {
                 self.close_tab(ix, window, cx);
             }
@@ -2683,10 +2518,10 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let active = self.tabs[self.active].left.entity_id();
+        let active = self.tabs[self.active].layout.first().entity_id();
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
-        self.active = self.tabs.iter().position(|t| t.left.entity_id() == active).unwrap_or(0);
+        self.active = self.tabs.iter().position(|t| t.layout.first().entity_id() == active).unwrap_or(0);
         self.schedule_save(cx);
         cx.notify();
     }
@@ -2950,13 +2785,13 @@ impl Workspace {
         }
         let now_pinned = !self.tabs[ix].pinned;
         self.tabs[ix].pinned = now_pinned;
-        let active_id = self.tabs.get(self.active).map(|t| t.left.entity_id());
+        let active_id = self.tabs.get(self.active).map(|t| t.layout.first().entity_id());
         let tab = self.tabs.remove(ix);
         let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
         let target = if now_pinned { pinned_count } else { pinned_count };
         self.tabs.insert(target, tab);
         if let Some(id) = active_id
-            && let Some(pos) = self.tabs.iter().position(|t| t.left.entity_id() == id)
+            && let Some(pos) = self.tabs.iter().position(|t| t.layout.first().entity_id() == id)
         {
             self.active = pos;
         }
@@ -3094,18 +2929,11 @@ impl Workspace {
 
     fn duplicate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else { return };
-        let spec = TabSpec {
-            left: tab.left.read(cx).path.clone(),
-            right: tab.right.as_ref().map(|r| r.read(cx).path.clone()),
-            right_active: tab.right_active,
-            select: None,
-            pinned: false,
-            custom_title: tab.custom_title.clone(),
-        };
         if self.per_pane {
-            let path = if spec.right_active { spec.right.unwrap_or(spec.left) } else { spec.left };
+            let path = tab.active().read(cx).path.clone();
             self.add_tab(path, window, cx);
         } else {
+            let spec = TabSpec::of_tab(tab, cx);
             self.open_spec(spec, window, cx);
         }
     }
@@ -3114,23 +2942,15 @@ impl Workspace {
         if self.per_pane || self.tabs.len() <= 1 || keep >= self.tabs.len() {
             return;
         }
-        let keep_id = self.tabs[keep].left.entity_id();
+        let keep_id = self.tabs[keep].layout.first().entity_id();
         for i in (0..self.tabs.len()).rev() {
             if i != keep && !self.tabs[i].pinned {
                 let removed = self.tabs.remove(i);
-                let spec = TabSpec {
-                    left: removed.left.read(cx).path.clone(),
-                    right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
-                    right_active: removed.right_active,
-                    select: None,
-                    pinned: false,
-                    custom_title: removed.custom_title,
-                };
-                self.push_closed_tab(spec);
+                self.push_closed_tab(TabSpec::of_tab(&removed, cx));
             }
         }
         self.forget_closed_panes();
-        let next = self.tabs.iter().position(|t| t.left.entity_id() == keep_id).unwrap_or(0);
+        let next = self.tabs.iter().position(|t| t.layout.first().entity_id() == keep_id).unwrap_or(0);
         self.activate(next, window, cx);
     }
 
@@ -3141,15 +2961,7 @@ impl Workspace {
         for i in (ix + 1..self.tabs.len()).rev() {
             if !self.tabs[i].pinned {
                 let removed = self.tabs.remove(i);
-                let spec = TabSpec {
-                    left: removed.left.read(cx).path.clone(),
-                    right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
-                    right_active: removed.right_active,
-                    select: None,
-                    pinned: false,
-                    custom_title: removed.custom_title,
-                };
-                self.push_closed_tab(spec);
+                self.push_closed_tab(TabSpec::of_tab(&removed, cx));
             }
         }
         self.forget_closed_panes();
@@ -3172,7 +2984,7 @@ impl Workspace {
         if self.per_pane || self.tabs.len() <= 1 {
             return;
         }
-        let active_id = self.tabs[self.active].left.entity_id();
+        let active_id = self.tabs[self.active].layout.first().entity_id();
         let mut seen = std::collections::HashSet::new();
         let mut keep = vec![true; self.tabs.len()];
         // Pinned tabs and the active tab always stay; among unpinned duplicates keep the first.
@@ -3194,24 +3006,17 @@ impl Workspace {
         for i in (0..self.tabs.len()).rev() {
             if !keep[i] {
                 let removed = self.tabs.remove(i);
-                let spec = TabSpec {
-                    left: removed.left.read(cx).path.clone(),
-                    right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
-                    right_active: removed.right_active,
-                    select: None,
-                    pinned: false,
-                    custom_title: removed.custom_title,
-                };
-                self.push_closed_tab(spec);
+                self.push_closed_tab(TabSpec::of_tab(&removed, cx));
             }
         }
         self.forget_closed_panes();
-        let next = self.tabs.iter().position(|t| t.left.entity_id() == active_id).unwrap_or(0);
+        let next = self.tabs.iter().position(|t| t.layout.first().entity_id() == active_id).unwrap_or(0);
         self.activate(next, window, cx);
     }
 
     /// Splits the active pane in the current tab along `axis` (Horizontal = side-by-side,
-    /// Vertical = stacked), opening `path` in the newly created leaf. Supports arbitrary nesting.
+    /// Vertical = stacked), opening `path` in the newly created leaf. False when the window has
+    /// tabs on each side or the pane is nested too deep to split.
     pub(crate) fn split_active_pane(
         &mut self,
         axis: folderfox_core::split_tree::SplitAxis,
@@ -3219,87 +3024,39 @@ impl Workspace {
         first_side: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.per_pane {
-            return;
+            return false;
         }
         let new_pane = self.new_pane(path, window, cx);
-        let tab = &mut self.tabs[self.active];
-        if tab.split.is_none() {
-            let left = tab.left.clone();
-            let right = tab.right.clone();
-            let ra = tab.right_active;
-            tab.split = Some(SplitLayout::from_tab(left, right, ra));
-        }
-        if let Some(split) = tab.split.as_mut() {
-            let target_id = split.active_id;
-            let new_id = split.next_id;
-            split.next_id += 1;
-            if split.tree.split_pane(target_id, new_id, axis) {
-                if first_side {
-                    swap_split_children(&mut split.tree, target_id, new_id);
-                }
-                split.panes.insert(new_id, new_pane.clone());
-                split.set_active(new_id);
-            }
-        }
-        new_pane.update(cx, |p, cx| p.focus(window, cx));
-        let active = self.active;
-        self.activate(active, window, cx);
-        cx.notify();
+        let layout = &mut self.tabs[self.active].layout;
+        let Some(id) = layout.split(layout.active_id(), axis, new_pane, first_side) else {
+            self.forget_closed_panes();
+            return false;
+        };
+        layout.set_dual_ratio(self.split);
+        layout.set_active(id);
+        self.activate(self.active, window, cx);
+        true
     }
 
-    fn activate_split_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = {
-            let tab = &mut self.tabs[self.active];
-            let Some(split) = tab.split.as_mut() else { return };
-            if !split.panes.contains_key(&id) {
-                return;
-            }
-            split.set_active(id);
-            split.panes.get(&id).cloned()
-        };
-        if let Some(pane) = pane {
-            pane.update(cx, |p, cx| p.focus(window, cx));
-            let active = self.active;
-            self.activate(active, window, cx);
-            cx.notify();
+    fn activate_split_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = &mut self.tabs[self.active].layout;
+        if layout.get(id).is_some() {
+            layout.set_active(id);
+            self.activate(self.active, window, cx);
         }
     }
 
-    fn close_split_pane(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let remaining_pane = {
-            let tab = &mut self.tabs[self.active];
-            let Some(split) = tab.split.as_mut() else { return };
-            if split.panes.len() <= 1 {
-                return;
-            }
-            if split.close(id) {
-                if split.panes.len() == 1 {
-                    let sole = split.panes.values().next().cloned();
-                    tab.split = None;
-                    if let Some(p) = sole {
-                        tab.left = p.clone();
-                        tab.right = None;
-                        tab.right_active = false;
-                        Some(p)
-                    } else {
-                        None
-                    }
-                } else {
-                    split.active_pane().cloned()
-                }
-            } else {
-                None
-            }
-        };
+    /// Closes one pane of the open tab; the last one stays.
+    fn close_split_pane(&mut self, id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        // With tabs on each side both sides always have a pane.
+        if self.per_pane || !self.tabs[self.active].layout.close(id) {
+            return;
+        }
         self.forget_closed_panes();
-        if let Some(p) = remaining_pane {
-            p.update(cx, |p, cx| p.focus(window, cx));
-            let active = self.active;
-            self.activate(active, window, cx);
-        }
-        cx.notify();
+        self.activate(self.active, window, cx);
+        self.force_sync_address(window, cx);
     }
 
     fn drop_tab_into_split(
@@ -3315,13 +3072,12 @@ impl Workspace {
         }
         let path = self.tabs[dragged_ix].active().read(cx).path.clone();
         let should_close = dragged_ix != self.active && self.tabs.len() > 1 && !self.tabs[dragged_ix].pinned;
-        self.split_active_pane(axis, path, first_side, window, cx);
-        if should_close {
-            let active_id = self.tabs[self.active].left.entity_id();
+        if self.split_active_pane(axis, path, first_side, window, cx) && should_close {
+            let active_id = self.tabs[self.active].layout.first().entity_id();
             if dragged_ix < self.tabs.len() {
                 self.tabs.remove(dragged_ix);
                 self.forget_closed_panes();
-                self.active = self.tabs.iter().position(|t| t.left.entity_id() == active_id).unwrap_or(0);
+                self.active = self.tabs.iter().position(|t| t.layout.first().entity_id() == active_id).unwrap_or(0);
             }
         }
         cx.notify();
@@ -3343,18 +3099,12 @@ impl Workspace {
     }
 
     fn on_swap_panes(&mut self, _: &SwapPanes, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs[self.active].right.is_none() {
-            return;
-        }
         if self.per_pane {
             self.side_tabs.swap(0, 1);
             self.side_active.swap(0, 1);
             self.sync_sides();
-        } else {
-            let tab = &mut self.tabs[self.active];
-            if let Some(right) = tab.right.as_mut() {
-                std::mem::swap(&mut tab.left, right);
-            }
+        } else if !self.tabs[self.active].layout.swap() {
+            return;
         }
         self.focus_active(window, cx);
         self.force_sync_address(window, cx);
@@ -3365,11 +3115,10 @@ impl Workspace {
 
     fn on_sync_other_pane(&mut self, _: &SyncOtherPane, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.pane().read(cx).path.clone();
-        if self.tabs[self.active].right.is_none() {
+        if !self.tabs[self.active].layout.is_split() {
             self.on_toggle_dual(&ToggleDual, window, cx);
         }
-        let tab = &self.tabs[self.active];
-        let Some(other) = (if tab.right_active { Some(tab.left.clone()) } else { tab.right.clone() }) else { return };
+        let Some(other) = self.tabs[self.active].inactive().cloned() else { return };
         other.update(cx, |p, cx| p.navigate(path, window, cx));
         self.schedule_save(cx);
         cx.notify();
@@ -3385,11 +3134,10 @@ impl Workspace {
                 .map(|e| p.entry_path(e))
                 .unwrap_or_else(|| p.path.clone())
         };
-        if self.tabs[self.active].right.is_none() {
+        if !self.tabs[self.active].layout.is_split() {
             self.on_toggle_dual(&ToggleDual, window, cx);
         }
-        let tab = &self.tabs[self.active];
-        let Some(other) = (if tab.right_active { Some(tab.left.clone()) } else { tab.right.clone() }) else { return };
+        let Some(other) = self.tabs[self.active].inactive().cloned() else { return };
         other.update(cx, |p, cx| p.navigate(target, window, cx));
         self.schedule_save(cx);
         cx.notify();
@@ -3405,30 +3153,29 @@ impl Workspace {
             self.activate(0, window, cx);
             return;
         }
-        self.tabs.push(TabPanes { left: pane, right: None, right_active: false, split: None, pinned: false, custom_title: None });
+        self.tabs.push(TabPanes::new(SplitLayout::single(pane)));
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
     /// 0 = left, 1 = right.
     fn active_side(&self) -> usize {
-        usize::from(self.tabs[self.active].right_active)
+        usize::from(self.tabs[self.active].layout.right_active())
     }
 
     /// Per-pane tabs: shows the open tab of each side.
     fn sync_sides(&mut self) {
+        self.show_sides(self.tabs.get(self.active).is_some_and(|t| t.layout.right_active()));
+    }
+
+    /// Like `sync_sides`, and says which side is the active one.
+    fn show_sides(&mut self, right_active: bool) {
         if self.side_tabs[0].is_empty() || self.side_tabs[1].is_empty() {
             return;
         }
-        let right_active = self.tabs.get(self.active).is_some_and(|t| t.right_active);
         let pick = |side: &Vec<Entity<FilePane>>, ix: usize| side[ix.min(side.len().saturating_sub(1))].clone();
-        self.tabs = vec![TabPanes {
-            left: pick(&self.side_tabs[0], self.side_active[0]),
-            right: Some(pick(&self.side_tabs[1], self.side_active[1])),
-            right_active,
-            split: None,
-            pinned: false,
-            custom_title: None,
-        }];
+        let left = pick(&self.side_tabs[0], self.side_active[0]);
+        let right = pick(&self.side_tabs[1], self.side_active[1]);
+        self.tabs = vec![TabPanes::new(SplitLayout::dual(left, right, right_active, self.split))];
         self.active = 0;
     }
 
@@ -3438,37 +3185,37 @@ impl Workspace {
             return;
         }
         if on {
-            // Every tab's left pane goes left, right panes go right.
+            // Every tab's first pane goes left, all others go right.
             let current = self.active;
-            let lefts: Vec<_> = self.tabs.iter().map(|t| t.left.clone()).collect();
-            let mut rights: Vec<_> = self.tabs.iter().filter_map(|t| t.right.clone()).collect();
-            let right_ix = self.tabs[..current].iter().filter(|t| t.right.is_some()).count();
-            let had_right = self.tabs[current].right.is_some();
+            let lefts: Vec<_> = self.tabs.iter().map(|t| t.layout.first().clone()).collect();
+            let mut rights: Vec<_> =
+                self.tabs.iter().flat_map(|t| t.layout.all_panes().into_iter().skip(1).cloned()).collect();
+            // On the right: the active pane, or the one it works with.
+            let tab = &self.tabs[current];
+            let shown = if tab.layout.right_active() { Some(tab.active().clone()) } else { tab.inactive().cloned() };
+            let right_ix = rights.iter().position(|p| Some(p) == shown.as_ref()).unwrap_or(0);
             if rights.is_empty() {
-                let path = self.tabs[current].left.read(cx).path.clone();
+                let path = self.tabs[current].layout.first().read(cx).path.clone();
                 rights.push(self.new_pane(path, window, cx));
             }
             self.side_tabs = [lefts, rights];
-            self.side_active = [current, if had_right { right_ix } else { 0 }];
+            self.side_active = [current, right_ix];
             self.per_pane = true;
             self.sync_sides();
         } else {
             // Tab i pairs the i-th left and right panes.
             let [lefts, rights] = std::mem::take(&mut self.side_tabs);
-            let right_active = self.tabs[0].right_active;
+            let right_active = self.tabs[0].layout.right_active();
             let n = lefts.len().max(rights.len());
             let (mut l, mut r) = (lefts.into_iter(), rights.into_iter());
+            let active = self.side_active[0].min(n.saturating_sub(1));
             let mut tabs = Vec::new();
-            for _ in 0..n {
-                match (l.next(), r.next()) {
-                    (Some(left), right) => tabs.push(TabPanes { left, right, right_active: false, split: None, pinned: false, custom_title: None }),
-                    (None, Some(left)) => tabs.push(TabPanes { left, right: None, right_active: false, split: None, pinned: false, custom_title: None }),
-                    (None, None) => {}
-                }
-            }
-            let active = self.side_active[0].min(tabs.len().saturating_sub(1));
-            if let Some(t) = tabs.get_mut(active) {
-                t.right_active = right_active && t.right.is_some();
+            for ix in 0..n {
+                tabs.push(TabPanes::new(match (l.next(), r.next()) {
+                    (Some(left), Some(right)) => SplitLayout::dual(left, right, right_active && ix == active, self.split),
+                    (Some(only), None) | (None, Some(only)) => SplitLayout::single(only),
+                    (None, None) => break,
+                }));
             }
             self.tabs = tabs;
             self.active = active;
@@ -3482,8 +3229,7 @@ impl Workspace {
     /// Per-pane tabs: opens tab `ix` of `side`.
     fn activate_side(&mut self, side: usize, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.side_active[side] = ix.min(self.side_tabs[side].len().saturating_sub(1));
-        self.sync_sides();
-        self.tabs[0].right_active = side == 1;
+        self.show_sides(side == 1);
         self.activate(0, window, cx);
     }
 
@@ -3511,20 +3257,22 @@ impl Workspace {
         pane.update(cx, |pane, cx| pane.focus(window, cx));
     }
 
+    /// One pane <-> two side by side. A tab with more panes goes back to one.
     fn on_toggle_dual(&mut self, _: &ToggleDual, window: &mut Window, cx: &mut Context<Self>) {
         if self.per_pane {
             // One pane again: back to tabs for the whole window first.
             self.set_per_pane(false, window, cx);
         }
         let ix = self.active;
-        if self.tabs[ix].right.is_some() {
-            let tab = &mut self.tabs[ix];
-            tab.right = None;
-            tab.right_active = false;
+        if self.tabs[ix].layout.is_split() {
+            self.tabs[ix].layout.keep_first();
             self.forget_closed_panes();
         } else {
-            let path = self.tabs[ix].left.read(cx).path.clone();
-            self.open_right(ix, path, window, cx);
+            let path = self.pane().read(cx).path.clone();
+            let pane = self.new_pane(path, window, cx);
+            let layout = &mut self.tabs[ix].layout;
+            layout.split(layout.active_id(), folderfox_core::split_tree::SplitAxis::Horizontal, pane, false);
+            layout.set_dual_ratio(self.split);
         }
         self.schedule_save(cx);
         self.focus_active(window, cx);
@@ -3532,10 +3280,9 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The next pane in tree order (the other one of two).
     fn on_switch_side(&mut self, _: &SwitchSide, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = &mut self.tabs[self.active];
-        if tab.right.is_some() {
-            tab.right_active = !tab.right_active;
+        if self.tabs[self.active].layout.next(true) {
             self.update_preview(cx);
             self.schedule_save(cx);
             self.focus_active(window, cx);
@@ -3600,15 +3347,7 @@ impl Workspace {
             return;
         }
         let removed = self.tabs.remove(ix);
-        let spec = TabSpec {
-            left: removed.left.read(cx).path.clone(),
-            right: removed.right.as_ref().map(|r| r.read(cx).path.clone()),
-            right_active: removed.right_active,
-            select: None,
-            pinned: false,
-            custom_title: removed.custom_title,
-        };
-        self.push_closed_tab(spec);
+        self.push_closed_tab(TabSpec::of_tab(&removed, cx));
         self.forget_closed_panes();
         let next = if self.active > ix || self.active == self.tabs.len() {
             self.active.saturating_sub(1)
@@ -4130,20 +3869,19 @@ impl Workspace {
     }
 
     /// Cycles keyboard focus predictably across visible UI regions (`Ctrl+F6` / `Ctrl+Shift+F6`):
-    /// Sidebar -> Left Pane -> Right Pane (if dual) -> Preview (if open) -> Address bar.
+    /// Sidebar -> every pane in tree order -> Preview (if open) -> Address bar.
     fn cycle_focus_region(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Region {
             Sidebar,
-            LeftPane,
-            RightPane,
+            Pane(PaneId),
             Preview,
             Address,
         }
         let ui = crate::settings::General::get(cx).ui;
         let width = f32::from(window.viewport_size().width) / crate::ui::scale();
         let tab = &self.tabs[self.active];
-        let lists = if tab.right.is_some() { 2. } else { 1. };
+        let lists = tab.layout.columns() as f32;
         let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
         let sidebar_on = ui.show_sidebar && !self.focus_mode;
         let preview_right = self.preview.is_some() && !self.preview_bottom;
@@ -4155,10 +3893,7 @@ impl Workspace {
         if sidebar_on && !effective_rail {
             regions.push(Region::Sidebar);
         }
-        regions.push(Region::LeftPane);
-        if tab.right.is_some() {
-            regions.push(Region::RightPane);
-        }
+        regions.extend(tab.layout.ids().into_iter().map(Region::Pane));
         if self.preview.is_some() && !self.focus_mode {
             regions.push(Region::Preview);
         }
@@ -4166,8 +3901,7 @@ impl Workspace {
 
         let cur_ix = regions.iter().position(|r| match r {
             Region::Sidebar => self.sidebar_focus.is_focused(window),
-            Region::LeftPane => tab.left.read(cx).focus_handle().is_focused(window),
-            Region::RightPane => tab.right.as_ref().is_some_and(|p| p.read(cx).focus_handle().is_focused(window)),
+            Region::Pane(id) => tab.layout.get(*id).is_some_and(|p| p.read(cx).focus_handle().is_focused(window)),
             Region::Preview => self.preview.as_ref().is_some_and(|p| p.read(cx).focus_handle().is_focused(window)),
             Region::Address => self.address_editing && self.address.focus_handle(cx).is_focused(window),
         });
@@ -4181,14 +3915,8 @@ impl Workspace {
         }
         match target {
             Region::Sidebar => self.sidebar_focus.focus(window, cx),
-            Region::LeftPane => {
-                self.tabs[self.active].right_active = false;
-                self.focus_active(window, cx);
-                self.update_preview(cx);
-                self.force_sync_address(window, cx);
-            }
-            Region::RightPane => {
-                self.tabs[self.active].right_active = true;
+            Region::Pane(id) => {
+                self.tabs[self.active].layout.set_active(id);
                 self.focus_active(window, cx);
                 self.update_preview(cx);
                 self.force_sync_address(window, cx);
@@ -4745,7 +4473,7 @@ impl Workspace {
                         )
                     })
                     .with_animation(
-                        ("tab-in", tab.left.entity_id()),
+                        ("tab-in", tab.layout.first().entity_id()),
                         Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease),
                         move |d, t| {
                             if t >= 1. {
@@ -4822,7 +4550,7 @@ impl Workspace {
         let filter_visible = pane_ref.filter_open || !filter.read(cx).value().is_empty() || crate::settings::General::get(cx).fields_open;
         let current_path = pane_ref.path.clone();
         let search_title = pane_ref.is_search().then(|| pane_ref.title());
-        let dual = self.tabs[self.active].right.is_some();
+        let dual = self.tabs[self.active].layout.is_split();
         let previewing = self.preview.is_some();
         let fields_open = crate::settings::General::get(cx).fields_open;
         let search_visible = fields_open
@@ -5656,17 +5384,17 @@ impl Workspace {
     fn render_split_node(
         &self,
         node: &folderfox_core::split_tree::SplitNode,
-        split: &SplitLayout,
+        split: &SplitLayout<Entity<FilePane>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use folderfox_core::split_tree::{SplitAxis, SplitNode};
         match node {
             SplitNode::Pane { id } => {
                 let id = *id;
-                let Some(pane) = split.panes.get(&id) else {
+                let Some(pane) = split.get(id) else {
                     return div().flex_1().into_any_element();
                 };
-                let active = split.active_id == id;
+                let active = split.active_id() == id;
                 pane.update(cx, |p, cx| p.set_side_active(active, cx));
                 let title = pane.read(cx).title();
                 let theme = cx.theme();
@@ -5717,28 +5445,7 @@ impl Workspace {
                                     .text_color(if active { fg } else { muted })
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .id(("split-close", id as usize))
-                                    .role(Role::Button)
-                                    .aria_label(tr("Закрыть панель"))
-                                    .cursor_pointer()
-                                    .p(px(2.))
-                                    .rounded_sm()
-                                    .text_color(muted)
-                                    .hover(move |s| s.text_color(fg))
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(tr("Закрыть панель")).build(window, cx)
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.close_split_pane(id, window, cx);
-                                        }),
-                                    )
-                                    .child(Icon::new(Lucide::X).size(crate::ui::s(12.))),
-                            ),
+                            .child(self.render_pane_close(id, cx)),
                     )
                     .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().bg(crate::glass::files(cx)).child(view))
                     .into_any_element()
@@ -5767,6 +5474,31 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// The cross in the header of a pane of a split tab.
+    fn render_pane_close(&self, id: PaneId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (fg, muted) = (cx.theme().foreground, cx.theme().muted_foreground);
+        div()
+            .id(("split-close", id as usize))
+            .role(Role::Button)
+            .aria_label(tr("Закрыть панель"))
+            .cursor_pointer()
+            .p(px(2.))
+            .rounded_sm()
+            .text_color(muted)
+            .hover(move |s| s.text_color(fg))
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tr("Закрыть панель")).build(window, cx)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_split_pane(id, window, cx);
+                }),
+            )
+            .child(Icon::new(Lucide::X).size(crate::ui::s(12.)))
     }
 
     fn wrap_tab_split_drop_zones(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
@@ -5803,21 +5535,23 @@ impl Workspace {
     fn render_center(&self, cx: &mut Context<Self>) -> AnyElement {
         let _part = crate::perf::part("ws:center");
         let tab = &self.tabs[self.active];
-        if let Some(split) = &tab.split {
-            let tree_el = self.render_split_node(&split.tree, split, cx);
-            return self.wrap_tab_split_drop_zones(tree_el, cx);
-        }
-        let Some(right) = &tab.right else {
+        if !tab.layout.is_split() {
             // One pane is always the side copied from.
-            tab.left.update(cx, |pane, cx| pane.set_side_active(true, cx));
-            let view = self.pane_view(&tab.left, cx);
+            tab.active().update(cx, |pane, cx| pane.set_side_active(true, cx));
+            let view = self.pane_view(tab.active(), cx);
             let single = div().flex_1().min_w_0().h_full().overflow_hidden().bg(crate::glass::files(cx)).child(view).into_any_element();
             return self.wrap_tab_split_drop_zones(single, cx);
+        }
+        // Two panes side by side have a divider to drag and say which is the
+        // source; any other tree is drawn leaf by leaf.
+        let (Some(share), &[left, right]) = (tab.layout.dual_ratio(), tab.layout.ids().as_slice()) else {
+            let tree_el = self.render_split_node(tab.layout.tree(), &tab.layout, cx);
+            return self.wrap_tab_split_drop_zones(tree_el, cx);
         };
         let center_box = self.center_box.clone();
         // A saved 15/85 split may leave one side too narrow: each keeps
         // PANE_MIN_W while the two fit (the saved share stays).
-        let split = visible_split(self.split, f32::from(center_box.get().size.width) / crate::ui::scale());
+        let split = visible_split(share, f32::from(center_box.get().size.width) / crate::ui::scale());
         let dual = h_flex()
             .relative()
             .flex_1()
@@ -5830,7 +5564,7 @@ impl Workspace {
                     .min_w_0()
                     .flex_shrink_0()
                     .w(relative(split))
-                    .child(self.render_side(&tab.left, !tab.right_active, cx)),
+                    .child(self.render_side(left, cx)),
             )
             .child(self.render_splitter(Splitter::Dual, cx))
             .child(
@@ -5839,7 +5573,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(self.render_side(right, tab.right_active, cx)),
+                    .child(self.render_side(right, cx)),
             )
             .into_any_element();
         self.wrap_tab_split_drop_zones(dual, cx)
@@ -5956,9 +5690,7 @@ impl Workspace {
                 .icon(IconName::Plus)
                 .named_tooltip(tr("Новая вкладка"))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(tab) = this.tabs.first_mut() {
-                        tab.right_active = side == 1;
-                    }
+                    this.show_sides(side == 1);
                     this.on_new_tab(&NewTab, window, cx)
                 })),
         )
@@ -6013,7 +5745,7 @@ impl Workspace {
                             Splitter::Sidebar => this.sidebar_w = SIDEBAR_W,
                             Splitter::Preview => this.preview_w = PREVIEW_W,
                             Splitter::PreviewBottom => this.preview_h = PREVIEW_H,
-                            Splitter::Dual => this.split = 0.5,
+                            Splitter::Dual => this.set_dual_split(0.5),
                         }
                         this.dragging = None;
                         this.schedule_save(cx);
@@ -6026,7 +5758,7 @@ impl Workspace {
                                 f32::from(this.body_box.get().size.height) / crate::ui::scale(),
                                 this.per_pane,
                             ),
-                            Splitter::Dual => visible_split(this.split, f32::from(this.center_box.get().size.width) / crate::ui::scale()),
+                            Splitter::Dual => visible_split(this.tabs[this.active].layout.dual_ratio().unwrap_or(this.split), f32::from(this.center_box.get().size.width) / crate::ui::scale()),
                         };
                         let at = if which == Splitter::PreviewBottom { ev.position.y } else { ev.position.x };
                         this.dragging = Some((which, f32::from(at), value));
@@ -6034,6 +5766,14 @@ impl Workspace {
                     cx.notify();
                 }),
             )
+    }
+
+    /// The left pane's share, the same in every tab with two panes side by side.
+    fn set_dual_split(&mut self, share: f32) {
+        self.split = share;
+        for tab in &mut self.tabs {
+            tab.layout.set_dual_ratio(share);
+        }
     }
 
     fn on_drag_splitter(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -6066,7 +5806,7 @@ impl Workspace {
                 // The share at the grab plus the pointer's way over the
                 // measured width of the two panes; limits after that.
                 let center = f32::from(self.center_box.get().size.width).max(1.);
-                self.split = (start + (x - start_x) / center).clamp(0.15, 0.85);
+                self.set_dual_split((start + (x - start_x) / center).clamp(0.15, 0.85));
             }
         }
         cx.notify()
@@ -6086,7 +5826,10 @@ impl Workspace {
     }
 
     /// One side in dual mode: path strip (classic highlight or Canvas-First 2px top accent bar).
-    fn render_side(&self, pane: &Entity<FilePane>, active: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_side(&self, id: PaneId, cx: &mut Context<Self>) -> AnyElement {
+        let layout = &self.tabs[self.active].layout;
+        let Some(pane) = layout.get(id) else { return div().into_any_element() };
+        let (active, side) = (layout.active_id() == id, usize::from(layout.first() != pane));
         let theme = cx.theme();
         let (border, fg, muted, primary, bg) = (
             theme.border,
@@ -6118,7 +5861,6 @@ impl Workspace {
             }
         };
         let target = pane.clone();
-        let side = usize::from(self.tabs[self.active].right.as_ref() == Some(pane));
         pane.update(cx, |pane, cx| pane.set_side_active(active, cx));
         let view = self.pane_view(pane, cx);
         v_flex()
@@ -6152,11 +5894,13 @@ impl Workspace {
                             .text_color(if active { primary } else { muted })
                             .child(if active { tr("● источник") } else { tr("цель F5/F6") }),
                     )
+                    .when(!self.per_pane, |d| d.child(self.render_pane_close(id, cx)))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         target.update(cx, |pane, cx| pane.focus(window, cx));
                     }),
             )
             .child(div().flex_1().min_h_0().overflow_hidden().child(view))
+            .into_any_element()
     }
 }
 
@@ -6330,9 +6074,8 @@ impl Render for Workspace {
                 this.split_active_pane(folderfox_core::split_tree::SplitAxis::Vertical, path, false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseSplitPane, window, cx| {
-                if let Some(id) = this.tabs[this.active].split.as_ref().map(|s| s.active_id) {
-                    this.close_split_pane(id, window, cx);
-                }
+                let id = this.tabs[this.active].layout.active_id();
+                this.close_split_pane(id, window, cx);
             }))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -6543,7 +6286,7 @@ impl Render for Workspace {
                 // preview moves under the lists; both only for as long as the
                 // window is that narrow, the saved choices stay.
                 let width = f32::from(window.viewport_size().width) / crate::ui::scale();
-                let lists = if self.tabs[self.active].right.is_some() { 2. } else { 1. };
+                let lists = self.tabs[self.active].layout.columns() as f32;
                 let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
                 let vertical_tabs = ui.tab_style == "vertical" && !self.per_pane;
                 let sidebar = ui.show_sidebar && !focus;
@@ -7011,20 +6754,6 @@ impl Render for Workspace {
             .child(canvas(|_, _, _| {}, |_, _, _, _| crate::perf::painted()).absolute().size_0());
         // Linux: client-side frame (shadow and resize edges); no-op elsewhere.
         gpui_kit::component::window_border().child(root)
-    }
-}
-
-/// Swaps `first` and `second` inside the `Split` node whose children are `a` and `b`.
-fn swap_split_children(node: &mut folderfox_core::split_tree::SplitNode, a: u64, b: u64) {
-    use folderfox_core::split_tree::SplitNode;
-    if let SplitNode::Split { first, second, .. } = node {
-        let is_pair = matches!((first.as_ref(), second.as_ref()), (SplitNode::Pane { id: x }, SplitNode::Pane { id: y }) if (*x == a && *y == b) || (*x == b && *y == a));
-        if is_pair {
-            std::mem::swap(first, second);
-            return;
-        }
-        swap_split_children(first, a, b);
-        swap_split_children(second, a, b);
     }
 }
 
@@ -8231,7 +7960,7 @@ pub fn api_state(cx: &mut App) -> serde_json::Value {
                     "active": i == active_ix,
                     "path": p.path.to_string_lossy(),
                     "title": p.title(),
-                    "dual": t.right.is_some(),
+                    "dual": t.layout.is_split(),
                 })
             })
             .collect();
@@ -9118,19 +8847,6 @@ mod split_active_tests {
     use core::prelude::v1::test;
     use folderfox_core::split_tree::SplitAxis;
 
-    #[test]
-    fn the_other_pane_is_the_last_active_one_else_a_neighbour() {
-        let ids = [1, 3, 2, 4];
-        assert_eq!(split_other(&ids, &[], 1), Some(3), "the next one in tree order");
-        assert_eq!(split_other(&ids, &[], 4), Some(2), "the last pane has the one before");
-        assert_eq!(split_other(&ids, &[1, 2], 4), Some(2), "the latest one in the history");
-        assert_eq!(split_other(&ids, &[1, 9], 4), Some(1), "closed panes do not count");
-        assert_eq!(split_other(&[1], &[], 1), None);
-        // 1 → 2 → 3 → 2: every pane is there once and never the active one.
-        let recent = split_recent(&split_recent(&split_recent(&[], 1, 2), 2, 3), 3, 2);
-        assert_eq!(recent, [1, 3]);
-    }
-
     #[::gpui::test]
     fn clicking_a_row_in_a_nested_split_makes_its_pane_active(cx: &mut ::gpui::TestAppContext) {
         crate::test_support::init_app(cx);
@@ -9158,8 +8874,7 @@ mod split_active_tests {
             vcx.run_until_parked();
         }
         let panes: Vec<Entity<FilePane>> = ws.read_with(vcx, |ws, _| {
-            let split = ws.tabs[ws.active].split.as_ref().unwrap();
-            split.ids().iter().map(|id| split.panes[id].clone()).collect()
+            ws.tabs[ws.active].layout.all_panes().into_iter().cloned().collect()
         });
         let [a, b, c] = panes.as_slice() else { panic!("three panes") };
         for p in &panes {
@@ -9207,9 +8922,169 @@ mod split_active_tests {
         assert_eq!(state(vcx), (c.clone(), b.clone(), dir("c")));
 
         // Closing the active pane goes back to the one active before it.
-        let id = ws.read_with(vcx, |ws, _| ws.tabs[ws.active].split.as_ref().unwrap().active_id);
+        let id = ws.read_with(vcx, |ws, _| ws.tabs[ws.active].layout.active_id());
         vcx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_split_pane(id, window, cx)));
         vcx.run_until_parked();
         assert_eq!(state(vcx), (b.clone(), a.clone(), dir("b")));
+    }
+    /// A window whose only tab shows `a | (b / c)`, `c` active.
+    fn three_panes<'a>(
+        root: &Path,
+        cx: &'a mut ::gpui::TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut ::gpui::VisualTestContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        for name in ["a", "b", "c", "d"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let (ws_slot, first) = (slot.clone(), root.join("a"));
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::build(Some(vec![TabSpec::folder(first)]), window, cx));
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1600.), px(900.)));
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        for (name, axis) in [("b", SplitAxis::Horizontal), ("c", SplitAxis::Vertical)] {
+            let dir = root.join(name);
+            vcx.update(|window, cx| ws.update(cx, |ws, cx| assert!(ws.split_active_pane(axis, dir, false, window, cx))));
+            vcx.run_until_parked();
+        }
+        (ws, vcx)
+    }
+
+    /// The folders shown in the open tab in tree order, and the active one.
+    fn shown(ws: &Entity<Workspace>, vcx: &mut ::gpui::VisualTestContext) -> (String, String) {
+        ws.read_with(vcx, |ws, cx| {
+            let name = |p: &Entity<FilePane>| fs::display_name(&p.read(cx).path);
+            let tab = &ws.tabs[ws.active];
+            assert!(tab.layout.all_panes().iter().all(|p| ws.pane_subs.contains_key(&p.entity_id())));
+            assert_eq!(ws.pane_subs.len(), ws.all_panes().len(), "subscriptions of closed panes are dropped");
+            (tab.layout.all_panes().into_iter().map(name).collect(), name(tab.active()))
+        })
+    }
+
+    fn act(
+        ws: &Entity<Workspace>,
+        vcx: &mut ::gpui::VisualTestContext,
+        f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>),
+    ) -> (String, String) {
+        vcx.update(|window, cx| ws.update(cx, |ws, cx| f(ws, window, cx)));
+        vcx.run_until_parked();
+        shown(ws, vcx)
+    }
+
+    fn is(panes: &str, active: &str) -> (String, String) {
+        (panes.into(), active.into())
+    }
+
+    #[::gpui::test]
+    fn commands_work_with_three_panes(cx: &mut ::gpui::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = three_panes(root.path(), cx);
+        assert_eq!(shown(&ws, vcx), is("abc", "c"));
+
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.on_switch_side(&SwitchSide, w, cx)), is("abc", "a"));
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.on_switch_side(&SwitchSide, w, cx)), is("abc", "b"));
+        // The other one is `a`, active before.
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.on_swap_panes(&SwapPanes, w, cx)), is("bac", "a"));
+
+        // A copy of the tab has the same three panes and is on its own.
+        let copy = act(&ws, vcx, |ws, w, cx| ws.duplicate_tab(ws.active, w, cx));
+        assert_eq!(copy, is("bac", "a"));
+        ws.read_with(vcx, |ws, _| assert_eq!((ws.tabs.len(), ws.active, ws.all_panes().len()), (2, 1, 6)));
+        // Closed and opened again.
+        act(&ws, vcx, |ws, w, cx| ws.close_tab(1, w, cx));
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.on_reopen_tab(&ReopenTab, w, cx)), is("bac", "a"));
+        act(&ws, vcx, |ws, w, cx| ws.close_tab(1, w, cx));
+
+        // The first pane is closed: nothing holds it any more.
+        let first = ws.read_with(vcx, |ws, _| ws.tabs[0].layout.first().downgrade());
+        let id = ws.read_with(vcx, |ws, _| ws.tabs[0].layout.ids()[0]);
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.close_split_pane(id, w, cx)), is("ac", "a"));
+        assert!(first.upgrade().is_none(), "the closed pane is still held");
+
+        // The other pane goes to the folder of the active one.
+        let (panes, _) = act(&ws, vcx, |ws, w, cx| ws.on_sync_other_pane(&SyncOtherPane, w, cx));
+        assert_eq!(panes, "aa");
+        // Off and on again.
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.on_toggle_dual(&ToggleDual, w, cx)), is("a", "a"));
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.on_toggle_dual(&ToggleDual, w, cx)), is("aa", "a"));
+        // The command closes a pane of a pair too, but never the last one.
+        for _ in 0..2 {
+            let end = act(&ws, vcx, |ws, w, cx| ws.close_split_pane(ws.tabs[ws.active].layout.active_id(), w, cx));
+            assert_eq!(end, is("a", "a"));
+        }
+    }
+
+    #[::gpui::test]
+    fn focus_regions_and_tabs_on_each_side_with_three_panes(cx: &mut ::gpui::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = three_panes(root.path(), cx);
+        act(&ws, vcx, |ws, w, cx| {
+            let id = ws.tabs[0].layout.ids()[0];
+            ws.activate_split_pane(id, w, cx);
+        });
+        for next in ["b", "c"] {
+            assert_eq!(act(&ws, vcx, |ws, w, cx| ws.cycle_focus_region(true, w, cx)), is("abc", next));
+        }
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.cycle_focus_region(false, w, cx)), is("abc", "b"));
+
+        // Tabs on each side: the first pane left, the rest right; the active one stays shown.
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.set_per_pane(true, w, cx)), is("ab", "b"));
+        ws.read_with(vcx, |ws, _| assert_eq!(ws.side_tabs.each_ref().map(Vec::len), [1, 2]));
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.on_swap_panes(&SwapPanes, w, cx)), is("ba", "a"));
+        let id = ws.read_with(vcx, |ws, _| ws.tabs[0].layout.active_id());
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.close_split_pane(id, w, cx)), is("ba", "a"), "a side always has a pane");
+        act(&ws, vcx, |ws, w, cx| ws.set_per_pane(false, w, cx));
+        ws.read_with(vcx, |ws, _| assert_eq!((ws.tabs.len(), ws.all_panes().len()), (2, 3)));
+    }
+
+    #[::gpui::test]
+    fn session_brings_the_split_tree_back(cx: &mut ::gpui::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = three_panes(root.path(), cx);
+        let dir = root.path().join("d");
+        act(&ws, vcx, |ws, w, cx| ws.navigate(dir, w, cx));
+        let saved = ws.read_with(vcx, |ws, cx| ws.session(cx));
+        let text = serde_json::to_string(&saved).unwrap();
+        let saved: Session = serde_json::from_str(&text).unwrap();
+        // What an older build opens: the active pane and the one it works with.
+        let name = |p: &Path| fs::display_name(p);
+        let tab = &saved.tabs[0];
+        assert_eq!((name(&tab.left), tab.right.as_deref().map(name), tab.right_active), ("b".into(), Some("d".into()), true));
+
+        let again = saved.clone();
+        let restored = act(&ws, vcx, |ws, w, cx| {
+            ws.tabs.clear();
+            ws.restore_saved(again, w, cx);
+            ws.forget_closed_panes();
+        });
+        assert_eq!(restored, is("abd", "d"));
+        ws.read_with(vcx, |ws, cx| {
+            let now = ws.session(cx).tabs[0].layout.clone().unwrap();
+            let old = saved.tabs[0].layout.clone().unwrap();
+            assert_eq!(now, old, "folders, shares and Back / Forward");
+            assert_eq!(ws.tabs[0].layout.columns(), 2);
+        });
+
+        // A named workspace is the same thing under a name.
+        let named = ws.read_with(vcx, |ws, cx| ws.capture_named_workspace("w", cx));
+        assert_eq!(act(&ws, vcx, |ws, w, cx| ws.apply_named_workspace(&named, w, cx)), is("abd", "d"));
+
+        // A file of v0.6.4: two panes, the share for all tabs.
+        let path = |n: &str| serde_json::to_string(&root.path().join(n)).unwrap();
+        let old = format!(r#"{{"active":0,"split":0.3,"tabs":[{{"left":{},"right":{},"right_active":true}}]}}"#, path("a"), path("b"));
+        let old: Session = serde_json::from_str(&old).unwrap();
+        let restored = act(&ws, vcx, |ws, w, cx| {
+            ws.tabs.clear();
+            ws.restore_saved(old, w, cx);
+            ws.forget_closed_panes();
+        });
+        assert_eq!(restored, is("ab", "b"));
+        ws.read_with(vcx, |ws, _| assert_eq!(ws.tabs[0].layout.dual_ratio(), Some(0.3)));
     }
 }

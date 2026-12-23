@@ -17,8 +17,22 @@ pub mod sftp;
 pub mod webdav;
 
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+/// Timeout for establishing a connection (TCP and TLS) to a cloud server.
+pub(crate) const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for sending request headers / a small request body.
+pub(crate) const HTTP_SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for receiving response headers (and the first body byte).
+pub(crate) const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Idle timeout for each transport read/write while streaming a body.
+pub(crate) const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Overall deadline for short metadata/API calls (never for file transfers).
+pub(crate) const HTTP_API_TIMEOUT: Duration = Duration::from_secs(60);
+/// Total time allowed for a small API response body (never a file transfer).
+pub(crate) const HTTP_API_BODY_TIMEOUT: Duration = Duration::from_secs(120);
 
 static TLS_ONCE: std::sync::Once = std::sync::Once::new();
 
@@ -56,7 +70,7 @@ impl CloudKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudProfile {
     pub id: String,
     pub name: String,
@@ -81,6 +95,24 @@ pub struct CloudProfile {
     /// `~/.ssh/config` at every connection, never saved.
     #[serde(skip)]
     pub jumps: Vec<Jump>,
+}
+
+impl std::fmt::Debug for CloudProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("endpoint", &self.endpoint)
+            .field("username", &self.username)
+            // Never print the password / API key / passphrase.
+            .field("secret", &"***")
+            .field("root_path", &self.root_path)
+            .field("insecure_tls", &self.insecure_tls)
+            .field("key_file", &self.key_file)
+            .field("jumps", &self.jumps)
+            .finish()
+    }
 }
 
 /// A host on the way to an SFTP server (`ProxyJump`). It is logged in to with
@@ -745,6 +777,28 @@ mod tests {
         let j = r#"{"id":"a","name":"n","kind":"Immich","endpoint":"https://x"}"#;
         let p: CloudProfile = serde_json::from_str(j).unwrap();
         assert!(!p.insecure_tls);
+    }
+
+    #[test]
+    fn profile_debug_redacts_secret() {
+        let p = CloudProfile {
+            id: "acc".into(),
+            name: "Backup".into(),
+            kind: CloudKind::WebDav,
+            endpoint: "https://dav.example".into(),
+            username: "bob".into(),
+            secret: "s3cret-token".into(),
+            root_path: "/home/bob".into(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        };
+        let text = format!("{p:?}");
+        assert!(!text.contains("s3cret-token"), "{text}");
+        assert!(text.contains("***"), "{text}");
+        // Nested profile lists go through the same Debug impl.
+        let list = CloudProfiles { profiles: vec![p] };
+        assert!(!format!("{list:?}").contains("s3cret-token"));
     }
 
     #[test]

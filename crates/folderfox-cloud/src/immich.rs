@@ -133,7 +133,8 @@ fn http_agent(p: &CloudProfile) -> ureq::Agent {
     build_agent(p, Some(std::time::Duration::from_secs(30)))
 }
 
-/// Agent for file transfers: no overall deadline (large files), only a connect timeout.
+/// Agent for file transfers: no overall deadline (large files), only
+/// per-phase and idle read/write timeouts.
 fn transfer_agent(p: &CloudProfile) -> ureq::Agent {
     build_agent(p, None)
 }
@@ -143,13 +144,20 @@ fn build_agent(p: &CloudProfile, global: Option<std::time::Duration>) -> ureq::A
     let tls = ureq::tls::TlsConfig::builder()
         .disable_verification(p.insecure_tls)
         .build();
-    ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(global)
-        .timeout_connect(Some(std::time::Duration::from_secs(15)))
-        .tls_config(tls)
-        .build()
-        .into()
+        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+        .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
+        .tls_config(tls);
+    if global.is_some() {
+        // Small API responses have a total body budget; transfers never do.
+        builder = builder.timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT));
+    }
+    builder.build().into()
 }
 
 /// Normalizes an Immich endpoint to `<scheme>://<host>/api`.

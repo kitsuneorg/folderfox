@@ -3,9 +3,12 @@
 
 use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 use std::cell::Cell;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -161,6 +164,83 @@ fn capped_window(total: usize, shown: usize) -> (usize, usize) {
     (visible, total - visible)
 }
 
+/// Local commands (status, diff, log, ...) must not hang the window.
+const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Network commands (fetch/pull/push) may legitimately take longer.
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn git_timeout(args: &[&str]) -> Duration {
+    if args.first().is_some_and(|arg| {
+        matches!(*arg, "fetch" | "pull" | "push" | "clone" | "ls-remote" | "submodule")
+    }) {
+        GIT_NETWORK_TIMEOUT
+    } else {
+        GIT_LOCAL_TIMEOUT
+    }
+}
+
+/// Runs `cmd` with captured output and kills the child if it exceeds `timeout`.
+fn run_git_output(mut cmd: std::process::Command, timeout: Duration) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| trf("git не найден: {}", &[&crate::i18n::say(&e)]))?;
+    let stdout_rx = child.stdout.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let stderr_rx = child.stderr.take().map(|mut pipe| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{}: {e}", tr("Ошибка")));
+            }
+        }
+    };
+    let Some(status) = status else {
+        return Err(tr("Команда git превысила время ожидания и была остановлена").to_string());
+    };
+    // Bound pipe drain too: a background hook child may have inherited stdout/stderr.
+    let recv_pipe = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| -> Result<Vec<u8>, String> {
+        let Some(rx) = rx else { return Ok(Vec::new()) };
+        let left = timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(200));
+        rx.recv_timeout(left)
+            .map_err(|_| tr("Команда git превысила время ожидания и была остановлена").to_string())
+    };
+    let stdout = recv_pipe(stdout_rx)?;
+    let stderr = recv_pipe(stderr_rx)?;
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
+fn git_output_error(out: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.trim().is_empty() { stdout.into_owned() } else { stderr.into_owned() }
+}
+
 fn git_run(dir: &Path, args: &[&str], read_only: bool) -> Result<String, String> {
     git_run_asking(dir, args, read_only, false)
 }
@@ -181,23 +261,24 @@ fn git_run_asking(dir: &Path, args: &[&str], read_only: bool, ask: bool) -> Resu
         cmd.arg("--no-optional-locks");
     }
     cmd.args(args);
-    let out = cmd.output().map_err(|e| trf("git не найден: {}", &[&crate::i18n::say(&e)]))?;
+    let out = run_git_output(cmd, git_timeout(args))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if out.status.success() {
         Ok(if stdout.trim().is_empty() { stderr } else { stdout })
     } else {
-        Err(if stderr.trim().is_empty() { stdout } else { stderr })
+        Err(git_output_error(&out))
     }
 }
 
-fn git_read_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+fn git_read_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     if !crate::gitcmd::auto_query_allowed(dir) {
-        return None;
+        return Err(tr("Репозиторий не доверенный: его настройки могут запускать программы. Нажмите «Доверять этому репозиторию».").to_string());
     }
     let mut cmd = crate::gitcmd::git(dir);
     cmd.arg("--no-optional-locks").args(args);
-    cmd.output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
+    let out = run_git_output(cmd, git_timeout(args))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(git_output_error(&out)) }
 }
 
 /// Parses `git status --porcelain=v1 -z -uall` output into (staged, unstaged).
@@ -212,7 +293,7 @@ pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> (Vec<FileChange>, Vec<FileChang
         let x = rec[0] as char;
         let y = rec[1] as char;
         let path = String::from_utf8_lossy(&rec[3..]).into_owned();
-        if matches!(x, 'R' | 'C') {
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
             fields.next(); // consume original path
         }
         if x == '?' && y == '?' {
@@ -236,14 +317,17 @@ pub(crate) fn parse_porcelain_z(bytes: &[u8]) -> (Vec<FileChange>, Vec<FileChang
     (staged, unstaged)
 }
 
-pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
+pub fn inspect_repo(dir: &Path) -> Result<Option<RepoSummary>, String> {
     if !dir.ancestors().any(|a| a.join(".git").exists()) {
-        return None;
+        return Ok(None);
     }
-    let root = git_run(dir, &["rev-parse", "--show-toplevel"], true)
-        .ok()
-        .map(|s| PathBuf::from(s.trim()))
-        .unwrap_or_else(|| dir.to_path_buf());
+    let root = match git_run(dir, &["rev-parse", "--show-toplevel"], true) {
+        Ok(s) => PathBuf::from(s.trim()),
+        Err(e) if crate::gitcmd::auto_query_allowed(dir) && e == tr("Команда git превысила время ожидания и была остановлена") => {
+            return Err(e);
+        }
+        Err(_) => dir.to_path_buf(),
+    };
     let branch = git_run(&root, &["rev-parse", "--abbrev-ref", "HEAD"], true)
         .ok()
         .map(|s| s.trim().to_string())
@@ -258,9 +342,14 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
         ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     }
 
-    let (staged, unstaged) = git_read_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", crate::gitcmd::IGNORE_SUBMODULES])
-        .map(|b| parse_porcelain_z(&b))
-        .unwrap_or_default();
+    // A failing `git status` is an error, never an empty ("clean") listing.
+    // An untrusted repository is still summarised so the trust banner shows.
+    let (staged, unstaged) = if crate::gitcmd::auto_query_allowed(&root) {
+        let raw = git_read_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", crate::gitcmd::IGNORE_SUBMODULES])?;
+        parse_porcelain_z(&raw)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let dirty = staged.len() + unstaged.len();
 
     let branches = git_run(
@@ -309,7 +398,7 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
         })
         .and_then(|raw| normalize_remote_url(&raw));
 
-    Some(RepoSummary {
+    Ok(Some(RepoSummary {
         root,
         branch,
         ahead,
@@ -321,7 +410,7 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
         remotes,
         stash_count,
         remote_url,
-    })
+    }))
 }
 
 impl DiffView {
@@ -490,6 +579,7 @@ struct GitModal {
     dir: PathBuf,
     tab: Tab,
     summary: Arc<Mutex<Option<Arc<RepoSummary>>>>,
+    load_error: Arc<Mutex<Option<String>>>,
     diff: Arc<Mutex<Option<Arc<DiffView>>>>,
     /// Count what was asked for, so a late answer to an old question is dropped.
     shown: Cell<u64>,
@@ -513,6 +603,7 @@ struct GitModal {
 impl GitModal {
     fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let summary = Arc::new(Mutex::new(None));
+        let load_error = Arc::new(Mutex::new(None));
         let diff = Arc::new(Mutex::new(None));
         let output = Arc::new(Mutex::new(String::new()));
         let status_line = Arc::new(Mutex::new((String::new(), false)));
@@ -528,6 +619,7 @@ impl GitModal {
             dir,
             tab: Tab::Changes,
             summary,
+            load_error,
             diff,
             shown: Cell::new(0),
             refreshed: Cell::new(0),
@@ -565,7 +657,10 @@ impl GitModal {
                 .background_executor()
                 .spawn(async move {
                     let info = inspect_repo(&dir);
-                    let lists = info.as_ref().map(|i| more::Lists::read(&i.root)).unwrap_or_default();
+                    let lists = match &info {
+                        Ok(Some(i)) => more::Lists::read(&i.root),
+                        _ => more::Lists::default(),
+                    };
                     let trusted = crate::gitcmd::repo_root(&dir).is_none_or(|r| crate::gitcmd::is_trusted(&r));
                     (info, lists, trusted)
                 })
@@ -574,7 +669,16 @@ impl GitModal {
                 if this.refreshed.get() != asked {
                     return;
                 }
-                *this.summary.lock().unwrap_or_else(|e| e.into_inner()) = info.map(Arc::new);
+                match info {
+                    Ok(info) => {
+                        *this.summary.lock().unwrap_or_else(|e| e.into_inner()) = info.map(Arc::new);
+                        *this.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                    Err(e) => {
+                        *this.summary.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *this.load_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    }
+                }
                 this.loaded.set(true);
                 this.trusted.set(Some(trusted));
                 this.set_lists(lists, cx);
@@ -593,7 +697,6 @@ impl GitModal {
         let out_box = self.output.clone();
         let status_line = self.status_line.clone();
         let busy = self.busy.clone();
-        let sum = self.summary.clone();
         let weak = cx.entity().downgrade();
         let preview = format!("git {}…", args.join(" "));
         *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (preview.clone(), false);
@@ -601,13 +704,12 @@ impl GitModal {
         cx.notify();
 
         cx.spawn(async move |_, cx| {
-            let (res, info) = cx
+            // One refresh below re-reads the repository after the command.
+            let res = cx
                 .background_executor()
                 .spawn(async move {
                     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    let r = git_run_asking(&dir, &refs, read_only, ask);
-                    let i = inspect_repo(&dir);
-                    (r, i)
+                    git_run_asking(&dir, &refs, read_only, ask)
                 })
                 .await;
             match res {
@@ -623,7 +725,6 @@ impl GitModal {
                     *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, true);
                 }
             }
-            *sum.lock().unwrap_or_else(|e| e.into_inner()) = info.map(Arc::new);
             busy.store(false, Ordering::SeqCst);
             let _ = weak.update(cx, |this, cx| {
                 this.refresh(cx);
@@ -651,7 +752,6 @@ impl GitModal {
         let out_box = self.output.clone();
         let status_line = self.status_line.clone();
         let busy = self.busy.clone();
-        let sum = self.summary.clone();
         let input = self.commit_input.clone();
         let amend = self.more.amend;
         let weak = cx.entity().downgrade();
@@ -659,18 +759,17 @@ impl GitModal {
         cx.notify();
 
         cx.spawn_in(window, async move |_, cx| {
-            let (res, info) = cx
+            // The refresh in the update below reads the summary once.
+            let res = cx
                 .background_executor()
                 .spawn(async move {
                     if stage_all
                         && let Err(e) = git_run(&dir, &["add", "-A"], false)
                     {
-                        return (Err(e), inspect_repo(&dir));
+                        return Err(e);
                     }
                     let args: &[&str] = if amend { &["commit", "--amend", "-m", &msg] } else { &["commit", "-m", &msg] };
-                    let r = git_run(&dir, args, false);
-                    let i = inspect_repo(&dir);
-                    (r, i)
+                    git_run(&dir, args, false)
                 })
                 .await;
             let ok = res.is_ok();
@@ -686,7 +785,6 @@ impl GitModal {
                     *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, true);
                 }
             }
-            *sum.lock().unwrap_or_else(|e| e.into_inner()) = info.map(Arc::new);
             busy.store(false, Ordering::SeqCst);
             let _ = cx.update(|window, cx| {
                 if ok {
@@ -915,6 +1013,7 @@ impl Render for GitModal {
             theme.warning,
         );
         let summary = self.summary.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let load_error = self.load_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let diff = self.diff.lock().unwrap_or_else(|e| e.into_inner()).clone();
         self.more.sync_search(window, cx);
         let out = self.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -933,6 +1032,37 @@ impl Render for GitModal {
                             .text_xs()
                             .text_color(muted)
                             .child(self.dir.to_string_lossy().into_owned()),
+                    )
+                    .into_any_element();
+            }
+            if let Some(err) = load_error {
+                return v_flex()
+                    .gap_3()
+                    .child(div().text_sm().child(tr("Не удалось прочитать состояние репозитория")))
+                    .child(div().text_xs().text_color(danger).child(err))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(self.dir.to_string_lossy().into_owned()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_between()
+                            .child(
+                                Button::new("git-refresh-error")
+                                    .small()
+                                    .primary()
+                                    .label(tr("Обновить состояние"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                            )
+                            .child(
+                                Button::new("git-close-error")
+                                    .small()
+                                    .label(tr("Закрыть"))
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
                     )
                     .into_any_element();
             }
@@ -1697,14 +1827,50 @@ impl Render for GitModal {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffSide, FileChange, hunk_end, inspect_repo, load_file_diff, normalize_remote_url, parse_porcelain_z};
+    use super::{
+        DiffSide, FileChange, hunk_end, inspect_repo, load_file_diff, normalize_remote_url, parse_porcelain_z,
+        run_git_output,
+    };
 
     #[test]
     fn the_git_window_runs_nothing_from_a_submodule() {
         let trap = crate::gitcmd::submodule_trap::Trap::new();
-        let repo = inspect_repo(&trap.repo).unwrap();
+        let repo = inspect_repo(&trap.repo).unwrap().unwrap();
         assert_eq!(repo.unstaged, vec![FileChange { status: 'M', path: "top".into(), untracked: false }]);
         assert!(repo.staged.is_empty() && !trap.sprung());
+    }
+
+    #[test]
+    fn a_failing_git_status_is_an_error_not_a_clean_repo() {
+        let dir = std::env::temp_dir().join(format!(
+            "folderfox-badgit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `.git` exists (so this looks like a repository) but git cannot run status.
+        std::fs::write(dir.join(".git"), "gitdir: /nonexistent/folderfox.git\n").unwrap();
+        let result = inspect_repo(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err(), "status failure must be an error: {result:?}");
+    }
+
+    #[test]
+    fn a_hung_git_command_is_killed_after_the_timeout() {
+        let cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "20", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("10");
+            c
+        };
+        let started = std::time::Instant::now();
+        let err = run_git_output(cmd, std::time::Duration::from_millis(150)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(!err.is_empty());
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
     }
 
     #[test]
@@ -1772,5 +1938,30 @@ mod tests {
         assert_eq!(unstaged[0], FileChange { status: 'M', path: "src/pane.rs".into(), untracked: false });
         assert_eq!(unstaged[1], FileChange { status: 'M', path: "Cargo.toml".into(), untracked: false });
         assert_eq!(unstaged[2], FileChange { status: '?', path: "new.txt".into(), untracked: true });
+    }
+
+    #[test]
+    fn parses_worktree_renames_and_intent_to_add() {
+        // ` R new\0old\0` is a worktree rename (the old path must be consumed),
+        // ` A` is an intent-to-add file from `git add -N`.
+        let (staged, unstaged) = parse_porcelain_z(b" R new_name.rs\0old_name.rs\0 A intent.txt\0");
+        assert!(staged.is_empty(), "staged: {staged:?}");
+        assert_eq!(
+            unstaged,
+            vec![
+                FileChange { status: 'R', path: "new_name.rs".into(), untracked: false },
+                FileChange { status: 'A', path: "intent.txt".into(), untracked: false },
+            ]
+        );
+        // A copy in the worktree consumes its source the same way.
+        let (staged, unstaged) = parse_porcelain_z(b" C copy.rs\0source.rs\0 R moved.rs\0from.rs\0");
+        assert!(staged.is_empty());
+        assert_eq!(
+            unstaged,
+            vec![
+                FileChange { status: 'C', path: "copy.rs".into(), untracked: false },
+                FileChange { status: 'R', path: "moved.rs".into(), untracked: false },
+            ]
+        );
     }
 }

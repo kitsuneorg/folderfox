@@ -2729,3 +2729,5 @@ glTF ссылается на файл вне своей папки: {}	The glTF 
 жёсткая ссылка пропущена: цель не найдена в папке распаковки	hard link skipped: target not found in the extraction folder
 другая установка FolderFox уже ожидает обновление	another FolderFox installation has an active pending update
 предыдущее обновление ещё не подтверждено	the previous update has not been confirmed yet
+Команда git превысила время ожидания и была остановлена	git command timed out and was stopped
+Не удалось прочитать состояние репозитория	Could not read the repository state
