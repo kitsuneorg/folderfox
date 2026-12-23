@@ -263,6 +263,7 @@ impl Render for Palette {
             .child(
                 v_flex()
                     .id("palette-list")
+                    .role(Role::List)
                     .max_h(crate::ui::s(list_h))
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
@@ -281,6 +282,10 @@ impl Render for Palette {
                         let is_sel = row == self.selected;
                         h_flex()
                             .id(("palette-row", row))
+                            .role(Role::ListItem)
+                            .aria_label(it.label.clone())
+                            .aria_selected(is_sel)
+                            .when(is_sel, |d| d.aria_active_descendant())
                             .h(crate::ui::s(PALETTE_ROW_H))
                             .items_center()
                             .px_2()

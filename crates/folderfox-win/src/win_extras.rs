@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::wide::{from_wide, wide};
+use crate::wide::{from_wide, long_path, wide};
 
 #[derive(Clone, Debug)]
 pub struct DetectedEditor {
@@ -91,7 +91,7 @@ pub fn list_sendto() -> Vec<(String, PathBuf)> {
 
 /// Checks whether a PE/MSI/script file carries a valid Authenticode signature.
 pub fn verify_authenticode(path: &Path) -> &'static str {
-    let w = wide(path);
+    let w = long_path(path);
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: PCWSTR(w.as_ptr()),
@@ -121,7 +121,7 @@ pub fn verify_authenticode(path: &Path) -> &'static str {
 
 /// Reads the Windows security owner (`DOMAIN\User`) of a file or folder.
 pub fn file_owner(path: &Path) -> Option<String> {
-    let w = wide(path);
+    let w = long_path(path);
     let mut owner_sid = PSID::default();
     let mut sd = windows::Win32::Security::PSECURITY_DESCRIPTOR::default();
     let r = unsafe {

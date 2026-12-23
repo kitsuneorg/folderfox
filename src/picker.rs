@@ -1038,7 +1038,7 @@ mod tests {
         }
     }
 
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn enter_neither_answers_nor_closes_the_overwrite_question(cx: &mut ::gpui::TestAppContext) {
         crate::test_support::init_app(cx);
         cx.update(|cx| cx.set_reduce_motion(true));

@@ -1,7 +1,186 @@
 //! Workspace home dashboard, sidebar, folder tree, and filter bar renderers.
 
 use super::*;
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
+
+/// Maps an accent name (Russian or English) to its hex color.
+fn workspace_color_name(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    if let Some((_, hex)) = crate::settings::ACCENTS.iter().find(|(n, _)| n.to_lowercase() == lower) {
+        return Some(hex);
+    }
+    const ALIASES: &[(&str, &str)] = &[
+        ("terracotta", "e5714a"),
+        ("orange", "e5714a"),
+        ("blue", "3b82f6"),
+        ("purple", "8b5cf6"),
+        ("pink", "ec4899"),
+        ("red", "ef4444"),
+        ("green", "22c55e"),
+        ("teal", "14b8a6"),
+        ("cyan", "14b8a6"),
+    ];
+    ALIASES.iter().find(|(n, _)| *n == lower).map(|(_, hex)| *hex)
+}
+
+/// Accent color of a saved workspace: explicit hex/name, else a stable color
+/// derived from its name.
+fn workspace_accent(ws: &NamedWorkspace, fallback: Hsla) -> Hsla {
+    if let Some(spec) = ws.color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(hex) = workspace_color_name(spec) {
+            if let Some(c) = crate::themes::parse(hex) {
+                return c;
+            }
+        }
+        let hex = spec.trim_start_matches('#');
+        let valid = hex.bytes().all(|b| b.is_ascii_hexdigit());
+        if (hex.len() == 6 && valid) || (hex.len() == 3 && valid) {
+            let expanded: String = if hex.len() == 3 {
+                hex.chars().flat_map(|c| [c, c]).collect()
+            } else {
+                hex.to_string()
+            };
+            if let Some(c) = crate::themes::parse(&expanded) {
+                return c;
+            }
+        }
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in ws.name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let (_, hex) = crate::settings::ACCENTS[(h as usize) % crate::settings::ACCENTS.len()];
+    crate::themes::parse(hex).unwrap_or(fallback)
+}
+
+/// Readable ink on an accent-colored button.
+fn ink_on(accent: Hsla) -> Hsla {
+    let c = Rgba::from(accent);
+    let lum = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+    if lum > 0.55 {
+        gpui_kit::hsla(0., 0., 0.12, 1.)
+    } else {
+        gpui_kit::hsla(0., 0., 0.98, 1.)
+    }
+}
+
+/// Dialog to put a pinned folder into an existing or a new group.
+fn open_pin_group_dialog(path: PathBuf, window: &mut Window, cx: &mut App) {
+    let groups = session::pin_groups();
+    let current = groups
+        .iter()
+        .find(|g| g.paths.iter().any(|p| crate::util::path_eq(p, &path)))
+        .map(|g| g.name.clone());
+    let input = cx.new(|cx| {
+        let s = InputState::new(window, cx).placeholder(tr("Название группы"));
+        s.focus(window, cx);
+        s
+    });
+    let path_display = path.to_string_lossy().into_owned();
+    let path_remove = path.clone();
+    let has_current = current.is_some();
+    let _ = window.open_centered(cx, move |dialog, _, cx| {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let mut body = v_flex().gap_2().w_full();
+        body = body.child(div().text_xs().text_color(muted).child(trf("Путь: {}", &[&path_display])));
+        if !groups.is_empty() {
+            body = body.child(div().text_xs().text_color(muted).child(tr("Существующие группы")));
+            let mut chips = h_flex().gap_1().flex_wrap();
+            for (i, group) in groups.iter().enumerate() {
+                let gname = group.name.clone();
+                let p = path.clone();
+                let active = current.as_deref() == Some(group.name.as_str());
+                chips = chips.child(
+                    Button::new(("pin-group-pick", i))
+                        .small()
+                        .when(active, |b| b.primary())
+                        .label(group.name.clone())
+                        .on_click(move |_, window, cx| {
+                            let _ = session::set_pin_group(&p, &gname);
+                            cx.refresh_windows();
+                            window.close_dialog(cx);
+                        }),
+                );
+            }
+            body = body.child(chips);
+        }
+        body = body.child(div().text_xs().text_color(muted).child(tr("Новая группа")));
+        let p_create = path.clone();
+        let in_create = input.clone();
+        let p_enter = path.clone();
+        let in_enter = input.clone();
+        body = body.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "enter" {
+                                let name = in_enter.read(cx).value().trim().to_string();
+                                if !name.is_empty() {
+                                    let _ = session::set_pin_group(&p_enter, &name);
+                                    cx.refresh_windows();
+                                    window.close_dialog(cx);
+                                }
+                                cx.stop_propagation();
+                            }
+                        })
+                        .child(Input::new(&input)),
+                )
+                .child(
+                    Button::new("pin-group-create")
+                        .small()
+                        .primary()
+                        .label(tr("В группу"))
+                        .on_click(move |_, window, cx| {
+                            let name = in_create.read(cx).value().trim().to_string();
+                            if name.is_empty() {
+                                return;
+                            }
+                            let _ = session::set_pin_group(&p_create, &name);
+                            cx.refresh_windows();
+                            window.close_dialog(cx);
+                        }),
+                ),
+        );
+        let p_remove = path_remove.clone();
+        dialog
+            .title(tr("Группа пина"))
+            .w(crate::ui::s(400.))
+            .child(body)
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .child(if has_current {
+                        Button::new("pin-group-remove")
+                            .small()
+                            .ghost()
+                            .label(tr("Убрать из группы"))
+                            .on_click(move |_, window, cx| {
+                                let _ = session::remove_pin_from_group(&p_remove);
+                                cx.refresh_windows();
+                                window.close_dialog(cx);
+                            })
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
+                    .child(
+                        Button::new("pin-group-cancel")
+                            .small()
+                            .label(tr("Отмена"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+            )
+    });
+}
 
 /// Hostname for the Home screen header (cached once; falls back to "Этот компьютер").
 fn home_title() -> SharedString {
@@ -929,8 +1108,121 @@ impl Workspace {
         Some(section.into_any_element())
     }
 
+    /// Context menu of a drive in the sidebar: display alias or hide the drive.
+    fn open_drive_menu(
+        &mut self,
+        path: PathBuf,
+        default_label: String,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let alias_path = path.clone();
+            let alias_def = default_label.clone();
+            let hide_path = path.clone();
+            menu.min_w(crate::ui::s(220.))
+                .item(
+                    PopupMenuItem::new(tr("Псевдоним отображения")).on_click(
+                        move |_, window, cx| {
+                            crate::place_names::open_rename_dialog(
+                                alias_path.clone(),
+                                alias_def.clone(),
+                                window,
+                                cx,
+                            );
+                        },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(tr("Скрыть из боковой панели"))
+                        .icon(Lucide::EyeOff)
+                        .on_click(move |_, _, cx| {
+                            let mut g = crate::settings::General::get(cx);
+                            g.ui.toggle_hidden_drive(&hide_path);
+                            crate::settings::set_general(g, cx);
+                        }),
+                )
+        });
+        let sub = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.drive_menu = None;
+            this.focus_active(window, cx);
+            cx.notify();
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        self.tab_menu = None;
+        self.history_menu = None;
+        self.drive_menu = Some(DriveMenu { menu, pos: at, _sub: sub });
+        cx.notify();
+    }
+
     pub(super) fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         self.render_sidebar_as(false, window, cx)
+    }
+
+    /// Compact row of saved workspaces at the bottom of the sidebar: circular
+    /// accent-colored letter buttons with the workspace name as tooltip.
+    fn render_workspaces_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let workspaces = session::load_named_workspaces();
+        if workspaces.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let border = theme.border;
+        let primary = theme.primary;
+        let mut strip = h_flex()
+            .id("sidebar-workspaces-strip")
+            .w_full()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .border_t_1()
+            .border_color(border)
+            .max_h(crate::ui::s(76.))
+            .overflow_y_scroll();
+        for (i, ws) in workspaces.into_iter().enumerate() {
+            let color = workspace_accent(&ws, primary);
+            let ink = ink_on(color);
+            let letter: String = ws
+                .name
+                .trim()
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().next().unwrap_or(c))
+                .unwrap_or('?')
+                .to_string();
+            let label = ws.name.clone();
+            let saved = ws.clone();
+            strip = strip.child(
+                div()
+                    .id(("sb-workspace", i))
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .size(crate::ui::s(22.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(color)
+                    .text_color(ink)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .hover(move |s| s.opacity(0.85))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_named_workspace(&saved, window, cx);
+                    }))
+                    .child(letter),
+            );
+        }
+        Some(strip.into_any_element())
     }
 
     /// Vertical tabs at the top of the sidebar (`ui.tab_style == "vertical"`).
@@ -1159,6 +1451,7 @@ impl Workspace {
     pub(super) fn render_sidebar_as(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         prof_scope!("sidebar render");
         let _part = crate::perf::part("sidebar");
+        crate::trash::refresh_non_empty_async();
         let current = self.pane().read(cx).path.clone();
         let hover_mode = crate::settings::General::get(cx).ui.sidebar_hover;
         let theme = cx.theme();
@@ -1527,15 +1820,61 @@ impl Workspace {
                 .border_color(border)
                 .child(tools)
                 .when(ui_dock.feat_recycle, |d| {
+                    let non_empty = crate::trash::cached_non_empty();
+                    let ws_open = cx.weak_entity();
+                    let recycle = Button::new("sb-dock-recycle")
+                        .ghost()
+                        .xsmall()
+                        .icon(Lucide::Trash)
+                        .named_tooltip(trf("Корзина  {}", &[&keymap::shortcut("OpenRecycleBin", cx)]))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.navigate(PathBuf::from(crate::trash::URI), window, cx);
+                        }))
+                        .context_menu(move |mut menu, _, _| {
+                            let open_ws = ws_open.clone();
+                            menu = menu.min_w(crate::ui::s(200.)).item(
+                                PopupMenuItem::new(tr("Открыть корзину"))
+                                    .icon(Lucide::Folder)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = open_ws.update(cx, |this, cx| {
+                                            this.navigate(PathBuf::from(crate::trash::URI), window, cx)
+                                        });
+                                    }),
+                            );
+                            menu.item(
+                                PopupMenuItem::new(tr("Очистить корзину"))
+                                    .icon(Lucide::Trash)
+                                    .on_click(move |_, _, cx| {
+                                        let done = crate::ops::empty_trash_job();
+                                        crate::trash::reset_non_empty_cache();
+                                        cx.spawn(async move |cx| {
+                                            let _ = done.await;
+                                            crate::trash::reset_non_empty_cache();
+                                            cx.update(|cx| cx.refresh_windows());
+                                        })
+                                        .detach();
+                                    }),
+                            )
+                        });
                     d.child(
-                        Button::new("sb-dock-recycle")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Trash)
-                            .named_tooltip(trf("Корзина  {}", &[&keymap::shortcut("OpenRecycleBin", cx)]))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.navigate(PathBuf::from(crate::trash::URI), window, cx);
-                            })),
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .child(recycle)
+                            .when(non_empty, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(crate::ui::s(3.))
+                                        .right(crate::ui::s(3.))
+                                        .size(crate::ui::s(6.))
+                                        .rounded_full()
+                                        .bg(danger)
+                                        .border_1()
+                                        .border_color(sidebar_bg),
+                                )
+                            }),
                     )
                 })
         });
@@ -1545,6 +1884,7 @@ impl Workspace {
             .then(|| self.render_vertical_tabs_section(compact, cx));
         if tree_mode {
             let tags_section = self.tag_section(compact, cx);
+            let workspaces_strip = self.render_workspaces_strip(cx);
             return v_flex()
                 .w(crate::ui::s(self.sidebar_w))
                 .h_full()
@@ -1559,6 +1899,7 @@ impl Workspace {
                 .when_some(tags_section, |d, tags| d.child(div().px_1().child(tags)))
                 .children(shelf_card)
                 .children(tools_dock)
+                .when_some(workspaces_strip, |d, strip| d.child(strip))
                 .into_any_element();
         }
         // Rows must not shrink inside the scroll area (that clipped the drive lines).
@@ -1614,7 +1955,18 @@ impl Workspace {
                     .child(tr("Ctrl+D или перетащите папку сюда")),
             );
         }
-        for (i, pin) in pins.into_iter().enumerate() {
+        let pin_groups = session::pin_groups();
+        let group_members = |pin: &PathBuf| {
+            pin_groups
+                .iter()
+                .any(|g| g.paths.iter().any(|p| crate::util::path_eq(p, pin)))
+        };
+        let render_pin_row = |this: &Self,
+                              i: usize,
+                              pin: PathBuf,
+                              in_group: bool,
+                              cx: &mut Context<Self>|
+         -> AnyElement {
             let is_cur = pin == current;
             let icon: AnyElement = {
                 Icon::new(Lucide::Pin)
@@ -1623,64 +1975,169 @@ impl Workspace {
                     .into_any_element()
             };
             let target = pin.clone();
+            let unpin_target = pin.clone();
             let def_name = fs::display_name(&pin);
             let shown = crate::place_names::display_or(&pin, def_name.clone(), cx);
             let (alias_p, alias_def) = (pin.clone(), def_name);
             let (alias_p_btn, alias_def_btn) = (alias_p.clone(), alias_def.clone());
             let pin_group: SharedString = format!("pin-row-{i}").into();
-            let hop_hint = self.hop_hint_for(&HopTarget::Pin(pin.clone()));
+            let hop_hint = this.hop_hint_for(&HopTarget::Pin(pin.clone()));
+            let menu_ws = cx.weak_entity();
+            item(("pin", i).into(), pin, cx)
+                .group(pin_group.clone())
+                .context_menu(move |menu, _, _| {
+                    let mut menu = menu.min_w(crate::ui::s(220.));
+                    let a_path = alias_p.clone();
+                    let a_def = alias_def.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr("Псевдоним отображения"))
+                            .icon(Lucide::Pencil)
+                            .on_click(move |_, window, cx| {
+                                crate::place_names::open_rename_dialog(
+                                    a_path.clone(),
+                                    a_def.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    );
+                    let add_path = target.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(tr("Добавить в группу…"))
+                            .icon(Lucide::FolderPlus)
+                            .on_click(move |_, window, cx| {
+                                open_pin_group_dialog(add_path.clone(), window, cx);
+                            }),
+                    );
+                    if in_group {
+                        let remove_path = target.clone();
+                        menu = menu.item(PopupMenuItem::new(tr("Убрать из группы")).on_click(
+                            move |_, _, cx| {
+                                let _ = session::remove_pin_from_group(&remove_path);
+                                cx.refresh_windows();
+                            },
+                        ));
+                    }
+                    let unpin_ws = menu_ws.clone();
+                    let unpin_path = target.clone();
+                    menu.separator().item(PopupMenuItem::new(tr("Открепить")).on_click(
+                        move |_, _, cx| {
+                            let path = unpin_path.clone();
+                            let _ = unpin_ws.update(cx, |this, cx| {
+                                let _ = session::remove_pin_from_group(&path);
+                                this.unpin(&path, cx);
+                            });
+                        },
+                    ))
+                })
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(icon)
+                        .child(div().flex_1().min_w_0().truncate().child(shown))
+                        .when_some(hop_hint, |d, code| d.child(hop_badge(&code, cx)))
+                        .child(
+                            // Scroll can change the hovered row between prepaint and paint.
+                            // Keep both buttons in the layout throughout the frame.
+                            h_flex()
+                                .flex_shrink_0()
+                                .invisible()
+                                .group_hover(pin_group, |s| s.visible())
+                                .items_center()
+                                .child(
+                                    Button::new(("rename-pin", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Lucide::Pencil)
+                                        .named_tooltip(tr("Псевдоним отображения"))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            crate::place_names::open_rename_dialog(
+                                                alias_p_btn.clone(),
+                                                alias_def_btn.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("unpin", i))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .named_tooltip(tr("Открепить"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = session::remove_pin_from_group(&unpin_target);
+                                            this.unpin(&unpin_target, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element()
+        };
+        let mut pin_row_idx = 0usize;
+        let ungrouped: Vec<PathBuf> =
+            pins.iter().filter(|p| !group_members(p)).cloned().collect();
+        for pin in ungrouped {
+            let i = pin_row_idx;
+            pin_row_idx += 1;
+            list = list.child(render_pin_row(self, i, pin, false, cx));
+        }
+        for (gi, group) in pin_groups.iter().enumerate() {
+            let members: Vec<PathBuf> = pins
+                .iter()
+                .filter(|p| group.paths.iter().any(|gp| crate::util::path_eq(gp, p)))
+                .cloned()
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let collapsed = group.collapsed;
+            let group_name = group.name.clone();
+            let toggle_name = group.name.clone();
+            let count = members.len();
             list = list.child(
-                item(("pin", i).into(), pin, cx)
-                    .group(pin_group.clone())
-                    .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                        cx.stop_propagation();
-                        crate::place_names::open_rename_dialog(alias_p.clone(), alias_def.clone(), window, cx);
-                    })
+                h_flex()
+                    .id(("pin-group", gi))
+                    .role(Role::Button)
+                    .aria_label(group_name.clone())
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .rounded_md()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(accent))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        let _ = session::toggle_pin_group_collapsed(&toggle_name);
+                        cx.notify();
+                    }))
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(icon)
-                            .child(div().flex_1().min_w_0().truncate().child(shown))
-                            .when_some(hop_hint, |d, code| d.child(hop_badge(&code, cx)))
-                            .child(
-                                // Scroll can change the hovered row between prepaint and paint.
-                                // Keep both buttons in the layout throughout the frame.
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .invisible()
-                                    .group_hover(pin_group, |s| s.visible())
-                                    .items_center()
-                                    .child(
-                                        Button::new(("rename-pin", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Lucide::Pencil)
-                                            .named_tooltip(tr("Псевдоним отображения"))
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                crate::place_names::open_rename_dialog(
-                                                    alias_p_btn.clone(),
-                                                    alias_def_btn.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new(("unpin", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Close)
-                                            .named_tooltip(tr("Открепить"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.unpin(&target, cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
+                        Icon::new(if collapsed { Lucide::ChevronRight } else { Lucide::ChevronDown })
+                            .size_3()
+                            .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(group_name),
+                    )
+                    .child(div().flex_shrink_0().text_xs().text_color(muted).child(count.to_string())),
             );
+            if !collapsed {
+                for pin in members {
+                    let i = pin_row_idx;
+                    pin_row_idx += 1;
+                    list = list.child(render_pin_row(self, i, pin, true, cx));
+                }
+            }
         }
 
         // Colored tags: click sets the active pane's `tag:<id>` filter.
@@ -1765,8 +2222,13 @@ impl Workspace {
             (tr("Сеть"), &[fs::DriveKind::Network], IconName::Network),
         ];
         let mut n = 0usize;
+        let hidden_drives = crate::settings::General::get(cx).ui;
         for (title, kinds, fallback) in sections {
-            let drives: Vec<&fs::DriveInfo> = self.drives.iter().filter(|d| kinds.contains(&d.kind)).collect();
+            let drives: Vec<&fs::DriveInfo> = self
+                .drives
+                .iter()
+                .filter(|d| kinds.contains(&d.kind) && !hidden_drives.is_drive_hidden(&d.path))
+                .collect();
             let recent: Vec<PathBuf> = if title == tr("Сеть") {
                 self.recent_net.iter().filter(|p| !self.drives.iter().any(|d| &d.path == *p)).cloned().collect()
             } else {
@@ -1862,10 +2324,20 @@ impl Workspace {
                 let free_compact = drive.space.map(|(free, _)| fs::format_size(free));
                 let mut row = item(("drive", n).into(), drive.path.clone(), cx)
                     .gap_1()
-                    .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                        cx.stop_propagation();
-                        crate::place_names::open_rename_dialog(alias_p.clone(), alias_def.clone(), window, cx);
-                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            this.open_drive_menu(
+                                alias_p.clone(),
+                                alias_def.clone(),
+                                ev.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
@@ -1906,6 +2378,9 @@ impl Workspace {
             // Plugged-in but unmounted sticks: a click mounts and opens them.
             if title == tr("Диски") {
                 for (i, drive) in self.idle_drives.iter().enumerate() {
+                    if hidden_drives.is_drive_hidden(&drive.path) {
+                        continue;
+                    }
                     let dev = drive.device.clone().unwrap_or_default();
                     list = list.child(
                         h_flex()
@@ -1961,6 +2436,9 @@ impl Workspace {
             .child(div().id("sidebar").flex_1().min_h_0().overflow_y_scroll().child(list.pb_2()))
             .children(shelf_card)
             .children(tools_dock)
+            .when_some((!compact).then(|| self.render_workspaces_strip(cx)).flatten(), |d, strip| {
+                d.child(strip)
+            })
             .into_any_element()
     }
 }

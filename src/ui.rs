@@ -656,7 +656,7 @@ mod tests {
         }
     }
 
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn enter_closes_only_dialogs_that_ask_for_it(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
         use gpui_kit::component::input::{Input, InputState};
@@ -698,7 +698,7 @@ mod tests {
         }
     }
 
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn dragging_the_right_edge_resizes_the_surface_around_its_center(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -811,7 +811,7 @@ mod tests {
     /// The outer half of a handle lies over the backdrop, which closes the
     /// dialog when clicked: the handle must be painted above it, also in a
     /// dialog opened over another one.
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn clicking_a_resize_handle_keeps_the_dialog_open(cx: &mut TestAppContext) {
         use gpui_kit::component::WindowExt as _;
 

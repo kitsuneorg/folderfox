@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -584,6 +584,51 @@ fn open_at(dir: PathBuf, file: Option<(String, bool)>, window: &mut Window, cx: 
     );
 }
 
+/// Applies syntax highlighting through the isolated preview worker, with a
+/// per-installation call budget and size limits for diff fragments.
+struct DiffHighlighter {
+    dark: bool,
+    calls: Arc<AtomicUsize>,
+}
+
+impl DiffHighlighter {
+    fn new(dark: bool) -> Self {
+        let calls = Arc::new(AtomicUsize::new(crate::viewers::code::DIFF_MAX_CALLS));
+        Self { dark, calls }
+    }
+
+    fn is_dark(&self) -> bool {
+        self.dark
+    }
+
+    fn reset(&self) {
+        self.calls
+            .store(crate::viewers::code::DIFF_MAX_CALLS, Ordering::Relaxed);
+    }
+
+    fn build(&self) -> impl Fn(&str, &str) -> Vec<(std::ops::Range<usize>, HighlightStyle)> + Send + Sync + 'static {
+        let dark = self.dark;
+        let calls = self.calls.clone();
+        move |language, text| {
+            crate::viewers::code::highlight_language_fragment(text, language, dark, &calls)
+                .into_iter()
+                .map(|(range, [r, g, b], bold, italic)| {
+                    let color = gpui_kit::rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
+                    (
+                        range,
+                        HighlightStyle {
+                            color: Some(color.into()),
+                            font_weight: bold.then_some(FontWeight::BOLD),
+                            font_style: italic.then_some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect()
+        }
+    }
+}
+
 struct GitModal {
     dir: PathBuf,
     tab: Tab,
@@ -600,6 +645,7 @@ struct GitModal {
     shown_staged: usize,
     shown_unstaged: usize,
     diff_state: Entity<DiffState>,
+    diff_highlighter: DiffHighlighter,
     output: Arc<Mutex<String>>,
     status_line: Arc<Mutex<(String, bool)>>,
     busy: Arc<AtomicBool>,
@@ -621,7 +667,9 @@ impl GitModal {
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("Сообщение коммита…")));
         let branch_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("Имя новой ветки…")));
-        let diff_state = cx.new(|cx| DiffState::new([], cx));
+        let diff_highlighter = DiffHighlighter::new(cx.theme().mode.is_dark());
+        let hl = diff_highlighter.build();
+        let diff_state = cx.new(move |cx| DiffState::new([], cx).with_syntax_highlighter(hl));
         // A conflict resolved there shows the button that saves the file.
         let _diff_sub = cx.observe(&diff_state, |_, _, cx| cx.notify());
         let m = Self {
@@ -637,6 +685,7 @@ impl GitModal {
             shown_staged: CHANGED_PAGE,
             shown_unstaged: CHANGED_PAGE,
             diff_state,
+            diff_highlighter,
             output,
             status_line,
             busy,
@@ -717,6 +766,7 @@ impl GitModal {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let _activity = (!read_only).then(crate::ops::acquire_activity);
                     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                     git_run_asking(&dir, &refs, read_only, ask)
                 })
@@ -871,12 +921,30 @@ impl GitModal {
                 if this.shown.get() != asked {
                     return;
                 }
-                this.diff_state.update(cx, |state, cx| state.set_files(view.files.clone(), cx));
+                this.set_diff_files(&view.files, cx);
                 *this.diff.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(view));
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn set_diff_files(&mut self, files: &[DiffFile], cx: &mut Context<Self>) {
+        let dark = cx.theme().mode.is_dark();
+        let reinstall = self.diff_highlighter.is_dark() != dark;
+        if reinstall {
+            self.diff_highlighter = DiffHighlighter::new(dark);
+        }
+        self.diff_highlighter.reset();
+        let hl = reinstall.then(|| self.diff_highlighter.build());
+        let files = files.to_vec();
+        self.diff_state.update(cx, |state, cx| {
+            if let Some(hl) = hl {
+                state.set_files(std::iter::empty::<DiffFile>(), cx);
+                state.set_syntax_highlighter(hl, cx);
+            }
+            state.set_files(files, cx);
+        });
     }
 
     fn show_file_diff(&self, path: String, staged: bool, untracked: bool, cx: &mut Context<Self>) {
@@ -1007,6 +1075,15 @@ fn status_color(c: char, cx: &App) -> Hsla {
 
 impl Render for GitModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        if self.diff_highlighter.is_dark() != dark {
+            self.diff_highlighter = DiffHighlighter::new(dark);
+            let hl = self.diff_highlighter.build();
+            let state = self.diff_state.clone();
+            cx.defer(move |cx| {
+                state.update(cx, |state, cx| state.set_syntax_highlighter(hl, cx));
+            });
+        }
         let taken = if self.more.lists.pending.is_some() { 440. } else { 330. };
         self.more.room = f32::from(window.viewport_size().height - crate::ui::s(taken)).max(crate::ui::sf(240.));
         let room = self.more.room;

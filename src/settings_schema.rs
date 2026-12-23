@@ -394,6 +394,9 @@ pub struct UiConfig {
     /// Home page: "Storage" section.
     #[serde(default = "default_true")]
     pub home_storage: bool,
+    /// Drives hidden from the sidebar (paths as shown in the drive list).
+    #[serde(default)]
+    pub hidden_drives: Vec<String>,
 }
 
 
@@ -453,6 +456,7 @@ impl UiConfig {
             home_clouds: true,
             home_recent: true,
             home_storage: true,
+            hidden_drives: Vec::new(),
         }
     }
 
@@ -505,6 +509,7 @@ impl UiConfig {
             home_clouds: true,
             home_recent: true,
             home_storage: true,
+            hidden_drives: Vec::new(),
         }
     }
 
@@ -557,6 +562,43 @@ impl UiConfig {
             home_clouds: true,
             home_recent: true,
             home_storage: true,
+            hidden_drives: Vec::new(),
+        }
+    }
+}
+
+/// Comparison key of a drive path: exact on Linux, case-insensitive without a
+/// trailing separator on Windows.
+fn drive_key(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
+impl UiConfig {
+    /// Whether `path` is hidden from the sidebar drive list.
+    pub fn is_drive_hidden(&self, path: &std::path::Path) -> bool {
+        let key = drive_key(path);
+        self.hidden_drives.iter().any(|entry| drive_key(std::path::Path::new(entry)) == key)
+    }
+
+    /// Hides `path` from the sidebar, or shows it again when already hidden.
+    pub fn toggle_hidden_drive(&mut self, path: &std::path::Path) {
+        let key = drive_key(path);
+        if let Some(pos) = self
+            .hidden_drives
+            .iter()
+            .position(|entry| drive_key(std::path::Path::new(entry)) == key)
+        {
+            self.hidden_drives.remove(pos);
+        } else {
+            self.hidden_drives.push(path.to_string_lossy().into_owned());
         }
     }
 }
@@ -1233,5 +1275,40 @@ mod toolbar_settings_tests {
         custom.home_storage = false;
         let back: UiConfig = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert!(back.home_quick_access && !back.home_pinned && back.home_clouds && back.home_recent && !back.home_storage);
+    }
+}
+
+#[cfg(test)]
+mod hidden_drives_tests {
+    use super::UiConfig;
+    use std::path::Path;
+
+    #[test]
+    fn toggle_and_check_hidden_drives() {
+        let mut ui = UiConfig::default();
+        assert!(!ui.is_drive_hidden(Path::new("/mnt/data")));
+        ui.toggle_hidden_drive(Path::new("/mnt/data"));
+        assert!(ui.is_drive_hidden(Path::new("/mnt/data")));
+        assert!(!ui.is_drive_hidden(Path::new("/mnt/other")));
+        assert_eq!(ui.hidden_drives, vec!["/mnt/data".to_string()]);
+        ui.toggle_hidden_drive(Path::new("/mnt/data"));
+        assert!(!ui.is_drive_hidden(Path::new("/mnt/data")));
+        assert!(ui.hidden_drives.is_empty());
+        // A missing key in older settings keeps every drive visible.
+        let old: UiConfig = serde_json::from_str(r#"{"tab_style":"browser"}"#).unwrap();
+        assert!(old.hidden_drives.is_empty());
+        ui.toggle_hidden_drive(Path::new("/media/usb"));
+        let back: UiConfig = serde_json::from_str(&serde_json::to_string(&ui).unwrap()).unwrap();
+        assert!(back.is_drive_hidden(Path::new("/media/usb")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_keys_ignore_case_and_trailing_separator() {
+        let mut ui = UiConfig::default();
+        ui.toggle_hidden_drive(Path::new("D:\\"));
+        assert!(ui.is_drive_hidden(Path::new("d:\\")));
+        assert!(ui.is_drive_hidden(Path::new("D:")));
+        assert!(!ui.is_drive_hidden(Path::new("E:\\")));
     }
 }

@@ -1090,13 +1090,20 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
             "{} → {} · проверка копии · {} из {}{}",
             &[&verb, &place, &fs::format_size(checked), &fs::format_size(to_check), &if paused { tr(" · пауза") } else { "" }],
         ),
-        (None, true, _) => match warnings.first() {
-            Some(first) => trf(
-                "{} → {}: готово, предупреждений: {}. {}",
-                &[&verb, &place, &warnings.len(), &crate::i18n::say(first)],
-            ),
-            None => trf("{} → {}: готово", &[&verb, &place]),
-        },
+        (None, true, _) => {
+            let mut done = match warnings.first() {
+                Some(first) => trf(
+                    "{} → {}: готово, предупреждений: {}. {}",
+                    &[&verb, &place, &warnings.len(), &crate::i18n::say(first)],
+                ),
+                None => trf("{} → {}: готово", &[&verb, &place]),
+            };
+            if let Some(took) = job.elapsed_text() {
+                done.push_str(" · ");
+                done.push_str(&trf("Завершено за {}", &[&took]));
+            }
+            done
+        }
         (None, false, true) if job.kind == ops::JobKind::Plugin => trf("{}: в очереди", &[&verb]),
         (None, false, false) if job.kind == ops::JobKind::Plugin => {
             let size = match (done, total) {

@@ -20,7 +20,7 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::core::PCWSTR;
 
-use crate::wide::wide;
+use crate::wide::long_path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalPos {
@@ -48,7 +48,9 @@ impl Drop for OwnedHandle {
 }
 
 fn open_attr_handle(path: &Path) -> Option<OwnedHandle> {
-    let w = wide(path);
+    // `long_path` keeps `\\.\C:` volume paths as they are and prefixes
+    // regular file/folder paths for the >260 char long-path limit.
+    let w = long_path(path);
     unsafe {
         CreateFileW(
             PCWSTR(w.as_ptr()),

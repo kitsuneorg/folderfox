@@ -53,6 +53,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
       - name: Clippy (preview worker)
         run: cargo clippy --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target --all-targets --locked
+      # ARM64 is otherwise only compiled on tags; catch target-specific
+      # breakage (windows crate cfg, pointer widths) on every PR.
+      - name: Check Windows ARM64
+        if: runner.os == 'Windows'
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo check --locked --target aarch64-pc-windows-msvc --bin folderfox
       # Separate steps, so the step that fails or hangs shows in the run.
       - name: Build tests
         run: cargo nextest run --workspace --locked --no-run

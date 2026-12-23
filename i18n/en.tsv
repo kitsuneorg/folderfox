@@ -2732,3 +2732,18 @@ glTF ссылается на файл вне своей папки: {}	The glTF 
 предыдущее обновление ещё не подтверждено	the previous update has not been confirmed yet
 Команда git превысила время ожидания и была остановлена	git command timed out and was stopped
 Не удалось прочитать состояние репозитория	Could not read the repository state
+Операция прервана из-за внутренней ошибки	Operation aborted due to an internal error
+Скрыть из боковой панели	Hide from sidebar
+Скрытые диски	Hidden drives
+Показать все	Show all
+{} с	{} s
+{} м {} с	{} m {} s
+Завершено за {}	Completed in {}
+Название группы	Group name
+Существующие группы	Existing groups
+Новая группа	New group
+В группу	Add to group
+Группа пина	Pin group
+Убрать из группы	Remove from group
+Добавить в группу…	Add to group…
+Открыть корзину	Open Recycle Bin

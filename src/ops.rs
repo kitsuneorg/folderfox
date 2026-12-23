@@ -1281,7 +1281,11 @@ pub fn paste_virtual_or_content(dest: &Path) -> Result<(Vec<PathBuf>, Vec<String
 mod queue;
 #[path = "ops_mv.rs"]
 mod mv;
-pub use queue::{Conflict, ExtractOutcome, JOBS, Job, JobKind, configure_queue, empty_trash_job, finish_plugin_job, has_active_jobs, plugin_job, run_task_job};
+pub use queue::{
+    Conflict, ExtractOutcome, JOBS, Job, JobKind, configure_queue, empty_trash_job,
+    finish_plugin_job, has_active_jobs, has_waiting_user_job, plugin_job, run_task_job,
+};
+pub(crate) use queue::{acquire_activity, has_background_activity};
 #[cfg(windows)]
 pub(crate) use queue::bin_item_paths;
 use queue::{start_archive_job, start_fetch_job, start_job};

@@ -363,6 +363,13 @@ struct HistoryMenu {
     _sub: Subscription,
 }
 
+/// The sidebar drive context menu and where it is anchored.
+struct DriveMenu {
+    menu: Entity<PopupMenu>,
+    pos: Point<Pixels>,
+    _sub: Subscription,
+}
+
 /// Main windows of this process, the most recently active last.
 #[derive(Default)]
 struct Mains(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
@@ -394,6 +401,79 @@ const RECENT_CLOSED_MAX: usize = 20;
 /// The window showing the conflict question (one at a time for all windows).
 static ASKING_CONFLICT: std::sync::Mutex<Option<WindowId>> = std::sync::Mutex::new(None);
 
+/// Last submitted values of a text field, navigated with Up/Down: newest last,
+/// unique, capped, with the in-progress text kept as a draft.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InputHistory {
+    entries: Vec<String>,
+    index: Option<usize>,
+    draft: String,
+}
+
+const INPUT_HISTORY_MAX: usize = 50;
+
+impl InputHistory {
+    /// Records a non-empty value, moves a repeat to the newest end and resets navigation.
+    pub fn push(&mut self, value: &str) {
+        let value = value.trim();
+        if value.is_empty() {
+            self.reset();
+            return;
+        }
+        self.entries.retain(|entry| entry != value);
+        self.entries.push(value.to_string());
+        if self.entries.len() > INPUT_HISTORY_MAX {
+            let excess = self.entries.len() - INPUT_HISTORY_MAX;
+            self.entries.drain(..excess);
+        }
+        self.reset();
+    }
+
+    /// Forgets the navigation position and draft (the entries stay).
+    pub fn reset(&mut self) {
+        self.index = None;
+        self.draft.clear();
+    }
+
+    /// Older entry: the first call saves `current` as the draft.
+    pub fn prev(&mut self, current: &str) -> Option<String> {
+        if self.entries.is_empty() {
+            self.index = None;
+            return None;
+        }
+        match self.index {
+            None => {
+                self.draft = current.to_string();
+                let i = self.entries.len() - 1;
+                self.index = Some(i);
+                Some(self.entries[i].clone())
+            }
+            Some(0) => None,
+            Some(i) => {
+                let i = i.min(self.entries.len() - 1);
+                if i == 0 {
+                    self.index = Some(0);
+                    return None;
+                }
+                self.index = Some(i - 1);
+                Some(self.entries[i - 1].clone())
+            }
+        }
+    }
+
+    /// Newer entry; past the newest one restores the draft.
+    pub fn next(&mut self) -> Option<String> {
+        let i = self.index?;
+        if i + 1 < self.entries.len() {
+            self.index = Some(i + 1);
+            Some(self.entries[i + 1].clone())
+        } else {
+            self.index = None;
+            Some(std::mem::take(&mut self.draft))
+        }
+    }
+}
+
 pub struct Workspace {
     /// The window that restores and saves the session (the first one).
     /// Windows opened later, and the file-chooser, neither restore nor save it.
@@ -402,6 +482,7 @@ pub struct Workspace {
     tab_drag: Option<usize>,
     tab_menu: Option<TabMenu>,
     history_menu: Option<HistoryMenu>,
+    drive_menu: Option<DriveMenu>,
     tabs: Vec<TabPanes>,
     /// Horizontal scroll offset of the main tab strip.
     tabs_scroll: ScrollHandle,
@@ -418,8 +499,10 @@ pub struct Workspace {
     address: Entity<InputState>,
     address_editing: bool,
     addr_submit_gen: u64,
+    address_history: InputHistory,
     /// Whole-disk search through Everything.
     search: Entity<InputState>,
+    search_history: InputHistory,
     places: Vec<Place>,
     drives: Vec<fs::DriveInfo>,
     /// Plugged-in removable devices that are not mounted (Linux).
@@ -785,6 +868,18 @@ fn is_navigable_uri(text: &str) -> bool {
         .any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
 }
 
+/// True when an address-bar entry is a filename wildcard mask (`*.jpg`,
+/// `*invoice*`, `report_?.pdf`) rather than a path, URI, alias, or command.
+fn is_address_glob_query(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.contains(['*', '?'])
+        && !s.contains(['/', '\\'])
+        && !s.starts_with('@')
+        && !s.starts_with('>')
+        && !is_uri_input(s)
+}
+
 /// Cleans clipboard text into a path. Accepts trimmed text, wrapping quotes,
 /// `file://` URIs, absolute Unix paths, Windows drive paths, UNC paths and
 /// navigable cloud/network URIs. Plain text and relative fragments are None.
@@ -840,10 +935,15 @@ impl Workspace {
                 this.schedule_save(cx);
             }),
             // Auto UI scale follows the display the window is on.
-            cx.observe_window_display(window, |this, window, cx| this.sync_auto_scale(window, cx)),
+            cx.observe_window_display(window, |this, window, cx| {
+                crate::ui::set_dpi(window.scale_factor());
+                this.sync_auto_scale(window, cx);
+            }),
             cx.observe_window_bounds(window, |this, window, cx| {
+                crate::ui::set_dpi(window.scale_factor());
                 this.sync_auto_scale(window, cx);
                 this.sync_wide(window, cx);
+                this.record_window_bounds(window, cx);
             }),
             // "As in the system": follow the OS switching light/dark at once,
             // with the palette and own colours of the new mode.
@@ -865,22 +965,28 @@ impl Workspace {
             cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     let query = input.read(cx).value().to_string();
+                    if !query.trim().is_empty() {
+                        this.search_history.push(&query);
+                    }
                     let pane = this.pane().clone();
                     pane.update(cx, |pane, cx| pane.search(query, window, cx));
                 }
                 // Emptied (the × button): back from the results to the folder.
-                if let InputEvent::Change = ev
-                    && input.read(cx).value().is_empty()
-                {
-                    this.pane().clone().update(cx, |pane, cx| pane.leave_search(cx));
+                if let InputEvent::Change = ev {
+                    this.search_history.reset();
+                    if input.read(cx).value().is_empty() {
+                        this.pane().clone().update(cx, |pane, cx| pane.leave_search(cx));
+                    }
                 }
                 // A field brought up by Ctrl+E hides again once left empty.
-                if let InputEvent::Blur = ev
-                    && this.search_open
-                    && input.read(cx).value().is_empty()
-                {
-                    this.search_open = false;
-                    cx.notify();
+                if let InputEvent::Blur = ev {
+                    this.search_history.reset();
+                    if this.search_open
+                        && input.read(cx).value().is_empty()
+                    {
+                        this.search_open = false;
+                        cx.notify();
+                    }
                 }
             }),
             // Sidebar icons arrive asynchronously.
@@ -899,6 +1005,8 @@ impl Workspace {
             // (e.g. double-clicking a file launches an external app before MouseUp).
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    crate::ui::set_dpi(window.scale_factor());
+                    crate::ui::set_active_window(window.window_handle().window_id().as_u64());
                     Mains::touch(cx.entity_id(), cx);
                 } else {
                     if this.tab_drag.take().is_some() {
@@ -932,6 +1040,7 @@ impl Workspace {
             tab_drag: None,
             tab_menu: None,
             history_menu: None,
+            drive_menu: None,
             tabs: Vec::new(),
             tabs_scroll: ScrollHandle::new(),
             crumbs_scroll: ScrollHandle::new(),
@@ -943,9 +1052,11 @@ impl Workspace {
             address,
             address_editing: false,
             addr_submit_gen: 0,
+            address_history: InputHistory::default(),
             sidebar_focus: cx.focus_handle(),
             hop_focus: cx.focus_handle().tab_stop(false),
             search,
+            search_history: InputHistory::default(),
             places: places(),
             drives: fs::drives()
                 .into_iter()
@@ -1005,6 +1116,10 @@ impl Workspace {
             _perf_task: None,
             _subs: subs,
         };
+        crate::ui::set_dpi(window.scale_factor());
+        if window.is_window_active() {
+            crate::ui::set_active_window(window.window_handle().window_id().as_u64());
+        }
         this.restore(initial, window, cx);
         this.sync_wide(window, cx);
         Mains::register(window.window_handle(), cx.weak_entity(), cx);
@@ -1344,6 +1459,7 @@ impl Workspace {
             side_active: state.side_active,
             split: Some(self.split),
             preview: self.preview.is_some(),
+            color: None,
         }
     }
 
@@ -1393,6 +1509,7 @@ impl Workspace {
         self.settings_view = None;
         self.tab_menu = None;
         self.history_menu = None;
+        self.drive_menu = None;
         self.spring_tab = None;
         self.spring_crumb = None;
         self.spring_side = None;
@@ -1986,9 +2103,42 @@ impl Workspace {
         }
     }
 
-    fn reload_cloud_panes(&self, cx: &mut Context<Self>) {
+    fn record_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.owner {
+            return;
+        }
+        let wb = window.window_bounds();
+        let (maximized, rect) = match wb {
+            WindowBounds::Maximized(b) => (true, b),
+            WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => (false, b),
+        };
+        let arr = [
+            f32::from(rect.origin.x),
+            f32::from(rect.origin.y),
+            f32::from(rect.size.width),
+            f32::from(rect.size.height),
+        ];
+        let valid = arr.iter().all(|v| v.is_finite()) && arr[2] >= 400. && arr[3] >= 300.;
+        let next_bounds = valid.then_some(arr).or(self.last_bounds);
+        if next_bounds != self.last_bounds || maximized != self.last_maximized {
+            self.last_bounds = next_bounds;
+            self.last_maximized = maximized;
+            self.schedule_save(cx);
+        }
+    }
+
+    /// Reloads only cloud panes whose specific account revision advanced.
+    fn reload_cloud_panes(&self, seen_accounts: &mut HashMap<String, u64>, cx: &mut Context<Self>) {
         for p in self.all_panes() {
-            if crate::cloud_vfs::is_cloud(&p.read(cx).path) {
+            let path = p.read(cx).path.clone();
+            if let Some((account, _)) = crate::cloud_vfs::parse(&path) {
+                let rev = crate::cloud_vfs::dirty_revision_for(&account);
+                let prev = seen_accounts.get(&account).copied().unwrap_or(0);
+                if rev != prev {
+                    seen_accounts.insert(account, rev);
+                    p.update(cx, |pane, cx| pane.reload(cx));
+                }
+            } else if crate::cloud_vfs::is_cloud(&path) {
                 p.update(cx, |pane, cx| pane.reload(cx));
             }
         }
@@ -2412,13 +2562,25 @@ impl Workspace {
         let focus = pane.read(cx).focus_handle();
         let subs = vec![
             cx.subscribe_in(&pane, window, |this, pane, ev: &PaneEvent, window, cx| {
-                if let PaneEvent::Listed = ev {
-                    // New or removed subfolders show up in the tree. Only on a
-                    // (re)read: forgetting re-lists the folder.
-                    let path = pane.read(cx).path.clone();
-                    this.tree.forget(&path);
-                    cx.notify();
-                    return;
+                match ev {
+                    PaneEvent::Listed => {
+                        // New or removed subfolders show up in the tree. Only on a
+                        // (re)read: forgetting re-lists the folder.
+                        let path = pane.read(cx).path.clone();
+                        this.tree.forget(&path);
+                        cx.notify();
+                        return;
+                    }
+                    PaneEvent::SelectionChanged => {
+                        // Cursor/selection move: only refresh preview & status summary,
+                        // never re-sync address bar, recent list, or session save.
+                        if this.pane() == pane {
+                            this.update_preview(cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    PaneEvent::Changed => {}
                 }
                 if this.pane() == pane {
                     this.sync_address(window, cx);
@@ -3404,7 +3566,9 @@ impl Workspace {
         }
         // The start page has no path to type.
         let text = if fs::is_home(&path) { String::new() } else { path.to_string_lossy().into_owned() };
-        self.address.update(cx, |input, cx| input.set_value(text, window, cx));
+        if self.address.read(cx).value().as_str() != text {
+            self.address.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
     }
 
     fn on_address_event(
@@ -3430,6 +3594,21 @@ impl Workspace {
                 if raw.is_empty() {
                     self.address_editing = false;
                     self.focus_active(window, cx);
+                    return;
+                }
+                self.address_history.push(&raw);
+                // 0. Wildcard/mask pattern (`*.jpg`, `*invoice*`) searches the
+                // open folder (or every indexed drive when on Home).
+                if is_address_glob_query(&raw) {
+                    self.address_editing = false;
+                    self.search_open = true;
+                    self.search_history.push(&raw);
+                    self.search.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                    self.force_sync_address(window, cx);
+                    let pane = self.pane().clone();
+                    pane.update(cx, |pane, cx| pane.search(raw, window, cx));
+                    self.focus_active(window, cx);
+                    cx.notify();
                     return;
                 }
                 // 1. Address bar @alias resolution (`aliases.json`, cached in RAM).
@@ -3557,6 +3736,7 @@ impl Workspace {
             }
             InputEvent::Change => {
                 self.addr_submit_gen = self.addr_submit_gen.wrapping_add(1);
+                self.address_history.reset();
                 if input.focus_handle(cx).is_focused(window) {
                     let text = input.read(cx).value().to_string();
                     self.update_suggestions(text, cx);
@@ -3565,6 +3745,7 @@ impl Workspace {
             // Leaving the field without Enter restores the real path.
             InputEvent::Blur => {
                 self.addr_submit_gen = self.addr_submit_gen.wrapping_add(1);
+                self.address_history.reset();
                 self.address_editing = false;
                 self.clear_suggestions();
                 self.force_sync_address(window, cx);
@@ -3766,6 +3947,21 @@ impl Workspace {
                 cx.stop_propagation();
                 let n = self.suggest.len();
                 self.suggest_ix = Some(self.suggest_ix.map_or(n - 1, |i| (i + n - 1) % n));
+                cx.notify();
+            }
+            "up" if self.suggest.is_empty() => {
+                cx.stop_propagation();
+                let current = self.address.read(cx).value().to_string();
+                if let Some(text) = self.address_history.prev(&current) {
+                    self.address.update(cx, |input, cx| input.set_value(text, window, cx));
+                }
+                cx.notify();
+            }
+            "down" if self.suggest.is_empty() => {
+                cx.stop_propagation();
+                if let Some(text) = self.address_history.next() {
+                    self.address.update(cx, |input, cx| input.set_value(text, window, cx));
+                }
                 cx.notify();
             }
             _ => {}
@@ -4964,10 +5160,25 @@ impl Workspace {
                         .p(px(3.))
                         .m(px(-3.))
                         .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                            if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                            let ks = &ev.keystroke;
+                            if ks.key == "escape" && !ks.modifiers.modified() {
                                 cx.stop_propagation();
                                 this.search_open = false;
                                 this.leave_input(window, cx);
+                                return;
+                            }
+                            if !ks.modifiers.modified() && (ks.key == "up" || ks.key == "down") {
+                                cx.stop_propagation();
+                                let current = this.search.read(cx).value().to_string();
+                                let next = if ks.key == "up" {
+                                    this.search_history.prev(&current)
+                                } else {
+                                    this.search_history.next()
+                                };
+                                if let Some(text) = next {
+                                    this.search.update(cx, |input, cx| input.set_value(text, window, cx));
+                                }
+                                cx.notify();
                             }
                         }))
                         .child(Input::new(&self.search).small().cleanable(true))
@@ -5142,10 +5353,12 @@ impl Workspace {
     }
 
     /// Copy/move jobs with progress, pause and cancel, above the status bar.
-    fn render_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Opens a conflict dialog if any running file operation is waiting for a
+    /// user decision. Called from `watch_jobs` (never inside `render`).
+    fn check_pending_conflict(&self, window: &mut Window, cx: &mut Context<Self>) {
         let jobs: Vec<std::sync::Arc<ops::Job>> = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if jobs.is_empty() {
-            return None;
+            return;
         }
         // Ask about the first pending conflict (globally guarded across windows).
         // A window that showed it and is gone gives the question back.
@@ -5300,8 +5513,15 @@ impl Workspace {
                     )
             });
         }
+    }
+
+    fn render_jobs(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         // The operations center shows them instead.
         if crate::settings::General::get(cx).ui.ops_button {
+            return None;
+        }
+        let jobs: Vec<std::sync::Arc<ops::Job>> = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if jobs.is_empty() {
             return None;
         }
         let border = cx.theme().border;
@@ -5319,6 +5539,7 @@ impl Workspace {
             ops::touched_since(&mut seen);
             let mut jobs_before = (false, 0, 0u64);
             let mut cloud_rev = crate::cloud_vfs::dirty_revision();
+            let mut cloud_accounts: HashMap<String, u64> = HashMap::new();
             let mut sizes = (crate::folder_sizes::revision(), std::time::Instant::now());
             #[cfg(windows)]
             let mut on_taskbar = None;
@@ -5335,6 +5556,9 @@ impl Workspace {
                 jobs_before = jobs;
                 // Something on a cloud changed (a transfer ended, a delete...):
                 // clouds have no folder watcher, so reload their panes.
+                if this.update_in(cx, |ws, window, cx| ws.check_pending_conflict(window, cx)).is_err() {
+                    break;
+                }
                 // An unknown SFTP server asks whether to trust its key.
                 if let Some(req) = crate::cloud_vfs::take_hostkey_request()
                     && this.update_in(cx, |_, window, cx| crate::cloud_ui::ask_host_key(req, window, cx)).is_err()
@@ -5344,7 +5568,7 @@ impl Workspace {
                 let cur_cloud = crate::cloud_vfs::dirty_revision();
                 if cur_cloud != cloud_rev {
                     cloud_rev = cur_cloud;
-                    if this.update(cx, |ws, cx| ws.reload_cloud_panes(cx)).is_err() {
+                    if this.update(cx, |ws, cx| ws.reload_cloud_panes(&mut cloud_accounts, cx)).is_err() {
                         break;
                     }
                 }
@@ -6042,27 +6266,22 @@ impl Render for Workspace {
             )
             .with_priority(gpui_kit::base::POPUP_PRIORITY)
         });
+        let drive_menu = self.drive_menu.as_ref().map(|m| {
+            let win = window.bounds().size;
+            deferred(
+                anchored().child(
+                    div().w(win.width).h(win.height).on_scroll(|_, _, cx| cx.stop_propagation()).child(
+                        anchored()
+                            .position(m.pos)
+                            .snap_to_window_with_margin(crate::ui::s(8.))
+                            .anchor(Anchor::TopLeft)
+                            .child(crate::motion::pop(("drive-menu-in", m.menu.entity_id()), div().child(m.menu.clone()))),
+                    ),
+                ),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+        });
 
-        if self.owner {
-            let wb = window.window_bounds();
-            let (maximized, rect) = match wb {
-                WindowBounds::Maximized(b) => (true, b),
-                WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => (false, b),
-            };
-            let arr = [
-                f32::from(rect.origin.x),
-                f32::from(rect.origin.y),
-                f32::from(rect.size.width),
-                f32::from(rect.size.height),
-            ];
-            let valid = arr.iter().all(|v| v.is_finite()) && arr[2] >= 400. && arr[3] >= 300.;
-            let next_bounds = valid.then_some(arr).or(self.last_bounds);
-            if next_bounds != self.last_bounds || maximized != self.last_maximized {
-                self.last_bounds = next_bounds;
-                self.last_maximized = maximized;
-                self.schedule_save(cx);
-            }
-        }
         let root = v_flex()
             .size_full()
             .bg(bg)
@@ -6731,6 +6950,7 @@ impl Render for Workspace {
             })
             .children(tab_menu)
             .children(history_menu)
+            .children(drive_menu)
             .when_some(self.hop_status_banner(cx), |root, banner| root.child(banner))
             // Full-window capture shield while dragging any splitter so fast
             // mouse motion never drops the drag or triggers pane hover work.
@@ -8878,8 +9098,8 @@ mod split_active_tests {
     use core::prelude::v1::test;
     use folderfox_core::split_tree::SplitAxis;
 
-    #[::gpui::test]
-    fn clicking_a_row_in_a_nested_split_makes_its_pane_active(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn clicking_a_row_in_a_nested_split_makes_its_pane_active(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         cx.update(crate::shelf::init);
         let root = tempfile::tempdir().unwrap();
@@ -8914,7 +9134,7 @@ mod split_active_tests {
         vcx.run_until_parked();
 
         // (the active pane, the one F5 and F6 work with, the address bar)
-        let state = |vcx: &mut ::gpui::VisualTestContext| {
+        let state = |vcx: &mut gpui_kit::VisualTestContext| {
             ws.read_with(vcx, |ws, cx| {
                 let tab = &ws.tabs[ws.active];
                 (tab.active().clone(), tab.inactive().cloned().unwrap(), PathBuf::from(ws.address.read(cx).value().to_string()))
@@ -8922,7 +9142,7 @@ mod split_active_tests {
         };
         assert_eq!(state(vcx), (c.clone(), b.clone(), dir("c")), "the pane just opened, then the one it was split from");
 
-        let click = |pane: &Entity<FilePane>, button: MouseButton, vcx: &mut ::gpui::VisualTestContext| {
+        let click = |pane: &Entity<FilePane>, button: MouseButton, vcx: &mut gpui_kit::VisualTestContext| {
             let at = pane.read_with(vcx, |p, _| p.row_point(0));
             vcx.simulate_mouse_down(at, button, Modifiers::default());
         };
@@ -8961,8 +9181,8 @@ mod split_active_tests {
     /// A window whose only tab shows `a | (b / c)`, `c` active.
     fn three_panes<'a>(
         root: &Path,
-        cx: &'a mut ::gpui::TestAppContext,
-    ) -> (Entity<Workspace>, &'a mut ::gpui::VisualTestContext) {
+        cx: &'a mut gpui_kit::TestAppContext,
+    ) -> (Entity<Workspace>, &'a mut gpui_kit::VisualTestContext) {
         crate::test_support::init_app(cx);
         cx.update(crate::shelf::init);
         for name in ["a", "b", "c", "d"] {
@@ -8988,7 +9208,7 @@ mod split_active_tests {
     }
 
     /// The folders shown in the open tab in tree order, and the active one.
-    fn shown(ws: &Entity<Workspace>, vcx: &mut ::gpui::VisualTestContext) -> (String, String) {
+    fn shown(ws: &Entity<Workspace>, vcx: &mut gpui_kit::VisualTestContext) -> (String, String) {
         ws.read_with(vcx, |ws, cx| {
             let name = |p: &Entity<FilePane>| fs::display_name(&p.read(cx).path);
             let tab = &ws.tabs[ws.active];
@@ -9000,7 +9220,7 @@ mod split_active_tests {
 
     fn act(
         ws: &Entity<Workspace>,
-        vcx: &mut ::gpui::VisualTestContext,
+        vcx: &mut gpui_kit::VisualTestContext,
         f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>),
     ) -> (String, String) {
         vcx.update(|window, cx| ws.update(cx, |ws, cx| f(ws, window, cx)));
@@ -9012,8 +9232,8 @@ mod split_active_tests {
         (panes.into(), active.into())
     }
 
-    #[::gpui::test]
-    fn commands_work_with_three_panes(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn commands_work_with_three_panes(cx: &mut gpui_kit::TestAppContext) {
         let root = tempfile::tempdir().unwrap();
         let (ws, vcx) = three_panes(root.path(), cx);
         assert_eq!(shown(&ws, vcx), is("abc", "c"));
@@ -9051,8 +9271,8 @@ mod split_active_tests {
         }
     }
 
-    #[::gpui::test]
-    fn focus_regions_and_tabs_on_each_side_with_three_panes(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn focus_regions_and_tabs_on_each_side_with_three_panes(cx: &mut gpui_kit::TestAppContext) {
         let root = tempfile::tempdir().unwrap();
         let (ws, vcx) = three_panes(root.path(), cx);
         act(&ws, vcx, |ws, w, cx| {
@@ -9074,8 +9294,8 @@ mod split_active_tests {
         ws.read_with(vcx, |ws, _| assert_eq!((ws.tabs.len(), ws.all_panes().len()), (2, 3)));
     }
 
-    #[::gpui::test]
-    fn session_brings_the_split_tree_back(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn session_brings_the_split_tree_back(cx: &mut gpui_kit::TestAppContext) {
         let root = tempfile::tempdir().unwrap();
         let (ws, vcx) = three_panes(root.path(), cx);
         let dir = root.path().join("d");
@@ -9117,5 +9337,148 @@ mod split_active_tests {
         });
         assert_eq!(restored, is("ab", "b"));
         ws.read_with(vcx, |ws, _| assert_eq!(ws.tabs[0].layout.dual_ratio(), Some(0.3)));
+    }
+
+    #[gpui_kit::test]
+    fn tab_completes_address_bar_and_switches_panes_without_blurring(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| root.path().join(name);
+        for name in ["alpha", "beta"] {
+            std::fs::create_dir(dir(name)).unwrap();
+        }
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let (ws_slot, start) = (slot.clone(), root.path().to_path_buf());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::build(Some(vec![TabSpec::folder(start)]), window, cx));
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1400.), px(900.)));
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+
+        // 1. Address bar: Tab must complete the suggestion and keep focus inside the input.
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.address_editing = true;
+                let prefix = root.path().join("alp").to_string_lossy().into_owned();
+                ws.address.update(cx, |input, cx| input.set_value(prefix, window, cx));
+                ws.suggest = vec![dir("alpha")];
+                ws.suggest_ix = None;
+                ws.address.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            assert!(ws.address_editing, "Tab must not blur/collapse the address bar");
+            let val = ws.address.read(cx).value().to_string();
+            assert!(val.contains("alpha"), "Tab must complete suggestion, got: {val}");
+        });
+
+        // 2. Single-pane Workspace: Tab from outside FilePane must refocus active FilePane.
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.address_editing = false;
+                ws.hop_focus.focus(window, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let pane = ws.read(cx).pane().clone();
+            assert!(
+                pane.read(cx).focus_handle().is_focused(window),
+                "Tab in single-pane Workspace must focus active FilePane instead of walking buttons"
+            );
+        });
+
+        // 3. Split Workspace: Tab switches to the other pane, Shift+Tab switches back.
+        vcx.update(|window, cx| ws.update(cx, |ws, cx| ws.split_active_pane(SplitAxis::Horizontal, dir("beta"), false, window, cx)));
+        vcx.run_until_parked();
+        let before = ws.read_with(vcx, |ws, _| ws.tabs[ws.active].layout.active_id());
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        let after = ws.read_with(vcx, |ws, _| ws.tabs[ws.active].layout.active_id());
+        assert_ne!(before, after, "Tab in split Workspace must switch active pane");
+        vcx.simulate_keystrokes("shift-tab");
+        vcx.run_until_parked();
+        let back = ws.read_with(vcx, |ws, _| ws.tabs[ws.active].layout.active_id());
+        assert_eq!(back, before, "Shift+Tab in split Workspace must switch back");
+    }
+}
+
+#[cfg(test)]
+mod input_history_tests {
+    use super::InputHistory;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn push_dedups_moves_repeats_to_end_and_caps_entries() {
+        let mut h = InputHistory::default();
+        h.push("a");
+        h.push("b");
+        h.push("a");
+        assert_eq!(h.entries, ["b", "a"]);
+        for i in 0..60 {
+            h.push(&format!("v{i}"));
+        }
+        assert_eq!(h.entries.len(), 50);
+        assert_eq!(h.entries.first().map(String::as_str), Some("v10"));
+        assert_eq!(h.entries.last().map(String::as_str), Some("v59"));
+        h.push("   ");
+        assert_eq!(h.entries.len(), 50);
+    }
+
+    #[test]
+    fn address_glob_query_detects_masks_and_skips_paths_and_uris() {
+        use super::is_address_glob_query;
+        assert!(is_address_glob_query("*.jpg"));
+        assert!(is_address_glob_query("*invoice*"));
+        assert!(is_address_glob_query("report_?.pdf"));
+        assert!(!is_address_glob_query(""));
+        assert!(!is_address_glob_query("plain"));
+        assert!(!is_address_glob_query("/tmp/*.jpg"));
+        assert!(!is_address_glob_query(r"C:\Photos\*.png"));
+        assert!(!is_address_glob_query("https://example.com/?q=1"));
+        assert!(!is_address_glob_query("@work*"));
+        assert!(!is_address_glob_query(">ls *.rs"));
+    }
+
+    #[test]
+    fn prev_next_walk_and_restore_the_draft() {
+        let mut h = InputHistory::default();
+        h.push("one");
+        h.push("two");
+        h.push("three");
+        assert_eq!(h.prev("draft").as_deref(), Some("three"));
+        assert_eq!(h.prev("three").as_deref(), Some("two"));
+        assert_eq!(h.prev("two").as_deref(), Some("one"));
+        assert_eq!(h.prev("one"), None);
+        assert_eq!(h.next().as_deref(), Some("two"));
+        assert_eq!(h.next().as_deref(), Some("three"));
+        assert_eq!(h.next().as_deref(), Some("draft"));
+        assert_eq!(h.next(), None);
+        // Editing (or reset) starts again from the newest entry with a fresh draft.
+        h.reset();
+        assert_eq!(h.next(), None);
+        assert_eq!(h.prev("new draft").as_deref(), Some("three"));
+        assert_eq!(h.next().as_deref(), Some("new draft"));
+    }
+
+    #[test]
+    fn empty_history_never_navigates() {
+        let mut h = InputHistory::default();
+        assert_eq!(h.prev("x"), None);
+        assert_eq!(h.next(), None);
+        h.push("");
+        assert!(h.entries.is_empty());
     }
 }

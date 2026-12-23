@@ -741,7 +741,10 @@ impl SettingsView {
                     .into_any_element()
             }
             Page::Look => self.render_appearance(window, cx).into_any_element(),
-            Page::Layout => self.render_interface_section(cx).into_any_element(),
+            Page::Layout => self
+                .render_interface_section(cx)
+                .child(self.render_hidden_drives_section(cx))
+                .into_any_element(),
             Page::Menu => self.render_menu_section(cx).into_any_element(),
             Page::Archives => self.render_archives_section(cx).into_any_element(),
             Page::Preview => self.render_preview(cx).into_any_element(),
@@ -1727,6 +1730,47 @@ impl SettingsView {
             });
         }
         row
+    }
+
+    fn render_hidden_drives_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let general = General::get(cx);
+        if general.ui.hidden_drives.is_empty() {
+            return div();
+        }
+        let mut rows = v_flex().gap_1();
+        for (i, raw) in general.ui.hidden_drives.iter().enumerate() {
+            let path = std::path::PathBuf::from(raw);
+            let shown = crate::place_names::display_or(&path, raw.clone(), cx);
+            let target = path.clone();
+            rows = rows.child(
+                h_flex()
+                    .id(("hidden-drive", i))
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(shown))
+                    .child(
+                        Button::new(("hidden-drive-show", i))
+                            .small()
+                            .label(tr("Показать"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let mut g = General::get(cx);
+                                g.ui.toggle_hidden_drive(&target);
+                                set_general(g, cx);
+                            })),
+                    ),
+            );
+        }
+        let body = v_flex().gap_2().child(rows).child(
+            Button::new("hidden-drives-show-all")
+                .small()
+                .label(tr("Показать все"))
+                .on_click(cx.listener(|_, _, _, cx| {
+                    let mut g = General::get(cx);
+                    g.ui.hidden_drives.clear();
+                    set_general(g, cx);
+                })),
+        );
+        self.settings_card("Скрытые диски", body, cx)
     }
 
     fn settings_card(&self, title: &'static str, body: Div, cx: &Context<Self>) -> Div {

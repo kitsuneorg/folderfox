@@ -386,12 +386,33 @@ fn crop_scale(img: &image::RgbaImage, r: [f32; 4], out: (u32, u32)) -> Result<(B
 type WholeKey = (PathBuf, Option<SystemTime>, usize, &'static str);
 static WHOLE: Mutex<Option<(WholeKey, u32, Arc<image::RgbaImage>)>> = Mutex::new(None);
 
+/// Offloads the worker cache clear: the IPC can block up to `LIGHT_TIMEOUT`
+/// and must never stall the UI thread when the preview closes.
+fn clear_worker_caches_in_background() {
+    use std::sync::{OnceLock, mpsc};
+    static TX: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let _ = std::thread::Builder::new()
+            .name("preview-cache-clear".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    viewers::pdf::clear_cache();
+                    viewers::docrender::clear_cache();
+                }
+            });
+        tx
+    });
+    // One queued clear is enough; a second request while a clear is already
+    // pending is redundant.
+    let _ = tx.try_send(());
+}
+
 /// Drops cached parsed PDF/SVG/DOCX documents and whole-page sharp bitmaps.
 pub fn clear_all_caches() {
     *WHOLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    viewers::pdf::clear_cache();
     viewers::svg::clear_cache();
-    viewers::docrender::clear_cache();
+    clear_worker_caches_in_background();
 }
 
 /// Renders `r` of the source into about `out` pixels.
@@ -433,9 +454,12 @@ fn render_sharp(src: &Sharp, r: [f32; 4], out: (u32, u32)) -> Result<(Bgra, [f32
     }
 }
 
-/// A picture file decoded: what is shown, its details and, when it is
-/// larger than that, the whole picture for the loupe.
-fn decode_image(path: &Path) -> Result<(Bgra, Info, Option<Sharp>), String> {
+/// A picture file decoded: frames with delays, its details and, when it is
+/// larger than shown, the whole picture for the loupe.
+fn decode_image(path: &Path) -> Result<(Vec<image::Frame>, Info, Option<Sharp>), String> {
+    if let Some((frames, info)) = decode_animated_image(path) {
+        return Ok((frames, info, None));
+    }
     let (decoded, orient) = viewers::util::decode_image_path(path)?;
     let (w, h) = (decoded.width(), decoded.height());
     let mut info = vec![(tr("Разрешение").into(), format!("{w} × {h}"))];
@@ -443,7 +467,9 @@ fn decode_image(path: &Path) -> Result<(Bgra, Info, Option<Sharp>), String> {
         info.push((tr("Поворот EXIF").into(), note));
     }
     let (shown, sharp) = split_picture(viewers::rgba_to_bgra(decoded.into_rgba8()));
-    Ok((shown, info, sharp))
+    let (sw, sh, px) = shown;
+    let frames = image::RgbaImage::from_raw(sw, sh, px).map(|b| vec![image::Frame::new(b)]).unwrap_or_default();
+    Ok((frames, info, sharp))
 }
 
 /// Unpacks `inner` of the archive `arc` into FolderFox's temporary folder (once
@@ -591,6 +617,102 @@ pub struct Preview {
 fn to_image((w, h, bgra): Bgra) -> Option<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(w, h, bgra)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+}
+
+/// Memory and frame budget for an animated GIF/WebP shown in the preview.
+/// Animations above either limit fall back to their first frame.
+const MAX_ANIM_BYTES: u64 = 64 << 20;
+const MAX_ANIM_FRAMES: usize = 200;
+
+/// Decodes every frame of an animated GIF or WebP into BGRA frames with
+/// delays, within `max_bytes` and `max_frames`. Returns `None` when the file is
+/// not animated, damaged, or exceeds the budget, so the caller shows the first
+/// frame instead.
+fn decode_animation_with_limits<R: std::io::BufRead + std::io::Seek>(
+    reader: R,
+    format: image::ImageFormat,
+    max_bytes: u64,
+    max_frames: usize,
+) -> Option<Vec<image::Frame>> {
+    use image::{AnimationDecoder as _, ImageDecoder as _};
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(max_bytes.max(1));
+
+    let frames = match format {
+        image::ImageFormat::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(reader).ok()?;
+            decoder.set_limits(limits).ok()?;
+            let (w, h) = decoder.dimensions();
+            ensure_frame_fits(w, h, max_bytes)?;
+            collect_animation_frames(decoder.into_frames(), max_bytes, max_frames)?
+        }
+        image::ImageFormat::WebP => {
+            let mut decoder = image::codecs::webp::WebPDecoder::new(reader).ok()?;
+            if !decoder.has_animation() {
+                return None;
+            }
+            decoder.set_limits(limits).ok()?;
+            let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
+            let (w, h) = decoder.dimensions();
+            ensure_frame_fits(w, h, max_bytes)?;
+            collect_animation_frames(decoder.into_frames(), max_bytes, max_frames)?
+        }
+        _ => return None,
+    };
+
+    (frames.len() >= 2).then_some(frames)
+}
+
+fn ensure_frame_fits(w: u32, h: u32, max_bytes: u64) -> Option<()> {
+    let bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+    (bytes > 0 && bytes <= max_bytes).then_some(())
+}
+
+fn collect_animation_frames(
+    frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
+    max_bytes: u64,
+    max_frames: usize,
+) -> Option<Vec<image::Frame>> {
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    for frame in frames {
+        let mut frame = frame.ok()?;
+        let bytes = frame.buffer().as_raw().len() as u64;
+        if out.len() >= max_frames || bytes == 0 || total.saturating_add(bytes) > max_bytes {
+            return None;
+        }
+        total += bytes;
+        // GPUI's RenderImage expects straight-alpha BGRA in an RgbaImage buffer.
+        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        out.push(frame);
+    }
+    Some(out)
+}
+
+/// An animated GIF/WebP decoded with delays and the first frame's resolution.
+fn decode_animated_image(path: &Path) -> Option<(Vec<image::Frame>, Info)> {
+    let format = match path.extension()?.to_string_lossy().to_ascii_lowercase().as_str() {
+        "gif" => image::ImageFormat::Gif,
+        "webp" => image::ImageFormat::WebP,
+        _ => return None,
+    };
+    let reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let frames = decode_animation_with_limits(reader, format, MAX_ANIM_BYTES, MAX_ANIM_FRAMES)?;
+    let (w, h) = frames.first()?.buffer().dimensions();
+    Some((frames, vec![(tr("Разрешение").into(), format!("{w} × {h}"))]))
+}
+
+/// One picture from frames with delays, or a single-frame `to_image`.
+fn frames_to_image(frames: Vec<image::Frame>) -> Option<Arc<RenderImage>> {
+    if frames.is_empty() {
+        return None;
+    }
+    Some(Arc::new(RenderImage::new(frames)))
 }
 
 fn rgb_of(color: Hsla) -> u32 {
@@ -758,6 +880,7 @@ impl Preview {
 
     fn set_content(&mut self, content: Content) {
         self.generation += 1;
+        crate::preview_client::bump_render_generation();
         self.loupe = Loupe::default();
         self.sharp = None;
         self.drop_detail();
@@ -1348,9 +1471,9 @@ impl Preview {
                         Err(_) => Err(image_info(&path)),
                     },
                     move |this, loaded, cx| match loaded {
-                        Ok((bgra, info, sharp)) => {
+                        Ok((frames, info, sharp)) => {
                             this.info = info;
-                            this.set_content(to_image(bgra).map(Content::Picture).unwrap_or(Content::None));
+                            this.set_content(frames_to_image(frames).map(Content::Picture).unwrap_or(Content::None));
                             this.sharp = sharp;
                         }
                         Err(info) => this.load_thumb(thumb, info, cx),
@@ -3367,11 +3490,14 @@ impl Render for Preview {
                 }
                 match &this.content {
                     Content::Pdf(_) => {
+                        // Quick Look steps between files with Left/Right, so
+                        // there only PageUp/PageDown turn the pages.
                         let zoomed = this.loupe.zoomed();
-                        if key == "pageup" || (!zoomed && key == "left") {
+                        let arrows_turn = !this.quick && !zoomed;
+                        if key == "pageup" || (arrows_turn && key == "left") {
                             this.turn_page(-1, cx);
                             cx.stop_propagation();
-                        } else if key == "pagedown" || (!zoomed && key == "right") {
+                        } else if key == "pagedown" || (arrows_turn && key == "right") {
                             this.turn_page(1, cx);
                             cx.stop_propagation();
                         }
@@ -5196,6 +5322,57 @@ mod tests {
         assert_eq!(fs::archive::single_line_name("строка\nвторая"), "строка вторая");
     }
 
+    fn animated_gif_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            encoder.set_repeat(image::codecs::gif::Repeat::Infinite).expect("repeat");
+            for (i, delay_ms) in [120u32, 240].into_iter().enumerate() {
+                let color = if i == 0 { [255, 0, 0, 255] } else { [0, 255, 0, 255] };
+                let buffer = image::RgbaImage::from_pixel(2, 2, image::Rgba(color));
+                let delay = image::Delay::from_numer_denom_ms(delay_ms, 1);
+                encoder.encode_frame(image::Frame::from_parts(buffer, 0, 0, delay)).expect("frame");
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn animated_gif_frames_keep_their_delays() {
+        let gif = animated_gif_bytes();
+        let frames = decode_animation_with_limits(
+            std::io::Cursor::new(&gif),
+            image::ImageFormat::Gif,
+            MAX_ANIM_BYTES,
+            MAX_ANIM_FRAMES,
+        )
+        .expect("two-frame animation");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].buffer().dimensions(), (2, 2));
+        assert_eq!(frames[0].delay().numer_denom_ms(), (120, 1));
+        assert_eq!(frames[1].delay().numer_denom_ms(), (240, 1));
+        // RGBA from the decoder is handed to GPUI as BGRA.
+        let px = frames[0].buffer().as_raw();
+        assert!(px[2] > 128 && px[0] < 128, "red must move to the blue channel: {px:?}");
+    }
+
+    #[test]
+    fn animated_gif_over_the_budget_falls_back_to_the_first_frame() {
+        let gif = animated_gif_bytes();
+        let both = 2 * 2 * 4 * 2;
+        assert!(
+            decode_animation_with_limits(std::io::Cursor::new(&gif), image::ImageFormat::Gif, both, 200).is_some()
+        );
+        assert!(
+            decode_animation_with_limits(std::io::Cursor::new(&gif), image::ImageFormat::Gif, both - 1, 200)
+                .is_none()
+        );
+        assert!(
+            decode_animation_with_limits(std::io::Cursor::new(&gif), image::ImageFormat::Gif, MAX_ANIM_BYTES, 1)
+                .is_none()
+        );
+    }
+
     #[test]
     fn column_names() {
         assert_eq!(column_name(0), "A");
@@ -5211,7 +5388,7 @@ mod thumb_cache_tests {
     use super::*;
     use core::prelude::v1::test;
 
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn clear_all_generation_discards_inflight_results_and_queue_is_deduped(cx: &mut ::gpui::TestAppContext) {
         let img1 = to_image((2, 2, vec![255; 16])).expect("valid 2x2 image");
         let img2 = to_image((2, 2, vec![128; 16])).expect("valid 2x2 image");
@@ -5259,7 +5436,7 @@ mod thumb_cache_tests {
         }
     }
 
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn closing_one_of_two_windows_with_active_thumbnails_keeps_other_healthy(cx: &mut ::gpui::TestAppContext) {
         let image = to_image((2, 2, vec![255; 16])).expect("valid 2x2 image");
         let cache = cx.new(|_| ThumbCache::new_empty());
@@ -5291,7 +5468,7 @@ mod thumb_cache_tests {
         });
     }
 
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn sheet_preview_has_horizontal_scroll_and_accepts_offset(cx: &mut ::gpui::TestAppContext) {
         use crate::viewers::office::{Doc, Sheet};
 
@@ -5335,7 +5512,7 @@ mod thumb_cache_tests {
         assert!(off_after < px(0.), "sheet_scroll must accept horizontal offset, got {off_after:?}");
     }
 
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn stream_preview_has_nonzero_list_viewport(cx: &mut ::gpui::TestAppContext) {
         crate::test_support::init_app(cx);
         let dir = std::env::temp_dir().join(format!("folderfox-stream-test-{}", std::process::id()));

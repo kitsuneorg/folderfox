@@ -2,11 +2,15 @@
 //! curtain slider, pixel diff), line-by-line text diff, and binary SHA-256 /
 //! metadata comparison.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::diff::{
+    Diff, DiffAnnotation, DiffFile, DiffLinePosition, DiffMode, DiffParseOptions, DiffSide, DiffState,
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
@@ -17,8 +21,53 @@ use crate::i18n::{tr, trf};
 use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 
 const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_DIFF_LINES: usize = 4_000;
 const MAX_IMAGE_SIDE: u32 = 1_200;
+const DIFF_CONTEXT_LINES: usize = 3;
+
+/// Applies syntax highlighting through the isolated preview worker, with a
+/// per-installation call budget and size limits for diff fragments.
+struct DiffHighlighter {
+    dark: bool,
+    calls: Arc<AtomicUsize>,
+}
+
+impl DiffHighlighter {
+    fn new(dark: bool) -> Self {
+        let calls = Arc::new(AtomicUsize::new(crate::viewers::code::DIFF_MAX_CALLS));
+        Self { dark, calls }
+    }
+
+    fn is_dark(&self) -> bool {
+        self.dark
+    }
+
+    fn reset(&self) {
+        self.calls
+            .store(crate::viewers::code::DIFF_MAX_CALLS, Ordering::Relaxed);
+    }
+
+    fn build(&self) -> impl Fn(&str, &str) -> Vec<(Range<usize>, HighlightStyle)> + Send + Sync + 'static {
+        let dark = self.dark;
+        let calls = self.calls.clone();
+        move |language, text| {
+            crate::viewers::code::highlight_language_fragment(text, language, dark, &calls)
+                .into_iter()
+                .map(|(range, [r, g, b], bold, italic)| {
+                    let color = gpui_kit::rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b));
+                    (
+                        range,
+                        HighlightStyle {
+                            color: Some(color.into()),
+                            font_weight: bold.then_some(FontWeight::BOLD),
+                            font_style: italic.then_some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect()
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct FileMeta {
@@ -28,31 +77,56 @@ struct FileMeta {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DiffTag {
+enum PatchTag {
     Equal,
     Added,
     Removed,
 }
 
-#[derive(Clone, Debug)]
-struct DiffLine {
-    tag: DiffTag,
-    left_no: Option<usize>,
-    right_no: Option<usize>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextLine {
     text: String,
+    terminated: bool,
 }
 
-/// One contiguous block of non-equal diff lines. `start_idx..end_idx` are
-/// indices into the diff line list; the `left_*`/`right_*` pairs are 0-based
-/// line ranges in the left and right files.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Hunk {
-    start_idx: usize,
-    end_idx: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditOp {
+    Equal(usize, usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+#[derive(Clone, Debug)]
+struct PatchLine {
+    tag: PatchTag,
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct RawHunk {
     left_start: usize,
     left_count: usize,
     right_start: usize,
     right_count: usize,
+    left_block: Vec<String>,
+    right_block: Vec<String>,
+    side: DiffSide,
+    line: usize,
+}
+
+/// One contiguous block of non-equal lines. `left_start`/`right_start` are
+/// 0-based line positions in the left and right files; `annotation` is the
+/// target line under which the copy buttons are drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Hunk {
+    left_start: usize,
+    left_count: usize,
+    right_start: usize,
+    right_count: usize,
+    left_block: Vec<String>,
+    right_block: Vec<String>,
+    annotation: DiffLinePosition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,10 +157,10 @@ enum CompareBody {
     Error(String),
     Images(ImagePair),
     Text {
-        lines: Vec<DiffLine>,
+        files: Vec<DiffFile>,
+        hunks: Vec<Hunk>,
         added: usize,
         removed: usize,
-        truncated: bool,
     },
     Binary,
 }
@@ -106,13 +180,13 @@ pub struct CompareFilesModal {
     identical: bool,
     body: CompareBody,
     only_diffs: bool,
-    visible_lines: Vec<usize>,
-    hunks: Vec<Hunk>,
     saving: bool,
     image_mode: ImageMode,
     curtain_pct: u8,
-    scroll: UniformListScrollHandle,
     closed: bool,
+    diff_state: Entity<DiffState>,
+    highlighter: DiffHighlighter,
+    _diff_sub: Subscription,
     _task: Option<Task<()>>,
 }
 
@@ -249,179 +323,381 @@ fn build_pixel_diff(left: &image::RgbaImage, right: &image::RgbaImage) -> (image
     (out, pct)
 }
 
-/// Computes a bounded line diff between `a` and `b` using an LCS DP on the
-/// trimmed middle window (common prefix/suffix stripped first for O(1) fast path).
-fn diff_lines(a: &[&str], b: &[&str]) -> (Vec<DiffLine>, usize, usize) {
-    let mut prefix = 0usize;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < (a.len() - prefix)
-        && suffix < (b.len() - prefix)
-        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let mut out = Vec::with_capacity(a.len().max(b.len()));
-    for i in 0..prefix {
-        out.push(DiffLine {
-            tag: DiffTag::Equal,
-            left_no: Some(i + 1),
-            right_no: Some(i + 1),
-            text: a[i].to_string(),
-        });
-    }
-
-    let mid_a = &a[prefix..a.len() - suffix];
-    let mid_b = &b[prefix..b.len() - suffix];
-    let mut added = 0usize;
-    let mut removed = 0usize;
-
-    // Fallback to simple block diff when the differing middle exceeds DP budget.
-    if mid_a.len().saturating_mul(mid_b.len()) > 2_000_000 {
-        for (i, line) in mid_a.iter().enumerate() {
-            removed += 1;
-            out.push(DiffLine {
-                tag: DiffTag::Removed,
-                left_no: Some(prefix + i + 1),
-                right_no: None,
-                text: (*line).to_string(),
-            });
+/// Splits text into lines with their content (`\r` and `\n` stripped) and
+/// whether each line ended with a newline. Like `str::lines`, CRLF and LF
+/// produce the same content.
+fn split_text_lines(text: &str) -> Vec<TextLine> {
+    let mut out = Vec::new();
+    for raw in text.split_inclusive('\n') {
+        if let Some(rest) = raw.strip_suffix('\n') {
+            let line = rest.strip_suffix('\r').unwrap_or(rest);
+            out.push(TextLine { text: line.to_string(), terminated: true });
+        } else {
+            out.push(TextLine { text: raw.to_string(), terminated: false });
         }
-        for (j, line) in mid_b.iter().enumerate() {
-            added += 1;
-            out.push(DiffLine {
-                tag: DiffTag::Added,
-                left_no: None,
-                right_no: Some(prefix + j + 1),
-                text: (*line).to_string(),
-            });
+    }
+    out
+}
+
+/// Maps a line range of an edit script through Myers' linear-space
+/// divide-and-conquer algorithm. Indices are absolute line numbers in `old`
+/// and `new`.
+fn line_edits(old: &[TextLine], new: &[TextLine]) -> Vec<EditOp> {
+    let max = old.len() + new.len() + 2;
+    let mut vf = vec![0usize; 2 * max + 1];
+    let mut vb = vec![0usize; 2 * max + 1];
+    let mut out = Vec::with_capacity(old.len() + new.len());
+    let off = max as isize;
+    conquer(&mut out, old, 0..old.len(), new, 0..new.len(), &mut vf, &mut vb, off);
+    out
+}
+
+fn common_prefix_len(old: &[TextLine], or: Range<usize>, new: &[TextLine], nr: Range<usize>) -> usize {
+    let limit = or.len().min(nr.len());
+    let mut n = 0;
+    while n < limit && old[or.start + n] == new[nr.start + n] {
+        n += 1;
+    }
+    n
+}
+
+fn common_suffix_len(old: &[TextLine], or: Range<usize>, new: &[TextLine], nr: Range<usize>) -> usize {
+    let limit = or.len().min(nr.len());
+    let mut n = 0;
+    while n < limit && old[or.end - 1 - n] == new[nr.end - 1 - n] {
+        n += 1;
+    }
+    n
+}
+
+fn find_middle_snake(
+    old: &[TextLine],
+    or: &Range<usize>,
+    new: &[TextLine],
+    nr: &Range<usize>,
+    vf: &mut [usize],
+    vb: &mut [usize],
+    off: isize,
+) -> (usize, usize) {
+    let n = or.len();
+    let m = nr.len();
+    let delta = n as isize - m as isize;
+    let odd = delta % 2 != 0;
+    vf[(off + 1) as usize] = 0;
+    vb[(off + 1) as usize] = 0;
+    let d_max = (n + m + 1) / 2 + 1;
+    for d in 0..=d_max as isize {
+        for k in (-d..=d).rev().step_by(2) {
+            let kidx = (off + k) as usize;
+            let mut x = if k == -d || (k != d && vf[(off + k - 1) as usize] < vf[(off + k + 1) as usize]) {
+                vf[(off + k + 1) as usize]
+            } else {
+                vf[(off + k - 1) as usize] + 1
+            };
+            let x0 = x;
+            let mut y = (x as isize - k) as usize;
+            let y0 = y;
+            while x < n && y < m && old[or.start + x] == new[nr.start + y] {
+                x += 1;
+                y += 1;
+            }
+            vf[kidx] = x;
+            if odd && (k - delta).abs() <= d - 1 && vf[kidx] + vb[(off + (delta - k)) as usize] >= n {
+                return (x0 + or.start, y0 + nr.start);
+            }
+        }
+        for k in (-d..=d).rev().step_by(2) {
+            let kidx = (off + k) as usize;
+            let mut x = if k == -d || (k != d && vb[(off + k - 1) as usize] < vb[(off + k + 1) as usize]) {
+                vb[(off + k + 1) as usize]
+            } else {
+                vb[(off + k - 1) as usize] + 1
+            };
+            let mut y = (x as isize - k) as usize;
+            if x < n && y < m {
+                while x < n && y < m && old[or.end - 1 - x] == new[nr.end - 1 - y] {
+                    x += 1;
+                    y += 1;
+                }
+            }
+            vb[kidx] = x;
+            if !odd && (k - delta).abs() <= d && vb[kidx] + vf[(off + (delta - k)) as usize] >= n {
+                return (or.end - x, nr.end - y);
+            }
+        }
+    }
+    (or.start, nr.start)
+}
+
+fn conquer(
+    out: &mut Vec<EditOp>,
+    old: &[TextLine],
+    mut or: Range<usize>,
+    new: &[TextLine],
+    mut nr: Range<usize>,
+    vf: &mut [usize],
+    vb: &mut [usize],
+    off: isize,
+) {
+    let prefix = common_prefix_len(old, or.clone(), new, nr.clone());
+    for k in 0..prefix {
+        out.push(EditOp::Equal(or.start + k, nr.start + k));
+    }
+    or.start += prefix;
+    nr.start += prefix;
+
+    let suffix = common_suffix_len(old, or.clone(), new, nr.clone());
+    or.end -= suffix;
+    nr.end -= suffix;
+
+    if or.is_empty() && nr.is_empty() {
+        // Nothing left between the equal prefix and suffix.
+    } else if nr.is_empty() {
+        for i in or.clone() {
+            out.push(EditOp::Delete(i));
+        }
+    } else if or.is_empty() {
+        for j in nr.clone() {
+            out.push(EditOp::Insert(j));
         }
     } else {
-        let m = mid_a.len();
-        let n = mid_b.len();
-        let mut dp = vec![0u32; (m + 1) * (n + 1)];
-        let idx = |i: usize, j: usize| i * (n + 1) + j;
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[idx(i, j)] = if mid_a[i] == mid_b[j] {
-                    dp[idx(i + 1, j + 1)] + 1
-                } else {
-                    dp[idx(i + 1, j)].max(dp[idx(i, j + 1)])
-                };
+        let (x, y) = find_middle_snake(old, &or, new, &nr, vf, vb, off);
+        if (x == or.start && y == nr.start) || (x == or.end && y == nr.end) {
+            for i in or.clone() {
+                out.push(EditOp::Delete(i));
             }
-        }
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < m && j < n {
-            if mid_a[i] == mid_b[j] {
-                out.push(DiffLine {
-                    tag: DiffTag::Equal,
-                    left_no: Some(prefix + i + 1),
-                    right_no: Some(prefix + j + 1),
-                    text: mid_a[i].to_string(),
-                });
-                i += 1;
-                j += 1;
-            } else if dp[idx(i + 1, j)] >= dp[idx(i, j + 1)] {
-                removed += 1;
-                out.push(DiffLine {
-                    tag: DiffTag::Removed,
-                    left_no: Some(prefix + i + 1),
-                    right_no: None,
-                    text: mid_a[i].to_string(),
-                });
-                i += 1;
-            } else {
-                added += 1;
-                out.push(DiffLine {
-                    tag: DiffTag::Added,
-                    left_no: None,
-                    right_no: Some(prefix + j + 1),
-                    text: mid_b[j].to_string(),
-                });
-                j += 1;
+            for j in nr.clone() {
+                out.push(EditOp::Insert(j));
             }
-        }
-        while i < m {
-            removed += 1;
-            out.push(DiffLine {
-                tag: DiffTag::Removed,
-                left_no: Some(prefix + i + 1),
-                right_no: None,
-                text: mid_a[i].to_string(),
-            });
-            i += 1;
-        }
-        while j < n {
-            added += 1;
-            out.push(DiffLine {
-                tag: DiffTag::Added,
-                left_no: None,
-                right_no: Some(prefix + j + 1),
-                text: mid_b[j].to_string(),
-            });
-            j += 1;
+        } else {
+            conquer(out, old, or.start..x, new, nr.start..y, vf, vb, off);
+            conquer(out, old, x..or.end, new, y..nr.end, vf, vb, off);
         }
     }
 
     for k in 0..suffix {
-        let li = a.len() - suffix + k;
-        let ri = b.len() - suffix + k;
-        out.push(DiffLine {
-            tag: DiffTag::Equal,
-            left_no: Some(li + 1),
-            right_no: Some(ri + 1),
-            text: a[li].to_string(),
-        });
+        out.push(EditOp::Equal(or.end + k, nr.end + k));
     }
-    (out, added, removed)
 }
 
-/// Groups contiguous non-equal lines into hunks with 0-based line ranges for
-/// both files.
-fn group_hunks(lines: &[DiffLine]) -> Vec<Hunk> {
+fn patch_lines_from_edits(old: &[TextLine], new: &[TextLine], edits: &[EditOp]) -> (Vec<PatchLine>, Vec<RawHunk>) {
+    let mut lines = Vec::with_capacity(old.len() + new.len());
     let mut hunks = Vec::new();
     let (mut left_pos, mut right_pos) = (0usize, 0usize);
-    let mut i = 0usize;
-    while i < lines.len() {
-        match lines[i].tag {
-            DiffTag::Equal => {
-                left_pos += 1;
-                right_pos += 1;
+    let mut i = 0;
+    while i < edits.len() {
+        match edits[i] {
+            EditOp::Equal(l, r) => {
+                lines.push(PatchLine {
+                    tag: PatchTag::Equal,
+                    left: Some(l),
+                    right: Some(r),
+                });
+                left_pos = l + 1;
+                right_pos = r + 1;
                 i += 1;
             }
-            DiffTag::Removed | DiffTag::Added => {
-                let start_idx = i;
+            _ => {
                 let (left_start, right_start) = (left_pos, right_pos);
-                let (mut left_count, mut right_count) = (0usize, 0usize);
-                while i < lines.len() && lines[i].tag != DiffTag::Equal {
-                    match lines[i].tag {
-                        DiffTag::Removed => {
-                            left_pos += 1;
-                            left_count += 1;
+                let (mut dels, mut ins) = (Vec::new(), Vec::new());
+                while i < edits.len() {
+                    match edits[i] {
+                        EditOp::Equal(..) => break,
+                        EditOp::Delete(l) => {
+                            dels.push(l);
+                            left_pos = l + 1;
                         }
-                        DiffTag::Added => {
-                            right_pos += 1;
-                            right_count += 1;
+                        EditOp::Insert(r) => {
+                            ins.push(r);
+                            right_pos = r + 1;
                         }
-                        DiffTag::Equal => unreachable!(),
                     }
                     i += 1;
                 }
-                hunks.push(Hunk {
-                    start_idx,
-                    end_idx: i,
+                for &l in &dels {
+                    lines.push(PatchLine {
+                        tag: PatchTag::Removed,
+                        left: Some(l),
+                        right: None,
+                    });
+                }
+                for &r in &ins {
+                    lines.push(PatchLine {
+                        tag: PatchTag::Added,
+                        left: None,
+                        right: Some(r),
+                    });
+                }
+                let left_block = dels.iter().map(|&l| old[l].text.clone()).collect();
+                let right_block = ins.iter().map(|&r| new[r].text.clone()).collect();
+                let (side, line) = if !ins.is_empty() {
+                    (DiffSide::Modified, right_start + ins.len())
+                } else {
+                    (DiffSide::Original, left_start + dels.len().max(1))
+                };
+                hunks.push(RawHunk {
                     left_start,
-                    left_count,
+                    left_count: dels.len(),
                     right_start,
-                    right_count,
+                    right_count: ins.len(),
+                    left_block,
+                    right_block,
+                    side,
+                    line,
                 });
             }
         }
     }
-    hunks
+    (lines, hunks)
+}
+
+/// Builds a unified patch with hunks of three context lines and separate
+/// metadata for each contiguous changed block (used by the hunk copy action).
+fn build_patch(
+    left_text: &str,
+    right_text: &str,
+    left_label: &str,
+    right_label: &str,
+) -> (String, Vec<RawHunk>, usize, usize) {
+    let old = split_text_lines(left_text);
+    let new = split_text_lines(right_text);
+    let edits = line_edits(&old, &new);
+    let (lines, raw_hunks) = patch_lines_from_edits(&old, &new, &edits);
+    let added = raw_hunks.iter().map(|h| h.right_count).sum();
+    let removed = raw_hunks.iter().map(|h| h.left_count).sum();
+
+    let mut patch = format!("--- a/{left_label}\n+++ b/{right_label}\n");
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].tag == PatchTag::Equal {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < lines.len() && lines[i].tag != PatchTag::Equal {
+            i += 1;
+        }
+        let end = i;
+        let mut hs = start;
+        let mut context = 0;
+        while hs > 0 && lines[hs - 1].tag == PatchTag::Equal && context < DIFF_CONTEXT_LINES {
+            hs -= 1;
+            context += 1;
+        }
+        let mut he = end;
+        context = 0;
+        while he < lines.len() && lines[he].tag == PatchTag::Equal && context < DIFF_CONTEXT_LINES {
+            he += 1;
+            context += 1;
+        }
+        if let Some(last) = ranges.last_mut()
+            && hs <= last.1
+        {
+            last.1 = last.1.max(he);
+        } else {
+            ranges.push((hs, he));
+        }
+    }
+
+    let mut cursor = 0usize;
+    let (mut old_seen, mut new_seen) = (0usize, 0usize);
+    for &(start, end) in &ranges {
+        while cursor < start {
+            match lines[cursor].tag {
+                PatchTag::Added => {}
+                PatchTag::Removed => old_seen += 1,
+                PatchTag::Equal => {
+                    old_seen += 1;
+                    new_seen += 1;
+                }
+            }
+            cursor += 1;
+        }
+        let (old_before, new_before) = (old_seen, new_seen);
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        for line in &lines[start..end] {
+            match line.tag {
+                PatchTag::Added => new_count += 1,
+                PatchTag::Removed => old_count += 1,
+                PatchTag::Equal => {
+                    old_count += 1;
+                    new_count += 1;
+                }
+            }
+        }
+        let old_start = if old_count == 0 { old_before } else { old_before + 1 };
+        let new_start = if new_count == 0 { new_before } else { new_before + 1 };
+        patch.push_str(&format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"));
+        for line in &lines[start..end] {
+            let (tag, text, terminated) = match line.tag {
+                PatchTag::Equal | PatchTag::Removed => {
+                    let l = line.left.expect("non-added patch line has a left index");
+                    (line.tag, old[l].text.as_str(), old[l].terminated)
+                }
+                PatchTag::Added => {
+                    let r = line.right.expect("added patch line has a right index");
+                    (line.tag, new[r].text.as_str(), new[r].terminated)
+                }
+            };
+            patch.push(match tag {
+                PatchTag::Equal => ' ',
+                PatchTag::Removed => '-',
+                PatchTag::Added => '+',
+            });
+            patch.push_str(text);
+            patch.push('\n');
+            if !terminated {
+                patch.push_str("\\ No newline at end of file\n");
+            }
+        }
+    }
+    (patch, raw_hunks, added, removed)
+}
+
+/// Replaces characters that would break a unified-diff header line while
+/// keeping the file name and extension used for language detection.
+fn patch_label(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '\n' | '\r' | '\t' | '\0' | '"' => '_',
+            other => other,
+        })
+        .collect();
+    if cleaned.is_empty() { fallback.to_string() } else { cleaned }
+}
+
+/// Parses the text comparison into diff-component files and hunk metadata.
+fn parse_text_diff(
+    left_text: &str,
+    right_text: &str,
+    left_label: &str,
+    right_label: &str,
+) -> Result<(Vec<DiffFile>, Vec<Hunk>, usize, usize), String> {
+    let (patch, raw_hunks, added, removed) = build_patch(left_text, right_text, left_label, right_label);
+    if raw_hunks.is_empty() {
+        return Ok((Vec::new(), Vec::new(), 0, 0));
+    }
+    let files = DiffFile::parse_with(&patch, DiffParseOptions::default()).map_err(|e| e.to_string())?;
+    let path = files
+        .first()
+        .map(|file| file.path().clone())
+        .unwrap_or_else(|| right_label.to_string().into());
+    let hunks = raw_hunks
+        .into_iter()
+        .map(|raw| Hunk {
+            left_start: raw.left_start,
+            left_count: raw.left_count,
+            right_start: raw.right_start,
+            right_count: raw.right_count,
+            left_block: raw.left_block,
+            right_block: raw.right_block,
+            annotation: DiffLinePosition::new(path.clone(), raw.side, raw.line),
+        })
+        .collect();
+    Ok((files, hunks, added, removed))
 }
 
 /// Line ending used by the target file (first newline decides).
@@ -565,20 +841,6 @@ struct HunkExpect {
     right_block: Vec<String>,
 }
 
-fn hunk_blocks(lines: &[DiffLine], hunk: &Hunk) -> Option<(Vec<String>, Vec<String>)> {
-    let block = lines.get(hunk.start_idx..hunk.end_idx)?;
-    let mut left = Vec::with_capacity(hunk.left_count);
-    let mut right = Vec::with_capacity(hunk.right_count);
-    for line in block {
-        match line.tag {
-            DiffTag::Removed => left.push(line.text.clone()),
-            DiffTag::Added => right.push(line.text.clone()),
-            DiffTag::Equal => return None,
-        }
-    }
-    (left.len() == hunk.left_count && right.len() == hunk.right_count).then_some((left, right))
-}
-
 fn lines_match(text: &str, start: usize, expected: &[String]) -> bool {
     let lines: Vec<&str> = text.lines().collect();
     let Some(end) = start.checked_add(expected.len()) else { return false };
@@ -697,17 +959,18 @@ fn run_compare(left_path: &Path, right_path: &Path) -> CompareResult {
     }
 
     if let (Some(lt), Some(rt)) = (try_read_utf8(left_path, left.size), try_read_utf8(right_path, right.size)) {
-        let mut l_lines: Vec<&str> = lt.lines().collect();
-        let mut r_lines: Vec<&str> = rt.lines().collect();
-        let truncated = l_lines.len() > MAX_DIFF_LINES || r_lines.len() > MAX_DIFF_LINES;
-        l_lines.truncate(MAX_DIFF_LINES);
-        r_lines.truncate(MAX_DIFF_LINES);
-        let (lines, added, removed) = diff_lines(&l_lines, &r_lines);
+        let left_label = patch_label(&left.name, "left");
+        let right_label = patch_label(&right.name, "right");
+        let (files, hunks, added, removed) =
+            match parse_text_diff(&lt, &rt, &left_label, &right_label) {
+                Ok(found) => found,
+                Err(e) => return CompareResult { left, right, identical: false, body: CompareBody::Error(e) },
+            };
         return CompareResult {
             left,
             right,
             identical,
-            body: CompareBody::Text { lines, added, removed, truncated },
+            body: CompareBody::Text { files, hunks, added, removed },
         };
     }
 
@@ -733,6 +996,10 @@ impl CompareFilesModal {
                 cx.notify();
             });
         });
+        let highlighter = DiffHighlighter::new(cx.theme().mode.is_dark());
+        let hl = highlighter.build();
+        let diff_state = cx.new(move |cx| DiffState::new([], cx).with_syntax_highlighter(hl));
+        let _diff_sub = cx.observe(&diff_state, |_, _, cx| cx.notify());
         Self {
             left_path,
             right_path,
@@ -741,13 +1008,13 @@ impl CompareFilesModal {
             identical: false,
             body: CompareBody::Loading,
             only_diffs: false,
-            visible_lines: Vec::new(),
-            hunks: Vec::new(),
             saving: false,
             image_mode: ImageMode::SideBySide,
             curtain_pct: 50,
-            scroll: UniformListScrollHandle::new(),
             closed: false,
+            diff_state,
+            highlighter,
+            _diff_sub,
             _task: Some(task),
         }
     }
@@ -760,30 +1027,34 @@ impl CompareFilesModal {
         self.left_meta = Some(res.left);
         self.right_meta = Some(res.right);
         self.identical = res.identical;
+        let files = match &res.body {
+            CompareBody::Text { files, .. } => files.clone(),
+            _ => Vec::new(),
+        };
+        let dark = cx.theme().mode.is_dark();
+        let reinstall = self.highlighter.is_dark() != dark;
+        if reinstall {
+            self.highlighter = DiffHighlighter::new(dark);
+        }
+        self.highlighter.reset();
+        let hl = reinstall.then(|| self.highlighter.build());
+        self.diff_state.update(cx, |state, cx| {
+            if let Some(hl) = hl {
+                state.set_files(std::iter::empty::<DiffFile>(), cx);
+                state.set_syntax_highlighter(hl, cx);
+            }
+            state.set_files(files, cx);
+        });
         let old = std::mem::replace(&mut self.body, res.body);
         drop_body_images(old, cx);
-        self.rebuild_visible_lines();
     }
 
     fn release_images(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
+        self.diff_state
+            .update(cx, |state, cx| state.set_files(std::iter::empty::<DiffFile>(), cx));
         let old = std::mem::replace(&mut self.body, CompareBody::Closed);
         drop_body_images(old, cx);
-    }
-
-    fn rebuild_visible_lines(&mut self) {
-        if let CompareBody::Text { lines, .. } = &self.body {
-            self.visible_lines = lines
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| !self.only_diffs || l.tag != DiffTag::Equal)
-                .map(|(i, _)| i)
-                .collect();
-            self.hunks = group_hunks(lines);
-        } else {
-            self.visible_lines.clear();
-            self.hunks.clear();
-        }
     }
 
     fn copy_hunk(
@@ -796,23 +1067,20 @@ impl CompareFilesModal {
         if self.saving || self.closed {
             return;
         }
-        let CompareBody::Text { lines, truncated, .. } = &self.body else {
+        let CompareBody::Text { hunks, .. } = &self.body else {
             return;
         };
-        if *truncated || self.identical {
+        if self.identical {
             return;
         }
-        let Some(hunk) = self.hunks.get(hunk_index).cloned() else {
-            return;
-        };
-        let Some((left_block, right_block)) = hunk_blocks(lines, &hunk) else {
+        let Some(hunk) = hunks.get(hunk_index).cloned() else {
             return;
         };
         let expect = HunkExpect {
             left_sha256: self.left_meta.as_ref().and_then(|m| m.sha256.clone()),
             right_sha256: self.right_meta.as_ref().and_then(|m| m.sha256.clone()),
-            left_block,
-            right_block,
+            left_block: hunk.left_block.clone(),
+            right_block: hunk.right_block.clone(),
         };
         let (left, right) = (self.left_path.clone(), self.right_path.clone());
         self.saving = true;
@@ -837,97 +1105,6 @@ impl CompareFilesModal {
         })
         .detach();
     }
-
-    fn render_text_rows(
-        &mut self,
-        range: std::ops::Range<usize>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let theme = cx.theme();
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
-        let success = theme.success;
-        let danger = theme.danger;
-        let mono = theme.mono_font_family.clone();
-        let (truncated, saving, not_identical) = (
-            matches!(&self.body, CompareBody::Text { truncated: true, .. }),
-            self.saving,
-            !self.identical,
-        );
-        let show_actions = !truncated && not_identical;
-        let CompareBody::Text { lines, .. } = &self.body else {
-            return Vec::new();
-        };
-        range
-            .filter_map(|vis_ix| {
-                let line_ix = *self.visible_lines.get(vis_ix)?;
-                let line = lines.get(line_ix)?;
-                let (prefix, bg, color) = match line.tag {
-                    DiffTag::Added => ("+", Some(success.opacity(0.14)), success),
-                    DiffTag::Removed => ("-", Some(danger.opacity(0.14)), danger),
-                    DiffTag::Equal => (" ", None, fg),
-                };
-                let lno = line.left_no.map_or_else(String::new, |n| n.to_string());
-                let rno = line.right_no.map_or_else(String::new, |n| n.to_string());
-                let hunk_idx = self
-                    .hunks
-                    .binary_search_by_key(&line_ix, |h| h.start_idx)
-                    .ok()
-                    .filter(|_| show_actions);
-                Some(
-                    h_flex()
-                        .w_full()
-                        .h(crate::ui::s(20.))
-                        .px_2()
-                        .gap_2()
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .when_some(bg, |d, c| d.bg(c))
-                        .child(div().w(crate::ui::s(38.)).text_right().text_color(muted).child(lno))
-                        .child(div().w(crate::ui::s(38.)).text_right().text_color(muted).child(rno))
-                        .child(div().w(crate::ui::s(12.)).text_color(color).child(prefix))
-                        .when(show_actions, |d| {
-                            d.child(
-                                div().w(crate::ui::s(46.)).flex_shrink_0().when_some(hunk_idx, |d, idx| {
-                                    d.child(
-                                        h_flex()
-                                            .gap_0p5()
-                                            .items_center()
-                                            .child(
-                                                Button::new(("cmp-hunk-to-right", line_ix))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .compact()
-                                                    .disabled(saving)
-                                                    .label("→")
-                                                    .named_tooltip(tr("Скопировать блок слева направо"))
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.copy_hunk(idx, HunkDirection::LeftToRight, window, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new(("cmp-hunk-to-left", line_ix))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .compact()
-                                                    .disabled(saving)
-                                                    .label("←")
-                                                    .named_tooltip(tr("Скопировать блок справа налево"))
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.copy_hunk(idx, HunkDirection::RightToLeft, window, cx);
-                                                    })),
-                                            ),
-                                    )
-                                }),
-                            )
-                        })
-                        .child(div().flex_1().min_w_0().truncate().text_color(fg).child(line.text.clone()))
-                        .into_any_element(),
-                )
-            })
-            .collect()
-    }
 }
 
 fn format_delta(a: u64, b: u64) -> String {
@@ -942,6 +1119,15 @@ fn format_delta(a: u64, b: u64) -> String {
 
 impl Render for CompareFilesModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        if self.highlighter.is_dark() != dark {
+            self.highlighter = DiffHighlighter::new(dark);
+            let hl = self.highlighter.build();
+            let state = self.diff_state.clone();
+            cx.defer(move |cx| {
+                state.update(cx, |state, cx| state.set_syntax_highlighter(hl, cx));
+            });
+        }
         let theme = cx.theme();
         let fg = theme.foreground;
         let muted = theme.muted_foreground;
@@ -1186,43 +1372,153 @@ impl Render for CompareFilesModal {
 
                 v_flex().size_full().min_h_0().gap_2().child(toolbar).child(stage).into_any_element()
             }
-            CompareBody::Text { added, removed, truncated, .. } => {
+            CompareBody::Text { added, removed, hunks, .. } => {
                 let added = *added;
                 let removed = *removed;
-                let truncated = *truncated;
-                let count = self.visible_lines.len();
+                let has_changes = !self.diff_state.read(cx).files().is_empty();
+                let split = self.diff_state.read(cx).mode() == DiffMode::Split;
+                let saving = self.saving;
+                let weak = cx.entity().downgrade();
                 let toolbar = h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(
                         h_flex()
                             .gap_2()
+                            .items_center()
                             .text_xs()
                             .font_family(mono.clone())
                             .child(div().text_color(success).child(format!("+{added}")))
-                            .child(div().text_color(danger).child(format!("-{removed}")))
-                            .when(truncated, |d| d.child(div().text_color(muted).child(tr("(показаны первые 4000 строк)")))),
+                            .child(div().text_color(danger).child(format!("-{removed}"))),
                     )
                     .child(
-                        Button::new("cmp-text-only-diffs")
-                            .xsmall()
-                            .selected(self.only_diffs)
-                            .label(tr("Только отличия"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.only_diffs = !this.only_diffs;
-                                this.rebuild_visible_lines();
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("cmp-text-prev")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .label("↑")
+                                    .named_tooltip(tr("Предыдущая область"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.diff_state.update(cx, |state, cx| state.previous_change(cx));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("cmp-text-next")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .label("↓")
+                                    .named_tooltip(tr("Следующая область"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.diff_state.update(cx, |state, cx| state.next_change(cx));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("cmp-text-split")
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(split)
+                                    .label(tr("Рядом"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.diff_state.update(cx, |state, cx| {
+                                            let split = state.mode() == DiffMode::Split;
+                                            state.set_mode(
+                                                if split { DiffMode::Unified } else { DiffMode::Split },
+                                                cx,
+                                            );
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("cmp-text-only-diffs")
+                                    .xsmall()
+                                    .selected(self.only_diffs)
+                                    .label(tr("Только отличия"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.only_diffs = !this.only_diffs;
+                                        let lines = if this.only_diffs {
+                                            Some(0)
+                                        } else {
+                                            Some(DIFF_CONTEXT_LINES)
+                                        };
+                                        this.diff_state
+                                            .update(cx, |state, cx| state.set_context_lines(lines, cx));
+                                        cx.notify();
+                                    })),
+                            ),
                     );
 
-                let list = uniform_list(
-                    "file-compare-lines",
-                    count,
-                    cx.processor(Self::render_text_rows),
-                )
-                .size_full()
-                .w_full()
-                .track_scroll(&self.scroll);
+                let body: AnyElement = if has_changes {
+                    let marks = hunks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, hunk)| DiffAnnotation::line(("cmp-hunk", i), hunk.annotation.clone()));
+                    Diff::new(&self.diff_state)
+                        .size_full()
+                        .header_visible(false)
+                        .annotations(marks)
+                        .render_annotation(move |mark, _window, _cx| {
+                            let ix = match mark.id() {
+                                ElementId::NamedInteger(_, ix) => *ix as usize,
+                                _ => usize::MAX,
+                            };
+                            let weak_right = weak.clone();
+                            let weak_left = weak.clone();
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(("cmp-hunk-to-right", ix))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .disabled(saving)
+                                        .label("→")
+                                        .named_tooltip(tr("Скопировать блок слева направо"))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak_right.update(cx, |this, cx| {
+                                                this.copy_hunk(ix, HunkDirection::LeftToRight, window, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("cmp-hunk-to-left", ix))
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .disabled(saving)
+                                        .label("←")
+                                        .named_tooltip(tr("Скопировать блок справа налево"))
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak_left.update(cx, |this, cx| {
+                                                this.copy_hunk(ix, HunkDirection::RightToLeft, window, cx);
+                                            });
+                                        }),
+                                )
+                        })
+                        .into_any_element()
+                } else {
+                    let message = if self.identical { tr("Идентичны") } else { tr("Различаются") };
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(message)
+                        .into_any_element()
+                };
 
                 v_flex()
                     .size_full()
@@ -1238,7 +1534,7 @@ impl Render for CompareFilesModal {
                             .border_1()
                             .border_color(border)
                             .overflow_hidden()
-                            .child(list),
+                            .child(body),
                     )
                     .into_any_element()
             }
@@ -1314,13 +1610,73 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
-    fn text_diff_detects_added_and_removed_lines() {
-        let a = ["alpha", "beta", "gamma"];
-        let b = ["alpha", "BETA", "gamma", "delta"];
-        let (lines, added, removed) = diff_lines(&a, &b);
-        assert_eq!(added, 2);
-        assert_eq!(removed, 1);
-        assert_eq!(lines.iter().filter(|l| l.tag == DiffTag::Equal).count(), 2);
+    fn builds_unified_patch_with_merged_context_and_hunks() {
+        let left = "a\nb\nc\n";
+        let right = "a\nB\nc\nd\n";
+        let (patch, raw, added, removed) = build_patch(left, right, "left.txt", "right.txt");
+        assert_eq!((added, removed), (2, 1));
+        assert_eq!(
+            patch,
+            "--- a/left.txt\n+++ b/right.txt\n@@ -1,3 +1,4 @@\n a\n-b\n+B\n c\n+d\n"
+        );
+        assert_eq!(raw.len(), 2, "two separate changed blocks");
+        assert_eq!(
+            (raw[0].left_start, raw[0].left_count, raw[0].right_start, raw[0].right_count),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(raw[0].left_block, vec!["b"]);
+        assert_eq!(raw[0].right_block, vec!["B"]);
+        assert_eq!(
+            (raw[1].left_start, raw[1].left_count, raw[1].right_start, raw[1].right_count),
+            (3, 0, 3, 1)
+        );
+        assert_eq!(raw[1].left_block, Vec::<String>::new());
+        assert_eq!(raw[1].right_block, vec!["d"]);
+
+        let (files, hunks, added, removed) = parse_text_diff(left, right, "left.txt", "right.txt").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().to_string(), "right.txt");
+        assert_eq!((added, removed), (2, 1));
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].annotation.path().to_string(), "right.txt");
+        assert_eq!(hunks[0].annotation.line(), 2);
+        assert_eq!(hunks[0].annotation.side(), DiffSide::Modified);
+    }
+
+    #[test]
+    fn large_diff_uses_real_matches_without_downgrade() {
+        let count = 1_500usize;
+        let left: String = (0..count).map(|i| format!("line {i}\n")).collect();
+        let mut right_lines: Vec<String> = (1..count).map(|i| format!("line {i}\n")).collect();
+        right_lines.push("line 0\n".to_string());
+        let right = right_lines.concat();
+        let (files, hunks, added, removed) = parse_text_diff(&left, &right, "left.txt", "right.txt").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((added, removed), (1, 1));
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].left_block, vec!["line 0"]);
+        assert!(hunks[0].right_block.is_empty());
+        assert_eq!(hunks[1].right_block, vec!["line 0"]);
+        assert!(hunks[1].left_block.is_empty());
+    }
+
+    #[test]
+    fn unified_patch_marks_missing_final_newline() {
+        let (patch, raw, added, removed) = build_patch("alpha\nbeta", "alpha\nBETA\n", "left.txt", "right.txt");
+        assert_eq!((added, removed), (1, 1));
+        assert!(patch.contains("-beta\n\\ No newline at end of file\n+BETA\n"), "{patch}");
+        assert!(!patch.contains("+BETA\n\\ No newline"), "{patch}");
+        assert_eq!(raw.len(), 1);
+
+        let (files, hunks, _, _) = parse_text_diff("alpha\nbeta", "alpha\nBETA\n", "left.txt", "right.txt").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].left_block, vec!["beta"]);
+        assert_eq!(hunks[0].right_block, vec!["BETA"]);
+
+        let (patch, _, _, _) = build_patch("a\nb", "a\nc", "l.txt", "r.txt");
+        assert!(patch.contains("-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n"), "{patch}");
+        assert!(parse_text_diff("a\nb", "a\nc", "l.txt", "r.txt").is_ok());
     }
 
     #[test]
@@ -1335,48 +1691,31 @@ mod tests {
         assert_eq!(pct_same, 0.0);
     }
 
-    fn hunks_of(left: &str, right: &str) -> (Vec<DiffLine>, Vec<Hunk>) {
-        let l: Vec<&str> = left.lines().collect();
-        let r: Vec<&str> = right.lines().collect();
-        let (lines, _, _) = diff_lines(&l, &r);
-        let hunks = group_hunks(&lines);
-        (lines, hunks)
+    fn hunks_of(left: &str, right: &str) -> Vec<Hunk> {
+        parse_text_diff(left, right, "left.txt", "right.txt").unwrap().1
     }
 
     #[test]
-    fn group_hunks_tracks_line_ranges() {
-        let a = ["one", "two", "three", "four"];
-        let b = ["one", "TWO", "three", "four", "five"];
-        let (lines, added, removed) = diff_lines(&a, &b);
-        assert_eq!((added, removed), (2, 1));
-        let hunks = group_hunks(&lines);
+    fn hunk_metadata_tracks_line_ranges() {
+        let hunks = hunks_of("one\ntwo\nthree\nfour\n", "one\nTWO\nthree\nfour\nfive\n");
         assert_eq!(hunks.len(), 2);
-
         let first = &hunks[0];
         assert_eq!(
             (first.left_start, first.left_count, first.right_start, first.right_count),
             (1, 1, 1, 1)
         );
-        assert!(lines[first.start_idx..first.end_idx].iter().all(|l| l.tag != DiffTag::Equal));
-
         let second = &hunks[1];
         assert_eq!(
             (second.left_start, second.left_count, second.right_start, second.right_count),
             (4, 0, 4, 1)
         );
-        assert_eq!(second.end_idx, lines.len());
-        for hunk in &hunks {
-            assert!(hunk.start_idx < hunk.end_idx);
-            assert!(lines[hunk.start_idx].tag != DiffTag::Equal);
-            assert!(lines[hunk.end_idx - 1].tag != DiffTag::Equal);
-        }
     }
 
     #[test]
     fn apply_hunk_replaces_both_directions() {
         let left = "alpha\nbeta\ngamma\n";
         let right = "alpha\nBETA\ngamma\n";
-        let (_, hunks) = hunks_of(left, right);
+        let hunks = hunks_of(left, right);
         assert_eq!(hunks.len(), 1);
         assert_eq!(apply_hunk_left_to_right(left, right, &hunks[0]).as_deref(), Some(left));
         assert_eq!(apply_hunk_right_to_left(left, right, &hunks[0]).as_deref(), Some(right));
@@ -1386,7 +1725,7 @@ mod tests {
     fn apply_hunk_handles_insert_and_delete() {
         let left = "a\nc\n";
         let right = "a\nb\nc\n";
-        let (_, hunks) = hunks_of(left, right);
+        let hunks = hunks_of(left, right);
         assert_eq!(hunks.len(), 1);
         // Left has no "b": copying left to right deletes it, copying right to left inserts it.
         assert_eq!(apply_hunk_left_to_right(left, right, &hunks[0]).as_deref(), Some(left));
@@ -1397,7 +1736,7 @@ mod tests {
     fn apply_hunk_handles_first_and_last_lines() {
         let left = "first\nkeep\nlast\n";
         let right = "FIRST\nkeep\nLAST\n";
-        let (lines, hunks) = hunks_of(left, right);
+        let hunks = hunks_of(left, right);
         assert_eq!(hunks.len(), 2);
         // Hunk at the first line.
         assert_eq!((hunks[0].left_start, hunks[0].right_start), (0, 0));
@@ -1405,7 +1744,6 @@ mod tests {
         assert_eq!(after_first, "first\nkeep\nLAST\n");
         // Hunk at the last line.
         assert_eq!((hunks[1].left_start, hunks[1].left_count), (2, 1));
-        assert_eq!(hunks[1].end_idx, lines.len());
         let after_last = apply_hunk_left_to_right(left, right, &hunks[1]).unwrap();
         assert_eq!(after_last, "FIRST\nkeep\nlast\n");
         let last_into_left = apply_hunk_right_to_left(left, right, &hunks[1]).unwrap();
@@ -1421,7 +1759,7 @@ mod tests {
     fn apply_hunk_preserves_crlf_and_trailing_newline() {
         let left = "new\nkeep\n";
         let right = "old\r\nkeep\r\n";
-        let (_, hunks) = hunks_of(left, right);
+        let hunks = hunks_of(left, right);
         assert_eq!(hunks.len(), 1);
         let updated = apply_hunk_left_to_right(left, right, &hunks[0]).unwrap();
         assert_eq!(updated, "new\r\nkeep\r\n");
@@ -1432,37 +1770,38 @@ mod tests {
 
         let crlf_left = "x\r\nold\r\ny\r\n";
         let crlf_right = "x\r\nnew\r\ny\r\n";
-        let (_, hunks) = hunks_of(crlf_left, crlf_right);
+        let hunks = hunks_of(crlf_left, crlf_right);
         let updated = apply_hunk_right_to_left(crlf_left, crlf_right, &hunks[0]).unwrap();
         assert_eq!(updated, crlf_right);
         assert!(updated.contains("\r\n"));
+
+        // CRLF files compare by line content; the generated patch stays LF.
+        let (patch, _, _, _) = build_patch("a\r\nb\r\n", "a\r\nB\r\n", "left.txt", "right.txt");
+        assert!(patch.contains("-b\n+B\n"), "{patch}");
+        assert!(!patch.contains('\r'), "patch transport must not carry CR");
     }
 
-    fn expect_for(lines: &[DiffLine], hunk: &Hunk, left: &str, right: &str) -> HunkExpect {
-        let (left_block, right_block) = hunk_blocks(lines, hunk).unwrap();
+    fn expect_for(hunk: &Hunk, left: &str, right: &str) -> HunkExpect {
         HunkExpect {
             left_sha256: Some(sha256_bytes(left.as_bytes())),
             right_sha256: Some(sha256_bytes(right.as_bytes())),
-            left_block,
-            right_block,
+            left_block: hunk.left_block.clone(),
+            right_block: hunk.right_block.clone(),
         }
     }
 
     #[test]
     fn copy_hunk_rejects_file_changed_after_diff() {
-        let dir = std::env::temp_dir().join(format!("folderfox-hunk-stale-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let left_path = dir.join("left.txt");
-        let right_path = dir.join("right.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
         let left = "alpha\nbeta\ngamma\n";
         let right = "alpha\nBETA\ngamma\n";
         std::fs::write(&left_path, left).unwrap();
         std::fs::write(&right_path, right).unwrap();
-        let (lines, _, _) = diff_lines(&["alpha", "beta", "gamma"], &["alpha", "BETA", "gamma"]);
-        let hunks = group_hunks(&lines);
+        let hunks = hunks_of(left, right);
         assert_eq!(hunks.len(), 1);
-        let expect = expect_for(&lines, &hunks[0], left, right);
+        let expect = expect_for(&hunks[0], left, right);
 
         // Target file changes underneath before the merge is applied.
         let changed = "completely\ndifferent\ncontents\n";
@@ -1482,7 +1821,30 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("изменился"), "{err}");
         assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "alpha\nCHANGED\ngamma\n");
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn copy_hunk_writes_target_preserving_crlf_and_missing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let left_path = dir.path().join("left.txt");
+        let right_path = dir.path().join("right.txt");
+
+        let left = "alpha\nbeta";
+        let right = "alpha\r\nBETA";
+        std::fs::write(&left_path, left).unwrap();
+        std::fs::write(&right_path, right).unwrap();
+        let hunks = hunks_of(left, right);
+        assert_eq!(hunks.len(), 1);
+        let expect = expect_for(&hunks[0], left, right);
+        copy_hunk_to_file(&left_path, &right_path, &hunks[0], HunkDirection::LeftToRight, &expect).unwrap();
+        assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "alpha\r\nbeta");
+
+        let right_nl = "alpha\r\nBETA\r\n";
+        std::fs::write(&right_path, right_nl).unwrap();
+        let hunks = hunks_of(left, right_nl);
+        assert_eq!(hunks.len(), 1);
+        let expect = expect_for(&hunks[0], left, right_nl);
+        copy_hunk_to_file(&left_path, &right_path, &hunks[0], HunkDirection::LeftToRight, &expect).unwrap();
+        assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "alpha\r\nbeta\r\n");
     }
 }

@@ -412,7 +412,7 @@ mod tests {
         }
     }
 
-    #[::gpui::test]
+    #[gpui_kit::test]
     fn enter_does_not_reject_an_incoming_transfer(cx: &mut ::gpui::TestAppContext) {
         crate::test_support::init_app(cx);
         cx.update(|cx| cx.set_reduce_motion(true));

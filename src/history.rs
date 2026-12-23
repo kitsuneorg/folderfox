@@ -162,6 +162,7 @@ fn worker_tx() -> &'static mpsc::Sender<HistoryJob> {
             .name("folderfox-history".into())
             .spawn(move || {
                 while let Ok((is_redo, reply)) = rx.recv() {
+                    let _activity = crate::ops::acquire_activity();
                     let res = if is_redo { redo() } else { undo() };
                     let _ = reply.send(res);
                 }

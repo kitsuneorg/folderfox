@@ -1006,7 +1006,7 @@ mod tests {
     }
 
     /// The strip of 0.1.1 forgot the pressed button before the click ran.
-    #[gpui::test]
+    #[gpui_kit::test]
     fn strip_buttons_run_their_action(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (host, cx) = cx.add_window_view(|window, cx| {

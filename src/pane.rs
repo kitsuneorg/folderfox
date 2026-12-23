@@ -1098,6 +1098,28 @@ pub(crate) fn valid_item_name(name: &str) -> bool {
     }
 }
 
+/// Splits a typed "New folder"/"New file" name into validated segments.
+/// `a/b/c` and `a/b/c/` both give `["a", "b", "c"]`; leading or repeated
+/// separators, `.`, `..`, drive prefixes and invalid characters are refused.
+fn parse_path_chain(name: &str) -> Option<Vec<String>> {
+    let trimmed = name.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.starts_with(['/', '\\']) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return None;
+    }
+    let mut out = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || !valid_item_name(seg) {
+            return None;
+        }
+        out.push(seg.to_string());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Files being dragged inside FolderFox (between panes, onto folders or the
 /// sidebar). Drops from other apps arrive as GPUI's `ExternalPaths`.
 #[derive(Clone)]
@@ -1110,10 +1132,22 @@ impl DraggedFiles {
     /// Wayland; Windows uses `dragout`). Only real files on disk qualify.
     /// Reads the disk: not for the window's thread.
     fn external_payload(&self) -> Option<ExternalDragPayload> {
-        if cfg!(windows) || self.paths.is_empty() || !self.paths.iter().all(|p| on_disk(p) && p.exists()) {
+        if cfg!(windows) || self.paths.is_empty() {
             return None;
         }
-        Some(ExternalDragPayload::Files(FileDragPaths::new(self.paths.iter().map(|p| (p.clone(), p.is_dir())))))
+        // Archive entries are not real files yet: extract them to a temporary
+        // folder so the platform drag hands out ordinary paths.
+        let staged;
+        let paths: &[PathBuf] = if self.paths.iter().all(|p| fs::archive::is_inside(p)) {
+            staged = crate::dragout::stage_archive_entries(&self.paths)?;
+            &staged
+        } else {
+            if !self.paths.iter().all(|p| on_disk(p) && p.exists()) {
+                return None;
+            }
+            self.paths.as_ref()
+        };
+        Some(ExternalDragPayload::Files(FileDragPaths::new(paths.iter().map(|p| (p.clone(), p.is_dir())))))
     }
 }
 
@@ -1433,8 +1467,10 @@ enum Move {
 }
 
 pub enum PaneEvent {
-    /// The folder, history, selection or contents changed.
+    /// The folder, history, zoom or view settings changed.
     Changed,
+    /// Only the cursor or selection changed (folder path unchanged).
+    SelectionChanged,
     /// The items of the folder were read or patched (subfolders may differ).
     Listed,
 }
@@ -4144,7 +4180,7 @@ impl FilePane {
         self.refresh_sel_stats();
         self.reveal_row(row, cx);
         self.schedule_read_ahead(Some(row), cx);
-        cx.emit(PaneEvent::Changed);
+        cx.emit(PaneEvent::SelectionChanged);
         cx.notify();
     }
 
@@ -4260,7 +4296,7 @@ impl FilePane {
         if sel != self.selected {
             self.selected = sel;
             self.refresh_sel_stats();
-            cx.emit(PaneEvent::Changed);
+            cx.emit(PaneEvent::SelectionChanged);
         }
         if let Some(&r) = rows.last() {
             self.cursor = Some(r);
@@ -4712,7 +4748,7 @@ impl FilePane {
         self.anchor = Some(row);
         self.refresh_sel_stats();
         self.schedule_read_ahead(Some(row), cx);
-        cx.emit(PaneEvent::Changed);
+        cx.emit(PaneEvent::SelectionChanged);
         cx.notify();
     }
 
@@ -5209,7 +5245,7 @@ impl FilePane {
         }
         self.selected.clear();
         self.refresh_sel_stats();
-        cx.emit(PaneEvent::Changed);
+        cx.emit(PaneEvent::SelectionChanged);
         cx.notify();
     }
 
@@ -6403,10 +6439,15 @@ impl FilePane {
                 return;
             }
         }
-        if !valid_item_name(&name) {
+        let segments = match &self.name_mode {
+            NameMode::NewFolder | NameMode::NewFile(_) if on_disk(&self.path) => parse_path_chain(&name),
+            _ => valid_item_name(&name).then(|| vec![name.clone()]),
+        };
+        let Some(segments) = segments else {
             window.push_notification(tr("Недопустимое имя"), cx);
             return;
-        }
+        };
+        let select_key = segments[0].clone();
         self.name_busy = true;
         let asked = self.name_input.as_ref().map(|i| i.entity_id());
         let (mode, dir, wanted) = (self.name_mode.clone(), self.path.clone(), name.clone());
@@ -6457,7 +6498,7 @@ impl FilePane {
                         }
                         let key = match (&mode, this.search.is_some()) {
                             (NameMode::Rename(old), true) => old.with_file_name(&name).to_string_lossy().into_owned(),
-                            _ => name.clone(),
+                            _ => select_key.clone(),
                         };
                         this.selected = HashSet::from([key.clone()]);
                         this.pending_select = Some(key);
@@ -8544,6 +8585,8 @@ impl Render for FilePane {
 
         v_flex()
             .id("file-pane")
+            .role(Role::List)
+            .aria_label(tr("Список файлов"))
             .size_full()
             // Column headers wider than a narrow pane must not spill over
             // the neighbour pane or the preview.
@@ -8715,6 +8758,8 @@ impl Render for FilePane {
                 this.clear_spring();
                 let (pos, size) = (ev.event.position, window.viewport_size());
                 let paths = ev.drag(cx).paths.to_vec();
+                let archive = !paths.is_empty() && paths.iter().all(|p| fs::archive::is_inside(p));
+                let stage = if archive { archive_drag_stage().lock().unwrap_or_else(|e| e.into_inner()).take() } else { None };
                 crate::debug_log!("drag left the window at {pos:?} (window {size:?}): OLE drag of {paths:?}");
                 cx.stop_active_drag(window);
                 this.pending_collapse = None;
@@ -8728,7 +8773,24 @@ impl Render for FilePane {
                     );
                 }
                 // Outside the event handler: OLE runs its own modal loop.
-                cx.spawn(async move |_, _| dragout::start(paths)).detach();
+                // Archive entries are staged to temporary files in the
+                // background; wait for that off the UI thread first.
+                cx.spawn(async move |_, cx| {
+                    let staged = if archive {
+                        match stage {
+                            Some(stage) => cx.background_spawn(async move { stage.wait() }).await,
+                            None => cx
+                                .background_spawn(async move { crate::dragout::stage_archive_entries(&paths) })
+                                .await,
+                        }
+                    } else {
+                        Some(paths)
+                    };
+                    if let Some(paths) = staged {
+                        dragout::start(paths);
+                    }
+                })
+                .detach();
             })))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.end_resize(cx);
@@ -8754,6 +8816,8 @@ impl Render for FilePane {
                 let notches = match ev.delta {
                     ScrollDelta::Lines(l) => l.y.clamp(-1., 1.),
                     ScrollDelta::Pixels(p) => (f32::from(p.y) / WHEEL_NOTCH_PX).clamp(-2., 2.),
+                    #[allow(unreachable_patterns)]
+                    _ => 0.,
                 };
                 // Accumulate tiny deltas; a direction change drops the rest.
                 if notches * this.wheel_acc < 0. {
@@ -8809,7 +8873,7 @@ fn empty_area<E: InteractiveElement>(el: E, cx: &mut Context<FilePane>) -> E {
                 }
                 this.selected.clear();
                 this.refresh_sel_stats();
-                cx.emit(PaneEvent::Changed);
+                cx.emit(PaneEvent::SelectionChanged);
                 cx.notify();
             }),
         )
@@ -8844,6 +8908,14 @@ fn empty_area<E: InteractiveElement>(el: E, cx: &mut Context<FilePane>) -> E {
         )
 }
 
+/// Shared state between the drag start (which stages archive entries on
+/// Windows) and the OLE drag that runs when the cursor leaves the window.
+fn archive_drag_stage() -> &'static std::sync::Mutex<Option<crate::dragout::DragStage>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Option<crate::dragout::DragStage>>> =
+        std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 /// Makes `el` a source of a file drag (inside FolderFox and out to other apps).
 fn drag_source(el: Stateful<Div>, dragged: DraggedFiles) -> Stateful<Div> {
     // Filled by a worker once the drag starts. A drag that leaves the window
@@ -8854,6 +8926,20 @@ fn drag_source(el: Stateful<Div>, dragged: DraggedFiles) -> Stateful<Div> {
         if !cfg!(windows) {
             let (dragged, payload) = (dragged.clone(), payload.clone());
             cx.background_spawn(async move { drop(payload.set(dragged.external_payload())) }).detach();
+        }
+        if cfg!(windows) {
+            if !dragged.paths.is_empty() && dragged.paths.iter().all(|p| fs::archive::is_inside(p)) {
+                let stage = crate::dragout::DragStage::new();
+                *archive_drag_stage().lock().unwrap_or_else(|e| e.into_inner()) = Some(stage.clone());
+                let paths = dragged.paths.clone();
+                cx.background_spawn(async move {
+                    let result = crate::dragout::stage_archive_entries(&paths);
+                    stage.finish(result);
+                })
+                .detach();
+            } else {
+                *archive_drag_stage().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
         }
         crate::debug_log!("drag start {:?}", dragged.paths);
         clear_drag_hint(cx);
@@ -8973,7 +9059,7 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
             }
             res
         }
-        NameMode::NewFolder | NameMode::MoveToNewFolder(_) => {
+        NameMode::MoveToNewFolder(_) => {
             let path = dir.join(name);
             let res = std::fs::create_dir(&path);
             if res.is_ok() {
@@ -8981,9 +9067,31 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
             }
             res
         }
+        NameMode::NewFolder => {
+            let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, tr("Недопустимое имя").to_string());
+            let segments = parse_path_chain(name).ok_or_else(invalid)?;
+            let (last, parents) = segments.split_last().expect("a non-empty chain");
+            let parent = parents.iter().fold(dir.to_path_buf(), |p, s| p.join(s));
+            if !parents.is_empty() {
+                std::fs::create_dir_all(&parent)?;
+            }
+            let path = parent.join(last.as_str());
+            let res = std::fs::create_dir(&path);
+            if res.is_ok() {
+                crate::history::record(crate::history::UndoEntry::NewFolder(path));
+            }
+            res
+        }
         NameMode::NewFile(kind) => {
-            let path = dir.join(name);
-            crate::new_file::create(dir, name, kind).map(|bytes| {
+            let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, tr("Недопустимое имя").to_string());
+            let segments = parse_path_chain(name).ok_or_else(invalid)?;
+            let (last, parents) = segments.split_last().expect("a non-empty chain");
+            let parent = parents.iter().fold(dir.to_path_buf(), |p, s| p.join(s));
+            if !parents.is_empty() {
+                std::fs::create_dir_all(&parent)?;
+            }
+            let path = parent.join(last.as_str());
+            crate::new_file::create(&parent, last.as_str(), kind).map(|bytes| {
                 if let Some(bytes) = bytes {
                     crate::history::record(crate::history::UndoEntry::NewFile { path, bytes });
                 }
@@ -9540,6 +9648,61 @@ mod tests {
         let (_, err) = super::build_rename_plan(&same_dir, "same.txt", "", "", false, 0);
         assert!(err.is_some());
     }
+
+    #[test]
+    fn stages_archive_entries_for_external_drag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let arc = tmp.path().join("pack.zip");
+        let files: [(&str, &[u8]); 2] = [("dir/a.txt", b"alpha"), ("b.txt", b"beta")];
+        folderfox_archive::zip_arc::write_memory_entries(&arc, &files).unwrap();
+        let paths = vec![arc.join("dir/a.txt"), arc.join("b.txt")];
+        assert!(paths.iter().all(|p| super::fs::archive::is_inside(p)));
+
+        let base = tmp.path().join("stage");
+        let staged = crate::dragout::stage_archive_entries_in(&base, &paths, crate::dragout::DRAG_STAGE_LIMIT)
+            .expect("entries should be staged");
+        assert_eq!(staged.len(), 2);
+        let names: Vec<String> = staged
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+        assert_eq!(std::fs::read_to_string(&staged[0]).unwrap(), "alpha");
+        assert_eq!(std::fs::read_to_string(&staged[1]).unwrap(), "beta");
+        assert!(staged.iter().all(|p| p.starts_with(&base)));
+
+        // Over the size limit: refused without creating another staging folder.
+        let before: Vec<_> = std::fs::read_dir(&base).unwrap().collect();
+        assert!(crate::dragout::stage_archive_entries_in(&base, &paths, 4).is_none());
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), before.len());
+
+        // Encrypted archive without the password: refused cleanly.
+        let enc = tmp.path().join("secret.zip");
+        folderfox_archive::zip_arc::write_aes256_entry(&enc, "secret.txt", b"classified", "pw-42").unwrap();
+        assert!(crate::dragout::stage_archive_entries_in(&base, &[enc.join("secret.txt")], crate::dragout::DRAG_STAGE_LIMIT).is_none());
+    }
+
+    #[test]
+    fn prune_staging_removes_old_dirs_only() {
+        use std::time::{Duration, SystemTime};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("folderfox-drag");
+        let old = base.join("old");
+        let fresh = base.join("fresh");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(old.join("a.txt"), "old").unwrap();
+        std::fs::write(fresh.join("b.txt"), "fresh").unwrap();
+
+        // Cutoff in the past: nothing is older than it yet.
+        crate::dragout::prune_staging_before(&base, SystemTime::now() - Duration::from_secs(3600));
+        assert!(old.exists() && fresh.exists());
+
+        // Cutoff in the future: every existing staging folder is stale.
+        crate::dragout::prune_staging_before(&base, SystemTime::now() + Duration::from_secs(3600));
+        assert!(!old.exists());
+        assert!(!fresh.exists());
+    }
 }
 
 #[cfg(test)]
@@ -9547,8 +9710,8 @@ mod grid_cache_tests {
     use super::*;
     use core::prelude::v1::test;
 
-    #[::gpui::test]
-    fn navigate_during_async_search_invalidates_grid_cache_and_loads_target(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn navigate_during_async_search_invalidates_grid_cache_and_loads_target(cx: &mut gpui_kit::TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -9637,8 +9800,8 @@ mod grid_cache_tests {
         assert_eq!(r2[0].size, 3);
     }
 
-    #[::gpui::test]
-    fn audit8_filter_while_patching(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn audit8_filter_while_patching(cx: &mut gpui_kit::TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -9751,20 +9914,20 @@ mod grid_cache_tests {
         assert_eq!(git_delay(GIT_DEBOUNCE_MAX * 2), Duration::ZERO);
     }
 
-    #[::gpui::test]
-    fn watcher_burst_reads_the_git_status_once(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn watcher_burst_reads_the_git_status_once(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let win = pane_with(3, dir.path(), cx);
         // Not a repository: reading the status clears this mark.
         let stale = HashMap::from([("f0.txt".to_string(), 'M')]);
-        let patch = |cx: &mut ::gpui::TestAppContext| {
+        let patch = |cx: &mut gpui_kit::TestAppContext| {
             win.update(cx, |pane, _, cx| {
                 let changed = Entry::new("f1.txt".into(), false, false, 1, None);
                 pane.patch_listing(dir.path(), vec![("f1.txt".into(), Some(changed))], cx);
             })
             .unwrap();
         };
-        let wait = |cx: &mut ::gpui::TestAppContext, time| {
+        let wait = |cx: &mut gpui_kit::TestAppContext, time| {
             cx.executor().advance_clock(time);
             cx.run_until_parked();
             win.update(cx, |pane, _, _| (pane.git.is_empty(), pane.git_later.is_some())).unwrap()
@@ -9792,13 +9955,13 @@ mod grid_cache_tests {
         assert_eq!(wait(cx, Duration::ZERO), (true, false));
     }
 
-    #[::gpui::test]
-    fn archive_is_looked_up_on_a_worker_then_opened(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn archive_is_looked_up_on_a_worker_then_opened(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("a.zip");
         folderfox_archive::zip_arc::write_aes256_entry(&zip, "inside.txt", b"hello", "secret").unwrap();
         let win = pane_with(0, dir.path(), cx);
-        let open = |cx: &mut ::gpui::TestAppContext| {
+        let open = |cx: &mut gpui_kit::TestAppContext| {
             win.update(cx, |pane, window, cx| {
                 pane.listing.entries = Arc::new(vec![Entry::new("a.zip".into(), false, false, 1, None)]);
                 pane.listing.rebuild();
@@ -9836,7 +9999,7 @@ mod grid_cache_tests {
     }
 
     /// A pane on an empty folder filled with `count` made-up entries.
-    fn pane_with(count: usize, dir: &Path, cx: &mut ::gpui::TestAppContext) -> WindowHandle<FilePane> {
+    fn pane_with(count: usize, dir: &Path, cx: &mut gpui_kit::TestAppContext) -> WindowHandle<FilePane> {
         crate::test_support::init_app(cx);
         let win = cx.add_window(|w, c| FilePane::new(dir.to_path_buf(), w, c));
         cx.run_until_parked();
@@ -9848,8 +10011,8 @@ mod grid_cache_tests {
         win
     }
 
-    #[::gpui::test]
-    fn background_sort_keeps_the_cursor_moved_meanwhile(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn background_sort_keeps_the_cursor_moved_meanwhile(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let win = pane_with(ASYNC_REBUILD_MIN, dir.path(), cx);
         win.update(cx, |pane, _, cx| {
@@ -9871,8 +10034,8 @@ mod grid_cache_tests {
         .unwrap();
     }
 
-    #[::gpui::test]
-    fn patch_growing_past_the_async_limit_keeps_the_rows_usable(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn patch_growing_past_the_async_limit_keeps_the_rows_usable(cx: &mut gpui_kit::TestAppContext) {
         for frozen in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let win = pane_with(ASYNC_REBUILD_MIN - 1, dir.path(), cx);
@@ -9908,8 +10071,8 @@ mod grid_cache_tests {
         }
     }
 
-    #[::gpui::test]
-    fn stale_row_indices_are_skipped(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn stale_row_indices_are_skipped(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let win = pane_with(3, dir.path(), cx);
         win.update(cx, |pane, window, cx| {
@@ -9927,8 +10090,8 @@ mod grid_cache_tests {
         .unwrap();
     }
 
-    #[::gpui::test]
-    fn password_retry_extracts_into_the_original_folder(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn password_retry_extracts_into_the_original_folder(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         let root = tempfile::tempdir().unwrap();
         let (first, second) = (root.path().join("first"), root.path().join("second"));
@@ -9981,8 +10144,8 @@ mod grid_cache_tests {
         assert_eq!(pane.read_with(vcx, |p, _| p.path.clone()), second);
     }
 
-    #[::gpui::test]
-    fn big_read_ahead_listing_is_sorted_on_a_worker(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn big_read_ahead_listing_is_sorted_on_a_worker(cx: &mut gpui_kit::TestAppContext) {
         let root = tempfile::tempdir().unwrap();
         let big = root.path().join("big");
         std::fs::create_dir(&big).unwrap();
@@ -10008,8 +10171,8 @@ mod grid_cache_tests {
         .unwrap();
     }
 
-    #[::gpui::test]
-    fn typed_filter_is_applied_after_a_pause(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn typed_filter_is_applied_after_a_pause(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let win = pane_with(FILTER_DEBOUNCE_MIN, dir.path(), cx);
         win.update(cx, |pane, _, cx| {
@@ -10037,8 +10200,8 @@ mod grid_cache_tests {
         .unwrap();
     }
 
-    #[::gpui::test]
-    fn drag_hint_belongs_to_the_pane_under_the_mouse(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn drag_hint_belongs_to_the_pane_under_the_mouse(cx: &mut gpui_kit::TestAppContext) {
         let (left_dir, right_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let left = pane_with(0, left_dir.path(), cx).entity(cx).unwrap().entity_id();
         let right = cx.new(|_| ()).entity_id();
@@ -10062,8 +10225,8 @@ mod grid_cache_tests {
         });
     }
 
-    #[::gpui::test]
-    fn dragging_over_the_empty_area_names_the_folder_and_escape_cancels(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn dragging_over_the_empty_area_names_the_folder_and_escape_cancels(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -10110,8 +10273,8 @@ mod grid_cache_tests {
         assert!(path.join("a.txt").is_file(), "nothing was dropped");
     }
 
-    #[::gpui::test]
-    fn audit7_watch(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn audit7_watch(cx: &mut gpui_kit::TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -10154,8 +10317,8 @@ mod grid_cache_tests {
         assert_eq!(result, vec![(1, 0); 3]);
     }
 
-    #[::gpui::test]
-    fn freeze_order_keeps_rows_and_appends_new_entries(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn freeze_order_keeps_rows_and_appends_new_entries(cx: &mut gpui_kit::TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -10207,8 +10370,8 @@ mod grid_cache_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[::gpui::test]
-    fn first_escape_clears_non_empty_filter_even_with_selection(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn first_escape_clears_non_empty_filter_even_with_selection(cx: &mut gpui_kit::TestAppContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -10240,8 +10403,27 @@ mod grid_cache_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    #[::gpui::test]
-    fn new_folder_dialog_enter_creates_folder_and_invalid_keeps_open(cx: &mut ::gpui::TestAppContext) {
+    #[test]
+    fn nested_new_folder_and_file_paths_create_parents() {
+        use super::{NameMode, make_name, parse_path_chain};
+        assert_eq!(parse_path_chain("a/b/c/").unwrap(), vec!["a", "b", "c"]);
+        assert_eq!(parse_path_chain("a\\b\\c").unwrap(), vec!["a", "b", "c"]);
+        assert_eq!(parse_path_chain("src/utils/helper.rs").unwrap(), vec!["src", "utils", "helper.rs"]);
+        for bad in ["", "/abs", "a//b", "a/./b", "a/../b", "../escape", "C:/x", "C:\\x", "C:x", "a/\0"] {
+            assert!(parse_path_chain(bad).is_none(), "{bad:?} must be refused");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        make_name(&NameMode::NewFolder, dir.path(), "a/b/c/").unwrap();
+        assert!(dir.path().join("a/b/c").is_dir());
+        let kind = crate::new_file::Kind::Builtin(0);
+        make_name(&NameMode::NewFile(kind), dir.path(), "a/b/c.txt").unwrap();
+        assert!(dir.path().join("a/b/c.txt").is_file());
+        assert!(make_name(&NameMode::NewFolder, dir.path(), "../escape").is_err());
+        assert!(!dir.path().parent().unwrap().join("escape").exists());
+    }
+
+    #[gpui_kit::test]
+    fn new_folder_dialog_enter_creates_folder_and_invalid_keeps_open(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
@@ -10302,8 +10484,8 @@ mod grid_cache_tests {
         });
     }
 
-    #[::gpui::test]
-    fn parent_row_is_never_selected_or_a_file_target(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn parent_row_is_never_selected_or_a_file_target(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         cx.update(|cx| {
             cx.set_global(crate::settings::General {
@@ -10350,8 +10532,8 @@ mod grid_cache_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[::gpui::test]
-    fn history_jump_transitions_stacks_and_cap_history(cx: &mut ::gpui::TestAppContext) {
+    #[gpui_kit::test]
+    fn history_jump_transitions_stacks_and_cap_history(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         let root = std::env::temp_dir().join(format!("folderfox-history-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

@@ -8,6 +8,8 @@
 //! older builds, and are what a file written by one is read from.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use folderfox_core::split_tree::SplitAxis;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -86,6 +88,9 @@ pub struct NamedWorkspace {
     pub split: Option<f32>,
     #[serde(default)]
     pub preview: bool,
+    /// Optional accent color: `#rrggbb` hex or an accent name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 impl NamedWorkspace {
@@ -253,6 +258,30 @@ fn load_from(path: &Path) -> Option<Session> {
     }
 }
 
+static SESSION_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SESSION_SAVE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Writes `session` only if no newer save was requested since `generation`.
+/// The caller must hold `SESSION_WRITE_LOCK` so an older background save can
+/// never overwrite a newer final save on quit.
+fn write_session_generation_locked(
+    path: &Path,
+    session: &Session,
+    generation: u64,
+    _write_guard: &std::sync::MutexGuard<'_, ()>,
+) -> std::io::Result<()> {
+    if generation < SESSION_SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    crate::util::write_json_atomic(path, session, false)
+}
+
+fn write_session_generation(path: &Path, session: &Session, generation: u64) -> std::io::Result<()> {
+    let guard = SESSION_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_session_generation_locked(path, session, generation, &guard)
+}
+
 /// Writes atomically (temp file + rename) so a crash never leaves half a file.
 pub fn save(session: &Session) -> std::io::Result<()> {
     // The file-chooser window must not overwrite the main window's tabs.
@@ -266,9 +295,11 @@ pub fn save(session: &Session) -> std::io::Result<()> {
         return Ok(());
     }
     let path = file().ok_or_else(|| std::io::Error::other("no config dir"))?;
-    save_to(&path, session)
+    let generation = SESSION_SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    write_session_generation(&path, session, generation)
 }
 
+#[cfg(test)]
 fn save_to(path: &Path, session: &Session) -> std::io::Result<()> {
     crate::util::write_json_atomic(path, session, false)
 }
@@ -287,14 +318,47 @@ pub fn load_workspaces() -> Vec<NamedWorkspace> {
         .collect()
 }
 
+const WORKSPACES_CACHE_TTL: Duration = Duration::from_secs(3);
+
+static WORKSPACES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<NamedWorkspace>)>>> = OnceLock::new();
+
+fn workspaces_cache() -> &'static Mutex<Option<(Instant, Vec<NamedWorkspace>)>> {
+    WORKSPACES_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Cached [`load_workspaces`] for the sidebar: never reads the disk on every
+/// render (short TTL, invalidated whenever `save_workspaces` succeeds).
+pub fn load_named_workspaces() -> Vec<NamedWorkspace> {
+    let mut guard = workspaces_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, list)) = guard.as_ref()
+        && at.elapsed() < WORKSPACES_CACHE_TTL
+    {
+        return list.clone();
+    }
+    let list = load_workspaces();
+    *guard = Some((Instant::now(), list.clone()));
+    list
+}
+
+/// Drops the cached named-workspace list.
+pub fn invalidate_workspaces_cache() {
+    if let Ok(mut guard) = workspaces_cache().lock() {
+        *guard = None;
+    }
+}
+
 /// Writes the named workspaces atomically (temp file + rename).
 pub fn save_workspaces(list: &[NamedWorkspace]) -> std::io::Result<()> {
     let path = workspaces_file().ok_or_else(|| std::io::Error::other("no config dir"))?;
-    crate::util::write_json_atomic(
+    let res = crate::util::write_json_atomic(
         &path,
         &WorkspacesFile { workspaces: list.to_vec() },
         false,
-    )
+    );
+    if res.is_ok() {
+        invalidate_workspaces_cache();
+    }
+    res
 }
 
 /// Adds `ws` or replaces the saved workspace with the same name in place.
@@ -318,6 +382,131 @@ pub fn remove_workspace(list: &mut Vec<NamedWorkspace>, name: &str) -> bool {
     let before = list.len();
     list.retain(|w| w.name != name);
     list.len() != before
+}
+
+// ---- Pin groups -----------------------------------------------------------
+
+/// A collapsible group of pinned folders in the sidebar, stored in
+/// `<config>/FolderFox/pin_groups.json`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PinGroup {
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PinGroupsFile {
+    #[serde(default)]
+    groups: Vec<PinGroup>,
+}
+
+fn pin_groups_file() -> Option<PathBuf> {
+    crate::util::config_dir().map(|dir| dir.join("pin_groups.json"))
+}
+
+static PIN_GROUPS_CACHE: OnceLock<Mutex<Option<(PathBuf, Vec<PinGroup>)>>> = OnceLock::new();
+
+fn pin_groups_cache() -> &'static Mutex<Option<(PathBuf, Vec<PinGroup>)>> {
+    PIN_GROUPS_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn load_pin_groups_from(path: &Path) -> Vec<PinGroup> {
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let file: PinGroupsFile = crate::util::load_json_resilient(path);
+    file.groups
+        .into_iter()
+        .filter(|g| !g.name.trim().is_empty())
+        .collect()
+}
+
+fn save_pin_groups_to(path: &Path, groups: &[PinGroup]) -> std::io::Result<()> {
+    crate::util::write_json_atomic(path, &PinGroupsFile { groups: groups.to_vec() }, false)
+}
+
+fn assign_pin_group(groups: &mut Vec<PinGroup>, path: &Path, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    for g in groups.iter_mut() {
+        g.paths.retain(|p| !crate::util::path_eq(p, path));
+    }
+    if let Some(group) = groups.iter_mut().find(|g| g.name == name) {
+        group.paths.push(path.to_path_buf());
+    } else {
+        groups.push(PinGroup {
+            name: name.to_string(),
+            collapsed: false,
+            paths: vec![path.to_path_buf()],
+        });
+    }
+}
+
+fn unassign_pin_from_group(groups: &mut Vec<PinGroup>, path: &Path) {
+    for group in groups.iter_mut() {
+        group.paths.retain(|p| !crate::util::path_eq(p, path));
+    }
+}
+
+fn toggle_group_collapsed(groups: &mut Vec<PinGroup>, name: &str) -> Option<bool> {
+    let group = groups.iter_mut().find(|g| g.name == name)?;
+    group.collapsed = !group.collapsed;
+    Some(group.collapsed)
+}
+
+fn cached_pin_groups(path: &Path) -> Vec<PinGroup> {
+    let mut guard = pin_groups_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_path, list)) = guard.as_ref()
+        && cached_path == path
+    {
+        return list.clone();
+    }
+    let list = load_pin_groups_from(path);
+    *guard = Some((path.to_path_buf(), list.clone()));
+    list
+}
+
+fn edit_pin_groups(edit: impl FnOnce(&mut Vec<PinGroup>)) -> std::io::Result<()> {
+    let path = pin_groups_file().ok_or_else(|| std::io::Error::other("no config dir"))?;
+    let mut list = cached_pin_groups(&path);
+    edit(&mut list);
+    save_pin_groups_to(&path, &list)?;
+    let mut guard = pin_groups_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((path, list));
+    Ok(())
+}
+
+/// All pin groups, from the in-memory cache (loads `pin_groups.json` once).
+pub fn pin_groups() -> Vec<PinGroup> {
+    let Some(path) = pin_groups_file() else { return Vec::new() };
+    cached_pin_groups(&path)
+}
+
+/// Puts `path` into the group `group_name` (creating it if needed), removing
+/// `path` from any other group first.
+pub fn set_pin_group(path: &Path, group_name: &str) -> std::io::Result<()> {
+    let name = group_name.trim();
+    if name.is_empty() {
+        return remove_pin_from_group(path);
+    }
+    edit_pin_groups(|groups| assign_pin_group(groups, path, name))
+}
+
+/// Removes `path` from whichever pin group holds it.
+pub fn remove_pin_from_group(path: &Path) -> std::io::Result<()> {
+    edit_pin_groups(|groups| unassign_pin_from_group(groups, path))
+}
+
+/// Flips a group's collapsed flag and returns its new state.
+pub fn toggle_pin_group_collapsed(name: &str) -> std::io::Result<bool> {
+    let mut new_state = None;
+    edit_pin_groups(|groups| new_state = toggle_group_collapsed(groups, name))?;
+    Ok(new_state.unwrap_or(false))
 }
 
 /// The manual UI scale a session asks for; `None` = automatic.
@@ -377,6 +566,26 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), raw);
         folderfox_core::config::clear_unreadable(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_session_generation_is_discarded() {
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let old = Session::default();
+        let latest = Session { preview: true, ..Default::default() };
+
+        // An older background save enters first, then a newer final save is
+        // scheduled before the old one gets the write lock.
+        let old_generation =
+            SESSION_SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let latest_generation =
+            SESSION_SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        write_session_generation(&path, &latest, latest_generation).unwrap();
+        write_session_generation(&path, &old, old_generation).unwrap();
+        assert!(load_from(&path).unwrap().preview);
     }
 
     #[test]
@@ -542,6 +751,7 @@ mod tests {
             side_active: [0, 0],
             split: Some(0.4),
             preview: true,
+            color: Some("#3b82f6".into()),
         };
         assert_eq!(ws.tab_count(), 2);
         assert!(ws.has_dual_panes());
@@ -552,6 +762,7 @@ mod tests {
         assert!(back.tabs[0].pinned);
         assert_eq!(back.split, Some(0.4));
         assert!(back.preview);
+        assert_eq!(back.color.as_deref(), Some("#3b82f6"));
 
         // A minimal old/hand-written entry gets defaults for every new field.
         let minimal: NamedWorkspace = serde_json::from_str(r#"{"name":"Home"}"#).unwrap();
@@ -559,6 +770,43 @@ mod tests {
         assert!(!minimal.has_dual_panes());
         assert!(!minimal.preview);
         assert_eq!(minimal.active, 0);
+        assert_eq!(minimal.color, None);
+        // An absent color is skipped on write, keeping old readers happy.
+        assert!(!serde_json::to_string(&minimal).unwrap().contains("color"));
+    }
+
+    #[test]
+    fn pin_groups_roundtrip_and_assignments() {
+        let dir = std::env::temp_dir().join(format!("folderfox-pin-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pin_groups.json");
+
+        assert!(load_pin_groups_from(&path).is_empty());
+        let mut groups = Vec::new();
+        assign_pin_group(&mut groups, Path::new("/a"), " Work ");
+        assign_pin_group(&mut groups, Path::new("/b"), "Work");
+        assign_pin_group(&mut groups, Path::new("/b"), "Play");
+        assert_eq!(groups.len(), 2);
+        let work = groups.iter().find(|g| g.name == "Work").unwrap();
+        assert_eq!(work.paths, vec![PathBuf::from("/a")]);
+        assert!(!work.collapsed);
+        let play = groups.iter().find(|g| g.name == "Play").unwrap();
+        assert_eq!(play.paths, vec![PathBuf::from("/b")]);
+        // A blank name does not create a group.
+        assign_pin_group(&mut groups, Path::new("/c"), "   ");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(toggle_group_collapsed(&mut groups, "Work"), Some(true));
+        assert_eq!(toggle_group_collapsed(&mut groups, "missing"), None);
+
+        save_pin_groups_to(&path, &groups).unwrap();
+        let back = load_pin_groups_from(&path);
+        assert_eq!(back, groups);
+        assert!(back.iter().find(|g| g.name == "Work").unwrap().collapsed);
+
+        unassign_pin_from_group(&mut groups, Path::new("/b"));
+        assert!(groups.iter().find(|g| g.name == "Play").unwrap().paths.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

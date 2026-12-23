@@ -261,7 +261,7 @@ mod tests {
 
         /// One notch moves the list by its whole step, over several frames
         /// when animated and at once when not.
-        #[gpui::test]
+        #[gpui_kit::test]
         fn a_notch_arrives(cx: &mut TestAppContext) {
             for still in [false, true] {
                 cx.update(|cx| cx.set_reduce_motion(still));

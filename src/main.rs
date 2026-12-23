@@ -266,6 +266,8 @@ fn main() {
             let _ = done.send(released);
         });
     }
+    #[cfg(target_os = "linux")]
+    install_sigterm_handler();
     run_app(move |cx: &mut App| {
         if !start_hidden {
             workspace::open_main_window(cx);
@@ -400,13 +402,29 @@ fn main() {
         } else {
             cx.activate(true);
         }
+        // SIGTERM (logout/shutdown) quits through the normal path so settings,
+        // session, tray and index flush on the UI thread.
+        #[cfg(target_os = "linux")]
+        cx.spawn(async move |cx| {
+            loop {
+                if SIGTERM_RECEIVED.load(Ordering::Acquire) {
+                    let _ = cx.update(|cx| {
+                        settings::flush_general_save();
+                        cx.quit();
+                    });
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .detach();
     });
 }
 
-/// True while any file operation, download, or updater work is in progress.
+/// True while any file operation, download, background write, or updater work is in progress.
 pub(crate) fn has_active_jobs() -> bool {
     any_active_job(
-        ops::has_active_jobs() || pane::batch_rename_active(),
+        ops::has_active_jobs() || ops::has_background_activity() || pane::batch_rename_active(),
         downloads::running().is_some() || download_list::all().iter().any(|r| r.job.is_some()),
         updater::progress().is_some() || mft_build::running(),
     )
@@ -545,7 +563,14 @@ fn wait_for_jobs_then_quit(cx: &mut App, force: bool) {
             let done = cx.update(|cx| {
                 let Some(force) = quit_wait().force_of(ticket) else { return true };
                 match waiting_quit_action(has_active_jobs(), !workspace::no_windows(cx), force) {
-                    WaitAction::KeepWaiting => false,
+                    WaitAction::KeepWaiting => {
+                        // If a job is paused or awaiting a conflict answer with no window
+                        // open, reopen a window so the user is not stuck in an invisible hang.
+                        if workspace::no_windows(cx) && ops::has_waiting_user_job() {
+                            workspace::open_window(Vec::new(), cx);
+                        }
+                        false
+                    }
                     WaitAction::CancelWait => {
                         cancel_quit_wait();
                         true
@@ -770,6 +795,24 @@ impl gpui_kit::AssetSource for FolderFoxAssets {
         let mut out = gpui_kit::assets::Assets.list(path)?;
         out.extend(ExtraIcons.list(path)?);
         Ok(out)
+    }
+}
+
+#[cfg(target_os = "linux")]
+static SIGTERM_RECEIVED: AtomicBool = AtomicBool::new(false);
+
+/// Only stores a flag: signal handlers must stay async-signal-safe.
+#[cfg(target_os = "linux")]
+extern "C" fn on_sigterm(_signal: libc::c_int) {
+    SIGTERM_RECEIVED.store(true, Ordering::Release);
+}
+
+/// Turns SIGTERM into the normal app quit so pending settings are flushed.
+#[cfg(target_os = "linux")]
+fn install_sigterm_handler() {
+    // SAFETY: `on_sigterm` only stores to an atomic flag.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_sigterm as *const () as libc::sighandler_t);
     }
 }
 

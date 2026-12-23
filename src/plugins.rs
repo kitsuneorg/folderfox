@@ -834,6 +834,20 @@ fn start(plugin: &Installed) -> Result<(), String> {
     if plugin.revoked() {
         return Err(tr("Эта версия плагина отозвана; обновите плагин").into());
     }
+    if matches!(lock(&SESSIONS).get(&plugin.manifest.id), Some(Slot::Live(_))) {
+        return Ok(());
+    }
+    // File checks read the package and its manifest; keep them outside the
+    // shared sessions lock so other plugin operations are not blocked on I/O.
+    // `held` keeps the files from being replaced until the program runs.
+    let (manifest, held) = check_files(&plugin.dir, &crate::updater::plugin_key())?;
+    let m = &manifest;
+    if m.id != plugin.manifest.id {
+        return Err(format!("unexpected plugin: {}", m.id));
+    }
+    if !fits(m) {
+        return Err(tr("Плагин сделан для другой версии FolderFox").into());
+    }
     let mut sessions = lock(&SESSIONS);
     loop {
         match sessions.get(&plugin.manifest.id) {
@@ -843,15 +857,6 @@ fn start(plugin: &Installed) -> Result<(), String> {
             }
             None => break,
         }
-    }
-    // `held` keeps the files from being replaced until the program runs.
-    let (manifest, held) = check_files(&plugin.dir, &crate::updater::plugin_key())?;
-    let m = &manifest;
-    if m.id != plugin.manifest.id {
-        return Err(format!("unexpected plugin: {}", m.id));
-    }
-    if !fits(m) {
-        return Err(tr("Плагин сделан для другой версии FolderFox").into());
     }
     let data = data_dir(&m.id).ok_or("no data folder")?;
     std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;

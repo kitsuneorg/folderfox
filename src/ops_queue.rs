@@ -6,7 +6,7 @@ use crate::i18n::{tr, trf};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Global toggles synced from `settings::General`.
 pub(super) static FAST_RECYCLE: AtomicBool = AtomicBool::new(true);
@@ -21,12 +21,46 @@ pub fn configure_queue(fast_recycle: bool, disk_queue_enabled: bool, max_per_dis
     disk_scheduler().notify_all();
 }
 
+static ACTIVE_BACKGROUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// RAII guard for non-queue background write work (Undo/Redo, Git writes, etc.)
+/// so app quit and updater restart wait for it to finish cleanly.
+pub(crate) struct ActivityGuard;
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        ACTIVE_BACKGROUND.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn acquire_activity() -> ActivityGuard {
+    ACTIVE_BACKGROUND.fetch_add(1, Ordering::Acquire);
+    ActivityGuard
+}
+
+pub(crate) fn has_background_activity() -> bool {
+    ACTIVE_BACKGROUND.load(Ordering::Acquire) > 0
+}
+
 /// Returns true if any copy/move job is currently active (running or queued).
 pub fn has_active_jobs() -> bool {
     JOBS.lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|j| !j.finished.load(Ordering::Relaxed))
+}
+
+/// Returns true if any unfinished job is paused or waiting for a conflict
+/// decision from the user (which requires a visible window to answer).
+pub fn has_waiting_user_job() -> bool {
+    JOBS.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|j| {
+            !j.finished.load(Ordering::Relaxed)
+                && (j.paused.load(Ordering::Relaxed)
+                    || j.asking.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        })
 }
 
 /// Physical disk / volume / network host identifier used to serialize transfers
@@ -206,6 +240,20 @@ pub struct Versions {
     pub both: PathBuf,
 }
 
+/// A duration for the operations panel: milliseconds under a second,
+/// tenths of a second under a minute, then minutes and seconds.
+pub fn format_elapsed(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1000 {
+        trf("{} мс", &[&ms])
+    } else if d.as_secs() < 60 {
+        trf("{} с", &[&format!("{:.1}", d.as_secs_f64())])
+    } else {
+        let secs = d.as_secs();
+        trf("{} м {} с", &[&(secs / 60), &(secs % 60)])
+    }
+}
+
 pub struct Job {
     /// The window that started it ([`crate::ui::active_window`] then; 0:
     /// unknown), whose taskbar button shows its progress (Windows).
@@ -223,6 +271,8 @@ pub struct Job {
     pub paused: AtomicBool,
     pub cancel: AtomicBool,
     pub finished: AtomicBool,
+    /// When the job was created, for the duration of a finished one.
+    pub started_at: Instant,
     pub finished_at: Mutex<Option<Instant>>,
     pub error: Mutex<Option<String>>,
     /// What the user should know although the job went on: "path: what".
@@ -254,6 +304,17 @@ pub struct Job {
 }
 
 impl Job {
+    /// How long the job ran: `finished_at - started_at` once it finished.
+    pub fn elapsed(&self) -> Option<Duration> {
+        let finished = *self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
+        finished.map(|at| at.saturating_duration_since(self.started_at))
+    }
+
+    /// [`Job::elapsed`] as text for the operations panel.
+    pub fn elapsed_text(&self) -> Option<String> {
+        self.elapsed().map(format_elapsed)
+    }
+
     /// Answers the pending conflict question.
     pub fn answer(&self, choice: Conflict, for_all: bool) {
         *self.asking.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -376,6 +437,7 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         paused: AtomicBool::new(false),
         cancel: AtomicBool::new(false),
         finished: AtomicBool::new(false),
+        started_at: Instant::now(),
         finished_at: Mutex::new(None),
         error: Mutex::new(None),
         warnings: Mutex::new(Vec::new()),
@@ -406,6 +468,12 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
 struct FinishGuard(Arc<Job>);
 impl Drop for FinishGuard {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut err = self.0.error.lock().unwrap_or_else(|e| e.into_inner());
+            if err.is_none() {
+                *err = Some(crate::i18n::tr("Операция прервана из-за внутренней ошибки").to_string());
+            }
+        }
         *self.0.finished_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         self.0.finished.store(true, Ordering::Relaxed);
         // The taskbar button is cleared by the window's own look at the jobs.
@@ -2288,6 +2356,22 @@ mod task_job_tests {
     }
 }
 
+#[cfg(test)]
+mod elapsed_tests {
+    use super::*;
+
+    #[test]
+    fn formats_elapsed_as_ms_seconds_and_minutes() {
+        assert_eq!(format_elapsed(Duration::from_millis(0)), "0 мс");
+        assert_eq!(format_elapsed(Duration::from_millis(999)), "999 мс");
+        assert_eq!(format_elapsed(Duration::from_millis(1000)), "1.0 с");
+        assert_eq!(format_elapsed(Duration::from_millis(1540)), "1.5 с");
+        assert_eq!(format_elapsed(Duration::from_secs(59)), "59.0 с");
+        assert_eq!(format_elapsed(Duration::from_secs(60)), "1 м 0 с");
+        assert_eq!(format_elapsed(Duration::from_secs(125)), "2 м 5 с");
+    }
+}
+
 /// A same-disk move renames without counting bytes: after a cancel the
 /// counters cannot tell "nothing changed", which is why the ops center says
 /// only "cancelled" when no bytes were counted.
@@ -2467,5 +2551,32 @@ mod symlink_dest_tests {
         ensure_dir_no_symlink(&link, &link.join("fresh/deep"), &mut created).unwrap();
         assert!(real.join("fresh/deep").is_dir());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn finish_guard_records_error_on_panic() {
+        let job = Arc::new(new_job(FileOp::Copy, &[], PathBuf::from(".")));
+        let j = job.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = FinishGuard(j);
+            panic!("boom");
+        }));
+        assert!(res.is_err());
+        assert!(job.finished.load(Ordering::Relaxed));
+        assert!(
+            job.error.lock().unwrap().is_some(),
+            "a panicking job must record an error instead of looking like success"
+        );
+    }
+
+    #[test]
+    fn activity_guard_tracks_background_writes() {
+        let before = ACTIVE_BACKGROUND.load(Ordering::Acquire);
+        {
+            let _g = acquire_activity();
+            assert!(has_background_activity());
+            assert_eq!(ACTIVE_BACKGROUND.load(Ordering::Acquire), before + 1);
+        }
+        assert_eq!(ACTIVE_BACKGROUND.load(Ordering::Acquire), before);
     }
 }

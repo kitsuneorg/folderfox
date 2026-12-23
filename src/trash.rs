@@ -3,7 +3,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::fs::Entry;
 use crate::i18n::tr;
@@ -11,6 +13,75 @@ use crate::ops::{FileOp, Job, JobKind, run_task_job};
 
 /// The Recycle Bin location.
 pub const URI: &str = "trash:///";
+
+/// Indicator cache: whether the bin holds at least one item, refreshed off the
+/// UI thread every few seconds.
+static NON_EMPTY: AtomicBool = AtomicBool::new(false);
+static CHECKING: AtomicBool = AtomicBool::new(false);
+static LAST_CHECK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const NON_EMPTY_RECHECK: Duration = Duration::from_secs(3);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dir_has_entry(dir: &Path) -> bool {
+    let Ok(mut rd) = std::fs::read_dir(dir) else { return false };
+    rd.next().is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn probe_non_empty() -> bool {
+    crate::linux_ext::trash_roots().iter().any(|root| dir_has_entry(&root.join("files")))
+}
+
+#[cfg(windows)]
+fn probe_non_empty() -> bool {
+    folderfox_win::recycle::summary().items > 0
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn probe_non_empty() -> bool {
+    false
+}
+
+/// Last known state of the Recycle Bin (never touches the disk).
+pub fn cached_non_empty() -> bool {
+    NON_EMPTY.load(Ordering::Relaxed)
+}
+
+/// Forgets the cached indicator (e.g. after emptying the bin).
+pub fn reset_non_empty_cache() {
+    NON_EMPTY.store(false, Ordering::Relaxed);
+    if let Some(last) = LAST_CHECK.get() {
+        *last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Starts a background check of whether the Recycle Bin is non-empty, at most
+/// once every few seconds; never blocks the caller.
+pub fn refresh_non_empty_async() {
+    let now = Instant::now();
+    let last = LAST_CHECK.get_or_init(|| Mutex::new(None));
+    {
+        let mut guard = last.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some_and(|t| now.duration_since(t) < NON_EMPTY_RECHECK) {
+            return;
+        }
+        if CHECKING.load(Ordering::Acquire) {
+            return;
+        }
+        CHECKING.store(true, Ordering::Release);
+        *guard = Some(now);
+    }
+    let spawned = std::thread::Builder::new()
+        .name("folderfox-trash-check".into())
+        .spawn(|| {
+            let non_empty = probe_non_empty();
+            NON_EMPTY.store(non_empty, Ordering::Release);
+            CHECKING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        CHECKING.store(false, Ordering::Release);
+    }
+}
 
 pub fn is_trash(path: &Path) -> bool {
     path.to_str().is_some_and(|s| s.strip_prefix("trash:").is_some_and(|rest| rest.chars().all(|c| c == '/')))
@@ -454,5 +525,18 @@ mod tests {
             e
         };
         assert_ne!(make("/t/files/a.txt").key(), make("/t/files/a.txt.2").key());
+    }
+
+    #[test]
+    fn notices_non_empty_trash_roots() {
+        let dir = std::env::temp_dir().join(format!("folderfox-trash-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        assert!(!dir_has_entry(&files));
+        std::fs::write(files.join("a.txt"), b"x").unwrap();
+        assert!(dir_has_entry(&files));
+        assert!(!dir_has_entry(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

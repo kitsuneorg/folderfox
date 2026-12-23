@@ -20,7 +20,7 @@
 //! All entry points block the calling thread (up to the deadline), so they must
 //! be called from background threads only.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use folderfox_preview_protocol::{
     CodeSpan, MAX_PDF_TEXT_BYTES, NativePath, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response,
@@ -629,11 +629,36 @@ impl Drop for PreviewWorkerClient {
 // Slots
 // ---------------------------------------------------------------------------
 
+/// Identity of a file when it poisoned the worker: (mtime, size). A rewritten
+/// file gets a fresh try instead of staying refused for the whole session.
+type PoisonStamp = (Option<SystemTime>, Option<u64>);
+
+fn poison_stamp(path: &Path) -> PoisonStamp {
+    match std::fs::metadata(path) {
+        Ok(m) => (m.modified().ok(), Some(m.len())),
+        Err(_) => (None, None),
+    }
+}
+
 #[derive(Default)]
 struct Health {
     backoff: Backoff,
-    /// Paths that crashed or hung the worker; refused for the whole session.
-    poisoned: HashSet<PathBuf>,
+    /// Paths that crashed or hung the worker, with the stamp they had then.
+    poisoned: HashMap<PathBuf, PoisonStamp>,
+}
+
+impl Health {
+    fn is_poisoned(&mut self, path: &Path) -> bool {
+        let Some(stamp) = self.poisoned.get(path).copied() else {
+            return false;
+        };
+        if stamp == poison_stamp(path) {
+            true
+        } else {
+            self.poisoned.remove(path);
+            false
+        }
+    }
 }
 
 type Spawner = Box<dyn Fn() -> Result<PreviewWorkerClient, String> + Send + Sync>;
@@ -676,10 +701,11 @@ impl Slot {
         if generation != 0 {
             self.latest_gen.fetch_max(generation, Ordering::SeqCst);
         }
-        if let Some(p) = path
-            && self.health().poisoned.contains(p)
-        {
-            return Err(PreviewError::Poisoned);
+        if let Some(p) = path {
+            let mut health = self.health();
+            if health.is_poisoned(p) {
+                return Err(PreviewError::Poisoned);
+            }
         }
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         if generation != 0 && generation < self.latest_gen.load(Ordering::SeqCst) {
@@ -732,7 +758,7 @@ impl Slot {
         let mut h = self.health();
         h.backoff.fail(Instant::now());
         if let Some(p) = path {
-            h.poisoned.insert(p.to_path_buf());
+            h.poisoned.insert(p.to_path_buf(), poison_stamp(p));
         }
     }
 
@@ -756,8 +782,34 @@ impl Slot {
     }
 }
 
+/// Spawns preview workers from a single persistent thread so Linux
+/// `PR_SET_PDEATHSIG` only fires when the FolderFox process itself exits,
+/// never when a short-lived content-search or pool thread terminates.
+fn spawn_from_persistent_thread() -> Result<PreviewWorkerClient, String> {
+    use std::sync::mpsc;
+    static SPAWNER_TX: std::sync::OnceLock<mpsc::Sender<mpsc::SyncSender<Result<PreviewWorkerClient, String>>>> =
+        std::sync::OnceLock::new();
+    let tx = SPAWNER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<mpsc::SyncSender<Result<PreviewWorkerClient, String>>>();
+        let _ = std::thread::Builder::new()
+            .name("folderfox-worker-spawner".into())
+            .spawn(move || {
+                while let Ok(reply) = rx.recv() {
+                    let _ = reply.send(PreviewWorkerClient::spawn_trusted());
+                }
+            });
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    tx.send(reply_tx)
+        .map_err(|_| "preview worker spawner thread unavailable".to_string())?;
+    reply_rx
+        .recv()
+        .map_err(|_| "preview worker spawner thread exited".to_string())?
+}
+
 fn trusted_spawner() -> Spawner {
-    Box::new(PreviewWorkerClient::spawn_trusted)
+    Box::new(spawn_from_persistent_thread)
 }
 
 /// Interactive renders (preview pane).
@@ -765,13 +817,20 @@ static RENDER: LazyLock<Slot> = LazyLock::new(|| Slot::new(trusted_spawner()));
 /// Lightweight metadata (details columns, properties).
 static META: LazyLock<Slot> = LazyLock::new(|| Slot::new(trusted_spawner()));
 
+/// Advances the interactive render generation so any queued preview render
+/// waiting on `RENDER` for a previous file is discarded as `Stale` before IPC.
+pub fn bump_render_generation() -> u64 {
+    RENDER.latest_gen.fetch_add(1, Ordering::SeqCst) + 1
+}
+
 fn run<T>(
     slot: &Slot,
     path: Option<&Path>,
     timeout: Duration,
     f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
 ) -> Result<T, String> {
-    slot.call(0, path, timeout, f).map_err(|e| e.to_string())
+    let generation = slot.latest_gen.load(Ordering::SeqCst);
+    slot.call(generation, path, timeout, f).map_err(|e| e.to_string())
 }
 
 #[allow(dead_code)]
@@ -1082,6 +1141,25 @@ mod tests {
         let p = Path::new("/nonexistent/missing.pdf");
         assert!(matches!(info(&slot, p, Duration::from_secs(5)), Err(PreviewError::Worker(_))));
         assert!(matches!(info(&slot, p, Duration::from_secs(5)), Err(PreviewError::Worker(_))));
+    }
+
+    #[test]
+    fn rewritten_file_stops_being_poisoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.pdf");
+        std::fs::write(&path, b"first version").unwrap();
+        let mut health = Health::default();
+        let stamp = poison_stamp(&path);
+        health.poisoned.insert(path.clone(), stamp);
+        assert!(health.is_poisoned(&path));
+        // An unchanged file stays refused.
+        assert_eq!(health.poisoned.get(&path), Some(&stamp));
+
+        // Rewriting the file with another size/mtime clears the poison.
+        std::fs::write(&path, b"second, longer version").unwrap();
+        assert_ne!(poison_stamp(&path), stamp);
+        assert!(!health.is_poisoned(&path));
+        assert!(health.poisoned.is_empty());
     }
 
     #[test]
