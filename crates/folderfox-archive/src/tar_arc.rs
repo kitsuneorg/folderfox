@@ -5,8 +5,8 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::ArchiveItem;
 use crate::streams::{Comp, compress_file, open_stream};
+use crate::{ArchiveError, ArchiveItem, Observer};
 
 /// Copies an entry's header while preserving the logical size from PAX / GNU
 /// extensions (plain header size fields truncate sizes above 8 GiB).
@@ -59,6 +59,177 @@ where
         f(&path, et.is_dir(), &mut e)?;
     }
     Ok(())
+}
+
+/// What extracting a TAR archive did with its entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtractReport {
+    /// Entries handed to the writer: regular files, folders and materialized
+    /// hard links.
+    pub extracted: usize,
+    /// Entries that were skipped (symlinks, broken/unsafe hard links, special
+    /// files).
+    pub skipped: usize,
+}
+
+const SKIPPED_SYMLINK: &str = "символическая ссылка пропущена";
+const SKIPPED_SPECIAL: &str = "специальный файл пропущен";
+const SKIPPED_HARDLINK: &str = "жёсткая ссылка пропущена: цель не найдена в папке распаковки";
+
+/// Safe forward-slash archive path, or `None` for traversal/absolute names.
+fn clean_link_path(raw: &str) -> Option<String> {
+    let rel = crate::safe_rel(raw)?;
+    let mut out = String::new();
+    for component in rel.components() {
+        let std::path::Component::Normal(seg) = component else { return None };
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg.to_str()?);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Opens `path` only when it is a regular file inside `dest` reached without
+/// any symlink or Windows reparse point below `dest`.
+fn open_existing_within(dest: &Path, path: &Path) -> Option<std::fs::File> {
+    let rel = path.strip_prefix(dest).ok()?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let parts: Vec<_> = rel.components().collect();
+    let mut cur = dest.to_path_buf();
+    let mut last_meta = None;
+    for (i, component) in parts.iter().enumerate() {
+        let std::path::Component::Normal(seg) = component else { return None };
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return None;
+            }
+        }
+        let last = i + 1 == parts.len();
+        if (last && !meta.file_type().is_file()) || (!last && !meta.is_dir()) {
+            return None;
+        }
+        if last {
+            last_meta = Some(meta);
+        }
+    }
+    let lmeta = last_meta?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(crate::O_NOFOLLOW);
+    }
+    let file = opts.open(&cur).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lmeta;
+    Some(file)
+}
+
+/// Extracts a TAR archive entry by entry. Only entries matching `wanted` are
+/// extracted or warned about; safe hard links whose target was actually
+/// extracted inside `dest` are materialized as copies of that extracted file
+/// (never reading outside `dest` or copying skipped/unextracted files).
+/// `write` returns `Ok(Some(actual_path))` when a regular file was written, or
+/// `Ok(None)` when an entry was skipped or is a directory.
+pub fn extract_entries<F>(
+    arc: &Path,
+    comp: Comp,
+    dest: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    obs: &dyn Observer,
+    mut write: F,
+) -> Result<ExtractReport, ArchiveError>
+where
+    F: FnMut(&str, bool, &mut dyn std::io::Read) -> Result<Option<PathBuf>, ArchiveError>,
+{
+    let mut ar = tar::Archive::new(open_stream(arc, comp)?);
+    let mut report = ExtractReport::default();
+    let mut extracted_files: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    for e in ar.entries().map_err(|e| ArchiveError::Other(e.to_string()))? {
+        if obs.cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        let mut e = e.map_err(|e| ArchiveError::Other(e.to_string()))?;
+        let et = e.header().entry_type();
+        let path = e.path().map_err(|e| ArchiveError::Other(e.to_string()))?.to_string_lossy().into_owned();
+        if et.is_gnu_longname()
+            || et.is_gnu_longlink()
+            || et.is_pax_global_extensions()
+            || et.is_pax_local_extensions()
+        {
+            continue;
+        }
+        if !wanted(&path) {
+            continue;
+        }
+        if et.is_file() || et.is_dir() {
+            let written_path = write(&path, et.is_dir(), &mut e)?;
+            if et.is_dir() {
+                report.extracted += 1;
+            } else if let Some(actual) = written_path {
+                report.extracted += 1;
+                if let Some(clean) = clean_link_path(&path) {
+                    extracted_files.insert(clean, actual);
+                }
+            }
+        } else if et.is_hard_link() {
+            let link = e
+                .link_name()
+                .map_err(|e| ArchiveError::Other(e.to_string()))?
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let target = clean_link_path(&link).and_then(|rel| extracted_files.get(&rel).cloned());
+            let opened = target.as_deref().and_then(|p| open_existing_within(dest, p));
+            match opened {
+                Some(mut file) => {
+                    if let Some(actual) = write(&path, false, &mut file)? {
+                        report.extracted += 1;
+                        if let Some(clean) = clean_link_path(&path) {
+                            extracted_files.insert(clean, actual);
+                        }
+                    }
+                }
+                None => {
+                    report.skipped += 1;
+                    obs.warning(&format!("{path}: {SKIPPED_HARDLINK}"));
+                }
+            }
+        } else if et.is_symlink() {
+            report.skipped += 1;
+            obs.warning(&format!("{path}: {SKIPPED_SYMLINK}"));
+        } else {
+            report.skipped += 1;
+            obs.warning(&format!("{path}: {SKIPPED_SPECIAL}"));
+        }
+    }
+    if obs.cancelled() {
+        return Err(ArchiveError::Cancelled);
+    }
+    Ok(report)
 }
 
 /// The entry path as UTF-8, or an error when the entry cannot be copied
@@ -492,6 +663,116 @@ mod tests {
             }
             len = rec.len();
         }
+    }
+
+    fn make_links_tar(dest: &Path) {
+        let mut b = tar::Builder::new(std::fs::File::create(dest).unwrap());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(6);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        b.append_data(&mut h, "orig.txt", &b"shared"[..]).unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Link);
+        b.append_link(&mut h, "link.txt", "orig.txt").unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        h.set_mode(0o777);
+        h.set_entry_type(tar::EntryType::Symlink);
+        b.append_link(&mut h, "sym.txt", "orig.txt").unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        h.set_mode(0o600);
+        h.set_entry_type(tar::EntryType::Fifo);
+        b.append_data(&mut h, "pipe", io::empty()).unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Link);
+        b.append_link(&mut h, "broken.txt", "missing.txt").unwrap();
+        drop(b.into_inner().unwrap());
+    }
+
+    #[test]
+    fn extract_entries_materializes_hardlinks_and_reports_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = dir.path().join("links.tar");
+        make_links_tar(&arc);
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let warnings = Warnings::default();
+        let report = extract_entries(
+            &arc,
+            Comp::Plain,
+            &dest,
+            &|_| true,
+            &warnings,
+            |path, is_dir, data| {
+                let target = dest.join(path);
+                if is_dir {
+                    std::fs::create_dir_all(&target)?;
+                    return Ok(None);
+                }
+                let (mut f, actual) = crate::create_new_unique(&target)?;
+                io::copy(data, &mut f)?;
+                Ok(Some(actual))
+            },
+        )
+        .unwrap();
+        assert_eq!(report.extracted, 2, "{report:?}");
+        assert_eq!(report.skipped, 3, "{report:?}");
+        assert_eq!(std::fs::read(dest.join("link.txt")).unwrap(), b"shared");
+        assert!(!dest.join("sym.txt").exists());
+        assert!(!dest.join("pipe").exists());
+        assert!(!dest.join("broken.txt").exists());
+        let got = warnings.0.lock().unwrap();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got.iter().any(|w| w.starts_with("sym.txt: ")), "{got:?}");
+        assert!(got.iter().any(|w| w.starts_with("pipe: ")), "{got:?}");
+        assert!(got.iter().any(|w| w.starts_with("broken.txt: ")), "{got:?}");
+    }
+
+    #[test]
+    fn hardlink_never_reads_outside_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let arc = dir.path().join("escape.tar");
+        {
+            let mut b = tar::Builder::new(std::fs::File::create(&arc).unwrap());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(6);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, "target.txt", &b"inside"[..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Link);
+            b.append_link(&mut h, "escaped.txt", "target.txt").unwrap();
+            drop(b.into_inner().unwrap());
+        }
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let warnings = Warnings::default();
+        let report = extract_entries(&arc, Comp::Plain, &dest, &|_| true, &warnings, |path, _, data| {
+            if path == "target.txt" {
+                let (mut f, _) = crate::create_new_unique(&dest.join(path))?;
+                io::copy(data, &mut f)?;
+                // Return a path outside `dest` to prove `open_existing_within` rejects it.
+                return Ok(Some(outside.clone()));
+            }
+            let (mut f, actual) = crate::create_new_unique(&dest.join(path))?;
+            io::copy(data, &mut f)?;
+            Ok(Some(actual))
+        })
+        .unwrap();
+        assert_eq!(report.extracted, 1, "{report:?}");
+        assert_eq!(report.skipped, 1, "{report:?}");
+        assert!(!dest.join("escaped.txt").exists());
+        assert_eq!(warnings.0.lock().unwrap().len(), 1);
     }
 
     #[test]

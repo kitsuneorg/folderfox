@@ -5,7 +5,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{ArchiveItem, Observer};
+use crate::{ArchiveError, ArchiveItem, Observer};
 
 pub const PASSWORD_REQUIRED_PREFIX: &str = "PASSWORD_REQUIRED:";
 
@@ -64,13 +64,13 @@ fn write_entry<R: io::Read + ?Sized>(
     limit_err: &str,
     motw: Option<&[u8]>,
     obs: &dyn Observer,
-) -> Result<(PathBuf, u64), String> {
+) -> Result<(PathBuf, u64), ArchiveError> {
     if obs.cancelled() {
-        return Err(crate::CANCELLED.to_string());
+        return Err(ArchiveError::Cancelled);
     }
     obs.begin_file(&out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let (mut file, actual) = crate::create_new_unique(out).map_err(|e| e.to_string())?;
-    let res = (|| -> Result<u64, String> {
+    let (mut file, actual) = crate::create_new_unique(out)?;
+    let res = (|| -> Result<u64, ArchiveError> {
         let declared = entry.size();
         let mut capped = entry.by_ref().take(declared);
         let n = crate::copy_observed_limited(&mut capped, &mut file, used, limit, limit_err, obs)?;
@@ -80,17 +80,17 @@ fn write_entry<R: io::Read + ?Sized>(
             const OVERSIZE: &str = "Размер файла в ZIP превышает заявленный";
             match entry.read(&mut [0]) {
                 Ok(0) => {}
-                Ok(_) => return Err(OVERSIZE.into()),
+                Ok(_) => return Err(ArchiveError::Other(OVERSIZE.into())),
                 // zip 9 also enforces this bound internally in its CRC reader.
                 Err(e) if e.kind() == io::ErrorKind::InvalidData
                     && e.to_string() == "File is larger than its declared uncompressed size" =>
                 {
-                    return Err(OVERSIZE.into());
+                    return Err(ArchiveError::Other(OVERSIZE.into()));
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(ArchiveError::Io(e)),
             }
         }
-        file.flush().map_err(|e| e.to_string())?;
+        file.flush()?;
         if let Some(data) = motw {
             crate::write_motw(&actual, data);
         }
@@ -114,17 +114,15 @@ fn entry_name<R: io::Read + ?Sized>(e: &zip::read::ZipFile<'_, R>) -> String {
     e.name().map_or_else(|_| String::from_utf8_lossy(e.name_raw()).into_owned(), |n| n.into_owned())
 }
 
-fn map_zip_err(e: zip::result::ZipError, pw_needed_err: &str, bad_pw_err: &str) -> String {
+fn map_zip_err(e: zip::result::ZipError) -> ArchiveError {
     match e {
-        zip::result::ZipError::InvalidPassword => {
-            format!("{PASSWORD_REQUIRED_PREFIX} {bad_pw_err}")
-        }
+        zip::result::ZipError::InvalidPassword => ArchiveError::PasswordRequired,
         zip::result::ZipError::UnsupportedArchive(msg)
             if msg.to_ascii_lowercase().contains("password") =>
         {
-            format!("{PASSWORD_REQUIRED_PREFIX} {pw_needed_err}")
+            ArchiveError::PasswordRequired
         }
-        other => other.to_string(),
+        other => ArchiveError::Other(other.to_string()),
     }
 }
 
@@ -139,13 +137,11 @@ pub fn unpack(
     limit: u64,
     password: Option<&str>,
     limit_err: &str,
-    pw_needed_err: &str,
-    bad_pw_err: &str,
     motw: Option<&[u8]>,
     obs: &dyn Observer,
-) -> Result<(), String> {
-    let file = crate::volume::open_source(arc).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+) -> Result<(), ArchiveError> {
+    let file = crate::volume::open_source(arc).map_err(|e| ArchiveError::Other(e.to_string()))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| ArchiveError::Other(e.to_string()))?;
     let mut tasks: Vec<(usize, PathBuf)> = Vec::new();
     let mut required = 0u64;
     let mut any_encrypted = false;
@@ -155,7 +151,7 @@ pub fn unpack(
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut first_encrypted = None;
     for i in 0..zip.len() {
-        let raw = zip.by_index_raw(i).map_err(|e| e.to_string())?;
+        let raw = zip.by_index_raw(i).map_err(|e| ArchiveError::Other(e.to_string()))?;
         let Some(p) = wanted(&entry_name(&raw)) else { continue };
         let Some(out) = place(&p) else { continue };
         if raw.is_dir() {
@@ -170,25 +166,25 @@ pub fn unpack(
         tasks.push((i, dedupe_target(out, &mut seen)));
     }
     if any_encrypted && password.is_none() {
-        return Err(format!("{PASSWORD_REQUIRED_PREFIX} {pw_needed_err}"));
+        return Err(ArchiveError::PasswordRequired);
     }
     let pw_bytes = password.map(|s| s.as_bytes().to_vec());
     if let (Some(pw), Some(ix)) = (pw_bytes.as_deref(), first_encrypted) {
         // Opening an encrypted entry verifies the password.
-        zip.by_index_decrypt(ix, pw).map(drop).map_err(|e| map_zip_err(e, pw_needed_err, bad_pw_err))?;
+        zip.by_index_decrypt(ix, pw).map(drop).map_err(map_zip_err)?;
     }
     if obs.cancelled() {
-        return Err(crate::CANCELLED.to_string());
+        return Err(ArchiveError::Cancelled);
     }
     crate::check_free_space(root, required.min(limit))?;
     for dir in &dirs {
-        crate::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
+        crate::create_dir_all_no_symlink(root, dir)?;
     }
 
     if tasks.len() >= 8 {
         for (_, out) in &tasks {
             if let Some(dir) = out.parent() {
-                crate::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
+                crate::create_dir_all_no_symlink(root, dir)?;
             }
         }
         let workers = std::thread::available_parallelism()
@@ -197,7 +193,7 @@ pub fn unpack(
             .min(tasks.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let written_total = std::sync::atomic::AtomicU64::new(0);
-        let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let first_err: std::sync::Mutex<Option<ArchiveError>> = std::sync::Mutex::new(None);
         let tasks_ref = &tasks;
         let pw_ref = pw_bytes.as_deref();
         std::thread::scope(|s| {
@@ -211,7 +207,7 @@ pub fn unpack(
                         Err(e) => {
                             let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if g.is_none() {
-                                *g = Some(e.to_string());
+                                *g = Some(ArchiveError::Other(e.to_string()));
                             }
                             return;
                         }
@@ -221,7 +217,7 @@ pub fn unpack(
                         Err(e) => {
                             let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if g.is_none() {
-                                *g = Some(e.to_string());
+                                *g = Some(ArchiveError::Other(e.to_string()));
                             }
                             return;
                         }
@@ -232,18 +228,14 @@ pub fn unpack(
                         }
                         if obs.cancelled() {
                             let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
-                            g.get_or_insert_with(|| crate::CANCELLED.to_string());
+                            g.get_or_insert(ArchiveError::Cancelled);
                             break;
                         }
                         let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some((zip_ix, out_path)) = tasks_ref.get(pos) else { break };
                         let open_res = match pw_ref {
-                            Some(pw) => z
-                                .by_index_decrypt(*zip_ix, pw)
-                                .map_err(|e| map_zip_err(e, pw_needed_err, bad_pw_err)),
-                            None => z
-                                .by_index(*zip_ix)
-                                .map_err(|e| map_zip_err(e, pw_needed_err, bad_pw_err)),
+                            Some(pw) => z.by_index_decrypt(*zip_ix, pw).map_err(map_zip_err),
+                            None => z.by_index(*zip_ix).map_err(map_zip_err),
                         };
                         let mut entry = match open_res {
                             Ok(e) => e,
@@ -274,15 +266,11 @@ pub fn unpack(
         let written_total = std::sync::atomic::AtomicU64::new(0);
         for (zip_ix, out) in tasks {
             let mut e = match pw_bytes.as_deref() {
-                Some(pw) => zip
-                    .by_index_decrypt(zip_ix, pw)
-                    .map_err(|e| map_zip_err(e, pw_needed_err, bad_pw_err))?,
-                None => zip
-                    .by_index(zip_ix)
-                    .map_err(|e| map_zip_err(e, pw_needed_err, bad_pw_err))?,
+                Some(pw) => zip.by_index_decrypt(zip_ix, pw).map_err(map_zip_err)?,
+                None => zip.by_index(zip_ix).map_err(map_zip_err)?,
             };
             if let Some(dir) = out.parent() {
-                crate::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
+                crate::create_dir_all_no_symlink(root, dir)?;
             }
             let _ = write_entry(&mut e, &out, &written_total, limit, limit_err, motw, obs)?;
         }
@@ -335,7 +323,7 @@ pub fn write_plan(
     plan: &[(PathBuf, String)],
     level: u32,
     password: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), ArchiveError> {
     write_plan_observed(arc, tmp, plan, level, password, &crate::NoObserver).map(|_| ())
 }
 
@@ -349,29 +337,29 @@ pub fn write_plan_observed(
     level: u32,
     password: Option<&str>,
     obs: &dyn crate::Observer,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ArchiveError> {
     if obs.cancelled() {
-        return Err(crate::CANCELLED.into());
+        return Err(ArchiveError::Cancelled);
     }
     if arc.exists() && password.is_none() && has_encrypted_entries(arc)? {
         // Appending plaintext entries to an encrypted archive would silently
         // leak the new files.
-        return Err("Архив защищён паролем".into());
+        return Err(ArchiveError::PasswordRequired);
     }
-    let (mut copied, actual) = crate::create_new_unique_rw(tmp).map_err(|e| e.to_string())?;
-    let built = (move || -> Result<(), String> {
+    let (mut copied, actual) = crate::create_new_unique_rw(tmp)?;
+    let built = (move || -> Result<(), ArchiveError> {
         let mut w = if arc.exists() {
-            let mut src = std::fs::File::open(arc).map_err(|e| e.to_string())?;
-            io::copy(&mut src, &mut copied).map_err(|e| e.to_string())?;
-            zip::ZipWriter::new_append(copied).map_err(|e| e.to_string())?
+            let mut src = std::fs::File::open(arc)?;
+            io::copy(&mut src, &mut copied)?;
+            zip::ZipWriter::new_append(copied).map_err(|e| ArchiveError::Other(e.to_string()))?
         } else {
             zip::ZipWriter::new(copied)
         };
         for (src, name) in plan {
             if obs.cancelled() {
-                return Err(crate::CANCELLED.into());
+                return Err(ArchiveError::Cancelled);
             }
-            let meta = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+            let meta = std::fs::metadata(src).map_err(|e| ArchiveError::Other(format!("{}: {e}", src.display())))?;
             let mut opts = if level == 0 {
                 zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)
             } else {
@@ -388,22 +376,23 @@ pub fn write_plan_observed(
                 opts = opts.unix_permissions(meta.permissions().mode() & 0o7777);
             }
             if let Some(dir) = name.strip_suffix('/') {
-                w.add_directory(dir, opts).map_err(|e| e.to_string())?;
+                w.add_directory(dir, opts).map_err(|e| ArchiveError::Other(e.to_string()))?;
             } else {
                 if let Some(pw) = password {
                     opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
                 }
                 opts = opts.large_file(meta.len() >= u32::MAX as u64);
-                w.start_file(name.as_str(), opts).map_err(|e| e.to_string())?;
-                let mut f = std::fs::File::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+                w.start_file(name.as_str(), opts).map_err(|e| ArchiveError::Other(e.to_string()))?;
+                let mut f = std::fs::File::open(src).map_err(|e| ArchiveError::Other(format!("{}: {e}", src.display())))?;
                 obs.begin_file(name);
-                crate::copy_observed(&mut f, &mut w, obs).map_err(|e| e.to_string())?;
+                crate::copy_observed(&mut f, &mut w, obs)?;
                 obs.file_done();
             }
         }
-        let mut file = w.finish().map_err(|e| e.to_string())?;
-        file.flush().map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())
+        let mut file = w.finish().map_err(|e| ArchiveError::Other(e.to_string()))?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
     })();
     match built {
         Ok(()) => Ok(actual),
@@ -541,7 +530,7 @@ mod tests {
         d
     }
 
-    fn unpack_all(arc: &Path, dest: &Path) -> Result<(), String> {
+    fn unpack_all(arc: &Path, dest: &Path) -> Result<(), ArchiveError> {
         unpack(
             arc,
             dest,
@@ -550,8 +539,6 @@ mod tests {
             u64::MAX,
             None,
             "limit",
-            "pw",
-            "badpw",
             None,
             &crate::NoObserver,
         )
@@ -610,8 +597,9 @@ mod tests {
         write_memory_entries(&arc, &[("big.txt", &[b'x'; 1000])]).unwrap();
         let out = d.join("out");
         std::fs::create_dir_all(&out).unwrap();
-        let r = unpack(&arc, &out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), 10, None, "limit", "pw", "bad", None, &crate::NoObserver);
-        assert_eq!(r.unwrap_err(), "limit");
+        let r = unpack(&arc, &out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), 10, None, "limit", None, &crate::NoObserver);
+        let err = r.unwrap_err();
+        assert!(matches!(err, ArchiveError::LimitExceeded(ref m) if m == "limit"), "{err}");
         assert!(!out.join("big.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -641,8 +629,8 @@ mod tests {
         CancelAfter { files: 0.into(), bytes: 0.into(), after_files: files, after_bytes: bytes }
     }
 
-    fn unpack_obs(arc: &Path, dest: &Path, obs: &dyn Observer) -> Result<(), String> {
-        unpack(arc, dest, &|p| Some(p.to_string()), &|p| Some(dest.join(p)), u64::MAX, None, "limit", "pw", "badpw", None, obs)
+    fn unpack_obs(arc: &Path, dest: &Path, obs: &dyn Observer) -> Result<(), ArchiveError> {
+        unpack(arc, dest, &|p| Some(p.to_string()), &|p| Some(dest.join(p)), u64::MAX, None, "limit", None, obs)
     }
 
     #[test]
@@ -659,7 +647,7 @@ mod tests {
             let out = d.join("out");
             let obs = cancel_after(usize::MAX, u64::MAX);
             let err = unpack_obs(&arc, &out, &obs).unwrap_err();
-            assert_eq!(err, "Размер файла в ZIP превышает заявленный");
+            assert_eq!(err.to_string(), "Размер файла в ZIP превышает заявленный");
             assert_eq!(obs.bytes.into_inner(), u64::from(declared));
             assert_eq!(obs.files.into_inner(), 0);
             assert!(!out.join("large.bin").exists());
@@ -689,7 +677,7 @@ mod tests {
         let out = d.join("out");
         std::fs::create_dir_all(&out).unwrap();
         let err = unpack_obs(&arc, &out, &cancel_after(2, u64::MAX)).unwrap_err();
-        assert!(crate::is_cancelled(&err), "{err}");
+        assert!(err.is_cancelled(), "{err}");
         let mut names: Vec<String> =
             std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
@@ -706,7 +694,7 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         // Stops after the first chunks of big.bin.
         let err = unpack_obs(&arc, &out, &cancel_after(usize::MAX, 100_000)).unwrap_err();
-        assert!(crate::is_cancelled(&err), "{err}");
+        assert!(err.is_cancelled(), "{err}");
         assert!(out.join("small.txt").exists());
         assert!(!out.join("big.bin").exists(), "partial file left behind");
         let _ = std::fs::remove_dir_all(&d);
@@ -722,7 +710,7 @@ mod tests {
         let out = d.join("out");
         std::fs::create_dir_all(&out).unwrap();
         let err = unpack_obs(&arc, &out, &cancel_after(3, u64::MAX)).unwrap_err();
-        assert!(crate::is_cancelled(&err), "{err}");
+        assert!(err.is_cancelled(), "{err}");
         let mut n = 0;
         for e in std::fs::read_dir(&out).unwrap() {
             let e = e.unwrap();
@@ -752,12 +740,12 @@ mod tests {
         let items = list(&arc).unwrap();
         assert!(items.iter().filter(|i| !i.is_dir).all(|i| i.encrypted));
         let run = |pw: Option<&str>, out: &Path| {
-            unpack(&arc, out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), u64::MAX, pw, "limit", "needed", "wrong", None, &crate::NoObserver)
+            unpack(&arc, out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), u64::MAX, pw, "limit", None, &crate::NoObserver)
         };
         let o1 = d.join("o1");
-        assert!(run(None, &o1).unwrap_err().contains(PASSWORD_REQUIRED_PREFIX));
+        assert!(run(None, &o1).unwrap_err().is_password_required());
         let o2 = d.join("o2");
-        assert!(run(Some("nope"), &o2).unwrap_err().contains(PASSWORD_REQUIRED_PREFIX));
+        assert!(run(Some("nope"), &o2).unwrap_err().is_password_required());
         let o3 = d.join("o3");
         run(Some("pw-1"), &o3).unwrap();
         assert_eq!(std::fs::read_to_string(o3.join("src/sub/b.txt")).unwrap(), "secret B");
@@ -779,7 +767,7 @@ mod tests {
         std::fs::write(&src, "public").unwrap();
         let plan = vec![(src, "public.txt".to_string())];
         let err = write_plan_observed(&arc, &d.join("part"), &plan, 6, None, &crate::NoObserver).unwrap_err();
-        assert!(err.to_lowercase().contains("парол"), "{err}");
+        assert!(err.is_password_required(), "{err}");
         assert_eq!(std::fs::read(&arc).unwrap(), before);
         assert!(!d.join("part").exists());
         // With the password the new entry is encrypted too.
@@ -844,13 +832,11 @@ mod tests {
             500, // 10 * 200 = 2000 bytes > 500 byte limit
             None,
             "limit",
-            "pw",
-            "badpw",
             None,
             &crate::NoObserver,
         )
         .unwrap_err();
-        assert_eq!(err, "limit");
+        assert!(matches!(err, ArchiveError::LimitExceeded(ref m) if m == "limit"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -892,12 +878,11 @@ mod tests {
             400,
             None,
             "LIMIT_EXCEEDED",
-            "pw",
-            "badpw",
             None,
             &obs,
         );
-        assert_eq!(res.unwrap_err(), "LIMIT_EXCEEDED");
+        let err = res.unwrap_err();
+        assert!(matches!(err, ArchiveError::LimitExceeded(ref m) if m == "LIMIT_EXCEEDED"), "{err}");
         // Pre-existing user file MUST remain completely untouched!
         assert_eq!(std::fs::read(dst.join("f0.bin")).unwrap(), b"PREEXISTING_USER_FILE");
         // Every surviving newly written file must be a complete 128-byte file (no partial leftovers),
@@ -938,8 +923,6 @@ mod tests {
                 u64::MAX,
                 None,
                 "limit",
-                "pw",
-                "badpw",
                 Some(sample),
                 &crate::NoObserver,
             )

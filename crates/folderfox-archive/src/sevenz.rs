@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::volume::open_source;
-use crate::zip_arc::PASSWORD_REQUIRED_PREFIX;
-use crate::{ArchiveItem, Observer};
+use crate::{ArchiveError, ArchiveItem, Observer};
 
 /// Windows FILETIME (100 ns ticks since 1601-01-01) → `SystemTime`.
 fn filetime_to_system(ft: u64) -> Option<SystemTime> {
@@ -17,10 +16,20 @@ fn filetime_to_system(ft: u64) -> Option<SystemTime> {
         .map(|s| UNIX_EPOCH + Duration::new(s, nanos))
 }
 
+fn map_err(e: sevenz_rust2::Error) -> ArchiveError {
+    match e {
+        sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => {
+            ArchiveError::PasswordRequired
+        }
+        sevenz_rust2::Error::Io(e, _) => ArchiveError::Io(e),
+        other => ArchiveError::Other(other.to_string()),
+    }
+}
+
 /// Lists all entries in a `.7z` archive.
-pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, String> {
-    let mut src = open_source(arc).map_err(|e| e.to_string())?;
-    let a = sevenz_rust2::Archive::read(&mut src, &sevenz_rust2::Password::empty()).map_err(|e| e.to_string())?;
+pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, ArchiveError> {
+    let mut src = open_source(arc).map_err(ArchiveError::Io)?;
+    let a = sevenz_rust2::Archive::read(&mut src, &sevenz_rust2::Password::empty()).map_err(map_err)?;
     Ok(a.files
         .iter()
         .enumerate()
@@ -35,20 +44,20 @@ pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, String> {
 }
 
 /// Streams entries of a `.7z` archive through `on_entry(name, is_dir, reader)`.
-/// Returning `Err(msg)` from `on_entry` aborts extraction and propagates `msg`.
+/// Returning `Err` from `on_entry` aborts extraction and propagates it.
 pub fn for_each_entry<F>(
     arc: &Path,
     password: Option<&str>,
     mut on_entry: F,
-) -> Result<(), String>
+) -> Result<(), ArchiveError>
 where
-    F: FnMut(&str, bool, &mut dyn io::Read) -> Result<(), String>,
+    F: FnMut(&str, bool, &mut dyn io::Read) -> Result<(), ArchiveError>,
 {
     let pw = password
         .map(sevenz_rust2::Password::from)
         .unwrap_or_else(sevenz_rust2::Password::empty);
-    let src = open_source(arc).map_err(|e| e.to_string())?;
-    let mut reader = sevenz_rust2::ArchiveReader::new(src, pw).map_err(|e| e.to_string())?;
+    let src = open_source(arc).map_err(ArchiveError::Io)?;
+    let mut reader = sevenz_rust2::ArchiveReader::new(src, pw).map_err(map_err)?;
     let encrypted = is_encrypted(reader.archive());
     let (mut failure, mut garbled) = (None, false);
     let walked = reader.for_each_entries(|entry, data| {
@@ -63,12 +72,13 @@ where
     });
     match (walked, failure) {
         (Ok(_), None) => Ok(()),
+        (_, Some(e)) if e.is_cancelled() => Err(e),
         // With a wrong password the data decrypts to noise, which shows as a
         // broken stream or checksum.
-        (Ok(_), Some(_)) if encrypted && garbled => Err(format!("{PASSWORD_REQUIRED_PREFIX} wrong password")),
-        (Err(_), _) if encrypted => Err(format!("{PASSWORD_REQUIRED_PREFIX} wrong password")),
-        (Ok(_), Some(e)) => Err(e),
-        (Err(e), _) => Err(e.to_string()),
+        (_, Some(_)) if encrypted && garbled => Err(ArchiveError::PasswordRequired),
+        (Err(_), None) if encrypted => Err(ArchiveError::PasswordRequired),
+        (_, Some(e)) => Err(e),
+        (Err(e), None) => Err(map_err(e)),
     }
 }
 
@@ -318,12 +328,13 @@ mod tests {
         let items = list(&locked).unwrap();
         assert_eq!(items.len(), 1);
         assert!(items[0].encrypted);
-        assert_eq!(for_each_entry(&locked, Some("pw"), |_, _, r| {
+        for_each_entry(&locked, Some("pw"), |_, _, r| {
             let mut v = Vec::new();
-            io::Read::read_to_end(r, &mut v).map_err(|e| e.to_string())?;
+            io::Read::read_to_end(r, &mut v)?;
             assert_eq!(v, b"private contents");
             Ok(())
-        }), Ok(()));
+        })
+        .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

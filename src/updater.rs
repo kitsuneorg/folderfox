@@ -28,7 +28,10 @@
 //! - The first window launch after a swap records its PID; when it ends without
 //!   reaching `confirm_startup_ok`, the next window launch restores the `.bak`
 //!   files and starts the restored version. Service modes (`--api`, `--portal`,
-//!   ...) take no part in this: they never confirm a start.
+//!   ...) take no part in any of this: they never install a staged package and
+//!   never confirm a start.
+//! - Every change of `update_state.json` goes through `with_state`, which holds
+//!   an OS file lock; without the lock nothing is changed, applied or rolled back.
 //! - Where FolderFox cannot replace its own files (Program Files without
 //!   elevation, read-only folders, system packages) it only reports the new
 //!   version.
@@ -70,15 +73,43 @@ pub enum CheckOutcome {
     Error(String),
 }
 
+/// How far the update of this installation has got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpdateStage {
+    #[default]
+    Idle,
+    /// A verified package waits for the next window launch.
+    Staged,
+    /// Swapped in, not yet confirmed by `confirm_startup_ok()`.
+    PendingVerify,
+    RolledBack,
+    /// Some `.bak` files could not be put back.
+    RollbackFailed,
+}
+
+impl<'de> serde::Deserialize<'de> for UpdateStage {
+    /// Anything unknown is `Idle`: failing here would discard the whole file.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            Some("staged") => UpdateStage::Staged,
+            Some("pending_verify") => UpdateStage::PendingVerify,
+            Some("rolled_back") => UpdateStage::RolledBack,
+            Some("rollback_failed") => UpdateStage::RollbackFailed,
+            _ => UpdateStage::Idle,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct UpdateState {
     /// Identity of the installation this state belongs to: canonical target
     /// path plus package kind. Empty in files written by older builds.
     #[serde(default)]
     install: String,
-    /// "idle" | "staged" | "pending_verify" | "rolled_back"
     #[serde(default)]
-    stage: String,
+    stage: UpdateStage,
     #[serde(default)]
     from_version: String,
     #[serde(default)]
@@ -265,68 +296,85 @@ fn my_state_owned(state: &UpdateState, mine: Option<&str>) -> bool {
     mine.is_none_or(|key| state_belongs_to(state, key))
 }
 
-/// Cross-process lock file serializing `update_state.json` read-modify-write
-/// transitions and backup/rollback file operations across concurrent launches.
-struct StateLock(PathBuf);
+/// Tries for the state lock, 20 ms apart: about 1 s where a window waits for it.
+const LOCK_ATTEMPTS: usize = 50;
+/// About 10 s, where nobody waits or giving up would cost a false rollback.
+const LOCK_ATTEMPTS_PATIENT: usize = 500;
+
+/// OS lock serializing `update_state.json` changes and the file operations that
+/// go with them across processes. The system releases it when its holder ends,
+/// however that happens. The file itself stays: unlinking it would let two
+/// processes hold locks on two different files of the same name.
+struct StateLock(std::fs::File);
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // Closing is not enough while a child being spawned still shares the file.
+        let _ = self.0.unlock();
     }
 }
 
-fn acquire_state_lock() -> Option<StateLock> {
-    let lock_path = state_file()?.with_extension("lock");
-    acquire_lock_at(&lock_path, &is_pid_alive, 50)
-}
-
-fn acquire_lock_at(lock_path: &Path, alive: &dyn Fn(u32) -> bool, max_attempts: usize) -> Option<StateLock> {
+fn acquire_lock_at(lock_path: &Path, max_attempts: usize) -> Option<StateLock> {
     if let Some(parent) = lock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let me = std::process::id();
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path).ok()?;
     for attempt in 0..max_attempts {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(lock_path) {
-            Ok(mut f) => {
-                use std::io::Write as _;
-                let _ = write!(f, "{me}");
-                return Some(StateLock(lock_path.to_path_buf()));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Recover stale locks left by a crashed holder (dead PID or old mtime).
-                let stale_pid = std::fs::read_to_string(lock_path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .is_some_and(|pid| pid != me && !alive(pid));
-                let stale_age = std::fs::metadata(lock_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > Duration::from_secs(30));
-                if stale_pid || stale_age {
-                    let _ = std::fs::remove_file(lock_path);
-                    continue;
-                }
+        match file.try_lock() {
+            Ok(()) => return Some(StateLock(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
                 if attempt + 1 < max_attempts {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
-            Err(_) => return None,
+            Err(std::fs::TryLockError::Error(e)) => {
+                crate::debug_log!("updater: cannot lock {}: {e}", lock_path.display());
+                return None;
+            }
         }
     }
     None
 }
 
+/// The update state while its lock is held: the only way to save it.
+struct LockedState {
+    state: UpdateState,
+    path: PathBuf,
+    _lock: StateLock,
+}
+
+impl LockedState {
+    fn save(&self) -> Result<(), String> {
+        crate::util::write_json_atomic(&self.path, &self.state, false).map_err(|e| {
+            crate::debug_log!("updater: cannot save {}: {e}", self.path.display());
+            format!("{}: {e}", self.path.display())
+        })
+    }
+}
+
+/// Runs `change` on the freshly loaded state under the lock, which is released
+/// before this returns. `None`: no lock, `change` did not run. `change` saves
+/// by itself, since some steps have to be on disk before the next one.
+fn with_state<R>(max_attempts: usize, change: impl FnOnce(&mut LockedState) -> R) -> Option<R> {
+    with_state_at(&state_file()?, max_attempts, change)
+}
+
+fn with_state_at<R>(path: &Path, max_attempts: usize, change: impl FnOnce(&mut LockedState) -> R) -> Option<R> {
+    // Not `.lock`: versions up to 0.6.4 create and delete that one, and wait
+    // for it whenever it exists.
+    let Some(lock) = acquire_lock_at(&path.with_extension("oslock"), max_attempts) else {
+        crate::debug_log!("updater: state lock unavailable, nothing changed");
+        return None;
+    };
+    let state = crate::util::load_json_resilient(path);
+    Some(change(&mut LockedState { state, path: path.to_path_buf(), _lock: lock }))
+}
+
+/// A look at the state without the lock; changes go through `with_state`.
 fn load_state() -> UpdateState {
     state_file()
         .map(|p| crate::util::load_json_resilient(&p))
         .unwrap_or_default()
-}
-
-fn save_state(st: &UpdateState) {
-    if let Some(p) = state_file() {
-        let _ = crate::util::write_json_atomic(&p, st, false);
-    }
 }
 
 fn status_cell() -> &'static Mutex<Option<String>> {
@@ -348,6 +396,28 @@ fn hand_off_to(target: &Path) -> bool {
     std::process::Command::new(target).args(std::env::args_os().skip(1)).spawn().is_ok()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupWork {
+    Nothing,
+    Verify,
+    Apply,
+    ShowNotice,
+}
+
+/// What a launch has to do about the update state it finds.
+fn startup_work(stage: UpdateStage, owned: bool, service_mode: bool) -> StartupWork {
+    // A service call must neither swap the program nor end before it answered.
+    if service_mode || !owned {
+        return StartupWork::Nothing;
+    }
+    match stage {
+        UpdateStage::Idle => StartupWork::Nothing,
+        UpdateStage::PendingVerify => StartupWork::Verify,
+        UpdateStage::Staged => StartupWork::Apply,
+        UpdateStage::RolledBack | UpdateStage::RollbackFailed => StartupWork::ShowNotice,
+    }
+}
+
 /// Runs BEFORE GPUI starts on every process launch.
 /// - Handles `--verify-update`: exits immediately with code 0 (proves OS/AV allowed the new binary to execute).
 /// - If a verified package is staged, installs it (see the module docs) and
@@ -355,108 +425,122 @@ fn hand_off_to(target: &Path) -> bool {
 /// - If we are booting right after a successful swap (`pending_verify`), waits
 ///   for `confirm_startup_ok()` before removing the `.bak` files. When the
 ///   launch before this one crashed, restores them and starts the old version.
+/// - Service modes and launches that cannot get the state lock do none of this.
 pub fn startup_guard() {
     let first_arg = std::env::args_os().nth(1);
     if first_arg.as_deref().and_then(|a| a.to_str()) == Some("--verify-update") {
         std::process::exit(0);
     }
-    let service_mode = is_service_mode(first_arg.as_deref());
+    if is_service_mode(first_arg.as_deref()) {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let (kind, target) = install_target(&exe);
     let mine = install_key(kind, &target);
-    if !service_mode {
-        remove_failed_leftovers(kind, &target);
-    }
-    let _lock = acquire_state_lock();
-    let mut state = load_state();
-    let owned = state_belongs_to(&state, &mine);
-
-    if state.stage == "pending_verify" {
-        // The updated binary has started, but deleting the `.bak` files waits for
-        // `confirm_startup_ok()` after GPUI initializes: if this start fails
-        // before that, the backups must stay for a rollback.
-        let had_backup = main_backup(kind, &target).is_some_and(|bak| bak.exists());
-        match track_pending_verify(kind, &target, &mut state, owned, service_mode, std::process::id(), &is_pid_alive) {
-            PendingVerifyAction::Ignore => {}
-            PendingVerifyAction::RecordAttempt => save_state(&state),
-            PendingVerifyAction::RollBack => {
-                state.install = mine;
-                save_state(&state);
-                // This process still runs the version that cannot start: go on
-                // in the restored one. Without a backup `target` is unchanged.
-                if had_backup && state.stage == "rolled_back" && hand_off_to(&target) {
-                    drop(_lock);
-                    std::process::exit(0);
-                }
-                set_status_banner(state.rollback_reason);
+    remove_failed_leftovers(kind, &target);
+    let handed_off = with_state(LOCK_ATTEMPTS, |locked| {
+        let owned = state_belongs_to(&locked.state, &mine);
+        match startup_work(locked.state.stage, owned, false) {
+            StartupWork::Nothing => false,
+            StartupWork::Verify => verify_pending(locked, kind, &target, &mine),
+            StartupWork::Apply => apply_staged(locked, kind, &target, &mine),
+            StartupWork::ShowNotice => {
+                set_status_banner(locked.state.rollback_reason.clone());
+                false
             }
         }
-        return;
+    });
+    // The lock is released by now: the started version needs it.
+    if handed_off == Some(true) {
+        std::process::exit(0);
     }
+}
 
-    if state.stage == "staged" {
-        // The file may have been swapped since the download.
-        if !owned || (kind == PackageKind::AppImage && !is_replaceable(&target)) {
-            return;
+/// `startup_guard` for an update that is not confirmed yet; true when the
+/// restored version was started and this process has to end.
+fn verify_pending(locked: &mut LockedState, kind: PackageKind, target: &Path, mine: &str) -> bool {
+    // The updated binary has started, but deleting the `.bak` files waits for
+    // `confirm_startup_ok()` after GPUI initializes: if this start fails
+    // before that, the backups must stay for a rollback.
+    let had_backup = main_backup(kind, target).is_some_and(|bak| bak.exists());
+    match track_pending_verify(kind, target, &mut locked.state, true, false, std::process::id(), &is_pid_alive) {
+        PendingVerifyAction::Ignore => false,
+        PendingVerifyAction::RecordAttempt => {
+            let _ = locked.save();
+            false
         }
-        // Never replace files under a running FolderFox instance; that instance
-        // will apply the staged update on its next restart.
-        if another_instance_running() {
-            return;
-        }
-        let result = apply_staged_package(kind, &target, &state.to_version);
-        match result {
-            Ok(()) => {
-                state.stage = "pending_verify".into();
-                state.verify_attempted = false;
-                state.verify_pid = None;
-                state.install = mine.clone();
-                save_state(&state);
-                // Hand off execution to the new binary with the original arguments.
-                if hand_off_to(&target) {
-                    drop(_lock);
-                    std::process::exit(0);
-                }
-                // Handoff failed: actually roll back from .bak before clearing pending_verify.
-                let restore_errs = restore_known_backups(kind, &target);
-                if restore_errs.is_empty() {
-                    state.stage = "rolled_back".into();
-                    state.rollback_reason = Some(tr("Не удалось перезапустить обновлённый FolderFox").into());
-                } else {
-                    state.stage = "rollback_failed".into();
-                    state.rollback_reason = Some(trf(
-                        "Обновление не установлено, откат выполнен не полностью: {}",
-                        &[&restore_errs.join("; ")],
-                    ));
-                }
-                state.install = mine.clone();
-                save_state(&state);
-                set_status_banner(state.rollback_reason);
+        PendingVerifyAction::RollBack => {
+            locked.state.install = mine.to_string();
+            let _ = locked.save();
+            // This process still runs the version that cannot start: go on
+            // in the restored one. Without a backup `target` is unchanged.
+            if had_backup && locked.state.stage == UpdateStage::RolledBack && hand_off_to(target) {
+                return true;
             }
-            Err(e) => {
-                if let Some(dir) = target.parent() {
-                    let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
-                }
-                crate::debug_log!("updater: staged package rejected: {e}");
-                let incomplete = e.contains("rollback_incomplete:");
-                state.stage = if incomplete { "rollback_failed".into() } else { "rolled_back".into() };
-                let clean = e.strip_prefix("rollback_incomplete: ").unwrap_or(&e);
-                state.rollback_reason = Some(if incomplete {
-                    trf("Обновление не установлено, откат выполнен не полностью: {}", &[&crate::i18n::say(clean)])
-                } else {
-                    trf("Обновление не установлено, выполнен откат: {}", &[&crate::i18n::say(clean)])
-                });
-                state.install = mine.clone();
-                save_state(&state);
-                set_status_banner(state.rollback_reason);
-            }
+            set_status_banner(locked.state.rollback_reason.clone());
+            false
         }
-        return;
     }
+}
 
-    if (state.stage == "rolled_back" || state.stage == "rollback_failed") && owned {
-        set_status_banner(state.rollback_reason);
+/// `startup_guard` for a staged package; true when the new version was started
+/// and this process has to end.
+fn apply_staged(locked: &mut LockedState, kind: PackageKind, target: &Path, mine: &str) -> bool {
+    // The file may have been swapped since the download.
+    if kind == PackageKind::AppImage && !is_replaceable(target) {
+        return false;
     }
+    // Never replace files under a running FolderFox instance; that instance
+    // will apply the staged update on its next restart.
+    if another_instance_running() {
+        return false;
+    }
+    let result = apply_staged_package(kind, target, &locked.state.to_version);
+    locked.state.install = mine.to_string();
+    match result {
+        Ok(()) => {
+            locked.state.stage = UpdateStage::PendingVerify;
+            locked.state.verify_attempted = false;
+            locked.state.verify_pid = None;
+            // Hand off execution to the new binary with the original arguments,
+            // but only when a failed start of it could be noticed.
+            if locked.save().is_ok() && hand_off_to(target) {
+                return true;
+            }
+            // Handoff failed: actually roll back from .bak before clearing PendingVerify.
+            let restore_errs = restore_known_backups(kind, target);
+            if let Some(dir) = target.parent() {
+                let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
+            }
+            if restore_errs.is_empty() {
+                locked.state.stage = UpdateStage::RolledBack;
+                locked.state.rollback_reason = Some(tr("Не удалось перезапустить обновлённый FolderFox").into());
+            } else {
+                locked.state.stage = UpdateStage::RollbackFailed;
+                locked.state.rollback_reason = Some(trf(
+                    "Обновление не установлено, откат выполнен не полностью: {}",
+                    &[&restore_errs.join("; ")],
+                ));
+            }
+        }
+        Err(e) => {
+            if let Some(dir) = target.parent() {
+                let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
+            }
+            crate::debug_log!("updater: staged package rejected: {e}");
+            let incomplete = e.contains("rollback_incomplete:");
+            locked.state.stage = if incomplete { UpdateStage::RollbackFailed } else { UpdateStage::RolledBack };
+            let clean = e.strip_prefix("rollback_incomplete: ").unwrap_or(&e);
+            locked.state.rollback_reason = Some(if incomplete {
+                trf("Обновление не установлено, откат выполнен не полностью: {}", &[&crate::i18n::say(clean)])
+            } else {
+                trf("Обновление не установлено, выполнен откат: {}", &[&crate::i18n::say(clean)])
+            });
+        }
+    }
+    let _ = locked.save();
+    set_status_banner(locked.state.rollback_reason.clone());
+    false
 }
 
 /// True when another FolderFox instance answers from the shared instance file.
@@ -566,10 +650,10 @@ fn rollback_failed_start(kind: PackageKind, target: &Path, state: &mut UpdateSta
         let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
     }
     let reason = if restore_errs.is_empty() {
-        state.stage = "rolled_back".into();
+        state.stage = UpdateStage::RolledBack;
         trf("Обновление не установлено, выполнен откат: {}", &[&tr("новая версия не запустилась")])
     } else {
-        state.stage = "rollback_failed".into();
+        state.stage = UpdateStage::RollbackFailed;
         trf("Обновление не установлено, откат выполнен не полностью: {}", &[&restore_errs.join("; ")])
     };
     if !state.to_version.is_empty() {
@@ -584,16 +668,17 @@ fn rollback_failed_start(kind: PackageKind, target: &Path, state: &mut UpdateSta
 /// FolderFox took over its request): its attempt must not look like a crash.
 pub fn withdraw_startup_attempt() {
     let mine = current_install_key();
-    let _lock = acquire_state_lock();
-    let mut state = load_state();
-    let owned = my_state_owned(&state, mine.as_deref());
-    if withdraw_attempt(&mut state, owned, std::process::id()) {
-        save_state(&state);
-    }
+    // Patient: an attempt left behind looks like a crash to the next launch.
+    with_state(LOCK_ATTEMPTS_PATIENT, |locked| {
+        let owned = my_state_owned(&locked.state, mine.as_deref());
+        if withdraw_attempt(&mut locked.state, owned, std::process::id()) {
+            let _ = locked.save();
+        }
+    });
 }
 
 fn withdraw_attempt(state: &mut UpdateState, owned: bool, me: u32) -> bool {
-    let ours = owned && state.stage == "pending_verify" && state.verify_attempted && state.verify_pid == Some(me);
+    let ours = owned && state.stage == UpdateStage::PendingVerify && state.verify_attempted && state.verify_pid == Some(me);
     if ours {
         state.verify_attempted = false;
         state.verify_pid = None;
@@ -608,10 +693,41 @@ pub fn confirm_startup_ok() {
     let Ok(exe) = std::env::current_exe() else { return };
     let (kind, target) = install_target(&exe);
     let mine = install_key(kind, &target);
-    let _lock = acquire_state_lock();
-    let mut state = load_state();
-    if state.stage != "pending_verify" || !state_belongs_to(&state, &mine) {
-        return;
+    let try_confirm = move |attempts| {
+        with_state(attempts, |locked| {
+            if locked.state.stage != UpdateStage::PendingVerify || !state_belongs_to(&locked.state, &mine) {
+                return Ok(false);
+            }
+            if confirm_start(locked, kind, &target, &mine) {
+                Ok(true)
+            } else {
+                Err(())
+            }
+        })
+    };
+    if !matches!(try_confirm(LOCK_ATTEMPTS), Some(Ok(_))) {
+        // Unconfirmed, this good start would be rolled back at the next launch.
+        std::thread::spawn(move || {
+            let _ = try_confirm(LOCK_ATTEMPTS_PATIENT);
+        });
+    }
+}
+
+/// Ends a pending update as successful; true when there was one.
+fn confirm_start(locked: &mut LockedState, kind: PackageKind, target: &Path, mine: &str) -> bool {
+    if locked.state.stage != UpdateStage::PendingVerify || !state_belongs_to(&locked.state, mine) {
+        return false;
+    }
+    locked.state.stage = UpdateStage::Idle;
+    locked.state.verify_attempted = false;
+    locked.state.verify_pid = None;
+    locked.state.failed_version.clear();
+    locked.state.install = mine.to_string();
+    locked.state.rollback_reason = None;
+    // Saved before the backups go: ending in between must not leave a pending
+    // update that the next launch takes for a crashed one.
+    if locked.save().is_err() {
+        return false;
     }
     if let Some(dir) = target.parent() {
         for name in kind.files() {
@@ -620,19 +736,13 @@ pub fn confirm_startup_ok() {
         let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
     }
     if kind == PackageKind::AppImage {
-        let _ = std::fs::remove_file(sidecar_path(&target, "bak"));
+        let _ = std::fs::remove_file(sidecar_path(target, "bak"));
     }
-    let ver = state.to_version.clone();
-    state.stage = "idle".into();
-    state.verify_attempted = false;
-    state.verify_pid = None;
-    state.failed_version.clear();
-    state.install = mine;
-    state.rollback_reason = None;
-    save_state(&state);
+    let ver = &locked.state.to_version;
     if !ver.is_empty() {
-        set_status_banner(Some(trf("FolderFox обновлён до v{}", &[&ver])));
+        set_status_banner(Some(trf("FolderFox обновлён до v{}", &[ver])));
     }
+    true
 }
 
 /// Folder beside the exe holding the verified package until the next launch.
@@ -1289,21 +1399,58 @@ fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     // Put off, not done: asked again within the hour.
     if !matches!(outcome, CheckOutcome::SkippedBusy | CheckOutcome::SkippedMetered) {
         let mine = current_install_key();
-        let mut state = load_state();
-        if my_state_owned(&state, mine.as_deref()) {
+        with_state(LOCK_ATTEMPTS_PATIENT, |locked| {
+            let state = &mut locked.state;
+            if !my_state_owned(state, mine.as_deref()) {
+                return;
+            }
             if let Some(key) = mine.as_deref() {
                 state.install = key.to_string();
             }
             state.last_check_unix = unix_now();
-            state.seen_version = match &outcome {
-                CheckOutcome::AvailableUnsigned { version, .. } | CheckOutcome::Manual { version, .. } => version.clone(),
-                CheckOutcome::FailedBefore { .. } | CheckOutcome::Error(_) => state.seen_version,
-                _ => String::new(),
-            };
-            save_state(&state);
-        }
+            match &outcome {
+                CheckOutcome::AvailableUnsigned { version, .. } | CheckOutcome::Manual { version, .. } => {
+                    state.seen_version = version.clone();
+                }
+                CheckOutcome::FailedBefore { .. } | CheckOutcome::Error(_) => {}
+                _ => state.seen_version.clear(),
+            }
+            let _ = locked.save();
+        });
     }
     outcome
+}
+
+/// Makes `state` the one of installation `mine`, unless another installation
+/// has an update under way.
+fn claim_state(state: &mut UpdateState, mine: &str) -> Result<(), String> {
+    if !state_belongs_to(state, mine) {
+        if matches!(state.stage, UpdateStage::Staged | UpdateStage::PendingVerify | UpdateStage::RollbackFailed) {
+            return Err("another FolderFox installation has an active pending update".into());
+        }
+        // Another installation's idle state: start fresh without touching its files.
+        *state = UpdateState::default();
+    }
+    state.install = mine.to_string();
+    Ok(())
+}
+
+/// `claim_state` for putting a new package in place: refuses while `.bak` files
+/// of the update before may still be needed.
+fn claim_for_staging(state: &mut UpdateState, mine: &str) -> Result<(), String> {
+    claim_state(state, mine)?;
+    match state.stage {
+        UpdateStage::PendingVerify => Err("the previous update has not been confirmed yet".into()),
+        UpdateStage::RollbackFailed => {
+            Err("previous update rollback was incomplete; resolve leftover .bak files before updating again".into())
+        }
+        UpdateStage::Idle | UpdateStage::Staged | UpdateStage::RolledBack => Ok(()),
+    }
+}
+
+/// `with_state` for the check, where a busy lock is an error like any other.
+fn try_with_state<R>(change: impl FnOnce(&mut LockedState) -> Result<R, String>) -> Result<R, String> {
+    with_state(LOCK_ATTEMPTS_PATIENT, change).unwrap_or_else(|| Err(tr("занято другой программой").into()))
 }
 
 fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
@@ -1368,26 +1515,29 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     };
     let stage = dir.join(STAGE_DIR);
     let mine = install_key(kind, &target);
-    let mut state = load_state();
-    if !state_belongs_to(&state, &mine) {
-        if matches!(state.stage.as_str(), "staged" | "pending_verify" | "rollback_failed") {
-            return CheckOutcome::Error(
-                "another FolderFox installation has an active pending update".into(),
-            );
+    // The lock is not held while loading, so every step looks at the state anew.
+    let known = try_with_state(|locked| {
+        let unclaimed = locked.state.install.is_empty();
+        claim_state(&mut locked.state, &mine)?;
+        if version_failed_before(&locked.state, remote_ver) {
+            return Ok(Some(CheckOutcome::FailedBefore { version: remote_ver.to_string(), url: html_url.clone() }));
         }
-        // Another installation's idle state: start fresh without touching its files.
-        state = UpdateState::default();
-    }
-    if version_failed_before(&state, remote_ver) {
-        return CheckOutcome::FailedBefore { version: remote_ver.to_string(), url: html_url };
-    }
-    // Loaded before and waiting for the restart (checked again then).
-    if state.stage == "staged" && state.to_version == remote_ver && stage.join(&package).is_file() {
-        if state.install.is_empty() {
-            state.install = mine;
-            save_state(&state);
+        // Loaded before and waiting for the restart (checked again then).
+        if locked.state.stage == UpdateStage::Staged
+            && locked.state.to_version == remote_ver
+            && stage.join(&package).is_file()
+        {
+            if unclaimed {
+                locked.save()?;
+            }
+            return Ok(Some(CheckOutcome::Staged { version: remote_ver.to_string() }));
         }
-        return CheckOutcome::Staged { version: remote_ver.to_string() };
+        Ok(None)
+    });
+    match known {
+        Ok(None) => {}
+        Ok(Some(outcome)) => return outcome,
+        Err(e) => return CheckOutcome::Error(e),
     }
 
     // Re-check busy/metered right before downloading the package.
@@ -1404,18 +1554,19 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     };
     // An older package still waiting there goes away: forget it first, or the
     // next start would miss its files.
-    if state.stage == "rollback_failed" {
-        return CheckOutcome::Error(
-            "previous update rollback was incomplete; resolve leftover .bak files before updating again".into(),
-        );
+    let cleared = try_with_state(|locked| {
+        claim_for_staging(&mut locked.state, &mine)?;
+        if locked.state.stage == UpdateStage::Staged {
+            locked.state.stage = UpdateStage::Idle;
+            locked.save()?;
+            set_offer(None);
+        }
+        let _ = std::fs::remove_dir_all(&stage);
+        Ok(())
+    });
+    if let Err(e) = cleared {
+        return CheckOutcome::Error(e);
     }
-    if state.stage == "staged" {
-        state.stage = "idle".into();
-        state.install = mine.clone();
-        save_state(&state);
-        set_offer(None);
-    }
-    let _ = std::fs::remove_dir_all(&stage);
     let staged = std::fs::create_dir_all(&stage)
         .map_err(|e| format!("cannot stage update beside the install: {e}"))
         .and_then(|_| fetch_package(&apply_mirror(mirror, &zip_url), size, &stage.join(&package)))
@@ -1423,18 +1574,21 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
             verify_package(kind, &data, &sig_text, remote_ver, &release_key()).map_err(|e| format!("verification failed: {e}"))?;
             package_entries(kind, &data).map_err(|e| format!("bad package: {e}"))?;
             std::fs::write(stage.join(format!("{package}.minisig")), &sig_text).map_err(|e| e.to_string())
+        })
+        .and_then(|_| {
+            try_with_state(|locked| {
+                claim_for_staging(&mut locked.state, &mine)?;
+                locked.state.stage = UpdateStage::Staged;
+                locked.state.from_version = CURRENT_VERSION.into();
+                locked.state.to_version = remote_ver.to_string();
+                locked.state.rollback_reason = None;
+                locked.save()
+            })
         });
     if let Err(e) = staged {
         let _ = std::fs::remove_dir_all(&stage);
         return CheckOutcome::Error(e);
     }
-
-    state.stage = "staged".into();
-    state.from_version = CURRENT_VERSION.into();
-    state.to_version = remote_ver.to_string();
-    state.rollback_reason = None;
-    state.install = mine;
-    save_state(&state);
 
     CheckOutcome::Staged { version: remote_ver.to_string() }
 }
@@ -2027,7 +2181,7 @@ mod tests {
         std::fs::write(sidecar_path(&look, "bak"), b"OLD_LOOK").unwrap();
         std::fs::create_dir_all(dir.path().join(STAGE_DIR)).unwrap();
         let state = UpdateState {
-            stage: "pending_verify".into(),
+            stage: UpdateStage::PendingVerify,
             to_version: "0.13.0".into(),
             install: "linux-tar|/tmp/folderfox".into(),
             ..Default::default()
@@ -2076,7 +2230,7 @@ mod tests {
         // Not even after a window launch that did crash: the next one handles it.
         assert_eq!(launch(&exe, &mut state, &[], 200, &dead), PendingVerifyAction::RecordAttempt);
         assert_eq!(launch(&exe, &mut state, &["--api", "{}"], 201, &dead), PendingVerifyAction::Ignore);
-        assert_eq!((state.stage.as_str(), state.verify_pid), ("pending_verify", Some(200)));
+        assert_eq!((state.stage, state.verify_pid), (UpdateStage::PendingVerify, Some(200)));
         assert!(state.failed_version.is_empty());
         assert_eq!(std::fs::read(&exe).unwrap(), b"NEW_EXE");
         assert!(sidecar_path(&exe, "bak").exists() && dir.path().join(STAGE_DIR).exists());
@@ -2095,7 +2249,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(launch(&exe, &mut state, &[], DEAD_PID, &is_pid_alive), PendingVerifyAction::Ignore);
         }
-        assert_eq!((state.stage.as_str(), state.verify_pid), ("pending_verify", Some(std::process::id())));
+        assert_eq!((state.stage, state.verify_pid), (UpdateStage::PendingVerify, Some(std::process::id())));
         assert!(state.failed_version.is_empty());
         assert_eq!(std::fs::read(&exe).unwrap(), b"NEW_EXE");
         // An attempt without a process proves nothing: it is made again.
@@ -2118,7 +2272,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.path().join("folderfox-look")).unwrap(), b"OLD_LOOK");
         assert!(!sidecar_path(&exe, "bak").exists());
         assert!(!dir.path().join(STAGE_DIR).exists());
-        assert_eq!(state.stage, "rolled_back");
+        assert_eq!(state.stage, UpdateStage::RolledBack);
         assert_eq!(state.failed_version, "0.13.0");
         assert!(!state.verify_attempted && state.verify_pid.is_none());
         assert!(state.rollback_reason.as_deref().unwrap().contains("новая версия не запустилась"));
@@ -2147,20 +2301,132 @@ mod tests {
     }
 
     #[test]
-    fn state_lock_serializes_and_recovers_from_dead_holder() {
+    fn state_lock_refuses_a_second_holder_and_is_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();
-        let lock = dir.path().join("update_state.lock");
-        let guard = acquire_lock_at(&lock, &|_| true, 2).expect("initial lock");
-        // Live holder blocks a second acquisition.
-        assert!(acquire_lock_at(&lock, &|_| true, 2).is_none());
+        let lock = dir.path().join("sub").join("update_state.oslock");
+        let guard = acquire_lock_at(&lock, 1).expect("initial lock");
+        assert!(acquire_lock_at(&lock, 2).is_none());
         drop(guard);
-        assert!(!lock.exists());
+        // A file left behind, whatever is in it, is not a held lock.
+        assert!(lock.exists());
+        std::fs::write(&lock, format!("{}", std::process::id())).unwrap();
+        assert!(acquire_lock_at(&lock, LOCK_ATTEMPTS).is_some());
+    }
 
-        // Stale lock left by a dead PID is recovered automatically.
-        std::fs::write(&lock, format!("{DEAD_PID}")).unwrap();
-        let recovered = acquire_lock_at(&lock, &|pid| pid != DEAD_PID, 2).expect("recover dead lock");
-        drop(recovered);
-        assert!(!lock.exists());
+    #[test]
+    fn state_is_not_changed_without_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update_state.json");
+        let held = acquire_lock_at(&path.with_extension("oslock"), 1).unwrap();
+        let mut ran = false;
+        assert!(with_state_at(&path, 2, |_| ran = true).is_none());
+        assert!(!ran && !path.exists());
+        drop(held);
+        assert!(with_state_at(&path, LOCK_ATTEMPTS, |locked| locked.save()).unwrap().is_ok());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn concurrent_state_changes_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update_state.json");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5 {
+                        with_state_at(&path, 3000, |locked| {
+                            locked.state.last_check_unix += 1;
+                            locked.save().unwrap();
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(with_state_at(&path, LOCK_ATTEMPTS, |locked| locked.state.last_check_unix), Some(20));
+    }
+
+    #[test]
+    fn update_stage_keeps_the_strings_of_older_versions() {
+        for (stage, text) in [
+            (UpdateStage::Idle, "idle"),
+            (UpdateStage::Staged, "staged"),
+            (UpdateStage::PendingVerify, "pending_verify"),
+            (UpdateStage::RolledBack, "rolled_back"),
+            (UpdateStage::RollbackFailed, "rollback_failed"),
+        ] {
+            assert_eq!(serde_json::to_value(stage).unwrap(), text);
+            assert_eq!(serde_json::from_value::<UpdateStage>(text.into()).unwrap(), stage);
+        }
+        // An unknown stage does not take the other fields with it.
+        for stage in [r#""""#, r#""downloading""#, "null", "7"] {
+            let json = format!(r#"{{"stage":{stage},"failed_version":"0.6.2","last_check_unix":5}}"#);
+            let state: UpdateState = serde_json::from_str(&json).unwrap();
+            assert_eq!((state.stage, state.failed_version.as_str(), state.last_check_unix), (UpdateStage::Idle, "0.6.2", 5));
+        }
+        assert_eq!(serde_json::from_str::<UpdateState>("{}").unwrap().stage, UpdateStage::Idle);
+    }
+
+    #[test]
+    fn service_modes_leave_a_staged_package_alone() {
+        for mode in SERVICE_MODES {
+            let service = is_service_mode(Some(std::ffi::OsStr::new(mode)));
+            assert_eq!(startup_work(UpdateStage::Staged, true, service), StartupWork::Nothing, "{mode}");
+        }
+        assert_eq!(startup_work(UpdateStage::Staged, true, false), StartupWork::Apply);
+        assert_eq!(startup_work(UpdateStage::Staged, false, false), StartupWork::Nothing);
+        assert_eq!(startup_work(UpdateStage::PendingVerify, true, false), StartupWork::Verify);
+        assert_eq!(startup_work(UpdateStage::RollbackFailed, true, false), StartupWork::ShowNotice);
+    }
+
+    #[test]
+    fn confirmed_start_is_saved_and_never_rolled_back() {
+        let (dir, exe, mut state) = pending_update();
+        let mine = state.install.clone();
+        state.verify_attempted = true;
+        state.verify_pid = Some(DEAD_PID);
+        let path = dir.path().join("update_state.json");
+        crate::util::write_json_atomic(&path, &state, false).unwrap();
+        let confirm = |mine: &str| {
+            with_state_at(&path, LOCK_ATTEMPTS, |locked| confirm_start(locked, PackageKind::LinuxTar, &exe, mine)).unwrap()
+        };
+
+        assert!(!confirm("linux-tar|/another/folderfox"));
+        assert!(sidecar_path(&exe, "bak").exists());
+        assert!(confirm(&mine));
+        assert!(!sidecar_path(&exe, "bak").exists() && !dir.path().join(STAGE_DIR).exists());
+        let saved: UpdateState = crate::util::load_json_resilient(&path);
+        assert_eq!((saved.stage, saved.verify_attempted, saved.verify_pid), (UpdateStage::Idle, false, None));
+        assert_eq!(startup_work(saved.stage, true, false), StartupWork::Nothing);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"NEW_EXE");
+        assert!(!confirm(&mine), "only once");
+    }
+
+    #[test]
+    fn backups_stay_when_the_confirmation_cannot_be_saved() {
+        let (dir, exe, state) = pending_update();
+        let mine = state.install.clone();
+        let lock = acquire_lock_at(&dir.path().join("test.oslock"), 1).unwrap();
+        // The folder of the state file is a file: saving fails.
+        let mut locked = LockedState { state, path: exe.join("update_state.json"), _lock: lock };
+        assert!(!confirm_start(&mut locked, PackageKind::LinuxTar, &exe, &mine));
+        assert!(sidecar_path(&exe, "bak").exists() && dir.path().join(STAGE_DIR).exists());
+    }
+
+    #[test]
+    fn a_new_package_waits_for_the_update_before() {
+        let staged_by = |install: &str, stage| {
+            let mut state = UpdateState { stage, install: install.into(), failed_version: "0.6.2".into(), ..Default::default() };
+            claim_for_staging(&mut state, "a").map(|()| (state.install, state.failed_version))
+        };
+        for stage in [UpdateStage::PendingVerify, UpdateStage::RollbackFailed] {
+            assert!(staged_by("a", stage).is_err() && staged_by("b", stage).is_err());
+        }
+        assert!(staged_by("b", UpdateStage::Staged).is_err());
+        for stage in [UpdateStage::Idle, UpdateStage::Staged, UpdateStage::RolledBack] {
+            assert_eq!(staged_by("a", stage), Ok(("a".into(), "0.6.2".into())));
+        }
+        assert_eq!(staged_by("b", UpdateStage::Idle), Ok(("a".into(), String::new())));
     }
 
     #[test]

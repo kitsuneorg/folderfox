@@ -2724,3 +2724,8 @@ glTF ссылается на файл вне своей папки: {}	The glTF 
 файл увеличился во время упаковки, дописанное в архив не вошло	file grew while packing; what was added to it is not in the archive
 {} → {}: готово, предупреждений: {}. {}	{} → {}: done, warnings: {}. {}
 Версия v{} откачена после сбоя запуска и пропущена; скачайте вручную: {}	Version v{} was rolled back after a startup crash and is skipped; download it manually: {}
+символическая ссылка пропущена	symbolic link skipped
+специальный файл пропущен	special file skipped
+жёсткая ссылка пропущена: цель не найдена в папке распаковки	hard link skipped: target not found in the extraction folder
+другая установка FolderFox уже ожидает обновление	another FolderFox installation has an active pending update
+предыдущее обновление ещё не подтверждено	the previous update has not been confirmed yet

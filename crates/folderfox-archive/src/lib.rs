@@ -169,6 +169,93 @@ pub fn is_cancelled(err: &str) -> bool {
     err.contains(CANCELLED)
 }
 
+/// Typed archive error, so callers can tell an encrypted archive from an
+/// ordinary failure whose message merely mentions a file named "password".
+#[derive(Debug)]
+pub enum ArchiveError {
+    /// The archive or entry is encrypted and needs a password (or the given
+    /// password was wrong).
+    PasswordRequired,
+    /// The operation was cancelled through its [`Observer`].
+    Cancelled,
+    /// An extraction or packing limit was exceeded (the localized message).
+    LimitExceeded(String),
+    /// An I/O failure.
+    Io(std::io::Error),
+    /// Any other failure (the message).
+    Other(String),
+}
+
+impl ArchiveError {
+    /// True when the error means the archive needs a password or the password
+    /// was wrong.
+    pub fn is_password_required(&self) -> bool {
+        matches!(self, Self::PasswordRequired)
+    }
+
+    /// True when the operation was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+}
+
+impl std::fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PasswordRequired => f.write_str("Архив защищён паролем"),
+            Self::Cancelled => f.write_str(CANCELLED),
+            Self::LimitExceeded(message) => f.write_str(message),
+            Self::Io(e) => write!(f, "{e}"),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ArchiveError {
+    fn from(e: std::io::Error) -> Self {
+        if e.to_string() == CANCELLED {
+            Self::Cancelled
+        } else {
+            Self::Io(e)
+        }
+    }
+}
+
+impl From<String> for ArchiveError {
+    fn from(message: String) -> Self {
+        if message == CANCELLED {
+            Self::Cancelled
+        } else {
+            Self::Other(message)
+        }
+    }
+}
+
+impl From<&str> for ArchiveError {
+    fn from(message: &str) -> Self {
+        if message == CANCELLED {
+            Self::Cancelled
+        } else {
+            Self::Other(message.to_string())
+        }
+    }
+}
+
+impl From<ArchiveError> for String {
+    fn from(err: ArchiveError) -> Self {
+        err.to_string()
+    }
+}
+
 /// What a rewrite of an archive (see `zip_arc::rewrite_observed`,
 /// `tar_arc::rewrite_observed`) does with one entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,23 +348,23 @@ pub fn copy_observed_limited(
     limit: u64,
     limit_err: &str,
     obs: &dyn Observer,
-) -> Result<u64, String> {
+) -> Result<u64, ArchiveError> {
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
         if obs.cancelled() {
-            return Err(CANCELLED.to_string());
+            return Err(ArchiveError::Cancelled);
         }
         let n = match r.read(&mut buf) {
             Ok(0) => return Ok(total),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(ArchiveError::Io(e)),
         };
         if !reserve_budget(used, n as u64, limit) {
-            return Err(limit_err.to_string());
+            return Err(ArchiveError::LimitExceeded(limit_err.to_string()));
         }
-        w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        w.write_all(&buf[..n]).map_err(ArchiveError::Io)?;
         total += n as u64;
         obs.bytes(n as u64);
     }
@@ -465,7 +552,7 @@ pub fn create_dir_all_no_symlink(root: &Path, dir: &Path) -> std::io::Result<()>
 }
 
 #[cfg(unix)]
-const O_NOFOLLOW: i32 = if cfg!(all(
+pub(crate) const O_NOFOLLOW: i32 = if cfg!(all(
     any(target_os = "linux", target_os = "android"),
     any(target_arch = "arm", target_arch = "aarch64")
 )) {
@@ -619,6 +706,28 @@ mod tests {
         obs.cancel.store(true, Ordering::Relaxed);
         let err = ObservedReader::new(&b"x"[..], &obs, true).read_to_end(&mut out).unwrap_err();
         assert!(is_cancelled(&err.to_string()));
+    }
+
+    #[test]
+    fn archive_error_classifies_password_and_cancelled() {
+        use std::error::Error as _;
+        let pw = ArchiveError::PasswordRequired;
+        assert!(pw.is_password_required() && !pw.is_cancelled());
+        assert!(ArchiveError::Cancelled.is_cancelled());
+        // Ordinary messages that merely mention a file named "password" are
+        // never classified as a password requirement.
+        let named = ArchiveError::Other("/tmp/password.txt: permission denied".into());
+        assert!(!named.is_password_required());
+        let decrypt = ArchiveError::Other("decrypt failed for password archive".into());
+        assert!(!decrypt.is_password_required());
+        let limit = ArchiveError::LimitExceeded("too big".into());
+        assert_eq!(limit.to_string(), "too big");
+        let io: ArchiveError = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
+        assert!(matches!(io, ArchiveError::Io(_)));
+        assert!(io.source().is_some());
+        let cancelled: ArchiveError = crate::CANCELLED.into();
+        assert!(cancelled.is_cancelled());
+        assert_eq!(String::from(ArchiveError::PasswordRequired), ArchiveError::PasswordRequired.to_string());
     }
 
     #[test]

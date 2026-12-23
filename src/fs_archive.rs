@@ -3,7 +3,7 @@
 use crate::i18n::{tr, trf};
 use super::Entry;
 use folderfox_archive::streams::Comp;
-use folderfox_archive::{NoObserver, Observer};
+use folderfox_archive::{ArchiveError, NoObserver, Observer};
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -144,6 +144,31 @@ type CacheEntry = (PathBuf, Option<SystemTime>, u64, Index);
 
 /// Indexes of recently opened archives, by path, mtime and byte length.
 static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
+/// At most this many archive indexes are kept.
+const CACHE_MAX_ARCHIVES: usize = 8;
+/// And at most this many entries across all cached indexes, so a huge ISO or
+/// ZIP cannot keep hundreds of megabytes alive.
+const CACHE_MAX_ENTRIES: usize = 250_000;
+
+fn cache_push_bounded(
+    cache: &mut Vec<CacheEntry>,
+    entry: CacheEntry,
+    max_archives: usize,
+    max_entries: usize,
+) {
+    cache.retain(|(p, _, _, _)| p != &entry.0);
+    cache.push(entry);
+    loop {
+        let entries = cache.iter().fold(0usize, |n, (_, _, _, idx)| n.saturating_add(idx.len()));
+        if cache.len() <= max_archives && entries <= max_entries {
+            break;
+        }
+        if cache.is_empty() {
+            break;
+        }
+        cache.remove(0);
+    }
+}
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// (archive file, path inside it) when `path` is an archive or inside one.
@@ -323,11 +348,13 @@ fn index(arc: &Path) -> Result<Index, String> {
     let mut items = match kind_of(arc) {
         Kind::Zip => read_zip(arc)?,
         Kind::SevenZ => read_7z(arc)?,
-        Kind::Rar => folderfox_archive::rar::list(arc, None)?
+        Kind::Rar => folderfox_archive::rar::list(arc, None)
+            .map_err(archive_err_plain)?
             .into_iter()
             .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified, encrypted: i.encrypted })
             .collect(),
-        Kind::Iso => folderfox_archive::iso::list(arc)?
+        Kind::Iso => folderfox_archive::iso::list(arc)
+            .map_err(archive_err_plain)?
             .into_iter()
             .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified, encrypted: false })
             .collect(),
@@ -359,11 +386,12 @@ fn index(arc: &Path) -> Result<Index, String> {
     items.extend(implied);
     let idx = Arc::new(items);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|(p, _, _, _)| p != arc);
-    cache.push((arc.to_path_buf(), mtime, arc_len, idx.clone()));
-    if cache.len() > 8 {
-        cache.remove(0);
-    }
+    cache_push_bounded(
+        &mut cache,
+        (arc.to_path_buf(), mtime, arc_len, idx.clone()),
+        CACHE_MAX_ARCHIVES,
+        CACHE_MAX_ENTRIES,
+    );
     Ok(idx)
 }
 
@@ -377,12 +405,11 @@ fn read_zip(arc: &Path) -> Result<Vec<Item>, String> {
 }
 
 fn read_7z(arc: &Path) -> Result<Vec<Item>, String> {
-    folderfox_archive::sevenz::list(arc).map(|items| {
-        items
-            .into_iter()
-            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: f.encrypted })
-            .collect()
-    })
+    let items = folderfox_archive::sevenz::list(arc).map_err(archive_err_plain)?;
+    Ok(items
+        .into_iter()
+        .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: f.encrypted })
+        .collect())
 }
 
 fn read_tar(arc: &Path, comp: Comp) -> Result<Vec<Item>, String> {
@@ -471,7 +498,7 @@ pub fn extract(arc: &Path, inner: &str, dest: &Path) -> Result<PathBuf, String> 
 
 /// `extract` that fails once more than `limit` bytes would be written.
 pub fn extract_limited(arc: &Path, inner: &str, dest: &Path, limit: u64) -> Result<PathBuf, String> {
-    extract_limited_observed(arc, inner, dest, limit, &NoObserver)
+    extract_limited_observed(arc, inner, dest, limit, &NoObserver).map_err(|e| archive_err_string(e, None))
 }
 
 /// Whether unpacking would strew several items over a folder.
@@ -499,7 +526,7 @@ pub fn extract_observed(arc: &Path, inner: &str, dest: &Path, obs: &dyn Observer
     if let Some((total, _)) = inner_totals(arc, inner) {
         check_extract_budget(total, dest, MAX_EXTRACT_BYTES)?;
     }
-    extract_limited_observed(arc, inner, dest, MAX_EXTRACT_BYTES, obs)
+    extract_limited_observed(arc, inner, dest, MAX_EXTRACT_BYTES, obs).map_err(|e| archive_err_string(e, None))
 }
 
 fn extract_limited_observed(
@@ -508,21 +535,22 @@ fn extract_limited_observed(
     dest: &Path,
     limit: u64,
     obs: &dyn Observer,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ArchiveError> {
     if obs.cancelled() {
-        return Err(folderfox_archive::CANCELLED.into());
+        return Err(ArchiveError::Cancelled);
     }
     match kind_of(arc) {
         Kind::Rar => return folderfox_archive::rar::extract(arc, inner, dest, None, limit, obs),
-        Kind::Iso => return folderfox_archive::iso::extract_limited(arc, inner, dest, limit),
+        Kind::Iso => return folderfox_archive::iso::extract_limited(arc, inner, dest, limit, obs),
         _ => {}
     }
     let motw = folderfox_archive::read_motw(arc);
     let name = inner.rsplit('/').next().unwrap_or(inner);
-    let safe_name = safe_archive_rel(name).ok_or_else(|| tr("недопустимое имя в архиве").to_string())?;
+    let safe_name = safe_archive_rel(name)
+        .ok_or_else(|| ArchiveError::Other(tr("недопустимое имя в архиве").to_string()))?;
     let target = free_name(dest.join(safe_name));
     if !crate::util::path_starts_with(&target, dest) {
-        return Err(tr("недопустимое имя в архиве").into());
+        return Err(ArchiveError::Other(tr("недопустимое имя в архиве").to_string()));
     }
     let skipped = SkipCounts::default();
     let prefix = format!("{inner}/");
@@ -549,7 +577,7 @@ fn extract_limited_observed(
         None,
     )?;
     if let Some(err) = skipped.unpack_error() {
-        return Err(err);
+        return Err(ArchiveError::Other(err));
     }
     Ok(target)
 }
@@ -577,15 +605,47 @@ fn safe_rel(p: &str) -> Option<&Path> {
 pub const PASSWORD_REQUIRED_PREFIX: &str = "PASSWORD_REQUIRED:";
 
 /// Returns `true` if `err` indicates an encrypted archive requiring a password (or wrong password).
+/// Only the sentinel prefix and the exact localized archive password phrases
+/// match: an ordinary failure whose message names a file like `password.txt`
+/// must never trigger a password prompt.
 pub fn is_password_error(err: &str) -> bool {
     if err.contains(PASSWORD_REQUIRED_PREFIX) {
         return true;
     }
-    let low = err.to_ascii_lowercase();
-    low.contains("password")
-        || low.contains("encrypted")
-        || low.contains("decrypt")
-        || low.contains("парол")
+    let phrases = [
+        tr("архив защищён паролем"),
+        tr("Архив защищён паролем"),
+        tr("неверный пароль"),
+        tr("Неверный пароль архива"),
+    ];
+    phrases.contains(&err)
+}
+
+/// Localized message for a password error, carrying the sentinel prefix used
+/// to ask the user for a password.
+fn password_error_text(password: Option<&str>) -> String {
+    let what = if password.is_some() { tr("неверный пароль") } else { tr("архив защищён паролем") };
+    format!("{PASSWORD_REQUIRED_PREFIX} {what}")
+}
+
+/// Converts a typed archive error for the string-based API. Password errors
+/// get the sentinel prefix (when `password` is given, "wrong password").
+fn archive_err_string(err: ArchiveError, password: Option<&str>) -> String {
+    if err.is_password_required() {
+        password_error_text(password)
+    } else {
+        err.to_string()
+    }
+}
+
+/// Like `archive_err_string` without the sentinel, for operations (add,
+/// rewrite) that show the message directly instead of asking for a password.
+fn archive_err_plain(err: ArchiveError) -> String {
+    if err.is_password_required() {
+        tr("архив защищён паролем").to_string()
+    } else {
+        err.to_string()
+    }
 }
 
 /// Unpacks the whole archive into the folder `dest`. With `subfolder`
@@ -628,9 +688,10 @@ fn check_extract_budget(total: u64, dest: &Path, max: u64) -> Result<(), String>
 }
 
 /// After a password failure the new folder is empty: remove it so a retry
-/// does not land in "name (1)".
-fn drop_if_password_error(err: &str, target: &Path) {
-    if is_password_error(err) {
+/// does not land in "name (1)". Only a folder created by this extraction is
+/// removed; a pre-existing destination/merge folder is always kept.
+fn drop_if_password_error(err: &ArchiveError, target: &Path, created: bool) {
+    if err.is_password_required() && created {
         let _ = std::fs::remove_dir(target);
     }
 }
@@ -731,20 +792,20 @@ impl<'a> ExtractResolver<'a> {
 
     /// Resolves an existing destination for `logical`; `None` means skip it.
     /// A folder meeting an existing folder is merged into it without asking.
-    fn resolve(&self, logical: &Path, is_dir: bool) -> Result<Option<PathBuf>, String> {
+    fn resolve(&self, logical: &Path, is_dir: bool) -> Result<Option<PathBuf>, ArchiveError> {
         self.resolve_with(logical, is_dir, true)
     }
 
     /// `resolve` for the new folder of a format that is unpacked without this
     /// resolver (RAR, ISO): files already there would silently get "name (2)"
     /// copies, so an existing folder is asked about like a file.
-    fn resolve_unmerged_folder(&self, logical: &Path) -> Result<Option<PathBuf>, String> {
+    fn resolve_unmerged_folder(&self, logical: &Path) -> Result<Option<PathBuf>, ArchiveError> {
         self.resolve_with(logical, true, false)
     }
 
-    fn resolve_with(&self, logical: &Path, is_dir: bool, merge_folders: bool) -> Result<Option<PathBuf>, String> {
+    fn resolve_with(&self, logical: &Path, is_dir: bool, merge_folders: bool) -> Result<Option<PathBuf>, ArchiveError> {
         if self.is_cancelled() {
-            return Err(folderfox_archive::CANCELLED.into());
+            return Err(ArchiveError::Cancelled);
         }
         let Some(actual) = self.remap(logical) else { return Ok(None) };
         // A hidden replacement temp is reserved for its own entry.
@@ -764,7 +825,7 @@ impl<'a> ExtractResolver<'a> {
         match choice {
             ExtractConflict::Cancel => {
                 self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-                Err(folderfox_archive::CANCELLED.into())
+                Err(ArchiveError::Cancelled)
             }
             ExtractConflict::Skip => {
                 if is_dir {
@@ -806,7 +867,7 @@ impl<'a> ExtractResolver<'a> {
 
     /// Atomically moves finished replacement temps over their targets. Any
     /// leftover temp is removed on error, so the old files stay untouched.
-    fn finalize(&self, motw: Option<&[u8]>) -> Result<(), String> {
+    fn finalize(&self, motw: Option<&[u8]>) -> Result<(), ArchiveError> {
         let pending: Vec<(PathBuf, PathBuf)> =
             std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         for (i, (tmp, target)) in pending.iter().enumerate() {
@@ -821,7 +882,7 @@ impl<'a> ExtractResolver<'a> {
                 for (rest, _) in pending.iter().skip(i + 1) {
                     let _ = std::fs::remove_file(rest);
                 }
-                return Err(e);
+                return Err(ArchiveError::Other(e));
             }
             if let Some(data) = motw {
                 folderfox_archive::write_motw(&target_now, data);
@@ -887,7 +948,7 @@ pub fn extract_all_interactive(
     {
         r.cleanup();
     }
-    result
+    result.map_err(|e| archive_err_string(e, password))
 }
 
 fn extract_all_with_resolver(
@@ -897,12 +958,12 @@ fn extract_all_with_resolver(
     password: Option<&str>,
     obs: &dyn Observer,
     resolver: Option<&ExtractResolver<'_>>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ArchiveError> {
     if obs.cancelled() {
-        return Err(folderfox_archive::CANCELLED.into());
+        return Err(ArchiveError::Cancelled);
     }
     if let Some(total) = declared_total(arc) {
-        check_extract_budget(total, dest, MAX_EXTRACT_BYTES)?;
+        check_extract_budget(total, dest, MAX_EXTRACT_BYTES).map_err(ArchiveError::Other)?;
     }
     match kind_of(arc) {
         Kind::Rar => {
@@ -918,9 +979,11 @@ fn extract_all_with_resolver(
             } else {
                 dest.to_path_buf()
             };
-            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            let existed = std::fs::symlink_metadata(&target).is_ok();
+            std::fs::create_dir_all(&target)?;
+            let created = !existed;
             if let Err(e) = folderfox_archive::rar::extract(arc, "", &target, password, MAX_EXTRACT_BYTES, obs) {
-                drop_if_password_error(&e, &target);
+                drop_if_password_error(&e, &target, created);
                 return Err(e);
             }
             if let Some(r) = resolver {
@@ -941,8 +1004,13 @@ fn extract_all_with_resolver(
             } else {
                 dest.to_path_buf()
             };
-            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            folderfox_archive::iso::extract_limited(arc, "", &target, MAX_EXTRACT_BYTES)?;
+            let existed = std::fs::symlink_metadata(&target).is_ok();
+            std::fs::create_dir_all(&target)?;
+            let created = !existed;
+            if let Err(e) = folderfox_archive::iso::extract_limited(arc, "", &target, MAX_EXTRACT_BYTES, obs) {
+                drop_if_password_error(&e, &target, created);
+                return Err(e);
+            }
             if let Some(r) = resolver {
                 r.finalize(None)?;
             }
@@ -980,7 +1048,9 @@ fn extract_all_with_resolver(
             },
             None => free_name(base),
         };
-        std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        let existed = std::fs::symlink_metadata(&target).is_ok();
+        std::fs::create_dir_all(&target)?;
+        let created = !existed;
         let place_smart = |p: &str| -> Option<PathBuf> {
             if let Some(root_name) = single_root.as_deref() {
                 let rest = p.strip_prefix(root_name)?.strip_prefix('/').unwrap_or("");
@@ -1003,15 +1073,15 @@ fn extract_all_with_resolver(
             obs,
             resolver,
         ) {
-            drop_if_password_error(&e, &target);
+            drop_if_password_error(&e, &target, created);
             return Err(e);
         }
         if let Some(err) = skip_counts.unpack_error() {
-            return Err(err);
+            return Err(ArchiveError::Other(err));
         }
         if let Some(r) = resolver {
             if r.is_cancelled() {
-                return Err(folderfox_archive::CANCELLED.into());
+                return Err(ArchiveError::Cancelled);
             }
             r.finalize(motw.as_deref())?;
         }
@@ -1080,7 +1150,7 @@ fn extract_all_with_resolver(
             safe_rel(p).map(|r| dest.join(r))
         }
     };
-    match unpack_with_password(
+    unpack_with_password(
         arc,
         dest,
         &wanted,
@@ -1090,21 +1160,17 @@ fn extract_all_with_resolver(
         motw.as_deref(),
         obs,
         resolver,
-    ) {
-        Ok(()) => {
-            if let Some(err) = skip_counts.unpack_error() {
-                return Err(err);
-            }
-            if let Some(r) = resolver {
-                if r.is_cancelled() {
-                    return Err(folderfox_archive::CANCELLED.into());
-                }
-                r.finalize(motw.as_deref())?;
-            }
-            Ok(dest.to_path_buf())
-        }
-        Err(e) => Err(e),
+    )?;
+    if let Some(err) = skip_counts.unpack_error() {
+        return Err(ArchiveError::Other(err));
     }
+    if let Some(r) = resolver {
+        if r.is_cancelled() {
+            return Err(ArchiveError::Cancelled);
+        }
+        r.finalize(motw.as_deref())?;
+    }
+    Ok(dest.to_path_buf())
 }
 
 /// Returns `Some(name)` when every entry in `arc` resides inside one single
@@ -1147,50 +1213,51 @@ fn unpack_with_password(
     motw: Option<&[u8]>,
     obs: &dyn Observer,
     conflicts: Option<&ExtractResolver<'_>>,
-) -> Result<(), String> {
+) -> Result<(), ArchiveError> {
     use std::io::{Read as _, Write as _};
     let written = std::cell::Cell::new(0u64);
-    let write = |path: &str, is_dir: bool, reader: &mut dyn io::Read| -> Result<(), String> {
-        let Some(out) = place(path) else { return Ok(()) };
+    let write = |path: &str, is_dir: bool, reader: &mut dyn io::Read| -> Result<Option<PathBuf>, ArchiveError> {
+        let Some(out) = place(path) else { return Ok(None) };
         if obs.cancelled() {
-            return Err(folderfox_archive::CANCELLED.into());
+            return Err(ArchiveError::Cancelled);
         }
         let out = match conflicts {
             Some(r) => match r.resolve(&out, is_dir)? {
                 Some(p) => p,
-                None => return Ok(()),
+                None => return Ok(None),
             },
             None => out,
         };
         if is_dir {
-            return folderfox_archive::create_dir_all_no_symlink(root, &out).map_err(|e| e.to_string());
+            folderfox_archive::create_dir_all_no_symlink(root, &out).map_err(ArchiveError::from)?;
+            return Ok(None);
         }
         if let Some(dir) = out.parent() {
-            folderfox_archive::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
+            folderfox_archive::create_dir_all_no_symlink(root, dir)?;
         }
         // Never truncate an existing file or follow a symlink: take a free name instead.
-        let (mut file, actual) = folderfox_archive::create_new_unique(&out).map_err(|e| e.to_string())?;
+        let (mut file, actual) = folderfox_archive::create_new_unique(&out)?;
         obs.begin_file(path);
         let left = limit.saturating_sub(written.get());
-        let res = (|| -> Result<(), String> {
-            let n = folderfox_archive::copy_observed(&mut reader.take(left.saturating_add(1)), &mut file, obs)
-                .map_err(|e| e.to_string())?;
+        let res = (|| -> Result<(), ArchiveError> {
+            let n = folderfox_archive::copy_observed(&mut reader.take(left.saturating_add(1)), &mut file, obs)?;
             written.set(written.get().saturating_add(n));
             if n > left {
-                return Err(tr("распакованный файл больше допустимого").into());
+                return Err(ArchiveError::LimitExceeded(tr("распакованный файл больше допустимого").to_string()));
             }
-            file.flush().map_err(|e| e.to_string())?;
+            file.flush()?;
             if let Some(data) = motw {
                 folderfox_archive::write_motw(&actual, data);
             }
             obs.file_done();
             Ok(())
         })();
-        if res.is_err() {
+        if let Err(err) = res {
             drop(file);
             let _ = std::fs::remove_file(&actual);
+            return Err(err);
         }
-        res
+        Ok(Some(actual))
     };
     let kind = kind_of(arc);
     if kind == Kind::Zip {
@@ -1219,13 +1286,11 @@ fn unpack_with_password(
             limit,
             password,
             tr("распакованный файл больше допустимого"),
-            tr("архив защищён паролем"),
-            tr("неверный пароль"),
             motw,
             obs,
         );
         if conflicts.is_some_and(ExtractResolver::is_cancelled) {
-            return Err(folderfox_archive::CANCELLED.into());
+            return Err(ArchiveError::Cancelled);
         }
         zip_res?;
     } else if kind == Kind::SevenZ {
@@ -1234,14 +1299,6 @@ fn unpack_with_password(
                 write(&p, is_dir, data)?;
             }
             Ok(())
-        })
-        .map_err(|msg| {
-            if is_password_error(&msg) {
-                let what = if password.is_some() { tr("неверный пароль") } else { tr("архив защищён паролем") };
-                format!("{PASSWORD_REQUIRED_PREFIX} {what}")
-            } else {
-                msg
-            }
         })?;
     } else if let Kind::Single(comp) = kind {
         let mut reader = open_stream(arc, comp)?;
@@ -1250,13 +1307,20 @@ fn unpack_with_password(
             write(&p, false, &mut reader)?;
         }
     } else {
-        let Kind::Tar(comp) = kind else { return Err(tr("не архив").into()) };
-        folderfox_archive::tar_arc::for_each_entry(arc, comp, |path, is_dir, data| {
-            if let Some(p) = wanted(path) {
-                write(&p, is_dir, data)?;
-            }
-            Ok(())
-        })?;
+        let Kind::Tar(comp) = kind else {
+            return Err(ArchiveError::Other(tr("не архив").into()));
+        };
+        folderfox_archive::tar_arc::extract_entries(
+            arc,
+            comp,
+            root,
+            &|path| wanted(path).is_some(),
+            obs,
+            |path, is_dir, data| match wanted(path) {
+                Some(p) => write(&p, is_dir, data),
+                None => Ok(None),
+            },
+        )?;
     }
     Ok(())
 }
@@ -1520,9 +1584,7 @@ fn add_sevenz(
         return Err(folderfox_archive::CANCELLED.into());
     }
     let existing = if arc.exists() {
-        let raw = folderfox_archive::sevenz::list(arc).map_err(|e| {
-            if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e }
-        })?;
+        let raw = folderfox_archive::sevenz::list(arc).map_err(archive_err_plain)?;
         let skipped = SkipCounts::default();
         for item in &raw {
             let rel = clean(&item.path);
@@ -1578,7 +1640,7 @@ fn add_sevenz(
                 &CancelOnly(obs),
                 None,
             )
-            .map_err(|e| if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e })?;
+            .map_err(archive_err_plain)?;
             if let Some(err) = unpack_skipped.unpack_error() {
                 return Err(err);
             }
@@ -1623,7 +1685,7 @@ fn add_sevenz(
         let tmp = part_of(arc, "part");
         let packing = folderfox_archive::sevenz::Packing { level: level.number(), dict: None, password };
         let created = folderfox_archive::sevenz::create_observed(&tmp, &plan, packing, &progress)?;
-        let verified = folderfox_archive::sevenz::list(&created).and_then(|listed| {
+        let verified = folderfox_archive::sevenz::list(&created).map_err(|e| e.to_string()).and_then(|listed| {
             if listed.len() == plan.len() {
                 Ok(())
             } else {
@@ -1761,9 +1823,7 @@ fn rewrite_sevenz(
     if obs.cancelled() {
         return Err(folderfox_archive::CANCELLED.into());
     }
-    let listed = folderfox_archive::sevenz::list(arc).map_err(|e| {
-        if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e }
-    })?;
+    let listed = folderfox_archive::sevenz::list(arc).map_err(archive_err_plain)?;
     if listed.iter().any(|i| i.encrypted) {
         return Err(tr("архив защищён паролем").to_string());
     }
@@ -1785,7 +1845,7 @@ fn rewrite_sevenz(
         let mut seq = 0u64;
         folderfox_archive::sevenz::for_each_entry(arc, None, |name, is_dir, data| {
             if obs.cancelled() {
-                return Err(folderfox_archive::CANCELLED.into());
+                return Err(ArchiveError::Cancelled);
             }
             let target = match edit(name) {
                 folderfox_archive::Edit::Drop | folderfox_archive::Edit::DropExtracted => return Ok(()),
@@ -1795,30 +1855,30 @@ fn rewrite_sevenz(
             seq += 1;
             let staged = staging.join(format!("e{seq}"));
             if is_dir {
-                std::fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(&staged)?;
                 plan.push((staged, format!("{}/", target.trim_end_matches('/'))));
                 return Ok(());
             }
-            let (mut file, actual) = folderfox_archive::create_new_unique(&staged).map_err(|e| e.to_string())?;
+            let (mut file, actual) = folderfox_archive::create_new_unique(&staged)?;
             let mut buf = [0u8; 64 * 1024];
-            let res = (|| -> Result<(), String> {
+            let res = (|| -> Result<(), ArchiveError> {
                 loop {
                     if obs.cancelled() {
-                        return Err(folderfox_archive::CANCELLED.into());
+                        return Err(ArchiveError::Cancelled);
                     }
                     let n = match data.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(e.to_string()),
+                        Err(e) => return Err(ArchiveError::Io(e)),
                     };
                     written = written.saturating_add(n as u64);
                     if written > MAX_EXTRACT_BYTES {
-                        return Err(tr("распакованный файл больше допустимого").into());
+                        return Err(ArchiveError::LimitExceeded(tr("распакованный файл больше допустимого").into()));
                     }
-                    file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                    file.write_all(&buf[..n])?;
                 }
-                file.flush().map_err(|e| e.to_string())?;
+                file.flush()?;
                 Ok(())
             })();
             if res.is_err() {
@@ -1829,7 +1889,7 @@ fn rewrite_sevenz(
             plan.push((actual, target));
             Ok(())
         })
-        .map_err(|e| if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e })?;
+        .map_err(archive_err_plain)?;
         if obs.cancelled() {
             return Err(folderfox_archive::CANCELLED.into());
         }
@@ -2295,6 +2355,7 @@ fn add_zip(
     obs: &dyn Observer,
 ) -> Result<PathBuf, String> {
     folderfox_archive::zip_arc::write_plan_observed(arc, tmp, plan, level.number(), password, obs)
+        .map_err(archive_err_plain)
 }
 
 fn add_tar(
@@ -3577,5 +3638,157 @@ mod tests {
         drop(first);
         assert!(lock_archive(&arc, &NoObserver).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_word_in_a_file_name_is_not_a_password_error() {
+        // Plain error strings naming a password-looking file must not prompt.
+        for text in [
+            "failed to create directory: /tmp/password/secret.txt",
+            "password.txt: permission denied",
+            "decrypt failed for /tmp/password.dat",
+            "cannot read password archive file",
+        ] {
+            assert!(!is_password_error(text), "{text}");
+        }
+        let dir = scratch("password-name");
+        let arc = dir.join("names.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&arc, &[("a/password/secret.txt", b"x")]).unwrap();
+        let out = dir.join("out");
+        std::fs::create_dir_all(out.join("a")).unwrap();
+        std::fs::write(out.join("a/password"), b"file").unwrap();
+        let cb = |_: &str, _: &Path| ExtractConflict::Rename;
+        // Existing folder "a" merges; the file where "a/password" belongs fails
+        // with its path, which contains the word "password".
+        let err = extract_all_interactive(&arc, &out, false, None, &NoObserver, Some(&cb)).unwrap_err();
+        assert!(err.contains("password"), "{err}");
+        assert!(!is_password_error(&err), "filename must not trigger password: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_extraction_materializes_hardlinks_and_warns_about_skips() {
+        struct Warnings(std::sync::Mutex<Vec<String>>);
+        impl Observer for Warnings {
+            fn warning(&self, message: &str) {
+                self.0.lock().unwrap().push(message.to_string());
+            }
+        }
+        let dir = scratch("tar-links");
+        let arc = dir.join("links.tar");
+        {
+            let mut b = tar::Builder::new(std::fs::File::create(&arc).unwrap());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(6);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, "orig.txt", &b"shared"[..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Link);
+            b.append_link(&mut h, "link.txt", "orig.txt").unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_entry_type(tar::EntryType::Symlink);
+            b.append_link(&mut h, "sym.txt", "orig.txt").unwrap();
+            drop(b.into_inner().unwrap());
+        }
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let obs = Warnings(std::sync::Mutex::new(Vec::new()));
+        extract_all_observed(&arc, &out, false, None, &obs).unwrap();
+        assert_eq!(std::fs::read(out.join("orig.txt")).unwrap(), b"shared");
+        assert_eq!(std::fs::read(out.join("link.txt")).unwrap(), b"shared");
+        assert!(!out.join("sym.txt").exists());
+        let warnings = obs.0.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("sym.txt: "), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_if_password_error_keeps_preexisting_directory() {
+        let dir = scratch("pw-drop");
+        let existing = dir.join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        drop_if_password_error(&folderfox_archive::ArchiveError::PasswordRequired, &existing, false);
+        assert!(existing.is_dir(), "pre-existing destination must survive");
+        let fresh = dir.join("fresh");
+        std::fs::create_dir_all(&fresh).unwrap();
+        drop_if_password_error(&folderfox_archive::ArchiveError::PasswordRequired, &fresh, true);
+        assert!(!fresh.exists(), "folder created by extraction is removed");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        drop_if_password_error(
+            &folderfox_archive::ArchiveError::Other("password.txt: denied".into()),
+            &other,
+            true,
+        );
+        assert!(other.is_dir(), "non-password errors never remove anything");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_zip_password_error_keeps_preexisting_empty_folder() {
+        let dir = scratch("pw-merge");
+        let arc = dir.join("secret.zip");
+        folderfox_archive::zip_arc::write_aes256_entry(&arc, "a.txt", b"x", "pw").unwrap();
+        let out = dir.join("out");
+        let existing = out.join("secret");
+        std::fs::create_dir_all(&existing).unwrap();
+        let cb = |_: &str, _: &Path| ExtractConflict::Rename;
+        let err = extract_all_interactive(&arc, &out, true, None, &NoObserver, Some(&cb)).unwrap_err();
+        assert!(is_password_error(&err), "{err}");
+        assert!(existing.is_dir(), "merged empty folder must survive a password error");
+        let err = extract_all(&arc, &out, true).unwrap_err();
+        assert!(is_password_error(&err), "{err}");
+        assert!(existing.is_dir());
+        assert!(!out.join("secret (1)").exists(), "fresh folder for retry is removed");
+        let flat = dir.join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        let err = extract_all(&arc, &flat, false).unwrap_err();
+        assert!(is_password_error(&err), "{err}");
+        assert!(flat.is_dir(), "pre-existing destination folder must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_cache_is_bounded_by_archives_and_entries() {
+        fn entry(path: &str, count: usize) -> CacheEntry {
+            let items = (0..count)
+                .map(|i| Item {
+                    path: format!("f{i}"),
+                    is_dir: false,
+                    size: 0,
+                    modified: None,
+                    encrypted: false,
+                })
+                .collect();
+            (PathBuf::from(path), None, 0, Arc::new(items))
+        }
+        let mut cache = Vec::new();
+        for i in 0..10 {
+            cache_push_bounded(&mut cache, entry(&format!("a{i}.zip"), 2), 8, 1000);
+        }
+        assert_eq!(cache.len(), 8);
+        assert_eq!(cache[0].0, PathBuf::from("a2.zip"));
+        assert_eq!(cache.last().unwrap().0, PathBuf::from("a9.zip"));
+
+        let mut cache = Vec::new();
+        for i in 0..4 {
+            cache_push_bounded(&mut cache, entry(&format!("b{i}.zip"), 3), 8, 7);
+        }
+        let total: usize = cache.iter().map(|(_, _, _, idx)| idx.len()).sum();
+        assert!(total <= 7, "cached entries {total}");
+        assert!(cache.len() <= 2, "cache size {}", cache.len());
+        assert_eq!(cache.last().unwrap().0, PathBuf::from("b3.zip"));
+
+        let mut cache = Vec::new();
+        cache_push_bounded(&mut cache, entry("huge.iso", 50), 8, 7);
+        assert!(cache.is_empty(), "single oversized index is not kept");
+        assert_eq!(CACHE_MAX_ARCHIVES, 8);
+        assert_eq!(CACHE_MAX_ENTRIES, 250_000);
     }
 }

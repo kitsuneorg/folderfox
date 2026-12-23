@@ -7,22 +7,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use crate::{ArchiveItem, Observer, safe_rel};
+use crate::{ArchiveError, ArchiveItem, Observer, safe_rel};
 
-fn map_err(e: rarchive::Error) -> String {
+fn map_err(e: rarchive::Error) -> ArchiveError {
     match e {
-        rarchive::Error::Io(x) => format!("Не удалось прочитать RAR: {x}"),
-        rarchive::Error::NotArchive => "Файл не является архивом RAR или повреждён".into(),
-        rarchive::Error::OldFormat => "Слишком старый формат RAR 1.3/1.4".into(),
-        rarchive::Error::NeedPassword => "Архив защищён паролем".into(),
-        rarchive::Error::BadPassword => "Неверный пароль архива".into(),
-        rarchive::Error::BadChecksum(name) => format!("Контрольная сумма не совпадает: {name}"),
-        rarchive::Error::Corrupt(w) => format!("Повреждённый RAR-архив: {w}"),
-        rarchive::Error::Unsupported(w) => format!("Неподдерживаемая функция RAR: {w}"),
+        rarchive::Error::Io(x) => ArchiveError::Other(format!("Не удалось прочитать RAR: {x}")),
+        rarchive::Error::NotArchive => ArchiveError::Other("Файл не является архивом RAR или повреждён".into()),
+        rarchive::Error::OldFormat => ArchiveError::Other("Слишком старый формат RAR 1.3/1.4".into()),
+        rarchive::Error::NeedPassword | rarchive::Error::BadPassword => ArchiveError::PasswordRequired,
+        rarchive::Error::BadChecksum(name) => ArchiveError::Other(format!("Контрольная сумма не совпадает: {name}")),
+        rarchive::Error::Corrupt(w) => ArchiveError::Other(format!("Повреждённый RAR-архив: {w}")),
+        rarchive::Error::Unsupported(w) => ArchiveError::Other(format!("Неподдерживаемая функция RAR: {w}")),
     }
 }
 
-pub fn list(path: &Path, password: Option<&str>) -> Result<Vec<ArchiveItem>, String> {
+pub fn list(path: &Path, password: Option<&str>) -> Result<Vec<ArchiveItem>, ArchiveError> {
     let a = rarchive::Archive::open_with_password(path, password).map_err(map_err)?;
     Ok(a.entries()
         .iter()
@@ -42,7 +41,7 @@ struct ExtractState<'a> {
     inner: &'a str,
     prefix: String,
     first_out: Mutex<Option<PathBuf>>,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<ArchiveError>>,
     obs: &'a dyn Observer,
     written: std::sync::atomic::AtomicU64,
     limit: u64,
@@ -108,7 +107,10 @@ impl rarchive::Sink for Sink<'_> {
         let len = b.len() as u64;
         let prev = self.st.written.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
         if len > self.st.limit.saturating_sub(prev) {
-            return Err(io::Error::other("распакованный файл больше допустимого"));
+            let msg = "распакованный файл больше допустимого";
+            *self.st.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(ArchiveError::LimitExceeded(msg.into()));
+            return Err(io::Error::other(msg));
         }
         if let Some((w, _, _)) = &mut self.open {
             w.write_all(b)?;
@@ -141,7 +143,7 @@ impl Sink<'_> {
     /// file is removed when the sink is dropped.
     fn check_cancel(&self) -> io::Result<()> {
         if self.st.obs.cancelled() {
-            *self.st.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::CANCELLED.to_string());
+            *self.st.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(ArchiveError::Cancelled);
             return Err(io::Error::other(crate::CANCELLED));
         }
         Ok(())
@@ -166,18 +168,18 @@ pub fn extract(
     password: Option<&str>,
     limit: u64,
     obs: &dyn Observer,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ArchiveError> {
     let a = rarchive::Archive::open_with_password(path, password).map_err(map_err)?;
     if let Some((e, why)) = a.unsupported() {
-        return Err(format!("{} (\"{}\")", map_err(why), e.name));
+        return Err(ArchiveError::Other(format!("{} (\"{}\")", map_err(why), e.name)));
     }
     if a.needs_password() {
         if password.is_none() {
-            return Err("Архив защищён паролем".into());
+            return Err(ArchiveError::PasswordRequired);
         }
         a.verify_password().map_err(map_err)?;
     }
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dest)?;
     let motw = crate::read_motw(path);
     let inner = inner.trim_matches('/');
     let prefix = if inner.is_empty() {
@@ -203,7 +205,7 @@ pub fn extract(
         return Err(map_err(e));
     }
     let out = st.first_out.into_inner().unwrap_or_else(|e| e.into_inner());
-    out.ok_or_else(|| format!("Запись не найдена в RAR: {inner}"))
+    out.ok_or_else(|| ArchiveError::Other(format!("Запись не найдена в RAR: {inner}")))
 }
 
 #[cfg(test)]
@@ -244,7 +246,7 @@ mod collision_tests {
         d.close().unwrap();
         assert_eq!(kept.as_deref(), Some(&b"old"[..]), "existing file must survive");
         if cancel {
-            assert_eq!(result.unwrap_err(), crate::CANCELLED);
+            assert!(result.unwrap_err().is_cancelled());
             assert_eq!(count, 1);
             assert!(created.is_none());
         } else {
