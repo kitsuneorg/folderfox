@@ -94,12 +94,27 @@ pub fn list_trash() -> Result<(Vec<TrashItem>, TrashSummary), String> {
     Ok((items, sum))
 }
 
+/// A missing directory is fine for emptying trash; anything present must be a
+/// real directory, never a symlink.
+fn trash_dir_ok(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) => m.is_dir() && !m.file_type().is_symlink(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// A real directory, never a symlink to one.
+fn real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
 fn list_trash_at(root: &Path) -> Result<(Vec<TrashItem>, TrashSummary), String> {
     let files_dir = root.join("files");
     let info_dir = root.join("info");
-    if !files_dir.is_dir() {
+    if !real_dir(&files_dir) {
         return Ok((Vec::new(), TrashSummary::default()));
     }
+    let info_ok = real_dir(&info_dir);
     let rd = std::fs::read_dir(&files_dir).map_err(|e| e.to_string())?;
     let mut items = Vec::new();
     let mut total_bytes = 0u64;
@@ -107,8 +122,9 @@ fn list_trash_at(root: &Path) -> Result<(Vec<TrashItem>, TrashSummary), String> 
         let trash_file = entry.path();
         let file_name = entry.file_name().to_string_lossy().into_owned();
         let info_file = info_dir.join(format!("{file_name}.trashinfo"));
-        let parsed = std::fs::read_to_string(&info_file)
-            .ok()
+        let parsed = info_ok
+            .then(|| std::fs::read_to_string(&info_file).ok())
+            .flatten()
             .and_then(|s| parse_trashinfo(&s, root));
         let original_path = parsed
             .as_ref()
@@ -474,6 +490,11 @@ pub(crate) fn empty_trash_at(
 ) -> Result<(), String> {
     let files_dir = root.join("files");
     let info_dir = root.join("info");
+    // A symlinked files/ or info/ in a trash root (especially on an external
+    // mount) must never redirect deletion outside the trash. Refuse the root.
+    if !trash_dir_ok(&files_dir) || !trash_dir_ok(&info_dir) {
+        return Ok(());
+    }
     let mut payloads: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&files_dir) {
         payloads.extend(rd.flatten().map(|e| e.path()));
@@ -903,6 +924,35 @@ mod trash_job_tests {
         assert!(root.join("files").is_dir() && root.join("info").is_dir());
         assert!(!root.join("directorysizes").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_trash_never_follows_symlinked_files_or_info() {
+        // files/ is a symlink to a user folder: nothing inside may be touched.
+        let root = scratch("symlink-files");
+        let victim = scratch("symlink-files-victim");
+        std::fs::write(victim.join("keep.txt"), "keep").unwrap();
+        std::fs::create_dir_all(root.join("info")).unwrap();
+        std::fs::write(root.join("info/keep.txt.trashinfo"), "x").unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("files")).unwrap();
+        empty_trash_at(&root, &|| false, None, None).unwrap();
+        assert_eq!(std::fs::read(victim.join("keep.txt")).unwrap(), b"keep");
+        assert!(root.join("info/keep.txt.trashinfo").exists());
+        assert!(std::fs::symlink_metadata(root.join("files")).unwrap().file_type().is_symlink());
+
+        // info/ is a symlink: nothing in the target may be deleted either.
+        let root2 = scratch("symlink-info");
+        let victim2 = scratch("symlink-info-victim");
+        std::fs::write(victim2.join("ghost.trashinfo"), "x").unwrap();
+        std::fs::create_dir_all(root2.join("files")).unwrap();
+        std::os::unix::fs::symlink(&victim2, root2.join("info")).unwrap();
+        empty_trash_at(&root2, &|| false, None, None).unwrap();
+        assert_eq!(std::fs::read(victim2.join("ghost.trashinfo")).unwrap(), b"x");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&victim);
+        let _ = std::fs::remove_dir_all(&root2);
+        let _ = std::fs::remove_dir_all(&victim2);
     }
 
     #[test]

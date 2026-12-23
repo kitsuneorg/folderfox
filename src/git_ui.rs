@@ -249,7 +249,7 @@ pub fn inspect_repo(dir: &Path) -> Option<RepoSummary> {
         ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     }
 
-    let (staged, unstaged) = git_read_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall"])
+    let (staged, unstaged) = git_read_bytes(&root, &["status", "--porcelain=v1", "-z", "-uall", crate::gitcmd::IGNORE_SUBMODULES])
         .map(|b| parse_porcelain_z(&b))
         .unwrap_or_default();
     let dirty = staged.len() + unstaged.len();
@@ -1545,7 +1545,7 @@ impl Render for GitModal {
                             .xsmall()
                             .label("git status -sb")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_git(&["status", "-sb"], true, cx);
+                                this.run_git(&["status", "-sb", crate::gitcmd::IGNORE_SUBMODULES], true, cx);
                             })),
                     ),
                 )
@@ -1602,7 +1602,15 @@ impl Render for GitModal {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffSide, FileChange, hunk_end, load_file_diff, normalize_remote_url, parse_porcelain_z};
+    use super::{DiffSide, FileChange, hunk_end, inspect_repo, load_file_diff, normalize_remote_url, parse_porcelain_z};
+
+    #[test]
+    fn the_git_window_runs_nothing_from_a_submodule() {
+        let trap = crate::gitcmd::submodule_trap::Trap::new();
+        let repo = inspect_repo(&trap.repo).unwrap();
+        assert_eq!(repo.unstaged, vec![FileChange { status: 'M', path: "top".into(), untracked: false }]);
+        assert!(repo.staged.is_empty() && !trap.sprung());
+    }
 
     #[test]
     fn finds_the_line_under_a_hunk() {

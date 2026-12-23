@@ -1076,9 +1076,27 @@ mod imp {
         "fuse.davfs2", "9p", "afs", "ceph", "glusterfs", "fuse.glusterfs",
     ];
 
-    struct Mount {
-        point: PathBuf,
-        fstype: String,
+    pub(super) struct Mount {
+        pub(super) point: PathBuf,
+        pub(super) fstype: String,
+    }
+
+    /// How long a mount-table snapshot is reused for hot paths such as
+    /// `is_network` (hover, refresh). Short enough to notice a new share.
+    const MOUNT_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    static MOUNT_CACHE: std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<Vec<Mount>>)>> =
+        std::sync::Mutex::new(None);
+
+    fn cached_mounts() -> std::sync::Arc<Vec<Mount>> {
+        let mut guard = MOUNT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, table)) = &*guard
+            && at.elapsed() < MOUNT_TTL
+        {
+            return table.clone();
+        }
+        let table = std::sync::Arc::new(mounts());
+        *guard = Some((std::time::Instant::now(), table.clone()));
+        table
     }
 
     /// /proc/mounts escapes space, tab, newline and backslash as \NNN octal.
@@ -1111,30 +1129,26 @@ mod imp {
             .collect()
     }
 
+    /// Longest-prefix mount lookup, purely lexical: no stat or canonicalize,
+    /// so a dead network mount can never block the UI thread.
+    pub(super) fn in_network(table: &[Mount], path: &Path) -> bool {
+        table
+            .iter()
+            .filter(|m| path.starts_with(&m.point))
+            .max_by_key(|m| m.point.as_os_str().len())
+            .is_some_and(|m| NET_FS.contains(&m.fstype.as_str()))
+    }
+
     /// True when any of `paths` (absolute, compared lexically against one
     /// read of the mount table) lies on a network filesystem.
     pub fn any_network(paths: &[&Path]) -> bool {
-        let table = mounts();
-        paths.iter().any(|p| {
-            table
-                .iter()
-                .filter(|m| p.starts_with(&m.point))
-                .max_by_key(|m| m.point.as_os_str().len())
-                .is_some_and(|m| NET_FS.contains(&m.fstype.as_str()))
-        })
+        let table = cached_mounts();
+        paths.iter().any(|p| in_network(&table, p))
     }
 
     /// True when the longest matching mount of `path` is a network filesystem.
     pub fn is_network(path: &Path) -> bool {
-        let path = std::fs::canonicalize(path)
-            .ok()
-            .or_else(|| path.parent().and_then(|p| std::fs::canonicalize(p).ok()))
-            .unwrap_or_else(|| path.to_path_buf());
-        mounts()
-            .into_iter()
-            .filter(|m| path.starts_with(&m.point))
-            .max_by_key(|m| m.point.as_os_str().len())
-            .is_some_and(|m| NET_FS.contains(&m.fstype.as_str()))
+        in_network(&cached_mounts(), path)
     }
 
     /// GVFS (GNOME/GTK) exposes phones, cameras and network shares opened in
@@ -1807,6 +1821,23 @@ mod tests {
     fn names() {
         assert_eq!(display_name(Path::new("/")), "/");
         assert_eq!(display_name(Path::new("/home/user")), "user");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn network_mount_lookup_is_lexical_and_never_canonicalizes() {
+        use super::imp::{Mount, in_network};
+        let table = vec![
+            Mount { point: PathBuf::from("/"), fstype: "ext4".into() },
+            Mount { point: PathBuf::from("/mnt/nas"), fstype: "nfs4".into() },
+            Mount { point: PathBuf::from("/mnt/nas/local"), fstype: "ext4".into() },
+        ];
+        assert!(in_network(&table, Path::new("/mnt/nas/share/file.txt")));
+        assert!(in_network(&table, Path::new("/mnt/nas")));
+        assert!(!in_network(&table, Path::new("/mnt/nas/local/file.txt")));
+        assert!(!in_network(&table, Path::new("/home/user/file.txt")));
+        // A path that does not exist cannot cause a blocking stat/canonicalize.
+        assert!(in_network(&table, Path::new("/mnt/nas/offline/still/network")));
     }
 }
 

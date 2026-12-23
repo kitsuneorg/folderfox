@@ -208,29 +208,64 @@ pub fn load_profiles() -> CloudProfiles {
     profiles
 }
 
+/// What to do with the secret of one account when `clouds.json` is written.
+#[derive(Debug, PartialEq, Eq)]
+enum SecretOnDisk {
+    /// The keychain took it: write this token.
+    Token(String),
+    /// Write again what the file already holds for the account.
+    Keep(String),
+    /// Nothing can be written: the secret lasts until the program is closed.
+    SessionOnly,
+}
+
+/// `stored` is what `clouds.json` holds for the account now. It is dropped only
+/// for a new token, never because the keychain did not answer: the password is
+/// still in there, and without the reference it could not be found again.
+fn secret_on_disk(
+    secret: &str,
+    stored: Option<&str>,
+    protect: impl FnOnce(&str) -> Result<String, String>,
+) -> SecretOnDisk {
+    let stored = stored.filter(|s| !s.is_empty());
+    // No password in memory: it could not be read, or there is none. The
+    // window cannot empty the password of an account, only remove the account.
+    if secret.is_empty() {
+        return stored.map_or(SecretOnDisk::Token(String::new()), |s| SecretOnDisk::Keep(s.to_string()));
+    }
+    match (protect(secret), stored) {
+        (Ok(token), _) => SecretOnDisk::Token(token),
+        // Nor can it change one, so what is stored still fits.
+        (Err(_), Some(s)) => SecretOnDisk::Keep(s.to_string()),
+        (Err(_), None) => SecretOnDisk::SessionOnly,
+    }
+}
+
 /// Writes `clouds.json`. Secrets are stored only through the system keychain;
-/// when that fails the secret is kept in memory for this session and NOT
-/// written to disk. Returns the names of profiles whose secret was not saved,
-/// or the error when `clouds.json` could not be written.
+/// when that fails, an account keeps the reference it already has, and the
+/// secret of a new one is kept in memory for this session and NOT written to
+/// disk. Returns the names of profiles whose secret was not saved, or the
+/// error when `clouds.json` could not be written. Blocks (keychain + disk).
 fn save_profiles(p: &CloudProfiles) -> Result<Vec<String>, String> {
     let mut unsaved = Vec::new();
     let mut to_save = p.clone();
-    let stored = load_profiles_light();
+    // Read again: the cached list may miss what another window has saved.
+    let stored: CloudProfiles = profiles_file().map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
     for prof in &mut to_save.profiles {
-        // A locked secret was never read: keep what is stored for it as is.
-        if prof.secret.is_empty()
-            && is_locked(&prof.id)
-            && let Some(old) = stored.find(&prof.id)
-        {
-            prof.secret = old.secret.clone();
-            continue;
-        }
-        match protect_for_disk(&prof.id, &prof.secret) {
-            Ok(token) => {
+        let old = stored.find(&prof.id).map(|o| o.secret.as_str());
+        match secret_on_disk(&prof.secret, old, |secret| protect_for_disk(&prof.id, secret)) {
+            SecretOnDisk::Token(token) => {
                 session_secret_clear(&prof.id);
                 prof.secret = token;
             }
-            Err(_) => {
+            SecretOnDisk::Keep(old) => {
+                // Still usable while the keychain is away.
+                if !prof.secret.is_empty() {
+                    session_secret_set(&prof.id, &prof.secret);
+                }
+                prof.secret = old;
+            }
+            SecretOnDisk::SessionOnly => {
                 session_secret_set(&prof.id, &prof.secret);
                 prof.secret = String::new();
                 unsaved.push(prof.name.clone());
@@ -693,6 +728,8 @@ pub fn ask_host_key(req: crate::cloud_vfs::HostKeyRequest, window: &mut Window, 
             .title(tr("Доверять ключу SFTP-сервера?"))
             .w(crate::ui::s(520.))
             .child(body.clone())
+            // The question can come up while the user is typing elsewhere.
+            .on_ok(|_, _, _| false)
             .on_cancel({
                 let no = no.clone();
                 move |_, _, _| {
@@ -724,6 +761,30 @@ pub fn ask_host_key(req: crate::cloud_vfs::HostKeyRequest, window: &mut Window, 
                     })),
             )
     });
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn a_silent_keychain_does_not_wipe_stored_secrets() {
+        let down = |_: &str| Err("keychain is locked".to_string());
+        let up = |_: &str| Ok("secret-tool:a".to_string());
+        let kept = SecretOnDisk::Keep("secret-tool:a".into());
+        // The password was read earlier, but cannot be stored again now.
+        assert_eq!(secret_on_disk("pw", Some("secret-tool:a"), down), kept);
+        // It could not be read, whether or not the keychain answers by now.
+        assert_eq!(secret_on_disk("", Some("secret-tool:a"), down), kept);
+        assert_eq!(secret_on_disk("", Some("secret-tool:a"), up), kept);
+        // A new account has nothing stored; its password never goes to the file.
+        assert_eq!(secret_on_disk("pw", None, down), SecretOnDisk::SessionOnly);
+        assert_eq!(secret_on_disk("pw", Some(""), down), SecretOnDisk::SessionOnly);
+        assert_eq!(secret_on_disk("pw", None, up), SecretOnDisk::Token("secret-tool:a".into()));
+        // An account without a password stays without one.
+        assert_eq!(secret_on_disk("", None, down), SecretOnDisk::Token(String::new()));
+    }
 }
 
 #[cfg(test)]

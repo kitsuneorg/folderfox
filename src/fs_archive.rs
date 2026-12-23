@@ -191,26 +191,113 @@ pub fn single_line_name(s: &str) -> String {
     out
 }
 
-fn safe_archive_rel(s: &str) -> Option<&Path> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipReason {
+    Symlink,
+    TooDeep,
+    Unreadable,
+    Special,
+    Rejected,
+}
+
+/// Counts entries skipped by packing or extraction so an operation can fail
+/// explicitly instead of reporting success after silently losing items.
+#[derive(Default)]
+struct SkipCounts {
+    symlinks: std::cell::Cell<usize>,
+    too_deep: std::cell::Cell<usize>,
+    unreadable: std::cell::Cell<usize>,
+    special: std::cell::Cell<usize>,
+    rejected: std::cell::Cell<usize>,
+}
+
+impl SkipCounts {
+    fn note(&self, reason: SkipReason) {
+        let cell = match reason {
+            SkipReason::Symlink => &self.symlinks,
+            SkipReason::TooDeep => &self.too_deep,
+            SkipReason::Unreadable => &self.unreadable,
+            SkipReason::Special => &self.special,
+            SkipReason::Rejected => &self.rejected,
+        };
+        cell.set(cell.get() + 1);
+    }
+
+    fn total(&self) -> usize {
+        self.symlinks.get()
+            + self.too_deep.get()
+            + self.unreadable.get()
+            + self.special.get()
+            + self.rejected.get()
+    }
+
+    fn reasons(&self) -> String {
+        let parts: Vec<(usize, &str)> = [
+            (self.symlinks.get(), tr("символические ссылки")),
+            (self.too_deep.get(), tr("слишком глубокая вложенность")),
+            (self.unreadable.get(), tr("нечитаемые элементы")),
+            (self.special.get(), tr("специальные файлы")),
+            (self.rejected.get(), tr("недопустимые имена")),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| (n, label))
+        .collect();
+        parts
+            .into_iter()
+            .map(|(n, label)| format!("{label}: {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn pack_error(&self) -> Option<String> {
+        let total = self.total();
+        (total > 0).then(|| {
+            trf(
+                "Не удалось добавить в архив; пропущено элементов: {} ({})",
+                &[&total, &self.reasons()],
+            )
+        })
+    }
+
+    fn unpack_error(&self) -> Option<String> {
+        let total = self.total();
+        (total > 0).then(|| {
+            trf(
+                "Не удалось распаковать архив; пропущено элементов: {} ({})",
+                &[&total, &self.reasons()],
+            )
+        })
+    }
+}
+
+/// Why an archive path cannot be safely extracted (or packed under that name).
+fn unsafe_reason(s: &str) -> Option<SkipReason> {
     if s.is_empty() || s.contains('\0') {
-        return None;
+        return Some(SkipReason::Rejected);
     }
     let rel = Path::new(s);
     let mut depth = 0usize;
     for c in rel.components() {
         let Component::Normal(os) = c else {
-            return None;
+            return Some(SkipReason::Rejected);
         };
-        let seg = os.to_str()?;
+        let Some(seg) = os.to_str() else {
+            return Some(SkipReason::Rejected);
+        };
         if !folderfox_archive::is_safe_component(seg) {
-            return None;
+            return Some(SkipReason::Rejected);
         }
         depth += 1;
         if depth > folderfox_archive::MAX_ARCHIVE_DEPTH {
-            return None;
+            return Some(SkipReason::TooDeep);
         }
     }
-    (depth > 0).then_some(rel)
+    (depth == 0).then_some(SkipReason::Rejected)
+}
+
+fn safe_archive_rel(s: &str) -> Option<&Path> {
+    unsafe_reason(s).is_none().then(|| Path::new(s))
 }
 
 fn index(arc: &Path) -> Result<Index, String> {
@@ -429,9 +516,18 @@ fn extract_limited_observed(
     if !crate::util::path_starts_with(&target, dest) {
         return Err(tr("недопустимое имя в архиве").into());
     }
-    let wanted = |p: &str| {
-        let p = clean(p);
-        (safe_archive_rel(&p).is_some() && (p == inner || p.starts_with(&format!("{inner}/")))).then_some(p)
+    let skipped = SkipCounts::default();
+    let prefix = format!("{inner}/");
+    let wanted = |raw: &str| {
+        let p = clean(raw);
+        if !(p == inner || p.starts_with(&prefix)) {
+            return None;
+        }
+        if let Some(why) = unsafe_reason(&p) {
+            skipped.note(why);
+            return None;
+        }
+        Some(p)
     };
     unpack_with_password(
         arc,
@@ -444,6 +540,9 @@ fn extract_limited_observed(
         obs,
         None,
     )?;
+    if let Some(err) = skipped.unpack_error() {
+        return Err(err);
+    }
     Ok(target)
 }
 
@@ -827,9 +926,19 @@ fn extract_all_with_resolver(
         _ => {}
     }
     let motw = folderfox_archive::read_motw(arc);
-    let wanted = |p: &str| {
-        let c = clean(p);
-        safe_archive_rel(&c).is_some().then_some(c)
+    let skip_counts = SkipCounts::default();
+    let wanted = |raw: &str| {
+        let c = clean(raw);
+        // Tar archives often contain a "." / "./" root entry; it carries no
+        // data and is not a skipped item.
+        if c.is_empty() && matches!(raw.trim_matches('/'), "" | "." | "./") {
+            return None;
+        }
+        if let Some(why) = unsafe_reason(&c) {
+            skip_counts.note(why);
+            return None;
+        }
+        Some(c)
     };
     if subfolder {
         // Extract smartly: if every entry in the archive lives under one single
@@ -871,6 +980,9 @@ fn extract_all_with_resolver(
         ) {
             drop_if_password_error(&e, &target);
             return Err(e);
+        }
+        if let Some(err) = skip_counts.unpack_error() {
+            return Err(err);
         }
         if let Some(r) = resolver {
             if r.is_cancelled() {
@@ -955,6 +1067,9 @@ fn extract_all_with_resolver(
         resolver,
     ) {
         Ok(()) => {
+            if let Some(err) = skip_counts.unpack_error() {
+                return Err(err);
+            }
             if let Some(r) = resolver {
                 if r.is_cancelled() {
                     return Err(folderfox_archive::CANCELLED.into());
@@ -1178,7 +1293,8 @@ pub fn tree_totals(sources: &[PathBuf]) -> (u64, u64) {
     let mut plan = Vec::new();
     for src in sources {
         // Unreadable items fail later with a proper error; here they count as nothing.
-        let _ = collect(src, "x", &mut plan, 0);
+        let skipped = SkipCounts::default();
+        let _ = collect(src, "x", &mut plan, 0, &skipped);
     }
     plan.iter()
         .filter(|(_, name)| !name.ends_with('/'))
@@ -1239,17 +1355,21 @@ fn plan_of(
 ) -> Result<(Vec<(PathBuf, String)>, Vec<String>), String> {
     let mut plan: Vec<(PathBuf, String)> = Vec::new();
     let mut tops: Vec<String> = Vec::new();
+    let skipped = SkipCounts::default();
     for src in sources {
         let name = src.file_name().ok_or_else(|| tr("не архив").to_string())?.to_string_lossy().into_owned();
         let target = free_inner(taken, base, &name);
         let first = plan.len();
-        collect(src, &target, &mut plan, 0)?;
+        collect(src, &target, &mut plan, 0, &skipped)?;
         for (_, n) in &plan[first..] {
             taken.insert(n.trim_end_matches('/').to_string());
         }
         if plan.len() > first {
             tops.push(target);
         }
+    }
+    if let Some(err) = skipped.pack_error() {
+        return Err(err);
     }
     Ok((plan, tops))
 }
@@ -1371,6 +1491,22 @@ fn add_sevenz(
         return Err(folderfox_archive::CANCELLED.into());
     }
     let existing = if arc.exists() {
+        let raw = folderfox_archive::sevenz::list(arc).map_err(|e| {
+            if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e }
+        })?;
+        let skipped = SkipCounts::default();
+        for item in &raw {
+            let rel = clean(&item.path);
+            if rel.is_empty() || matches!(rel.as_str(), "." | "./") {
+                continue;
+            }
+            if let Some(why) = unsafe_reason(&rel) {
+                skipped.note(why);
+            }
+        }
+        if let Some(err) = skipped.unpack_error() {
+            return Err(err);
+        }
         Some(index(arc).map_err(|e| {
             if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e }
         })?)
@@ -1392,9 +1528,14 @@ fn add_sevenz(
             if obs.cancelled() {
                 return Err(folderfox_archive::CANCELLED.into());
             }
-            let wanted = |p: &str| {
-                let c = clean(p);
-                safe_archive_rel(&c).is_some().then_some(c)
+            let unpack_skipped = SkipCounts::default();
+            let wanted = |raw: &str| {
+                let c = clean(raw);
+                if let Some(why) = unsafe_reason(&c) {
+                    unpack_skipped.note(why);
+                    return None;
+                }
+                Some(c)
             };
             let place = |p: &str| safe_rel(p).map(|r| staging.join(r));
             unpack_with_password(
@@ -1409,15 +1550,25 @@ fn add_sevenz(
                 None,
             )
             .map_err(|e| if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e })?;
+            if let Some(err) = unpack_skipped.unpack_error() {
+                return Err(err);
+            }
             for item in items.iter() {
                 let rel = item.path.trim_end_matches('/');
-                let Some(rel_path) = safe_rel(rel) else { continue };
+                let rel_path = safe_rel(rel).ok_or_else(|| {
+                    trf("В 7z-архиве найдено недопустимое имя записи: {}", &[&rel])
+                })?;
                 let staged = staging.join(rel_path);
                 if item.is_dir {
-                    let _ = std::fs::create_dir_all(&staged);
+                    std::fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
                     plan.push((staged, format!("{rel}/")));
                 } else if staged.is_file() {
                     plan.push((staged, rel.to_string()));
+                } else {
+                    return Err(trf(
+                        "Не удалось сохранить запись «{}» при пересборке 7z-архива",
+                        &[&rel],
+                    ));
                 }
             }
         }
@@ -1442,8 +1593,22 @@ fn add_sevenz(
         };
         let tmp = part_of(arc, "part");
         let packing = folderfox_archive::sevenz::Packing { level: level.number(), dict: None, password };
-        let created = folderfox_archive::sevenz::create_observed(&tmp, &plan, packing, &progress);
-        replace_archive(arc, created)?;
+        let created = folderfox_archive::sevenz::create_observed(&tmp, &plan, packing, &progress)?;
+        let verified = folderfox_archive::sevenz::list(&created).and_then(|listed| {
+            if listed.len() == plan.len() {
+                Ok(())
+            } else {
+                Err(trf(
+                    "Пересобранный 7z-архив неполный: записей {}, ожидалось {}",
+                    &[&listed.len(), &plan.len()],
+                ))
+            }
+        });
+        if let Err(e) = verified {
+            let _ = std::fs::remove_file(&created);
+            return Err(e);
+        }
+        replace_archive(arc, Ok(created))?;
         Ok(new_tops)
     })();
     let _ = std::fs::remove_dir_all(&staging);
@@ -1640,7 +1805,20 @@ fn rewrite_sevenz(
             return Err(folderfox_archive::CANCELLED.into());
         }
         let packing = folderfox_archive::sevenz::Packing { level: Level::Normal.number(), dict: None, password: None };
-        folderfox_archive::sevenz::create_observed(tmp, &plan, packing, obs)
+        let created = folderfox_archive::sevenz::create_observed(tmp, &plan, packing, obs)?;
+        let listed = folderfox_archive::sevenz::list(&created);
+        let ok = listed.as_ref().is_ok_and(|items| items.len() == plan.len());
+        if !ok {
+            let _ = std::fs::remove_file(&created);
+            return Err(match listed {
+                Ok(items) => trf(
+                    "Пересобранный 7z-архив неполный: записей {}, ожидалось {}",
+                    &[&items.len(), &plan.len()],
+                ),
+                Err(e) => trf("Не удалось проверить пересобранный 7z-архив: {}", &[&e]),
+            });
+        }
+        Ok(created)
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
@@ -2035,28 +2213,46 @@ fn free_inner(taken: &BTreeSet<String>, base: &str, name: &str) -> String {
 
 /// Walks `src` into `plan`. Symlinks (to files or folders) are never followed
 /// so creating an archive cannot silently exfiltrate target files outside the tree.
-fn collect(src: &Path, name: &str, plan: &mut Vec<(PathBuf, String)>, depth: usize) -> Result<(), String> {
+/// Anything that cannot be added is recorded in `skipped` and fails the pack.
+fn collect(
+    src: &Path,
+    name: &str,
+    plan: &mut Vec<(PathBuf, String)>,
+    depth: usize,
+    skipped: &SkipCounts,
+) -> Result<(), String> {
     if depth > 64 {
+        skipped.note(SkipReason::TooDeep);
         return Ok(());
     }
     let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
     if meta.file_type().is_symlink() {
+        skipped.note(SkipReason::Symlink);
+        return Ok(());
+    }
+    if let Some(why) = unsafe_reason(name) {
+        skipped.note(why);
         return Ok(());
     }
     if meta.is_dir() {
         plan.push((src.to_path_buf(), format!("{name}/")));
-        let mut kids: Vec<PathBuf> = std::fs::read_dir(src)
-            .map_err(|e| format!("{}: {e}", src.display()))?
-            .flatten()
-            .map(|e| e.path())
-            .collect();
+        let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let mut kids: Vec<PathBuf> = Vec::new();
+        for ent in rd {
+            match ent {
+                Ok(e) => kids.push(e.path()),
+                Err(_) => skipped.note(SkipReason::Unreadable),
+            }
+        }
         kids.sort();
         for kid in kids {
             let kid_name = kid.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            collect(&kid, &format!("{name}/{kid_name}"), plan, depth + 1)?;
+            collect(&kid, &format!("{name}/{kid_name}"), plan, depth + 1, skipped)?;
         }
     } else if meta.is_file() {
         plan.push((src.to_path_buf(), name.to_string()));
+    } else {
+        skipped.note(SkipReason::Special);
     }
     Ok(())
 }
@@ -2341,12 +2537,17 @@ mod tests {
     fn traversal_and_drive_paths_are_rejected() {
         assert!(safe_archive_rel("../evil.txt").is_none());
         assert!(safe_archive_rel("a/../../evil.txt").is_none());
-        assert!(safe_archive_rel("foo.txt:ads").is_none());
-        assert!(safe_archive_rel("dir/CON.txt").is_none());
         assert!(safe_archive_rel("a/\0b.txt").is_none());
         if cfg!(windows) {
+            assert!(safe_archive_rel("foo.txt:ads").is_none());
+            assert!(safe_archive_rel("dir/CON.txt").is_none());
             assert!(safe_archive_rel("C:evil.txt").is_none());
             assert!(safe_archive_rel("C:/evil.txt").is_none());
+        } else {
+            // Colon and Windows device names are ordinary Unix file names.
+            assert_eq!(safe_archive_rel("log 12:30.txt"), Some(Path::new("log 12:30.txt")));
+            assert_eq!(safe_archive_rel("foo.txt:ads"), Some(Path::new("foo.txt:ads")));
+            assert_eq!(safe_archive_rel("dir/CON.txt"), Some(Path::new("dir/CON.txt")));
         }
         let dir = scratch("zipslip");
         let zip_path = dir.join("slip.zip");
@@ -2363,11 +2564,135 @@ mod tests {
         assert_eq!(root[0].name, "safe.txt");
         let out_dir = dir.join("out");
         std::fs::create_dir_all(&out_dir).unwrap();
-        extract_all(&zip_path, &out_dir, false).unwrap();
-        assert_eq!(std::fs::read_to_string(out_dir.join("safe.txt")).unwrap(), "ok");
+        // Extraction must report the rejected entries instead of silent success.
+        let err = extract_all(&zip_path, &out_dir, false).unwrap_err();
+        assert!(err.contains("пропущено"), "{err}");
         assert!(!outside.exists());
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unpack_reports_depth_skips() {
+        let dir = scratch("deep-skip");
+        let zip_path = dir.join("deep.zip");
+        let deep = format!("{}/file.txt", vec!["a"; folderfox_archive::MAX_ARCHIVE_DEPTH + 2].join("/"));
+        folderfox_archive::zip_arc::write_memory_entries(&zip_path, &[(deep.as_str(), b"x"), ("ok.txt", b"ok")]).unwrap();
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let err = extract_all(&zip_path, &out, false).unwrap_err();
+        assert!(err.contains("вложенность"), "{err}");
+        assert_eq!(std::fs::read_to_string(out.join("ok.txt")).unwrap(), "ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpack_reports_tar_symlink_skips() {
+        let dir = scratch("tar-skip");
+        let arc = dir.join("links.tar");
+        {
+            let mut b = tar::Builder::new(std::fs::File::create(&arc).unwrap());
+            let data = b"payload";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "ok.txt", &data[..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "link", "ok.txt").unwrap();
+            b.into_inner().unwrap();
+        }
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let err = extract_all(&arc, &out, false).unwrap_err();
+        assert!(err.contains("пропущено"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_reports_skipped_symlinks_and_deep_items() {
+        let dir = scratch("pack-skip");
+        // A source folder with a symlink must not silently create an archive
+        // missing that item.
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("ok.txt"), "ok").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src.join("ok.txt"), src.join("link.txt")).unwrap();
+            let arc = dir.join("links.zip");
+            let err = create(&arc, &[src.clone()], Level::Fast).unwrap_err();
+            assert!(err.contains("пропущено"), "{err}");
+            assert!(!arc.exists());
+        }
+        // Depth beyond 64 is reported, not truncated.
+        let mut deep = dir.join("deep");
+        for i in 0..(folderfox_archive::MAX_ARCHIVE_DEPTH + 2) {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("leaf.txt"), "leaf").unwrap();
+        let arc = dir.join("deep.tar");
+        let err = create(&arc, &[dir.join("deep")], Level::Fast).unwrap_err();
+        assert!(err.contains("вложенность"), "{err}");
+        assert!(!arc.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colon_names_roundtrip_on_unix_and_7z_add_keeps_them() {
+        let dir = scratch("colon-name");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let name = if cfg!(windows) { "safe.txt" } else { "log 12:30.txt" };
+        std::fs::write(src.join(name), "colons").unwrap();
+        for ext in ["zip", "tar.gz", "7z"] {
+            let arc = dir.join(format!("c.{ext}"));
+            create(&arc, &[src.join(name)], Level::Fast).unwrap();
+            let names: Vec<String> = index(&arc).unwrap().iter().map(|i| i.path.clone()).collect();
+            assert!(names.contains(&name.to_string()), "{ext}: {names:?}");
+            let out = dir.join(format!("out-{ext}"));
+            std::fs::create_dir_all(&out).unwrap();
+            extract_all(&arc, &out, false).unwrap();
+            assert_eq!(std::fs::read_to_string(out.join(name)).unwrap(), "colons", "{ext}");
+        }
+        // Adding to an existing 7z must keep a colon-named entry.
+        let arc = dir.join("c.7z");
+        let extra = dir.join("extra.txt");
+        std::fs::write(&extra, "extra").unwrap();
+        add(&arc, "", &[extra]).unwrap();
+        let names: Vec<String> = index(&arc).unwrap().iter().map(|i| i.path.clone()).collect();
+        assert!(names.contains(&name.to_string()) && names.contains(&"extra.txt".to_string()), "{names:?}");
+        let got = contents(&arc);
+        assert_eq!(got.get(name).map(Vec::as_slice), Some(&b"colons"[..]));
+        assert_eq!(got.get("extra.txt").map(Vec::as_slice), Some(&b"extra"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_to_7z_with_unusual_name_errors_and_keeps_original() {
+        let dir = scratch("7z-unsafe-add");
+        let good = dir.join("good.txt");
+        let weird = dir.join("weird.txt");
+        let extra = dir.join("extra.txt");
+        std::fs::write(&good, "good").unwrap();
+        std::fs::write(&weird, "weird").unwrap();
+        std::fs::write(&extra, "extra").unwrap();
+        let arc = dir.join("raw.7z");
+        let plan = vec![(good.clone(), "good.txt".to_string()), (weird.clone(), "../evil.txt".to_string())];
+        let packing = folderfox_archive::sevenz::Packing { level: 1, dict: None, password: None };
+        let created = folderfox_archive::sevenz::create_observed(&arc, &plan, packing, &NoObserver).unwrap();
+        assert_eq!(created, arc);
+        let before = std::fs::read(&arc).unwrap();
+        let err = add(&arc, "", &[extra]).unwrap_err();
+        assert!(err.contains("пропущено") || err.contains("недопустим"), "{err}");
+        assert_eq!(std::fs::read(&arc).unwrap(), before, "original archive must stay untouched");
+        let leftovers: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(leftovers.len(), 4, "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3079,7 +3404,8 @@ mod tests {
         assert!(index(&zip).unwrap().iter().all(|i| !i.path.contains("..")));
         let out = dir.join("out");
         std::fs::create_dir_all(&out).unwrap();
-        extract(&zip, "d", &out).unwrap();
+        let err = extract(&zip, "d", &out).unwrap_err();
+        assert!(err.contains("пропущено"), "{err}");
         assert!(!dir.join("evil.txt").exists() && !out.join("evil.txt").exists());
         remove_observed(&zip, &["d".into()], &NoObserver).unwrap();
         let names: Vec<String> = folderfox_archive::zip_arc::list(&zip).unwrap().into_iter().map(|i| i.path).collect();

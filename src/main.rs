@@ -429,17 +429,23 @@ fn redact_home_with(text: &str, home: &str, replacement: &str) -> String {
 }
 
 /// Replaces `prefix` when it appears as a whole path prefix (not inside a
-/// longer name such as `/home/alice2`).
+/// longer name such as `/home/alice2`). Windows paths match ASCII-insensitively.
 fn redact_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
     if prefix.is_empty() {
         return text.to_string();
     }
+    let case_insensitive = cfg!(windows) || prefix.contains('\\');
     let bytes = text.as_bytes();
     let pbytes = prefix.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(pbytes) {
+        let matched = if case_insensitive {
+            text.get(i..i + prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        } else {
+            bytes[i..].starts_with(pbytes)
+        };
+        if matched {
             let before = text[..i].chars().next_back();
             let after = text[i + prefix.len()..].chars().next();
             let before_ok = before.is_none_or(|c| !c.is_alphanumeric() && c != '_');
@@ -651,6 +657,11 @@ mod tests {
         assert_eq!(
             redact_home_with(r#"at "C:\\Users\\Alice""#, r"C:\Users\Alice", "%USERPROFILE%"),
             r#"at "%USERPROFILE%""#
+        );
+        // Lowercased Windows paths (e.g. index keys) are also redacted.
+        assert_eq!(
+            redact_home_with(r"open c:\users\alice\docs\a.txt", r"C:\Users\Alice", "%USERPROFILE%"),
+            r"open %USERPROFILE%\docs\a.txt"
         );
         // A longer user name or unrelated folder is left alone.
         assert_eq!(redact_path_prefix("at /home/alice2/x", "/home/alice", "~"), "at /home/alice2/x");

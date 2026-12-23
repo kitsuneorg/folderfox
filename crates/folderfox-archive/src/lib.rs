@@ -315,27 +315,38 @@ pub const MAX_ARCHIVE_DEPTH: usize = 64;
 
 /// Returns `true` if `seg` is a safe single path component for archive extraction:
 /// rejects empty segments, `.`/`..` (also with trailing spaces/dots that Windows
-/// strips), NUL bytes, colons (Windows drive letters & NTFS ADS), trailing dots
-/// or spaces on Windows, and Windows reserved device names (`CON`, `PRN`, `AUX`,
-/// `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+/// strips), and NUL bytes everywhere. On Windows it also rejects illegal
+/// characters (`:`, `<`, `>`, `"`, `|`, `?`, `*`, control characters), trailing
+/// dots or spaces, and reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`–`COM9`, `LPT1`–`LPT9`). On Unix those are ordinary file name bytes
+/// (`log 12:30.txt` is a valid Unix name).
 pub fn is_safe_component(seg: &str) -> bool {
-    if seg.is_empty() || seg.contains('\0') || seg.contains(':') {
+    if seg.is_empty() || seg.contains('\0') {
         return false;
     }
     let trimmed = seg.trim_end_matches([' ', '.']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return false;
     }
-    if cfg!(windows) && seg.ends_with([' ', '.']) {
-        return false;
+    if cfg!(windows) {
+        if seg.ends_with([' ', '.'])
+            || seg.chars().any(|c| {
+                matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20
+            })
+        {
+            return false;
+        }
+        let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0');
+        if reserved {
+            return false;
+        }
     }
-    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0');
-    !reserved
+    true
 }
 
 /// Validates an archive entry path to prevent Zip-Slip / directory traversal,
@@ -610,15 +621,29 @@ mod tests {
         assert_eq!(safe_rel("../evil.exe"), None);
         assert_eq!(safe_rel("/etc/passwd"), Some(PathBuf::from("etc/passwd")));
         assert_eq!(safe_rel("a/../../b"), None);
-        // NTFS ADS, drive-relative, NUL, Windows reserved names, excessive nesting.
-        assert_eq!(safe_rel("foo.txt:stream"), None);
-        assert_eq!(safe_rel("C:evil.txt"), None);
         assert_eq!(safe_rel("a/\0b.txt"), None);
-        assert_eq!(safe_rel("dir/CON.txt"), None);
-        assert_eq!(safe_rel("dir/nul"), None);
-        assert_eq!(safe_rel("dir/COM1"), None);
         let deep = vec!["a"; MAX_ARCHIVE_DEPTH + 1].join("/");
         assert_eq!(safe_rel(&deep), None);
+        if cfg!(windows) {
+            // NTFS ADS, drive-relative, Windows reserved names.
+            assert_eq!(safe_rel("foo.txt:stream"), None);
+            assert_eq!(safe_rel("C:evil.txt"), None);
+            assert_eq!(safe_rel("dir/CON.txt"), None);
+            assert_eq!(safe_rel("dir/nul"), None);
+            assert_eq!(safe_rel("dir/COM1"), None);
+            for bad in ["a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "a\nb"] {
+                assert_eq!(safe_rel(bad), None, "{bad:?}");
+            }
+        } else {
+            // Unix file names may contain colons and reserved device words.
+            assert_eq!(safe_rel("foo.txt:stream"), Some(PathBuf::from("foo.txt:stream")));
+            assert_eq!(safe_rel("log 12:30.txt"), Some(PathBuf::from("log 12:30.txt")));
+            assert_eq!(safe_rel("C:evil.txt"), Some(PathBuf::from("C:evil.txt")));
+            assert_eq!(safe_rel("dir/CON.txt"), Some(PathBuf::from("dir/CON.txt")));
+            assert_eq!(safe_rel("dir/nul"), Some(PathBuf::from("dir/nul")));
+            assert_eq!(safe_rel("dir/COM1"), Some(PathBuf::from("dir/COM1")));
+            assert_eq!(safe_rel("a<b>c|d?e*f"), Some(PathBuf::from("a<b>c|d?e*f")));
+        }
     }
 
     #[test]

@@ -383,8 +383,16 @@ fn resized_size(
     clamp_resizable_size(size(px(w), px(h)), min, max)
 }
 
+/// The UI kit closes a dialog on Enter unless told otherwise, which throws away
+/// whatever was typed into it. Ours stay open: a dialog where Enter means
+/// something sets its own `on_ok`, which replaces this one.
+fn enter_keeps_open(dialog: gpui_kit::component::dialog::Dialog) -> gpui_kit::component::dialog::Dialog {
+    dialog.on_ok(|_, _, _| false)
+}
+
 pub trait CenteredDialog {
     /// Its id closes exactly this dialog later, whatever opened above it.
+    /// Enter does not close it unless `build` sets an `on_ok`.
     fn open_centered<F>(&mut self, cx: &mut App, build: F) -> gpui_kit::component::dialog::DialogId
     where
         F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static;
@@ -562,7 +570,7 @@ impl CenteredDialog for Window {
         F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static,
     {
         use gpui_kit::component::WindowExt as _;
-        self.open_dialog(cx, move |dialog, window, cx| build(dialog, window, cx).centered())
+        self.open_dialog(cx, move |dialog, window, cx| build(enter_keeps_open(dialog), window, cx).centered())
     }
 
     fn open_resizable_centered<F>(
@@ -577,7 +585,7 @@ impl CenteredDialog for Window {
         use gpui_kit::component::WindowExt as _;
         let state = Rc::new(ResizeState::new(spec));
         self.open_dialog(cx, move |dialog, window, cx| {
-            let dialog = build(dialog, window, cx);
+            let dialog = build(enter_keeps_open(dialog), window, cx);
             decorate_resizable_dialog(dialog, state.clone(), window, cx).centered()
         })
     }
@@ -629,6 +637,48 @@ mod tests {
     impl Render for DialogHost {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().size_full()
+        }
+    }
+
+    #[::gpui::test]
+    fn enter_closes_only_dialogs_that_ask_for_it(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::component::input::{Input, InputState};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| DialogHost);
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        for (resizable, own_on_ok) in [(false, false), (true, false), (false, true), (true, true)] {
+            let input = cx.update(|window, cx| {
+                let input = cx.new(|cx| InputState::new(window, cx).default_value("typed"));
+                let shown = input.clone();
+                let build = move |dialog: gpui_kit::component::dialog::Dialog, _: &mut Window, _: &mut App| {
+                    let dialog = dialog.title("Enter test").child(Input::new(&shown));
+                    if own_on_ok { dialog.on_ok(|_, _, _| true) } else { dialog }
+                };
+                if resizable {
+                    let spec = ResizableSpec::new(size(px(600.), px(500.)), size(px(400.), px(300.)));
+                    window.open_resizable_centered(cx, spec, build);
+                } else {
+                    window.open_centered(cx, build);
+                }
+                input
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            let open = cx.update(|window, cx| window.has_active_dialog(cx));
+            assert_eq!(open, !own_on_ok, "resizable: {resizable}");
+            assert_eq!(input.read_with(cx, |input, _| input.value().to_string()), "typed");
+            cx.update(|window, cx| window.close_all_dialogs(cx));
+            cx.run_until_parked();
         }
     }
 

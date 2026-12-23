@@ -646,12 +646,17 @@ impl DiskView {
         }
         let size = self.category_selected_size();
         let tab = self.tab;
+        let empty_dirs_only = matches!(tab, Tab::Cleanup(disk_cleanup::Category::Empty));
         self.cleaning = true;
         cx.spawn_in(window, async move |this, cx| {
             let plan = cx
                 .background_spawn(async move {
                     let free = fs::space_of(&root).map(|s| s.0);
-                    disk_cleanup::build_plan(&root, &paths, free)
+                    if empty_dirs_only {
+                        disk_cleanup::build_empty_plan(&root, &paths, free)
+                    } else {
+                        disk_cleanup::build_plan(&root, &paths, free)
+                    }
                 })
                 .await;
             let _ = cx.update(|window, cx| {

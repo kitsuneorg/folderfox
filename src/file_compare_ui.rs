@@ -175,6 +175,17 @@ fn sha256_hex(path: &Path) -> std::io::Result<String> {
     Ok(out)
 }
 
+fn sha256_bytes(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 fn rgba_to_render_image(mut img: image::RgbaImage) -> Arc<RenderImage> {
     for px in img.pixels_mut() {
         px.0.swap(0, 2); // RGBA -> BGRA straight alpha for GPUI
@@ -509,7 +520,10 @@ fn write_text_atomic(target: &Path, text: &str) -> std::io::Result<()> {
     }
     let (mut file, tmp) = created
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free temp file"))?;
-    let write_res = file.write_all(text.as_bytes()).and_then(|()| file.flush());
+    let write_res = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
     drop(file);
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);
@@ -518,11 +532,60 @@ fn write_text_atomic(target: &Path, text: &str) -> std::io::Result<()> {
     if let Ok(meta) = std::fs::metadata(target) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
-    if let Err(e) = std::fs::rename(&tmp, target) {
+    // Keep the previous version as a safe backup while the new file is renamed
+    // into place, then move that backup to Trash. If Trash is unavailable the
+    // hidden backup stays next to the file instead of being lost.
+    let backup = (0..1000)
+        .map(|_| {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            dir.join(format!(".folderfox-old-{}-{seq}.tmp", std::process::id()))
+        })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free backup file"))?;
+    if let Err(e) = std::fs::rename(target, &backup) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::rename(&backup, target);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let _ = crate::ops::trash_paths(std::slice::from_ref(&backup));
     Ok(())
+}
+
+/// Expected lines and content hashes of the diff snapshot a hunk was computed
+/// from, used to detect files changed before a merge is applied.
+#[derive(Clone, Debug)]
+struct HunkExpect {
+    left_sha256: Option<String>,
+    right_sha256: Option<String>,
+    left_block: Vec<String>,
+    right_block: Vec<String>,
+}
+
+fn hunk_blocks(lines: &[DiffLine], hunk: &Hunk) -> Option<(Vec<String>, Vec<String>)> {
+    let block = lines.get(hunk.start_idx..hunk.end_idx)?;
+    let mut left = Vec::with_capacity(hunk.left_count);
+    let mut right = Vec::with_capacity(hunk.right_count);
+    for line in block {
+        match line.tag {
+            DiffTag::Removed => left.push(line.text.clone()),
+            DiffTag::Added => right.push(line.text.clone()),
+            DiffTag::Equal => return None,
+        }
+    }
+    (left.len() == hunk.left_count && right.len() == hunk.right_count).then_some((left, right))
+}
+
+fn lines_match(text: &str, start: usize, expected: &[String]) -> bool {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(end) = start.checked_add(expected.len()) else { return false };
+    if end > lines.len() {
+        return false;
+    }
+    lines[start..end].iter().zip(expected).all(|(line, want)| *line == want.as_str())
 }
 
 fn copy_hunk_to_file(
@@ -530,18 +593,39 @@ fn copy_hunk_to_file(
     right_path: &Path,
     hunk: &Hunk,
     direction: HunkDirection,
+    expect: &HunkExpect,
 ) -> Result<(), String> {
+    let stale = || tr("Файл изменился во время сравнения").to_string();
     let (source_path, target_path) = match direction {
         HunkDirection::LeftToRight => (left_path, right_path),
         HunkDirection::RightToLeft => (right_path, left_path),
     };
     let source_text = read_text_for_hunk(source_path)?;
     let target_text = read_text_for_hunk(target_path)?;
+    let (left_text, right_text) = match direction {
+        HunkDirection::LeftToRight => (&source_text, &target_text),
+        HunkDirection::RightToLeft => (&target_text, &source_text),
+    };
+    if let Some(want) = &expect.left_sha256
+        && sha256_bytes(left_text.as_bytes()) != *want
+    {
+        return Err(stale());
+    }
+    if let Some(want) = &expect.right_sha256
+        && sha256_bytes(right_text.as_bytes()) != *want
+    {
+        return Err(stale());
+    }
+    if !lines_match(left_text, hunk.left_start, &expect.left_block)
+        || !lines_match(right_text, hunk.right_start, &expect.right_block)
+    {
+        return Err(stale());
+    }
     let updated = match direction {
         HunkDirection::LeftToRight => apply_hunk_left_to_right(&source_text, &target_text, hunk),
         HunkDirection::RightToLeft => apply_hunk_right_to_left(&target_text, &source_text, hunk),
     }
-    .ok_or_else(|| tr("Файл изменился во время сравнения").to_string())?;
+    .ok_or_else(stale)?;
     write_text_atomic(target_path, &updated).map_err(|e| {
         trf(
             "Не удалось записать файл {}: {}",
@@ -712,7 +796,7 @@ impl CompareFilesModal {
         if self.saving || self.closed {
             return;
         }
-        let CompareBody::Text { truncated, .. } = &self.body else {
+        let CompareBody::Text { lines, truncated, .. } = &self.body else {
             return;
         };
         if *truncated || self.identical {
@@ -720,6 +804,15 @@ impl CompareFilesModal {
         }
         let Some(hunk) = self.hunks.get(hunk_index).cloned() else {
             return;
+        };
+        let Some((left_block, right_block)) = hunk_blocks(lines, &hunk) else {
+            return;
+        };
+        let expect = HunkExpect {
+            left_sha256: self.left_meta.as_ref().and_then(|m| m.sha256.clone()),
+            right_sha256: self.right_meta.as_ref().and_then(|m| m.sha256.clone()),
+            left_block,
+            right_block,
         };
         let (left, right) = (self.left_path.clone(), self.right_path.clone());
         self.saving = true;
@@ -729,7 +822,7 @@ impl CompareFilesModal {
             let right_bg = right.clone();
             let res = cx
                 .background_spawn(async move {
-                    copy_hunk_to_file(&left_bg, &right_bg, &hunk, direction)?;
+                    copy_hunk_to_file(&left_bg, &right_bg, &hunk, direction, &expect)?;
                     Ok::<CompareResult, String>(run_compare(&left_bg, &right_bg))
                 })
                 .await;
@@ -1343,5 +1436,53 @@ mod tests {
         let updated = apply_hunk_right_to_left(crlf_left, crlf_right, &hunks[0]).unwrap();
         assert_eq!(updated, crlf_right);
         assert!(updated.contains("\r\n"));
+    }
+
+    fn expect_for(lines: &[DiffLine], hunk: &Hunk, left: &str, right: &str) -> HunkExpect {
+        let (left_block, right_block) = hunk_blocks(lines, hunk).unwrap();
+        HunkExpect {
+            left_sha256: Some(sha256_bytes(left.as_bytes())),
+            right_sha256: Some(sha256_bytes(right.as_bytes())),
+            left_block,
+            right_block,
+        }
+    }
+
+    #[test]
+    fn copy_hunk_rejects_file_changed_after_diff() {
+        let dir = std::env::temp_dir().join(format!("folderfox-hunk-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let left_path = dir.join("left.txt");
+        let right_path = dir.join("right.txt");
+        let left = "alpha\nbeta\ngamma\n";
+        let right = "alpha\nBETA\ngamma\n";
+        std::fs::write(&left_path, left).unwrap();
+        std::fs::write(&right_path, right).unwrap();
+        let (lines, _, _) = diff_lines(&["alpha", "beta", "gamma"], &["alpha", "BETA", "gamma"]);
+        let hunks = group_hunks(&lines);
+        assert_eq!(hunks.len(), 1);
+        let expect = expect_for(&lines, &hunks[0], left, right);
+
+        // Target file changes underneath before the merge is applied.
+        let changed = "completely\ndifferent\ncontents\n";
+        std::fs::write(&right_path, changed).unwrap();
+        let err = copy_hunk_to_file(&left_path, &right_path, &hunks[0], HunkDirection::LeftToRight, &expect)
+            .unwrap_err();
+        assert!(err.contains("изменился"), "{err}");
+        assert_eq!(std::fs::read_to_string(&right_path).unwrap(), changed);
+
+        // Also reject when only line-order/slice shifted even without hashes.
+        std::fs::write(&right_path, right).unwrap();
+        let mut no_hashes = expect.clone();
+        no_hashes.left_sha256 = None;
+        no_hashes.right_sha256 = None;
+        std::fs::write(&right_path, "alpha\nCHANGED\ngamma\n").unwrap();
+        let err = copy_hunk_to_file(&left_path, &right_path, &hunks[0], HunkDirection::LeftToRight, &no_hashes)
+            .unwrap_err();
+        assert!(err.contains("изменился"), "{err}");
+        assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "alpha\nCHANGED\ngamma\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -579,6 +579,13 @@ const UNSAFE_DEFAULT_MIMES: &[&str] = &[
     "application/x-sharedlib",
     "text/x-shellscript",
     "application/x-pie-executable",
+    "application/x-ms-dos-executable",
+    "application/x-msdownload",
+    "application/vnd.microsoft.portable-executable",
+    "application/vnd.appimage",
+    "application/x-appimage",
+    "text/x-python",
+    "application/x-perl",
 ];
 
 #[cfg(target_os = "linux")]
@@ -588,7 +595,7 @@ fn default_mime_allowed(mime: &str) -> bool {
     }
     let base = mime.split(';').next().unwrap_or("");
     let Some((kind, subtype)) = base.split_once('/') else { return false };
-    if kind.is_empty() || subtype.is_empty() || subtype.contains('/') {
+    if kind.is_empty() || subtype.is_empty() || subtype.contains('/') || kind.eq_ignore_ascii_case("inode") {
         return false;
     }
     !UNSAFE_DEFAULT_MIMES.iter().any(|bad| base.eq_ignore_ascii_case(bad))

@@ -80,15 +80,48 @@ fn appearance_file() -> Option<std::path::PathBuf> {
     crate::util::config_dir().map(|d| d.join("appearance.json"))
 }
 
+/// Loads `appearance.json` safely: missing -> defaults; empty/unparsable ->
+/// moved aside as `.corrupt-<ms>` and defaults; other read errors -> marked
+/// unreadable so a later save cannot overwrite the user's file with defaults.
+fn load_appearance_from(path: &std::path::Path) -> Appearance {
+    use folderfox_core::config;
+    let raw = match config::read_config_retry(path) {
+        Ok(text) => {
+            config::clear_unreadable(path);
+            Some(text)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => {
+            config::mark_unreadable(path);
+            None
+        }
+    };
+    let Some(raw) = raw else {
+        return Appearance::default().with_defaults(None);
+    };
+    if raw.trim().is_empty() {
+        if config::backup_corrupt(path).is_none() && path.is_file() {
+            config::mark_unreadable(path);
+        }
+        return Appearance::default().with_defaults(None);
+    }
+    match serde_json::from_str::<Appearance>(&raw) {
+        Ok(saved) => saved.with_defaults(Some(&raw)),
+        Err(_) => {
+            if config::backup_corrupt(path).is_none() && path.is_file() {
+                config::mark_unreadable(path);
+            }
+            Appearance::default().with_defaults(None)
+        }
+    }
+}
+
 /// Loads and applies the saved appearance; call once at start.
 pub fn init_appearance(cx: &mut App) {
     crate::themes::scan_user();
-    let raw = appearance_file().and_then(|f| std::fs::read_to_string(f).ok());
-    let saved: Appearance = raw
-        .as_deref()
-        .and_then(|t| serde_json::from_str::<Appearance>(t).ok())
-        .unwrap_or_default()
-        .with_defaults(raw.as_deref());
+    let saved = appearance_file()
+        .map(|f| load_appearance_from(&f))
+        .unwrap_or_else(|| Appearance::default().with_defaults(None));
     apply_appearance(saved, None, cx);
 }
 
@@ -811,6 +844,41 @@ mod appearance_default_tests {
         let raw = r#"{"accent":"8b5cf6"}"#;
         let a: Appearance = serde_json::from_str(raw).unwrap();
         assert_eq!(a.with_defaults(Some(raw)).accent.as_deref(), Some("8b5cf6"));
+    }
+
+    #[test]
+    fn settings_schema_unreadable_appearance_is_marked_and_never_overwritten_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("appearance.json");
+        let original = [0xff, 0xfe, 0x80];
+        std::fs::write(&file, original).unwrap();
+
+        let loaded = super::load_appearance_from(&file);
+        assert_eq!(loaded.mode, "");
+        assert_eq!(loaded.accent.as_deref(), Some("system"));
+        assert_eq!(loaded.dark_preset.as_deref(), Some("carbon"));
+        assert!(folderfox_core::config::is_unreadable(&file));
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        // Saving defaults must not clobber the unreadable file.
+        assert!(crate::util::write_json_atomic(&file, &loaded, false).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        folderfox_core::config::clear_unreadable(&file);
+    }
+
+    #[test]
+    fn settings_schema_corrupt_appearance_is_backed_up_before_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("appearance.json");
+        std::fs::write(&file, "{not json").unwrap();
+        let loaded = super::load_appearance_from(&file);
+        assert_eq!(loaded.dark_preset.as_deref(), Some("carbon"));
+        assert!(!file.exists(), "broken appearance must be moved aside");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("appearance.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
     }
 
     #[test]

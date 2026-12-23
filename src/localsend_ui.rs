@@ -123,6 +123,9 @@ fn show_offer(p: PendingOffer, cx: &mut App) {
             dialog
                 .title(tr("Входящая передача LocalSend"))
                 .w(crate::ui::s(460.))
+                // The dialog comes up while the user may be typing elsewhere:
+                // Enter must not answer for them.
+                .on_ok(|_, _, _| false)
                 .on_cancel(move |_, _, _| {
                     if !cancel_settled.replace(true) {
                         answer_offer(id, &tx_cancel, false);
@@ -393,5 +396,41 @@ impl Render for LocalSendModal {
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // gpui_kit's glob re-exports its own `test` attribute.
+    use core::prelude::v1::test;
+
+    struct Host;
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[::gpui::test]
+    fn enter_does_not_reject_an_incoming_transfer(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Host);
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let (reply, answer) = mpsc::channel();
+        let offer = PendingOffer { id: u64::MAX, alias: "Phone".into(), files: 1, bytes: 1, reply, shown: true };
+        // Not inside an update of the window: `show_offer` does that itself.
+        cx.cx.update(|cx| show_offer(offer, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert_eq!(answer.try_recv(), Err(mpsc::TryRecvError::Empty));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(answer.try_recv(), Ok(false));
     }
 }

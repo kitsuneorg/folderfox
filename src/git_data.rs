@@ -369,7 +369,8 @@ pub fn parents(dir: &Path, hash: &str) -> Vec<String> {
 /// The changes of a file: in the index, or not in it yet.
 pub fn file_patch(dir: &Path, path: &str, staged: bool) -> Result<Patch, String> {
     let path = literal(path);
-    let head: &[&str] = if staged { &["diff", "--cached"] } else { &["diff"] };
+    // With --cached git compares commits only and never looks into a submodule.
+    let head: &[&str] = if staged { &["diff", "--cached"] } else { &["diff", crate::gitcmd::IGNORE_SUBMODULES] };
     patch(dir, head, &["--", &path])
 }
 
@@ -611,7 +612,9 @@ pub fn pending(dir: &Path) -> Option<Pending> {
 
 /// The files left in conflict.
 pub fn conflicts(dir: &Path) -> Vec<String> {
-    let list = bytes(dir, &["diff", "--name-only", "--diff-filter=U", "-z"]).unwrap_or_default();
+    // A submodule in conflict itself is still listed.
+    let args = ["diff", "--name-only", "--diff-filter=U", "-z", crate::gitcmd::IGNORE_SUBMODULES];
+    let list = bytes(dir, &args).unwrap_or_default();
     list.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
 }
 
@@ -728,6 +731,16 @@ mod tests {
         let w = parse_worktrees(list);
         assert_eq!((w[0].branch.as_str(), w[0].main, w[0].locked), ("main", true, false));
         assert_eq!((w[1].path.to_str().unwrap(), w[1].branch.as_str(), w[1].main, w[1].locked), ("/r two", "", false, true));
+    }
+
+    #[test]
+    fn changes_and_conflicts_run_nothing_from_a_submodule() {
+        let trap = crate::gitcmd::submodule_trap::Trap::new();
+        assert!(conflicts(&trap.repo).is_empty());
+        assert!(String::from_utf8_lossy(&file_patch(&trap.repo, "top", false).unwrap().data).contains("+two"));
+        assert!(file_patch(&trap.repo, "sub", false).unwrap().data.is_empty());
+        assert!(file_patch(&trap.repo, "sub", true).unwrap().data.is_empty());
+        assert!(!trap.sprung());
     }
 
     struct Repo(PathBuf);

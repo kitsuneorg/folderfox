@@ -24,6 +24,12 @@ const NULL_HOOKS: &str = "/dev/null";
 const HARDENING: &[&str] =
     &["core.fsmonitor=false", "core.pager=cat", "protocol.ext.allow=never", "safe.bareRepository=explicit"];
 
+/// For every `git status` and `git diff` of the work tree. Without it git also
+/// starts `git status` inside each submodule, where the submodule's own config
+/// counts: its `filter.*.clean` would run although only the outer repository
+/// was checked. A config override is not enough: `.gitmodules` wins over it.
+pub const IGNORE_SUBMODULES: &str = "--ignore-submodules=all";
+
 /// Builds a hardened `git -C <dir>` command. Hooks are disabled unless the
 /// repository was explicitly trusted by the user.
 pub fn git(dir: &Path) -> Command {
@@ -309,9 +315,88 @@ pub fn auto_query_allowed(dir: &Path) -> bool {
     fine(&root)
 }
 
+/// A harmless-looking repository with a submodule that runs a program as soon
+/// as git looks for changes in it.
+#[cfg(test)]
+pub mod submodule_trap {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    pub struct Trap {
+        _dir: tempfile::TempDir,
+        /// The outer repository: `top` is changed, `sub` is the submodule.
+        pub repo: PathBuf,
+        ran: PathBuf,
+    }
+
+    impl Trap {
+        pub fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let (repo, ran) = (base.join("repo"), base.join("ran"));
+            let sub = repo.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+
+            git(&sub, &["init", "-q", "-b", "main"]);
+            std::fs::write(sub.join(".gitattributes"), "* filter=trap\n").unwrap();
+            std::fs::write(sub.join("file"), "a\n").unwrap();
+            git(&sub, &["add", "-A"]);
+            git(&sub, &["commit", "-q", "-m", "sub"]);
+            let program = format!("echo x > '{}'; cat", super::plain(&ran).to_string_lossy());
+            git(&sub, &["config", "filter.trap.clean", &program]);
+
+            git(&repo, &["init", "-q", "-b", "main"]);
+            // The repository itself can ask git to look into the submodule.
+            let modules = "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n";
+            std::fs::write(repo.join(".gitmodules"), modules).unwrap();
+            std::fs::write(repo.join("top"), "one\n").unwrap();
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-q", "-m", "top"]);
+            std::fs::write(repo.join("top"), "one\ntwo\n").unwrap();
+
+            // Same size, other time: git has to read the file to compare it.
+            let file = std::fs::File::options().write(true).open(sub.join("file")).unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+            drop(file);
+
+            let trap = Self { _dir: dir, repo, ran };
+            let _ = std::fs::remove_file(&trap.ran);
+            git(&trap.repo, &["status", "--porcelain"]);
+            assert!(trap.sprung(), "the trap must work, or the tests prove nothing");
+            std::fs::remove_file(&trap.ran).unwrap();
+            trap
+        }
+
+        /// Whether the program of the submodule ran.
+        pub fn sprung(&self) -> bool {
+            self.ran.exists()
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let mut cmd = super::build(dir, false);
+        for setting in ["user.name=Ann", "user.email=ann@example.org", "commit.gpgsign=false", "core.autocrlf=false"] {
+            cmd.arg("-c").arg(setting);
+        }
+        let out = cmd.args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_runs_nothing_from_a_submodule() {
+        let trap = submodule_trap::Trap::new();
+        // The outer config is clean, so the check of it does not stop this.
+        assert!(auto_query_allowed(&trap.repo));
+        let out = git(&trap.repo).args(["status", "--porcelain=v1", "-z", IGNORE_SUBMODULES]).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b" M top\0");
+        assert!(!trap.sprung());
+    }
 
     fn args(c: &Command) -> Vec<String> {
         c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()

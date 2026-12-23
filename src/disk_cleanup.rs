@@ -29,6 +29,9 @@ pub struct CleanupPlan {
     pub total_bytes: u64,
     pub free_before: Option<u64>,
     pub truncated: bool,
+    // Directories of the "Empty folders" category must only be removed with
+    // remove_dir: a folder that gained files since the scan must survive.
+    empty_dirs_only: bool,
     // Preserve subsecond precision for same-size rewrites during confirmation.
     modified: HashMap<PathBuf, Option<SystemTime>>,
     skipped: usize,
@@ -89,12 +92,23 @@ fn seconds(time: SystemTime) -> Option<u64> {
 }
 
 pub fn build_plan(root: &Path, paths: &[PathBuf], free_before: Option<u64>) -> CleanupPlan {
+    build_plan_with(root, paths, free_before, false)
+}
+
+/// Plan for the "Empty folders" cleanup category: directories are removed
+/// non-recursively so a folder that became non-empty is never wiped.
+pub fn build_empty_plan(root: &Path, paths: &[PathBuf], free_before: Option<u64>) -> CleanupPlan {
+    build_plan_with(root, paths, free_before, true)
+}
+
+fn build_plan_with(root: &Path, paths: &[PathBuf], free_before: Option<u64>, empty_dirs_only: bool) -> CleanupPlan {
     let mut plan = CleanupPlan {
         root: root.to_owned(),
         items: Vec::new(),
         total_bytes: 0,
         free_before,
         truncated: paths.len() > MAX_PLAN_ITEMS,
+        empty_dirs_only,
         modified: HashMap::new(),
         skipped: paths.len(),
     };
@@ -168,8 +182,14 @@ fn execute(
             continue;
         }
         // std's recursive implementation does not traverse directory symlinks.
+        // Empty-folder cleanup uses remove_dir only: if files appeared since the
+        // scan, the directory is left in place and reported as skipped.
         let result = if item.is_dir {
-            fs::remove_dir_all(path)
+            if plan.empty_dirs_only {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_dir_all(path)
+            }
         } else {
             fs::remove_file(path)
         };
@@ -919,6 +939,23 @@ mod tests {
         assert_eq!(dir.remove(&plan).deleted, 1);
         assert!(!folder.exists());
         assert!(target.exists());
+    }
+
+    #[test]
+    fn empty_folder_cleanup_never_deletes_non_empty_folder() {
+        let dir = Sandbox::new();
+        let root = dir.0.path();
+        let folder = root.join("was-empty");
+        fs::create_dir(&folder).unwrap();
+        // The folder gained a file after it was offered as an empty candidate.
+        fs::write(folder.join("precious.txt"), b"keep me").unwrap();
+        let plan = build_empty_plan(root, std::slice::from_ref(&folder), None);
+        assert_eq!(plan.items.len(), 1);
+        assert!(plan.items[0].is_dir);
+        let result = dir.remove(&plan);
+        assert_eq!((result.deleted, result.skipped), (0, 1));
+        assert!(!result.errors.is_empty());
+        assert_eq!(fs::read(folder.join("precious.txt")).unwrap(), b"keep me");
     }
 
     #[test]

@@ -8,43 +8,69 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::ArchiveItem;
 use crate::streams::{Comp, compress_file, open_stream};
 
+/// Error for a TAR that carries entries extraction cannot represent
+/// (symlinks, hardlinks, device nodes, ...) instead of silently dropping them.
+fn skipped_entries_error(skipped: usize) -> String {
+    format!("TAR: пропущено записей: {skipped} (символические ссылки и специальные файлы)")
+}
+
+/// Copies an entry's header while preserving the logical size from PAX / GNU
+/// extensions (plain header size fields truncate sizes above 8 GiB).
+fn copied_header<R: io::Read>(e: &tar::Entry<'_, R>) -> tar::Header {
+    let mut h = e.header().clone();
+    h.set_size(e.size());
+    h
+}
+
 /// Lists file and directory entries inside a TAR (optionally compressed) archive.
 pub fn list(arc: &Path, comp: Comp) -> Result<Vec<ArchiveItem>, String> {
     let mut ar = tar::Archive::new(open_stream(arc, comp)?);
     let mut out = Vec::new();
+    let mut skipped = 0usize;
     for e in ar.entries().map_err(|e| e.to_string())? {
         let e = e.map_err(|e| e.to_string())?;
         let h = e.header();
         let et = h.entry_type();
         if !(et.is_file() || et.is_dir()) {
+            skipped += 1;
             continue;
         }
         let path = e.path().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
         out.push(ArchiveItem {
             path,
             is_dir: et.is_dir(),
-            size: h.size().unwrap_or(0),
+            size: e.size(),
             modified: h.mtime().ok().map(|t| UNIX_EPOCH + Duration::from_secs(t)),
             encrypted: false,
         });
     }
+    if skipped > 0 {
+        return Err(skipped_entries_error(skipped));
+    }
     Ok(out)
 }
 
-/// Streams every file/directory entry of a TAR archive into `f`.
+/// Streams every file/directory entry of a TAR archive into `f`. Fails when
+/// entries extraction cannot represent were skipped, so a successful call
+/// means every entry was processed.
 pub fn for_each_entry<F>(arc: &Path, comp: Comp, mut f: F) -> Result<(), String>
 where
     F: FnMut(&str, bool, &mut dyn io::Read) -> Result<(), String>,
 {
     let mut ar = tar::Archive::new(open_stream(arc, comp)?);
+    let mut skipped = 0usize;
     for e in ar.entries().map_err(|e| e.to_string())? {
         let mut e = e.map_err(|e| e.to_string())?;
         let et = e.header().entry_type();
         if !(et.is_file() || et.is_dir()) {
+            skipped += 1;
             continue;
         }
         let path = e.path().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
         f(&path, et.is_dir(), &mut e)?;
+    }
+    if skipped > 0 {
+        return Err(skipped_entries_error(skipped));
     }
     Ok(())
 }
@@ -122,7 +148,7 @@ pub fn write_plan_observed(
         for e in entries.into_iter().flatten() {
             let mut e = e.map_err(|e| e.to_string())?;
             let path = PathBuf::from(rewritable_path(&e)?);
-            let mut h = e.header().clone();
+            let mut h = copied_header(&e);
             let kind = h.entry_type();
             if kind.is_symlink() || kind.is_hard_link() {
                 let target = e.link_name().map_err(|e| e.to_string())?.unwrap_or_default().into_owned();
@@ -199,49 +225,117 @@ pub fn rewrite_observed(
     let target = if comp == Comp::Plain { tmp } else { plain_tmp };
     let (out, actual_plain) = crate::create_new_unique(target).map_err(|e| e.to_string())?;
     let built = (move || -> Result<(), String> {
-        let mut b = tar::Builder::new(io::BufWriter::new(out));
-        // Entries a `DropExtracted` removal leaves behind (links, specials),
-        // and the folders above them, which must stay too.
-        let mut left: Vec<String> = Vec::new();
-        let mut pre = tar::Archive::new(open_stream(arc, comp)?);
-        for e in pre.entries().map_err(|e| e.to_string())? {
-            let e = e.map_err(|e| e.to_string())?;
-            let et = e.header().entry_type();
-            if et.is_file() || et.is_dir() {
-                continue;
-            }
-            let path = rewritable_path(&e)?;
-            if edit(&path) == crate::Edit::DropExtracted {
-                left.push(path.trim_end_matches('/').to_string());
+        struct Meta {
+            path: String,
+            kind: tar::EntryType,
+            link: String,
+        }
+        // Pre-read the headers so the streaming pass can keep hardlinks alive
+        // even when their target entry is dropped.
+        let mut metas: Vec<Meta> = Vec::new();
+        {
+            let mut pre = tar::Archive::new(open_stream(arc, comp)?);
+            for e in pre.entries().map_err(|e| e.to_string())? {
+                let e = e.map_err(|e| e.to_string())?;
+                let path = rewritable_path(&e)?;
+                let kind = e.header().entry_type();
+                let link = if kind.is_symlink() || kind.is_hard_link() {
+                    let target = e.link_name().map_err(|e| e.to_string())?.unwrap_or_default();
+                    target.to_str().ok_or_else(|| {
+                        format!("Архив нельзя переписать: цель ссылки не в UTF-8 ({path})")
+                    })?.to_string()
+                } else {
+                    String::new()
+                };
+                metas.push(Meta { path, kind, link });
             }
         }
+        // Entries a `DropExtracted` removal leaves behind (links, specials),
+        // and the folders above them, which must stay too.
+        let left: Vec<String> = metas
+            .iter()
+            .filter(|m| !(m.kind.is_file() || m.kind.is_dir()) && edit(&m.path) == crate::Edit::DropExtracted)
+            .map(|m| m.path.trim_end_matches('/').to_string())
+            .collect();
+        let outcome = |m: &Meta| -> Option<String> {
+            match edit(&m.path) {
+                crate::Edit::Drop => None,
+                crate::Edit::DropExtracted => {
+                    let dir = m.path.trim_end_matches('/');
+                    let holds_left = m.kind.is_dir()
+                        && left.iter().any(|l| l.strip_prefix(dir).is_some_and(|r| r.starts_with('/')));
+                    if (m.kind.is_file() || m.kind.is_dir()) && !holds_left {
+                        None
+                    } else {
+                        Some(m.path.clone())
+                    }
+                }
+                crate::Edit::Keep => Some(m.path.clone()),
+                crate::Edit::Rename(name) => Some(name),
+            }
+        };
+        let outcomes: Vec<Option<String>> = metas.iter().map(&outcome).collect();
+        let dropped_regular: std::collections::HashSet<&str> = metas
+            .iter()
+            .zip(&outcomes)
+            .filter(|(m, out)| m.kind.is_file() && out.is_none())
+            .map(|(m, _)| m.path.as_str())
+            .collect();
+        // Dropped regular files that surviving hardlinks still point to: the
+        // first surviving hardlink becomes a regular file with that data and
+        // the other links are repointed to it.
+        struct Promotion {
+            promoted_path: String,
+            promoted_index: usize,
+        }
+        let mut promotions: std::collections::HashMap<&str, Promotion> = std::collections::HashMap::new();
+        for (idx, (m, out)) in metas.iter().zip(&outcomes).enumerate() {
+            if !m.kind.is_hard_link() || out.is_none() || !dropped_regular.contains(m.link.as_str()) {
+                continue;
+            }
+            let promoted_path = out.as_ref().cloned().unwrap_or_default();
+            promotions.entry(m.link.as_str()).or_insert(Promotion { promoted_path, promoted_index: idx });
+        }
+        let mut b = tar::Builder::new(io::BufWriter::new(out));
         let mut old = tar::Archive::new(open_stream(arc, comp)?);
-        for e in old.entries().map_err(|e| e.to_string())? {
+        for (idx, e) in old.entries().map_err(|e| e.to_string())?.enumerate() {
             if obs.cancelled() {
                 return Err(crate::CANCELLED.into());
             }
             let mut e = e.map_err(|e| e.to_string())?;
-            let path = rewritable_path(&e)?;
-            let et = e.header().entry_type();
-            let path = match edit(&path) {
-                crate::Edit::Drop => continue,
-                crate::Edit::DropExtracted => {
-                    let dir = path.trim_end_matches('/');
-                    let holds_left = et.is_dir() && left.iter().any(|l| l.strip_prefix(dir).is_some_and(|r| r.starts_with('/')));
-                    if (et.is_file() || et.is_dir()) && !holds_left {
+            let m = &metas[idx];
+            let path = match outcomes[idx].as_ref() {
+                Some(path) => path.clone(),
+                None => {
+                    // A dropped regular target still carries data needed by a
+                    // surviving hardlink: emit it under the promoted name now.
+                    if m.kind.is_file()
+                        && let Some(p) = promotions.get(m.path.as_str())
+                    {
+                        let mut h = copied_header(&e);
+                        let mut r = crate::ObservedReader::new(&mut e, obs, true);
+                        b.append_data(&mut h, &p.promoted_path, &mut r).map_err(|e| e.to_string())?;
+                        obs.file_done();
+                    }
+                    continue;
+                }
+            };
+            let kind = m.kind;
+            if kind.is_symlink() || kind.is_hard_link() {
+                if kind.is_hard_link() {
+                    if promotions.values().any(|p| p.promoted_index == idx) {
                         continue;
                     }
-                    path
+                    if let Some(p) = promotions.get(m.link.as_str()) {
+                        let mut h = copied_header(&e);
+                        b.append_link(&mut h, &path, &p.promoted_path).map_err(|e| e.to_string())?;
+                        continue;
+                    }
                 }
-                crate::Edit::Keep => path,
-                crate::Edit::Rename(name) => name,
-            };
-            let mut h = e.header().clone();
-            let kind = h.entry_type();
-            if kind.is_symlink() || kind.is_hard_link() {
-                let target = e.link_name().map_err(|e| e.to_string())?.unwrap_or_default().into_owned();
-                b.append_link(&mut h, &path, &target).map_err(|e| e.to_string())?;
+                let mut h = copied_header(&e);
+                b.append_link(&mut h, &path, &m.link).map_err(|e| e.to_string())?;
             } else {
+                let mut h = copied_header(&e);
                 let counted = kind.is_file();
                 let mut r = crate::ObservedReader::new(&mut e, obs, counted);
                 b.append_data(&mut h, &path, &mut r).map_err(|e| e.to_string())?;
@@ -335,6 +429,110 @@ mod tests {
     fn names(arc: &Path) -> Vec<String> {
         let mut ar = tar::Archive::new(std::fs::File::open(arc).unwrap());
         ar.entries().unwrap().map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned()).collect()
+    }
+
+    fn pax_record(key: &str, value: &str) -> String {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        loop {
+            let rec = format!("{len}{body}");
+            if rec.len() == len {
+                return rec;
+            }
+            len = rec.len();
+        }
+    }
+
+    #[test]
+    fn copied_header_preserves_pax_size_over_8gib() {
+        let big: u64 = 9 * 1024 * 1024 * 1024;
+        let rec = pax_record("size", &big.to_string());
+        let mut b = tar::Builder::new(Vec::new());
+        let mut xh = tar::Header::new_gnu();
+        xh.set_entry_type(tar::EntryType::new(b'x'));
+        xh.set_size(rec.len() as u64);
+        xh.set_mode(0o644);
+        b.append_data(&mut xh, "PaxHeaders/big.bin", rec.as_bytes()).unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(0);
+        h.set_mode(0o644);
+        b.append_data(&mut h, "big.bin", io::empty()).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let mut ar = tar::Archive::new(io::Cursor::new(bytes));
+        let mut entries = ar.entries().unwrap();
+        let e = entries.next().unwrap().unwrap();
+        assert_eq!(e.path().unwrap().to_string_lossy(), "big.bin");
+        assert_eq!(e.header().size().unwrap(), 0);
+        assert_eq!(e.size(), big);
+        let copied = copied_header(&e);
+        assert_eq!(copied.size().unwrap(), big);
+    }
+
+    #[test]
+    fn delete_hardlink_target_promotes_first_link() {
+        let dir = std::env::temp_dir().join(format!("folderfox-tar-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("in.tar"), dir.join("out.tar"));
+        {
+            let mut b = tar::Builder::new(std::fs::File::create(&src).unwrap());
+            let data = b"shared-data";
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "orig.txt", &data[..]).unwrap();
+            for name in ["first.txt", "second.txt"] {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Link);
+                h.set_size(0);
+                h.set_mode(0o644);
+                b.append_link(&mut h, name, "orig.txt").unwrap();
+            }
+            b.into_inner().unwrap();
+        }
+        let edit = |p: &str| if p == "orig.txt" { crate::Edit::Drop } else { crate::Edit::Keep };
+        rewrite_observed(&src, &out, &dir.join("p.tar"), Comp::Plain, 1, &edit, &crate::NoObserver).unwrap();
+        let mut ar = tar::Archive::new(std::fs::File::open(&out).unwrap());
+        let mut got = Vec::new();
+        for e in ar.entries().unwrap() {
+            let mut e = e.unwrap();
+            let path = e.path().unwrap().to_string_lossy().into_owned();
+            let et = e.header().entry_type();
+            let link = e.link_name().unwrap().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut body = Vec::new();
+            io::Read::read_to_end(&mut e, &mut body).unwrap();
+            got.push((path, et, link, body));
+        }
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].0, "first.txt");
+        assert!(got[0].1.is_file(), "{:?}", got[0]);
+        assert_eq!(got[0].3, b"shared-data");
+        assert_eq!(got[1].0, "second.txt");
+        assert!(got[1].1.is_hard_link(), "{:?}", got[1]);
+        assert_eq!(got[1].2, "first.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symlink_entries_are_reported_not_silently_skipped() {
+        let dir = std::env::temp_dir().join(format!("folderfox-tar-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let arc = dir.join("in.tar");
+        tar_with_symlink(&arc);
+        let err = list(&arc, Comp::Plain).unwrap_err();
+        assert!(err.contains("пропущено"), "{err}");
+        let mut seen = 0usize;
+        let err = for_each_entry(&arc, Comp::Plain, |_, _, _| {
+            seen += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("пропущено"), "{err}");
+        assert_eq!(seen, 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

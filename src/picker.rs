@@ -589,37 +589,52 @@ impl PickerRoot {
         self.asking = true;
         let me = cx.entity().downgrade();
         let text = trf("«{}» уже есть. Заменить?", &[&existing.join(", ")]);
-        window.open_centered(cx, move |dialog, _, _| {
-            let (ok, no, esc) = (me.clone(), me.clone(), me.clone());
-            let targets = targets.clone();
-            dialog
-                .title(tr("Файл уже существует"))
-                .w(crate::ui::s(480.))
-                .close_button(false)
-                .overlay_closable(false)
-                .on_cancel(move |_, _, cx| {
-                    let _ = esc.update(cx, |r, _| r.asking = false);
-                    true
-                })
-                .child(text.clone())
-                .footer(
-                    h_flex()
-                        .gap_2()
-                        .justify_end()
-                        .child(Button::new("ow-no").small().label(tr("Отмена")).on_click(move |_, window, cx| {
-                            window.close_dialog(cx);
-                            let _ = no.update(cx, |r, _| r.asking = false);
-                        }))
-                        .child(Button::new("ow-yes").small().primary().label(tr("Заменить")).on_click(
-                            move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let targets = targets.clone();
-                                let _ = ok.update(cx, |r, cx| r.finish(targets, cx));
-                            },
-                        )),
-                )
+        ask_overwrite(text, window, cx, move |replace, cx| {
+            let _ = me.update(cx, |r, cx| {
+                r.asking = false;
+                if replace {
+                    r.finish(targets.clone(), cx);
+                }
+            });
         });
     }
+}
+
+/// Asks before files are replaced. `answer` gets `true` only from the button;
+/// every other way to close the dialog is a `false` (it may come twice).
+fn ask_overwrite(text: String, window: &mut Window, cx: &mut App, answer: impl Fn(bool, &mut App) + 'static) {
+    let answer = std::rc::Rc::new(answer);
+    window.open_centered(cx, move |dialog, _, _| {
+        let (yes, no, esc, closed) = (answer.clone(), answer.clone(), answer.clone(), answer.clone());
+        dialog
+            .title(tr("Файл уже существует"))
+            .w(crate::ui::s(480.))
+            .close_button(false)
+            .overlay_closable(false)
+            // The Enter that saved the name may repeat: it decides nothing here.
+            .on_ok(|_, _, _| false)
+            .on_cancel(move |_, _, cx| {
+                esc(false, cx);
+                true
+            })
+            .on_close(move |_, _, cx| closed(false, cx))
+            .child(text.clone())
+            .footer(
+                h_flex()
+                    .gap_2()
+                    .justify_end()
+                    .child(Button::new("ow-no").small().label(tr("Отмена")).on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        no(false, cx);
+                    }))
+                    .child(Button::new("ow-yes").small().primary().label(tr("Заменить")).on_click(
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            yes(true, cx);
+                        },
+                    )),
+            )
+    });
 }
 
 impl Render for PickerRoot {
@@ -839,6 +854,38 @@ mod tests {
 
     fn f(pats: &[(u32, &str)]) -> Filter {
         Filter { name: "t".into(), patterns: pats.iter().map(|(k, p)| (*k, p.to_string())).collect() }
+    }
+
+    struct Host;
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[::gpui::test]
+    fn enter_neither_answers_nor_closes_the_overwrite_question(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Host);
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let got = answers.clone();
+        cx.update(|window, cx| {
+            ask_overwrite("a.txt".into(), window, cx, move |replace, _| got.borrow_mut().push(replace));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter enter");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(answers.borrow().is_empty());
+        // Closing it always tells the picker, so it can ask again.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(!answers.borrow().is_empty() && answers.borrow().iter().all(|replace| !replace));
     }
 
     #[test]

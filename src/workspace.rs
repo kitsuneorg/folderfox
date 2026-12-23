@@ -1615,6 +1615,7 @@ impl Workspace {
                     crate::pane::COL_MODIFIED => a.modified.cmp(&b.modified),
                     crate::pane::COL_TYPE => a.dir().cmp(&b.dir()).then_with(|| a.ext.cmp(&b.ext)),
                     crate::pane::COL_SIZE => size_of(a).cmp(&size_of(b)),
+                    crate::pane::COL_LINK_TARGET => a.target().cmp(&b.target()),
                     _ => std::cmp::Ordering::Equal,
                 };
                 let ord = by_col.then_with(|| fs::natural_cmp(&a.sort_name(), &b.sort_name()));

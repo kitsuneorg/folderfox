@@ -57,9 +57,17 @@ pub(super) fn git_status_and_branch(dir: &std::path::Path) -> (HashMap<String, c
     let Some(prefix) = run(&["rev-parse", "--show-prefix"]) else { return (out, None) };
     let prefix = String::from_utf8_lossy(&prefix).trim_end_matches(['\r', '\n']).to_string();
     // "matching" lists an ignored folder itself, not everything inside it.
-    let Some(status) =
-        run(&["status", "--porcelain=v1", "-b", "-z", "--untracked-files=all", "--ignored=matching", "--", "."])
-    else {
+    let Some(status) = run(&[
+        "status",
+        "--porcelain=v1",
+        "-b",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=matching",
+        crate::gitcmd::IGNORE_SUBMODULES,
+        "--",
+        ".",
+    ]) else {
         return (out, None);
     };
     let rank = |c: char| match c {
@@ -791,6 +799,21 @@ impl FilterSpec {
         (self.kinds.is_empty() || self.kinds.contains(&fs::Category::of(e)))
             && self.size.accepts(e)
             && self.date.accepts(e)
+    }
+}
+
+#[cfg(test)]
+mod git_status_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn opening_a_folder_runs_nothing_from_a_submodule() {
+        let trap = crate::gitcmd::submodule_trap::Trap::new();
+        let (letters, branch) = git_status_and_branch(&trap.repo);
+        assert_eq!(letters, HashMap::from([("top".to_string(), 'M')]));
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert!(!trap.sprung());
     }
 }
 

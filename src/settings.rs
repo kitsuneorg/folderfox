@@ -2827,7 +2827,7 @@ impl SettingsView {
             .when_some(changed_line, |d, l| d.child(div().text_xs().text_color(muted).child(l)))
             .when(st.watch_limit, |d| {
                 d.child(div().text_xs().text_color(cx.theme().warning).child(tr(
-                    "Достигнут лимит inotify: часть папок не отслеживается сразу, их изменения подхватываются раз в 30 минут. Лимит поднимается через sysctl fs.inotify.max_user_watches.",
+                    "Достигнут лимит inotify: часть папок не отслеживается сразу, их изменения подхватываются раз в 30 минут. Лимит поднимается через sysctl fs.inotify.max_user_watches или переменную FOLDERFOX_MAX_INOTIFY_WATCHES.",
                 )))
             })
             .when(mft.running, |d| d.child(div().text_xs().text_color(primary).child(tr("Индекс строится через MFT…"))))

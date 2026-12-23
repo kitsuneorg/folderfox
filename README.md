@@ -12,6 +12,7 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-e5714a" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/Linux-x86__64-e5714a" alt="Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-e5714a" alt="MIT license"></a>
+  <a href="https://rustyard.store/apps/folderfox/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
 </p>
 
 <p align="center">
@@ -34,7 +35,6 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 | --- | --- | --- |
 | **Windows** | Installer (recommended) | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64-setup.exe`) |
 | **Windows** | Portable ZIP | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64.zip`, `*-windows-arm64.zip`) |
-| **Windows** | Winget | `winget install kitsuneorg.FolderFox` |
 | **Linux** | Tarball / Installer | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-linux-x64.tar.gz`, `*-linux-arm64.tar.gz`) |
 | **Linux** | DEB / RPM | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*.deb`, `*.rpm` for x64 and arm64) |
 | **Linux** | AppImage | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-x86_64.AppImage`) |
@@ -48,7 +48,7 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
     <td align="center" width="25%"><h3>GPU</h3>Rust + GPUI renderer<br><sub>smooth on 100,000+ files</sub></td>
     <td align="center" width="25%"><h3>213+</h3>code languages, PDF, Office,<br>RAW, 3D &amp; video preview</td>
     <td align="center" width="25%"><h3>6</h3>cloud &amp; remote protocols<br><sub>S3, SFTP, FTP, WebDAV, Immich, Cloudreve</sub></td>
-    <td align="center" width="25%"><h3>0</h3>telemetry, accounts or ads<br><sub>MIT open source · SignPath signed</sub></td>
+    <td align="center" width="25%"><h3>0</h3>telemetry, accounts or ads<br><sub>MIT open source · SHA-256 + attestations</sub></td>
   </tr>
 </table>
 
@@ -135,7 +135,7 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 ## Install
 
 ### Windows
-From [GitHub Releases](https://github.com/kitsuneorg/folderfox/releases/latest) or `winget install kitsuneorg.FolderFox`:
+From [GitHub Releases](https://github.com/kitsuneorg/folderfox/releases/latest):
 
 - **`folderfox-vX.Y.Z-windows-x64-setup.exe`** — installer. Installs per-user (no admin) or for all users, with optional desktop shortcut, Explorer *"Open in FolderFox"*, default file manager integration (restored cleanly on uninstall), and `libmpv`.
 - **`folderfox-vX.Y.Z-windows-x64.zip`** — portable. Unpack and run `folderfox.exe`.
@@ -256,7 +256,7 @@ cargo build --release --locked
 
 - **Workspace crates (`crates/`):** `folderfox-core` (platform-independent domain logic), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` & `folderfox-preview-protocol` (out-of-process decoders), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
 - **Root crate (`src/`):** `workspace.rs`, `pane.rs`, `fs.rs`, `ops.rs`, `ops_queue.rs`, `history.rs`, `preview.rs`, `viewers/`, `git_ui.rs`, `disk_usage.rs`, `cloud_vfs.rs`, `index.rs`, `settings.rs`, `updater.rs`.
-- **Releases:** bump `version` in root `Cargo.toml` and all workspace crates, add a `## [X.Y.Z]` section to `CHANGELOG.md` / `CHANGELOG.ru.md`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI verifies `tag == version` and publishes signed Windows & Linux artifacts.
+- **Releases:** bump `version` in root `Cargo.toml` and all workspace crates, add a `## [X.Y.Z]` section to `CHANGELOG.md` / `CHANGELOG.ru.md`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI verifies `tag == version` and publishes Windows & Linux artifacts with SHA-256 checksums and GitHub build attestations.
 
 </details>
 
@@ -268,17 +268,14 @@ cargo build --release --locked
 
 ## Code signing policy
 
-Windows release files are signed through SignPath. Free code signing
-provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org).
+Windows release binaries are not Authenticode-signed yet. The signing steps
+are present in the GitHub Actions workflow, but they stay off until a signing
+service is configured, so Windows may show a publisher warning on first run.
 
-- Committers and reviewers: [FolderFox maintainers](https://github.com/kitsuneorg)
-- Approvers: [FolderFox maintainers](https://github.com/kitsuneorg)
-
-Only files built by this repository's GitHub Actions workflow from tagged
-sources are signed, and every signing request is approved by hand. Bundled
-third-party binaries (`libmpv-2.dll`) are shipped as their authors publish
-them and are not signed by this project.
+Every release artifact is built by this repository's GitHub Actions workflow
+from tagged sources and published with SHA-256 checksums and GitHub build
+provenance attestations. Bundled third-party binaries (`libmpv-2.dll`) are
+shipped as their authors publish them.
 
 ## Privacy
 
@@ -295,6 +292,12 @@ It connects to the network only for:
   come from the GitHub releases of this repository; with plugins installed
   and their updates on, the list is fetched once a day. The downloader connects to the links you give it and fetches
   yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg. The Semantic Search plugin downloads the EmbeddingGemma 2 GGUF model from Hugging Face and `llama.cpp` binaries from GitHub only when you trigger a download or index; all indexing and search runs locally.
+- the opt-in Community Theme Market (`kitsuneorg/folderfox-themes`): only
+  when you open the theme catalog in Settings → Appearance, it fetches the
+  catalog index and a theme file you choose from
+  `raw.githubusercontent.com/kitsuneorg/folderfox-themes`; a theme you submit
+  is sent to the project's Cloudflare Worker, which opens a pull request
+  against `kitsuneorg/folderfox-themes`.
 
 The browser extension sends links only to FolderFox on this computer. The list
 of files and the button over videos need access to the sites you open; they are

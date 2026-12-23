@@ -5,11 +5,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FolderLayout {
-    /// Zoom level index (0..ZOOM_LEVELS) or None to use global default.
-    pub zoom: Option<usize>,
+    /// Zoom level position (0.0..=ZOOM_MAX, 0.5 wheel steps) or None to use global default.
+    pub zoom: Option<f32>,
     /// View mode override ("table", "tiles", "icons", "columns", "compact").
     pub view: Option<String>,
     /// Sort column ("name", "ext", "size", "modified", "tags").
@@ -20,7 +20,7 @@ pub struct FolderLayout {
     pub group: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LayoutStore {
     /// When true, each folder remembers its own view/sort/group.

@@ -1362,7 +1362,7 @@ ffmpeg: {}	ffmpeg: {}
 Изменения отслеживаются: папок {}	Changes are tracked: {} folders
 Изменения не отслеживаются	Changes are not tracked
 С момента постройки изменилось папок: {} (записей в них: {})	Folders changed since the build: {} ({} entries in them)
-Достигнут лимит inotify: часть папок не отслеживается сразу, их изменения подхватываются раз в 30 минут. Лимит поднимается через sysctl fs.inotify.max_user_watches.	The inotify limit is reached: some folders are not tracked live, their changes are picked up every 30 minutes. Raise the limit with sysctl fs.inotify.max_user_watches.
+Достигнут лимит inotify: часть папок не отслеживается сразу, их изменения подхватываются раз в 30 минут. Лимит поднимается через sysctl fs.inotify.max_user_watches или переменную FOLDERFOX_MAX_INOTIFY_WATCHES.	The inotify limit is reached: some folders are not tracked live, their changes are picked up every 30 minutes. Raise the limit with sysctl fs.inotify.max_user_watches or the FOLDERFOX_MAX_INOTIFY_WATCHES variable.
 Индекс строится через MFT…	Building the index from the MFT…
 Постройка через MFT не удалась: {}	MFT build failed: {}
 Быстро через MFT (UAC)	Fast via MFT (UAC)
@@ -2698,3 +2698,17 @@ Folder Time Machine использует теневые копии Windows (VSS 
 Уже в этой папке	Already in this folder
 Копировать → {}	Copy → {}
 Переместить → {}	Move → {}
+Поворот анимированных и многокадровых изображений не поддерживается	Rotation of animated and multi-frame images is not supported
+TAR: пропущено записей: {} (символические ссылки и специальные файлы)	TAR: skipped {} entries (symlinks and special files)
+Архив нельзя переписать: цель ссылки не в UTF-8 ({})	Archive cannot be rewritten: link target is not valid UTF-8 ({})
+символические ссылки	symlinks
+слишком глубокая вложенность	nesting too deep
+нечитаемые элементы	unreadable items
+специальные файлы	special files
+недопустимые имена	invalid names
+Не удалось добавить в архив; пропущено элементов: {} ({})	Could not add to archive; skipped {} items ({})
+Не удалось распаковать архив; пропущено элементов: {} ({})	Could not extract archive; skipped {} items ({})
+В 7z-архиве найдено недопустимое имя записи: {}	Invalid entry name in 7z archive: {}
+Не удалось сохранить запись «{}» при пересборке 7z-архива	Could not preserve entry "{}" while rebuilding 7z archive
+Пересобранный 7z-архив неполный: записей {}, ожидалось {}	Rebuilt 7z archive is incomplete: {} entries, expected {}
+Не удалось проверить пересобранный 7z-архив: {}	Could not verify rebuilt 7z archive: {}

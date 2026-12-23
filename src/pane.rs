@@ -537,7 +537,7 @@ fn remember_layout(
     dir: &Path,
     group: Option<String>,
     view: Option<String>,
-    zoom: Option<usize>,
+    zoom: Option<f32>,
 ) {
     let mut g = LAYOUTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = g.as_mut() {
@@ -561,7 +561,7 @@ fn is_virtual_layout_dir(dir: &Path) -> bool {
 
 /// Flushes a pending debounced layout write on drop (e.g. tab close) without
 /// blocking the UI thread.
-struct PendingLayoutSave(Option<(PathBuf, Option<String>, Option<String>, Option<usize>)>);
+struct PendingLayoutSave(Option<(PathBuf, Option<String>, Option<String>, Option<f32>)>);
 
 impl Drop for PendingLayoutSave {
     fn drop(&mut self) {
@@ -574,7 +574,7 @@ impl Drop for PendingLayoutSave {
 }
 
 /// Writes one folder's view, zoom and grouping on a background thread.
-fn write_layout_fields(dir: PathBuf, group: Option<String>, view: Option<String>, zoom: Option<usize>) {
+fn write_layout_fields(dir: PathBuf, group: Option<String>, view: Option<String>, zoom: Option<f32>) {
     if is_virtual_layout_dir(&dir) {
         return;
     }
@@ -1656,6 +1656,8 @@ pub struct FilePane {
     restoring_layout: bool,
     /// The folder already had a saved view or zoom, so adaptive view stays out.
     layout_view_saved: bool,
+    /// Baseline view/zoom to restore when leaving a folder that had its own saved layout.
+    view_before_layout: Option<(ViewMode, f32)>,
     /// Sort order to return to after an Immich photo library.
     sort_before_feed: Option<(usize, bool)>,
     /// Column being resized: (column, mouse x at start, width at start).
@@ -1899,6 +1901,7 @@ impl FilePane {
             _layout_save_task: None,
             restoring_layout: false,
             layout_view_saved: false,
+            view_before_layout: None,
             sort_before_feed: None,
             resizing: None,
             zoom: DEFAULT_ZOOM,
@@ -2055,7 +2058,8 @@ impl FilePane {
         }
         let group = layout_group_name(self.listing.group);
         let view = Some(layout_view_name(self.view_mode()).to_string());
-        let zoom = Some(self.zoom.round().clamp(0., ZOOM_MAX) as usize);
+        // Preserve 0.5 wheel zoom steps without float noise.
+        let zoom = Some((self.zoom.clamp(0., ZOOM_MAX) * 2.).round() / 2.);
         remember_layout(&dir, group.clone(), view.clone(), zoom);
         self.pending_layout_save.0 = Some((dir, group, view, zoom));
         self._layout_save_task = Some(cx.spawn(async move |this, cx| {
@@ -3055,24 +3059,39 @@ impl FilePane {
             self.anchor = None;
             // Per-folder view and zoom saved by the user (or the session).
             let saved_view = layout.view.as_deref().and_then(parse_layout_view);
-            let saved_zoom = layout.zoom.map(|z| clamp_zoom(z as f32));
+            let saved_zoom = layout.zoom.map(clamp_zoom);
             self.layout_view_saved = saved_view.is_some() || saved_zoom.is_some();
             self.restoring_layout = true;
-            if let Some(mode) = saved_view {
-                self.set_view_mode(mode, cx);
-                if !matches!(mode, ViewMode::List | ViewMode::Columns | ViewMode::Timeline)
-                    && let Some(z) = saved_zoom
-                {
+            if self.layout_view_saved {
+                if self.view_before_layout.is_none() {
+                    let baseline = if self.auto_grid {
+                        (ViewMode::Details, self.last_zoom[0])
+                    } else {
+                        (self.view_mode(), self.zoom)
+                    };
+                    self.view_before_layout = Some(baseline);
+                }
+                if let Some(mode) = saved_view {
+                    self.set_view_mode(mode, cx);
+                    if !matches!(mode, ViewMode::List | ViewMode::Columns | ViewMode::Timeline)
+                        && let Some(z) = saved_zoom
+                    {
+                        self.set_zoom(z, cx);
+                    }
+                } else if let Some(z) = saved_zoom {
+                    let mode = match level_at(z).kind {
+                        ViewKind::Details => ViewMode::Details,
+                        ViewKind::Tiles => ViewMode::Cards,
+                        _ => ViewMode::Grid,
+                    };
+                    self.set_view_mode(mode, cx);
                     self.set_zoom(z, cx);
                 }
-            } else if let Some(z) = saved_zoom {
-                let mode = match level_at(z).kind {
-                    ViewKind::Details => ViewMode::Details,
-                    ViewKind::Tiles => ViewMode::Cards,
-                    _ => ViewMode::Grid,
-                };
+            } else if let Some((mode, z)) = self.view_before_layout.take() {
                 self.set_view_mode(mode, cx);
-                self.set_zoom(z, cx);
+                if !matches!(mode, ViewMode::List | ViewMode::Columns | ViewMode::Timeline) {
+                    self.set_zoom(z, cx);
+                }
             }
             self.restoring_layout = false;
         }
@@ -5457,7 +5476,8 @@ impl FilePane {
             dialog
                 .title(tr("Очистить корзину?"))
                 .child(trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count]))
-                .on_ok(run)
+                // Permanent destruction: require an explicit button click, not bare Enter.
+                .on_ok(|_, _, _| false)
                 .on_cancel(|_, _, _| true)
                 .footer(
                     h_flex()

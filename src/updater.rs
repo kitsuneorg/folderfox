@@ -195,7 +195,8 @@ pub fn startup_guard() {
     }
 
     if state.stage == "staged" {
-        if !owned {
+        // The file may have been swapped since the download.
+        if !owned || (kind == PackageKind::AppImage && !is_replaceable(&target)) {
             return;
         }
         let result = apply_staged_package(kind, &target, &state.to_version);
@@ -648,10 +649,32 @@ fn install_target(exe: &Path) -> (PackageKind, PathBuf) {
     if cfg!(windows) {
         return (PackageKind::WindowsZip, exe.to_path_buf());
     }
-    match std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
-        Some(p) => (PackageKind::AppImage, PathBuf::from(p)),
-        None => (PackageKind::LinuxTar, exe.to_path_buf()),
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    linux_install_target(exe, var("APPIMAGE"), var("APPDIR"))
+}
+
+/// `APPIMAGE` counts only when `exe` runs from the folder that image is mounted
+/// at (`APPDIR`). Programs inherit both: in a FolderFox started from another
+/// AppImage, such as a terminal, they name that one, and an update would
+/// replace it.
+fn linux_install_target(exe: &Path, image: Option<PathBuf>, mount: Option<PathBuf>) -> (PackageKind, PathBuf) {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // Everything runs from "/": it proves nothing.
+    let runs_from = |mount: &Path| {
+        let mount = real(mount);
+        mount.parent().is_some() && real(exe).starts_with(&mount)
+    };
+    match (image, mount) {
+        (Some(image), Some(mount)) if runs_from(&mount) => (PackageKind::AppImage, image),
+        _ => (PackageKind::LinuxTar, exe.to_path_buf()),
     }
+}
+
+/// Whether an update may replace `target`: a file that is there, by its full
+/// path. The AppImage runtime resolves links, so a link was put there by
+/// something else.
+fn is_replaceable(target: &Path) -> bool {
+    target.is_absolute() && std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_file())
 }
 
 /// System-package locations (`/usr/bin`, ...) belong to the package manager;
@@ -661,7 +684,8 @@ fn is_system_path(p: &Path) -> bool {
 }
 
 /// Pure decision behind `self_update_kind`: `writable(dir)` tells whether new
-/// files can be created in `dir`, `is_file` whether `target` exists as a file.
+/// files can be created in `dir`, `is_file` whether `target` is a file that may
+/// be replaced (see `is_replaceable`).
 fn updatable(kind: PackageKind, target: &Path, is_file: bool, writable: &dyn Fn(&Path) -> bool) -> bool {
     let Some(dir) = target.parent() else { return false };
     match kind {
@@ -675,7 +699,7 @@ fn updatable(kind: PackageKind, target: &Path, is_file: bool, writable: &dyn Fn(
 /// (false in Program Files without elevation, read-only or system folders).
 fn self_update_kind(exe: &Path) -> Option<(PackageKind, PathBuf)> {
     let (kind, target) = install_target(exe);
-    let is_file = target.is_file();
+    let is_file = is_replaceable(&target);
     updatable(kind, &target, is_file, &dir_writable).then_some((kind, target))
 }
 
@@ -1509,6 +1533,45 @@ mod tests {
         assert!(updatable(PackageKind::AppImage, p("/home/u/Apps/f.AppImage"), true, &yes));
         assert!(!updatable(PackageKind::AppImage, p("/home/u/Apps/f.AppImage"), false, &yes));
         assert!(!updatable(PackageKind::AppImage, p("/opt/f.AppImage"), true, &no));
+    }
+
+    #[test]
+    fn appimage_variable_of_another_program_is_not_a_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (mount, other) = (base.join("mount"), base.join("other"));
+        let exe = mount.join("usr/bin/folderfox");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(&exe, b"EXE").unwrap();
+        let image = base.join("folderfox.AppImage");
+        std::fs::write(&image, b"IMAGE").unwrap();
+        let of = |mount: Option<&Path>| linux_install_target(&exe, Some(image.clone()), mount.map(Path::to_path_buf));
+
+        assert_eq!(of(Some(&mount)), (PackageKind::AppImage, image.clone()));
+        // Inherited from another AppImage, or set by hand.
+        let own = (PackageKind::LinuxTar, exe.clone());
+        assert_eq!(of(Some(&other)), own);
+        assert_eq!(of(Some(Path::new("/"))), own);
+        assert_eq!(of(None), own);
+        assert_eq!(linux_install_target(&exe, None, Some(mount.clone())), own);
+    }
+
+    #[test]
+    fn only_a_plain_file_is_replaced_by_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("folderfox.AppImage");
+        assert!(!is_replaceable(&image), "missing");
+        std::fs::write(&image, b"IMAGE").unwrap();
+        assert!(is_replaceable(&image));
+        assert!(!is_replaceable(dir.path()), "a folder");
+        assert!(!is_replaceable(Path::new("folderfox.AppImage")), "not a full path");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.AppImage");
+            std::os::unix::fs::symlink(&image, &link).unwrap();
+            assert!(!is_replaceable(&link), "a link");
+        }
     }
 
     #[test]

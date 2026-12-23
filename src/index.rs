@@ -256,7 +256,7 @@ fn inotify_budget_from(env: Option<&str>, max_user_watches: Option<&str>) -> usi
     }
     max_user_watches
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|max| (max / 4).clamp(512, 16_384))
+        .map(|max| (max / 4).clamp(512, 65_536))
         .unwrap_or(8192)
 }
 
@@ -1750,11 +1750,11 @@ mod inotify_budget_tests {
         assert_eq!(inotify_budget_from(Some("0"), Some("65536")), 16_384);
         assert_eq!(inotify_budget_from(Some("-5"), Some("65536")), 16_384);
         assert_eq!(inotify_budget_from(Some("abc"), Some("65536")), 16_384);
-        // Quarter of max_user_watches, clamped to 512..=16384.
+        // Quarter of max_user_watches, clamped to 512..=65536.
         assert_eq!(inotify_budget_from(None, Some("65536")), 16_384);
         assert_eq!(inotify_budget_from(None, Some("10000")), 2500);
         assert_eq!(inotify_budget_from(None, Some("1000")), 512);
-        assert_eq!(inotify_budget_from(None, Some("524288")), 16_384);
+        assert_eq!(inotify_budget_from(None, Some("524288")), 65_536);
         // Unreadable/unparsable file falls back to 8192.
         assert_eq!(inotify_budget_from(None, None), 8192);
         assert_eq!(inotify_budget_from(None, Some("garbage")), 8192);

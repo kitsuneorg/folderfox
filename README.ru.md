@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-e5714a" alt="Windows 10 и 11">
   <img src="https://img.shields.io/badge/Linux-x86__64-e5714a" alt="Linux x86_64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-e5714a" alt="Лицензия MIT"></a>
+  <a href="https://rustyard.store/apps/folderfox/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
 </p>
 
 <p align="center">
@@ -34,7 +35,6 @@
 | --- | --- | --- |
 | **Windows** | Установщик (рекомендуется) | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64-setup.exe`) |
 | **Windows** | Портативный ZIP | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64.zip`, `*-windows-arm64.zip`) |
-| **Windows** | Winget | `winget install kitsuneorg.FolderFox` |
 | **Linux** | Архив / установщик | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-linux-x64.tar.gz`, `*-linux-arm64.tar.gz`) |
 | **Linux** | DEB / RPM | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*.deb`, `*.rpm` для x64 и arm64) |
 | **Linux** | AppImage | [Последний релиз на GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-x86_64.AppImage`) |
@@ -48,7 +48,7 @@
     <td align="center" width="25%"><h3>GPU</h3>Rust + GPUI рендеринг<br><sub>плавно на 100 000+ файлах</sub></td>
     <td align="center" width="25%"><h3>213+</h3>языков кода, PDF, Office,<br>RAW, 3D и видео в превью</td>
     <td align="center" width="25%"><h3>6</h3>облачных протоколов<br><sub>S3, SFTP, FTP, WebDAV, Immich, Cloudreve</sub></td>
-    <td align="center" width="25%"><h3>0</h3>телеметрии, аккаунтов и рекламы<br><sub>MIT open source · подпись SignPath</sub></td>
+    <td align="center" width="25%"><h3>0</h3>телеметрии, аккаунтов и рекламы<br><sub>MIT open source · SHA-256 и аттестации</sub></td>
   </tr>
 </table>
 
@@ -135,7 +135,7 @@
 ## Установка
 
 ### Windows
-Из [релизов GitHub](https://github.com/kitsuneorg/folderfox/releases/latest) или через `winget install kitsuneorg.FolderFox`:
+Из [релизов GitHub](https://github.com/kitsuneorg/folderfox/releases/latest):
 
 - **`folderfox-vX.Y.Z-windows-x64-setup.exe`** — установщик. Ставится для текущего пользователя (без прав администратора) или для всех, опционально добавляет ярлык, пункт *«Открыть в FolderFox»*, замену Проводника (при удалении всё аккуратно возвращается) и `libmpv`.
 - **`folderfox-vX.Y.Z-windows-x64.zip`** — портативная версия. Распакуйте и запустите `folderfox.exe`.
@@ -256,7 +256,7 @@ cargo build --release --locked
 
 - **Крейты workspace (`crates/`):** `folderfox-core` (доменная логика), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` и `folderfox-preview-protocol` (изолированный воркер декодеров), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
 - **Основной крейт (`src/`):** `workspace.rs`, `pane.rs`, `fs.rs`, `ops.rs`, `ops_queue.rs`, `history.rs`, `preview.rs`, `viewers/`, `git_ui.rs`, `disk_usage.rs`, `cloud_vfs.rs`, `index.rs`, `settings.rs`, `updater.rs`.
-- **Релизы:** поднять `version` в корневом `Cargo.toml` и всех крейтах workspace, добавить раздел `## [X.Y.Z]` в `CHANGELOG.md` / `CHANGELOG.ru.md`, закоммитить и выполнить `git tag vX.Y.Z && git push origin vX.Y.Z`. CI проверит совпадение тега с версией и опубликует подписанные сборки Windows и Linux.
+- **Релизы:** поднять `version` в корневом `Cargo.toml` и всех крейтах workspace, добавить раздел `## [X.Y.Z]` в `CHANGELOG.md` / `CHANGELOG.ru.md`, закоммитить и выполнить `git tag vX.Y.Z && git push origin vX.Y.Z`. CI проверит совпадение тега с версией и опубликует сборки Windows и Linux с контрольными суммами SHA-256 и аттестациями сборки GitHub.
 
 </details>
 
@@ -268,12 +268,16 @@ cargo build --release --locked
 
 ## Политика подписи кода (Code signing policy)
 
-Релизные файлы для Windows подписываются через SignPath. Бесплатная подпись кода предоставлена [SignPath.io](https://about.signpath.io), сертификат — [SignPath Foundation](https://signpath.org).
+Бинарники Windows пока не подписаны Authenticode. Шаги подписи
+присутствуют в рабочем процессе GitHub Actions, но выключены, пока не
+настроен сервис подписи, поэтому Windows может показать предупреждение
+о неизвестном издателе при первом запуске.
 
-- Разработчики и ревьюеры: [мейнтейнеры FolderFox](https://github.com/kitsuneorg)
-- Одобряющие подпись: [мейнтейнеры FolderFox](https://github.com/kitsuneorg)
-
-Подписываются только файлы, собранные рабочим процессом GitHub Actions этого репозитория из тегированных исходников; каждый запрос на подпись одобряется вручную. Сторонние бинарники в комплекте (`libmpv-2.dll`) поставляются в том виде, в каком их публикуют авторы, и проектом не подписываются.
+Каждый релизный файл собирается рабочим процессом GitHub Actions этого
+репозитория из тегированных исходников и публикуется с контрольными суммами
+SHA-256 и аттестациями происхождения сборки GitHub. Сторонние бинарники в
+комплекте (`libmpv-2.dll`) поставляются в том виде, в каком их публикуют
+авторы.
 
 ## Приватность (Privacy)
 
@@ -282,7 +286,13 @@ cargo build --release --locked
 - проверка обновлений: релизы этого репозитория на GitHub (или указанное вами зеркало), отключается в *Настройки → Система и интеграция*;
 - серверы, добавленные вами вручную: облачные аккаунты, SFTP/FTP/WebDAV, сетевые папки, LocalSend (выключен по умолчанию);
 - программы, скачиваемые вами в *Настройки → Программы*: `libmpv`, `ffmpeg` и `fzf` из их релизов на GitHub;
-- установленные вами плагины: пакет и подписанный список версий загружаются из релизов этого репозитория на GitHub; при включённом автообновлении список проверяется раз в сутки. Плагин «Загрузчик» обращается только по указанным вами ссылкам и скачивает `yt-dlp`, Deno и `aria2` с GitHub и `gallery-dl` с Codeberg. Плагин «Умный поиск» скачивает веса EmbeddingGemma 2 с Hugging Face и бинарники `llama.cpp` с GitHub только по вашему действию (загрузка модели или индексация); вся индексация и поиск работают локально.
+- установленные вами плагины: пакет и подписанный список версий загружаются из релизов этого репозитория на GitHub; при включённом автообновлении список проверяется раз в сутки. Плагин «Загрузчик» обращается только по указанным вами ссылкам и скачивает `yt-dlp`, Deno и `aria2` с GitHub и `gallery-dl` с Codeberg. Плагин «Умный поиск» скачивает веса EmbeddingGemma 2 с Hugging Face и бинарники `llama.cpp` с GitHub только по вашему действию (загрузка модели или индексация); вся индексация и поиск работают локально;
+- опциональный каталог тем сообщества (`kitsuneorg/folderfox-themes`):
+  только при открытии каталога тем в *Настройки → Оформление* приложение
+  загружает индекс каталога и выбранный вами файл темы с
+  `raw.githubusercontent.com/kitsuneorg/folderfox-themes`, а отправленная
+  вами тема уходит в Cloudflare Worker проекта, который открывает pull request
+  в `kitsuneorg/folderfox-themes`.
 
 Расширение для браузера отправляет ссылки только локальному FolderFox на этом компьютере. Список файлов и кнопка поверх видео выключены по умолчанию и хранятся только в памяти браузера до закрытия вкладки.
 
