@@ -226,6 +226,26 @@ fn hide_values(v: &mut serde_json::Value) {
         }
         Value::Array(a) => a.iter_mut().for_each(hide_values),
         Value::Object(o) => {
+            // A custom toolbar button (`CustomButton`) can hold any command,
+            // label and arguments; mask them even when they look harmless.
+            if o.contains_key("command") {
+                for field in ["command", "label"] {
+                    if let Some(Value::String(s)) = o.get_mut(field)
+                        && !s.is_empty()
+                    {
+                        *s = "<…>".into();
+                    }
+                }
+                if let Some(Value::Array(args)) = o.get_mut("args") {
+                    for arg in args {
+                        if let Value::String(s) = arg
+                            && !s.is_empty()
+                        {
+                            *s = "<…>".into();
+                        }
+                    }
+                }
+            }
             for (key, value) in o.iter_mut() {
                 // Programs and addresses the user typed, even when short.
                 let typed = ["terminal", "editor", "proxy", "mirror", "ffmpeg", "dir", "path", "user", "name", "host"];
@@ -357,5 +377,35 @@ mod tests {
     fn source_paths_are_cut() {
         assert_eq!(tail("/home/ann/build/src/pane.rs"), "src/pane.rs");
         assert_eq!(tail("main.rs"), "main.rs");
+    }
+
+    #[test]
+    fn custom_toolbar_buttons_lose_command_label_and_args() {
+        let mut v = serde_json::json!({
+            "ui": {
+                "toolbar": {
+                    "items": [
+                        "AddressBar",
+                        {"Custom": {
+                            "id": "c1", "label": "sync", "icon": "terminal",
+                            "command": "rclone", "args": ["sync", "/home/ann", "remote:/backup"]
+                        }}
+                    ],
+                    "compact": false
+                }
+            },
+            "toolbar_buttons": [
+                {"id": "c2", "label": "tool", "command": "sh", "args": ["-c", "echo secret"]}
+            ]
+        });
+        hide_values(&mut v);
+        let custom = &v["ui"]["toolbar"]["items"][1]["Custom"];
+        assert_eq!(custom["label"], "<…>");
+        assert_eq!(custom["command"], "<…>");
+        assert_eq!(custom["args"], serde_json::json!(["<…>", "<…>", "<…>"]));
+        let direct = &v["toolbar_buttons"][0];
+        assert_eq!(direct["label"], "<…>");
+        assert_eq!(direct["command"], "<…>");
+        assert_eq!(direct["args"], serde_json::json!(["<…>", "<…>"]));
     }
 }

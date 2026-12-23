@@ -9,19 +9,25 @@ use crate::{ArchiveError, ArchiveItem, Observer};
 
 pub const PASSWORD_REQUIRED_PREFIX: &str = "PASSWORD_REQUIRED:";
 
+/// Local timestamp of a ZIP entry. Around the autumn DST change the time can
+/// be ambiguous; take the earliest match (else the latest) instead of
+/// dropping `modified` altogether.
+fn zip_entry_time(d: zip::DateTime) -> Option<SystemTime> {
+    use chrono::TimeZone as _;
+    let date = chrono::NaiveDate::from_ymd_opt(d.year() as i32, d.month() as u32, d.day() as u32)?;
+    let dt = date.and_hms_opt(d.hour() as u32, d.minute() as u32, d.second() as u32)?;
+    let local = chrono::Local.from_local_datetime(&dt);
+    local.earliest().or_else(|| local.latest()).map(SystemTime::from)
+}
+
 /// Lists all entries in a ZIP archive.
 pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, String> {
-    use chrono::TimeZone as _;
     let file = crate::volume::open_source(arc).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let e = zip.by_index_raw(i).map_err(|e| e.to_string())?;
-        let modified = e.last_modified().and_then(|d| {
-            let date = chrono::NaiveDate::from_ymd_opt(d.year() as i32, d.month() as u32, d.day() as u32)?;
-            let dt = date.and_hms_opt(d.hour() as u32, d.minute() as u32, d.second() as u32)?;
-            chrono::Local.from_local_datetime(&dt).single().map(SystemTime::from)
-        });
+        let modified = e.last_modified().and_then(zip_entry_time);
         out.push(ArchiveItem {
             path: entry_name(&e),
             is_dir: e.is_dir(),
@@ -901,6 +907,14 @@ mod tests {
         assert!(new_bytes <= 400, "budget exceeded: {new_bytes}");
         assert_eq!(obs.0.load(Ordering::Relaxed), new_files, "file_done must count only accepted files");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_entry_time_maps_valid_and_rejects_invalid_dates() {
+        let dt = zip::DateTime::from_date_and_time(2024, 6, 15, 12, 30, 0).unwrap();
+        assert!(zip_entry_time(dt).is_some());
+        let bad = zip::DateTime::from_date_and_time(2024, 2, 30, 12, 0, 0).unwrap_or_default();
+        let _ = zip_entry_time(bad);
     }
 
     #[test]

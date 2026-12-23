@@ -703,6 +703,7 @@ impl Listing {
         self.longest = out.longest;
     }
 
+    #[cfg(test)]
     fn rebuild(&mut self) {
         self.rebuild_with(false, Path::new(""), None);
     }
@@ -776,6 +777,17 @@ const FILTER_DEBOUNCE: Duration = Duration::from_millis(75);
 /// Clearing the filter never waits.
 fn filter_delay(entries: usize, filter: &str) -> Option<Duration> {
     (entries >= FILTER_DEBOUNCE_MIN && !filter.is_empty()).then_some(FILTER_DEBOUNCE)
+}
+
+/// Watcher changes ask for the git status once they pause for this long...
+const GIT_DEBOUNCE: Duration = Duration::from_millis(300);
+/// ... and at least this often while they keep coming (a long build).
+const GIT_DEBOUNCE_MAX: Duration = Duration::from_secs(2);
+
+/// How long to wait for the git status after one more watcher change, when the
+/// first change not covered by a status yet came `waited` ago.
+fn git_delay(waited: Duration) -> Duration {
+    GIT_DEBOUNCE.min(GIT_DEBOUNCE_MAX.saturating_sub(waited))
 }
 
 /// Where the user's cursor and selection were at some moment.
@@ -1096,7 +1108,8 @@ pub struct DraggedFiles {
 impl DraggedFiles {
     /// The files as an outbound drag to other programs (GPUI does it on
     /// Wayland; Windows uses `dragout`). Only real files on disk qualify.
-    pub fn external_payload(&self) -> Option<ExternalDragPayload> {
+    /// Reads the disk: not for the window's thread.
+    fn external_payload(&self) -> Option<ExternalDragPayload> {
         if cfg!(windows) || self.paths.is_empty() || !self.paths.iter().all(|p| on_disk(p) && p.exists()) {
             return None;
         }
@@ -1810,6 +1823,9 @@ pub struct FilePane {
     /// Short branch summary for the status bar (`dev ↑1`), if inside a repo.
     git_branch: Option<String>,
     _git_task: Option<Task<()>>,
+    /// A git status put off by watcher changes: when the first of them came,
+    /// and the timer.
+    git_later: Option<(Instant, Task<()>)>,
     /// Compare marks from "Сравнить панели".
     marks: HashMap<String, Mark>,
     /// Folder sizes in the size column (Ctrl+Shift+S).
@@ -1942,7 +1958,7 @@ pub struct FilePane {
     rows_lag: bool,
     /// Counts the changes of the selection.
     sel_rev: u64,
-    /// Shortcuts whose target is being looked up off the window's thread.
+    /// Shortcuts and archives being looked up off the window's thread.
     links_opening: HashSet<PathBuf>,
     /// Lazily loaded Windows Property System column values keyed by full path.
     prop_cache: HashMap<PathBuf, Vec<folderfox_core::propcols::PropValue>>,
@@ -2048,6 +2064,7 @@ impl FilePane {
             git: HashMap::new(),
             git_branch: None,
             _git_task: None,
+            git_later: None,
             marks: HashMap::new(),
             sizes_auto: cx.try_global::<crate::settings::General>().is_none_or(|g| g.folder_sizes),
             sizes_manual: None,
@@ -2206,7 +2223,28 @@ impl FilePane {
         self.git_branch.clone()
     }
 
+    /// `refresh_git` for watcher changes: a burst of them runs git once.
+    fn refresh_git_later(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let since = self.git_later.as_ref().map_or(now, |(since, _)| *since);
+        let delay = git_delay(now.saturating_duration_since(since));
+        let dir = self.path.clone();
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_later = None;
+                // Another folder or a search asks for its own status.
+                if this.path == dir && this.search.is_none() {
+                    this.refresh_git(cx);
+                }
+            });
+        });
+        self.git_later = Some((since, timer));
+    }
+
+    /// Reads the git status now; one that was put off is not needed any more.
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.git_later = None;
         if self.search.is_some() || fs::is_shell_path(&self.path) || fs::is_network(&self.path) {
             self.git.clear();
             self.git_branch = None;
@@ -3799,7 +3837,7 @@ impl FilePane {
         let keep = self.cursor_entry().map(|e| e.key());
         let last_row = self.cursor;
         crate::preview::forget_stats(dir);
-        self.refresh_git(cx);
+        self.refresh_git_later(cx);
 
         // For large folders, clone/patch entries off the UI thread on a dedicated
         // `_patch_task` (separate from `_rebuild_task` so filter/sort changes never
@@ -4733,14 +4771,14 @@ impl FilePane {
             }
             return;
         }
-        // Archives open as folders.
-        if !entry.is_dir && fs::archive::is_archive_name(&entry.name_lower) && target.is_file() {
-            self.navigate(target, window, cx);
+        // Archives on disk open as folders; one inside another archive does not.
+        if !entry.is_dir && fs::archive::is_archive_name(&entry.name_lower) {
+            self.open_looked_up(target, |p| p.is_file().then(|| p.to_path_buf()), window, cx);
             return;
         }
         // A shortcut to a folder opens inside FolderFox, like in Explorer.
         if !entry.is_dir && entry.ext == "lnk" {
-            self.open_shortcut(target, window, cx);
+            self.open_looked_up(target, |p| ops::resolve_shortcut(p).filter(|t| t.is_dir()), window, cx);
             return;
         }
         if entry.is_dir {
@@ -4754,10 +4792,16 @@ impl FilePane {
         ops::open_reporting(target, window, cx);
     }
 
-    /// Opens a `.lnk`: a folder it points to in this pane, anything else with
-    /// the system. The target is looked up off the window's thread: it may lie
-    /// on a share that no longer answers.
-    fn open_shortcut(&mut self, link: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a `.lnk` or an archive: the folder `find` gives for it in this
+    /// pane, anything else with the system. `find` runs off the window's
+    /// thread: the file may lie on a share that no longer answers.
+    fn open_looked_up(
+        &mut self,
+        link: PathBuf,
+        find: fn(&Path) -> Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Clicked again while it is looked up: do not tie up another worker.
         if !self.links_opening.insert(link.clone()) {
             return;
@@ -4765,7 +4809,7 @@ impl FilePane {
         let (from, search) = (self.path.clone(), self.search.clone());
         let lookup = cx.background_spawn({
             let link = link.clone();
-            async move { ops::resolve_shortcut(&link).filter(|t| t.is_dir()) }
+            async move { find(&link) }
         });
         cx.spawn_in(window, async move |this, cx| {
             let folder = lookup.await;
@@ -4873,6 +4917,7 @@ impl FilePane {
         self.set_freeze_order(!self.freeze_order, cx);
     }
 
+    #[cfg(test)]
     pub fn is_order_frozen(&self) -> bool {
         self.freeze_order
     }
@@ -6985,6 +7030,7 @@ impl FilePane {
         self.after_rebuild(keep, None, false, true, false, cx);
     }
 
+    #[cfg(test)]
     fn sort_by(&mut self, col: usize, cx: &mut Context<Self>) {
         self.sort_by_with_shift(col, false, cx);
     }
@@ -8800,7 +8846,15 @@ fn empty_area<E: InteractiveElement>(el: E, cx: &mut Context<FilePane>) -> E {
 
 /// Makes `el` a source of a file drag (inside FolderFox and out to other apps).
 fn drag_source(el: Stateful<Div>, dragged: DraggedFiles) -> Stateful<Div> {
-    el.on_drag(dragged, |dragged, _, _, cx| {
+    // Filled by a worker once the drag starts. A drag that leaves the window
+    // before that (a share that no longer answers) stays inside FolderFox.
+    let payload: Arc<std::sync::OnceLock<Option<ExternalDragPayload>>> = Arc::default();
+    let ready = payload.clone();
+    el.on_drag(dragged, move |dragged, _, _, cx| {
+        if !cfg!(windows) {
+            let (dragged, payload) = (dragged.clone(), payload.clone());
+            cx.background_spawn(async move { drop(payload.set(dragged.external_payload())) }).detach();
+        }
         crate::debug_log!("drag start {:?}", dragged.paths);
         clear_drag_hint(cx);
         let label = match dragged.paths.as_ref() {
@@ -8809,7 +8863,7 @@ fn drag_source(el: Stateful<Div>, dragged: DraggedFiles) -> Stateful<Div> {
         };
         cx.new(|_| DragPreview { label: label.into(), show_hint: true })
     })
-    .external_drag_payload(|d: &DraggedFiles, _, _| d.external_payload())
+    .external_drag_payload(move |_: &DraggedFiles, _, _| ready.get().cloned().flatten())
 }
 
 /// Width reserved at the right of the list for the scrollbar (design px).
@@ -8938,6 +8992,7 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
     }
 }
 
+#[cfg(test)]
 fn apply_watch_patch(base: &[Entry], changed: Vec<(String, Option<Entry>)>) -> Vec<Entry> {
     apply_watch_patch_mode(base, changed, false)
 }
@@ -9687,6 +9742,83 @@ mod grid_cache_tests {
         assert_eq!(filter_delay(FILTER_DEBOUNCE_MIN - 1, "a"), None);
         assert_eq!(filter_delay(FILTER_DEBOUNCE_MIN, "a"), Some(FILTER_DEBOUNCE));
         assert_eq!(filter_delay(FILTER_DEBOUNCE_MIN, ""), None, "clearing the filter never waits");
+    }
+
+    #[test]
+    fn git_status_waits_for_a_pause_but_not_forever() {
+        assert_eq!(git_delay(Duration::ZERO), GIT_DEBOUNCE);
+        assert_eq!(git_delay(GIT_DEBOUNCE_MAX - Duration::from_millis(100)), Duration::from_millis(100));
+        assert_eq!(git_delay(GIT_DEBOUNCE_MAX * 2), Duration::ZERO);
+    }
+
+    #[::gpui::test]
+    fn watcher_burst_reads_the_git_status_once(cx: &mut ::gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let win = pane_with(3, dir.path(), cx);
+        // Not a repository: reading the status clears this mark.
+        let stale = HashMap::from([("f0.txt".to_string(), 'M')]);
+        let patch = |cx: &mut ::gpui::TestAppContext| {
+            win.update(cx, |pane, _, cx| {
+                let changed = Entry::new("f1.txt".into(), false, false, 1, None);
+                pane.patch_listing(dir.path(), vec![("f1.txt".into(), Some(changed))], cx);
+            })
+            .unwrap();
+        };
+        let wait = |cx: &mut ::gpui::TestAppContext, time| {
+            cx.executor().advance_clock(time);
+            cx.run_until_parked();
+            win.update(cx, |pane, _, _| (pane.git.is_empty(), pane.git_later.is_some())).unwrap()
+        };
+        win.update(cx, |pane, _, _| pane.git = stale.clone()).unwrap();
+        patch(cx);
+        assert_eq!(wait(cx, GIT_DEBOUNCE * 2 / 3), (false, true));
+        patch(cx);
+        assert_eq!(wait(cx, GIT_DEBOUNCE * 2 / 3), (false, true), "the second change starts the wait again");
+        assert_eq!(wait(cx, GIT_DEBOUNCE), (true, false));
+
+        // Changes that never pause do not put it off for good.
+        win.update(cx, |pane, _, _| pane.git = stale.clone()).unwrap();
+        let step = GIT_DEBOUNCE / 2;
+        let steps = (0..100).take_while(|_| {
+            patch(cx);
+            !wait(cx, step).0
+        });
+        assert!(step * steps.count() as u32 <= GIT_DEBOUNCE_MAX);
+
+        // Asked for directly, it does not wait and replaces the timer.
+        win.update(cx, |pane, _, _| pane.git = stale).unwrap();
+        patch(cx);
+        win.update(cx, |pane, _, cx| pane.refresh_git(cx)).unwrap();
+        assert_eq!(wait(cx, Duration::ZERO), (true, false));
+    }
+
+    #[::gpui::test]
+    fn archive_is_looked_up_on_a_worker_then_opened(cx: &mut ::gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("a.zip");
+        folderfox_archive::zip_arc::write_aes256_entry(&zip, "inside.txt", b"hello", "secret").unwrap();
+        let win = pane_with(0, dir.path(), cx);
+        let open = |cx: &mut ::gpui::TestAppContext| {
+            win.update(cx, |pane, window, cx| {
+                pane.listing.entries = Arc::new(vec![Entry::new("a.zip".into(), false, false, 1, None)]);
+                pane.listing.rebuild();
+                pane.open_row(0, window, cx);
+                assert_eq!(pane.path, dir.path(), "not on the window's thread");
+            })
+            .unwrap();
+        };
+        open(cx);
+        cx.run_until_parked();
+        assert_eq!(win.update(cx, |pane, _, _| pane.path.clone()).unwrap(), zip);
+
+        // The pane went elsewhere meanwhile: it is not pulled away.
+        let other = tempfile::tempdir().unwrap();
+        win.update(cx, |pane, window, cx| pane.navigate(dir.path().into(), window, cx)).unwrap();
+        cx.run_until_parked();
+        open(cx);
+        win.update(cx, |pane, window, cx| pane.navigate(other.path().into(), window, cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(win.update(cx, |pane, _, _| pane.path.clone()).unwrap(), other.path());
     }
 
     #[test]

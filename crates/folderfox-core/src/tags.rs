@@ -39,10 +39,12 @@ impl Default for TagStore {
 
 impl TagStore {
     pub fn key(path: &Path) -> String {
-        let s = path.to_string_lossy().replace('/', "\\");
-        if cfg!(windows) {
-            s.to_lowercase()
-        } else {
+        #[cfg(windows)]
+        {
+            path.to_string_lossy().replace('/', "\\").to_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
             path.to_string_lossy().into_owned()
         }
     }

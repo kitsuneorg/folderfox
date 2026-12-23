@@ -741,6 +741,18 @@ impl General {
         cx.try_global::<General>().cloned().unwrap_or_default()
     }
 
+    /// Borrows the current general settings without cloning every field.
+    #[allow(dead_code)]
+    pub fn read<R>(cx: &App, f: impl FnOnce(&Self) -> R) -> R {
+        match cx.try_global::<General>() {
+            Some(g) => f(g),
+            None => {
+                let fallback = General::default();
+                f(&fallback)
+            }
+        }
+    }
+
     pub fn search_engine(&self) -> crate::everything::Engine {
         use crate::everything::Engine;
         match self.search.as_str() {
@@ -831,12 +843,14 @@ struct PendingGeneralSave {
     path: std::path::PathBuf,
     value: General,
     due: std::time::Instant,
+    generation: u64,
 }
 
 static PENDING_GENERAL_SAVE: std::sync::Mutex<Option<PendingGeneralSave>> = std::sync::Mutex::new(None);
 static PENDING_GENERAL_WAKE: std::sync::Condvar = std::sync::Condvar::new();
 static GENERAL_WRITER_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 static GENERAL_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GENERAL_SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn start_general_writer() {
     let _ = GENERAL_WRITER_STARTED.get_or_init(|| {
@@ -846,9 +860,30 @@ fn start_general_writer() {
     });
 }
 
+/// Writes `value` only if no newer save has been scheduled since `generation`.
+/// The caller must hold `GENERAL_WRITE_LOCK` so an older background job can
+/// never overwrite a newer value or clobber `SAVE_ERROR`.
+fn write_general_generation_locked(
+    path: &std::path::Path,
+    value: &General,
+    generation: u64,
+    _write_guard: &std::sync::MutexGuard<'_, ()>,
+) {
+    if generation < GENERAL_SAVE_GENERATION.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let saved = crate::util::write_json_atomic(path, value, false);
+    *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = saved.err().map(|e| e.to_string());
+}
+
+fn write_general_generation(path: &std::path::Path, value: &General, generation: u64) {
+    let guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_general_generation_locked(path, value, generation, &guard);
+}
+
 fn general_writer_loop() {
     loop {
-        let (path, value) = {
+        {
             let mut pending = PENDING_GENERAL_SAVE.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let Some(due) = pending.as_ref().map(|p| p.due) else {
@@ -857,46 +892,55 @@ fn general_writer_loop() {
                 };
                 let now = std::time::Instant::now();
                 if now >= due {
-                    let job = pending.take().expect("checked above");
-                    break (job.path, job.value);
+                    break;
                 }
                 let (guard, _) = PENDING_GENERAL_WAKE
                     .wait_timeout(pending, due - now)
                     .unwrap_or_else(|e| e.into_inner());
                 pending = guard;
             }
+        }
+        // Acquire the write lock BEFORE taking `pending` so `flush_general_save`
+        // can never observe an empty queue while this write is still in flight.
+        let write_guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let job = {
+            let mut pending = PENDING_GENERAL_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.as_ref().is_some_and(|p| std::time::Instant::now() >= p.due) {
+                pending.take()
+            } else {
+                None
+            }
         };
-        let saved = {
-            let _guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            crate::util::write_json_atomic(&path, &value, false)
-        };
-        *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = saved.err().map(|e| e.to_string());
+        if let Some(job) = job {
+            write_general_generation_locked(&job.path, &job.value, job.generation, &write_guard);
+        }
     }
 }
 
-fn schedule_general_save(path: std::path::PathBuf, value: General) {
+fn schedule_general_save(path: std::path::PathBuf, value: General) -> u64 {
     start_general_writer();
     let mut pending = PENDING_GENERAL_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = GENERAL_SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     *pending = Some(PendingGeneralSave {
         path,
         value,
         due: std::time::Instant::now() + GENERAL_SAVE_DEBOUNCE,
+        generation,
     });
     PENDING_GENERAL_WAKE.notify_one();
+    generation
 }
 
-/// Flushes any pending debounced `general.json` save immediately (called on app quit).
+/// Flushes any pending debounced `general.json` save immediately (called on app quit),
+/// and waits for any already in-flight background write to finish.
 pub fn flush_general_save() {
+    let write_guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let job = {
         let mut pending = PENDING_GENERAL_SAVE.lock().unwrap_or_else(|e| e.into_inner());
         pending.take()
     };
     if let Some(job) = job {
-        let saved = {
-            let _guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            crate::util::write_json_atomic(&job.path, &job.value, false)
-        };
-        *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = saved.err().map(|e| e.to_string());
+        write_general_generation_locked(&job.path, &job.value, job.generation, &write_guard);
     }
 }
 
@@ -1048,11 +1092,21 @@ mod appearance_default_tests {
 
 #[cfg(test)]
 mod general_save_tests {
-    use super::{General, schedule_general_save};
+    use super::{
+        GENERAL_WRITE_LOCK, General, flush_general_save, schedule_general_save, write_general_generation,
+    };
     use core::prelude::v1::test;
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn read_editor(path: &std::path::Path) -> String {
+        let text = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str::<General>(&text).unwrap().editor
+    }
 
     #[test]
     fn general_save_is_debounced_and_coalesces_to_the_latest_value() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("general.json");
         for editor in ["first", "second", "third"] {
@@ -1076,9 +1130,36 @@ mod general_save_tests {
         }
         // A later read still sees the last value, not an older queued one.
         std::thread::sleep(std::time::Duration::from_millis(40));
-        let text = std::fs::read_to_string(&path).unwrap();
-        let g: General = serde_json::from_str(&text).unwrap();
-        assert_eq!(g.editor, "third");
+        assert_eq!(read_editor(&path), "third");
+    }
+
+    #[test]
+    fn flush_general_save_orders_against_older_saves_and_waits_for_the_write_lock() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("general.json");
+
+        // An old job is in flight (its generation is already superseded).
+        let mut old = General::default();
+        old.editor = "old".into();
+        let old_generation = schedule_general_save(path.clone(), old.clone());
+        let mut latest = General::default();
+        latest.editor = "latest".into();
+        schedule_general_save(path.clone(), latest.clone());
+
+        // An older write that still holds the old job must not clobber the flush.
+        let _guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flush_path = path.clone();
+        let flusher = std::thread::spawn(move || flush_general_save());
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(!flush_path.exists(), "flush must wait for the write lock");
+        drop(_guard);
+        flusher.join().unwrap();
+        assert_eq!(read_editor(&path), "latest");
+
+        // A late older background write is ignored after the newer value is on disk.
+        write_general_generation(&path, &old, old_generation);
+        assert_eq!(read_editor(&path), "latest");
     }
 }
 
