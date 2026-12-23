@@ -732,7 +732,6 @@ pub(crate) const COL_NAME: usize = 0;
 pub(crate) const COL_MODIFIED: usize = 1;
 pub(crate) const COL_TYPE: usize = 2;
 pub(crate) const COL_SIZE: usize = 3;
-pub(crate) const COLUMNS: [&str; 4] = ["Имя", "Изменён", "Тип", "Размер"];
 
 
 /// Size filter for files (folders are hidden while one is set).

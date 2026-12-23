@@ -2531,6 +2531,7 @@ impl Render for Preview {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::ChevronUp)
+                                        .named_tooltip(tr("Предыдущее совпадение"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let q = prev_in.read(cx).value().to_string();
                                             this.stream_submit_query(&q, true, cx);
@@ -2541,6 +2542,7 @@ impl Render for Preview {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::ChevronDown)
+                                        .named_tooltip(tr("Следующее совпадение"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let q = next_in.read(cx).value().to_string();
                                             this.stream_submit_query(&q, false, cx);
@@ -2717,6 +2719,7 @@ impl Render for Preview {
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(IconName::Eye)
+                                                    .named_tooltip(tr("Просмотр"))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if let Content::Archive(view) = &mut this.content
                                                             && let Some(entry) = view.entries.get(i).cloned()
@@ -3007,6 +3010,7 @@ impl Render for Preview {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::ChevronLeft)
+                                    .named_tooltip(tr("Назад"))
                                     .disabled(page == 0)
                                     .on_click(cx.listener(|this, _, _, cx| this.turn_page(-1, cx))),
                             )
@@ -3016,6 +3020,7 @@ impl Render for Preview {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::ChevronRight)
+                                    .named_tooltip(tr("Вперёд"))
                                     .disabled(page + 1 >= pages)
                                     .on_click(cx.listener(|this, _, _, cx| this.turn_page(1, cx))),
                             ),
@@ -3497,6 +3502,7 @@ impl Preview {
                         Button::new("video-play")
                             .small()
                             .icon(if s.paused { IconName::Play } else { IconName::Pause })
+                            .named_tooltip(if s.paused { tr("Продолжить") } else { tr("Пауза") })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Content::Video(v) = &this.content {
                                     v.player.toggle_pause();
@@ -3575,6 +3581,7 @@ impl Preview {
                         Button::new("video-mute")
                             .small()
                             .icon(Icon::default().data(if s.muted || volume <= 0. { VOLUME_OFF_SVG } else { VOLUME_ON_SVG }))
+                            .named_tooltip(if s.muted || volume <= 0. { tr("Звук") } else { tr("Без звука") })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Content::Video(v) = &this.content {
                                     v.player.toggle_mute();

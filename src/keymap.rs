@@ -73,7 +73,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("CutFiles", "Вырезать", "Файлы", PANE, ["ctrl-x"], CutFiles),
         def!("PasteFiles", "Вставить", "Файлы", PANE, ["ctrl-v"], PasteFiles),
         def!("Undo", "Отменить", "Файлы", WS_NO_INPUT, ["ctrl-z"], Undo),
-        def!("Redo", "Повторить", "Файлы", WS_NO_INPUT, ["ctrl-shift-z"], Redo),
+        def!("Redo", "Повторить", "Файлы", WS_NO_INPUT, ["ctrl-shift-z", "ctrl-y"], Redo),
         def!("Rename", "Переименовать", "Файлы", PANE, ["f2"], Rename),
         def!("BatchRenameOpen", "Переименовать несколько", "Файлы", PANE, ["ctrl-shift-r"], BatchRenameOpen),
         def!("NewFolder", "Новая папка", "Файлы", PANE, ["ctrl-shift-n"], NewFolder),
@@ -203,14 +203,41 @@ fn clean_overrides(
     });
 }
 
+fn load_overrides_from(path: &std::path::Path) -> BTreeMap<String, Vec<String>> {
+    use folderfox_core::config;
+    let text = match config::read_config_retry(path) {
+        Ok(text) => {
+            config::clear_unreadable(path);
+            text
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(_) => {
+            config::mark_unreadable(path);
+            return BTreeMap::new();
+        }
+    };
+    if text.trim().is_empty() {
+        if config::backup_corrupt(path).is_none() && path.is_file() {
+            config::mark_unreadable(path);
+        }
+        return BTreeMap::new();
+    }
+    match serde_json::from_str::<BTreeMap<String, Vec<String>>>(&text) {
+        Ok(overrides) => overrides,
+        Err(_) => {
+            if config::backup_corrupt(path).is_none() && path.is_file() {
+                config::mark_unreadable(path);
+            }
+            BTreeMap::new()
+        }
+    }
+}
+
 /// Call after `gpui_kit::init`, so the library's bindings are in the snapshot.
 pub fn init(cx: &mut App) {
     let base: Vec<KeyBinding> = cx.key_bindings().borrow().bindings().cloned().collect();
     let defs = actions();
-    let mut overrides: BTreeMap<String, Vec<String>> = file()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let mut overrides = file().map(|f| load_overrides_from(&f)).unwrap_or_default();
     clean_overrides(&defs, &mut overrides, |def, key| {
         let ctx = KeyBindingContextPredicate::parse(def.context).ok().map(Rc::new);
         KeyBinding::load(key, (def.make)(), ctx, false, None, cx).is_ok()
@@ -499,7 +526,46 @@ pub fn display(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActionDef, clean_overrides, display, layout_aliases, split_key};
+    use super::{ActionDef, clean_overrides, display, layout_aliases, load_overrides_from, split_key};
+
+    #[test]
+    fn redo_supports_ctrl_y_and_ctrl_shift_z() {
+        let defs = super::actions();
+        let redo = defs.iter().find(|a| a.id == "Redo").unwrap();
+        assert_eq!(redo.defaults, ["ctrl-shift-z", "ctrl-y"]);
+    }
+
+    #[test]
+    fn corrupt_keymap_json_is_backed_up_before_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keymap.json");
+        std::fs::write(&file, "{not json").unwrap();
+        let overrides = load_overrides_from(&file);
+        assert!(overrides.is_empty());
+        assert!(!file.exists(), "broken keymap must be moved aside");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("keymap.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn unreadable_keymap_json_is_marked_and_never_overwritten_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keymap.json");
+        let original = [0xff, 0xfe, 0x80];
+        std::fs::write(&file, original).unwrap();
+
+        let overrides = load_overrides_from(&file);
+        assert!(overrides.is_empty());
+        assert!(folderfox_core::config::is_unreadable(&file));
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert!(crate::util::write_json_atomic(&file, &overrides, false).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        folderfox_core::config::clear_unreadable(&file);
+    }
 
     fn contexts_overlap(a: &str, b: &str) -> bool {
         let tokens = |s: &str| -> Vec<String> { s.split("&&").map(|t| t.trim().to_string()).collect() };

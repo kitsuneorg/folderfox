@@ -262,7 +262,7 @@ cargo build --release --locked
 
 ## Limitations
 
-- Creating and modifying archives supports `zip`, `7z` (create), and `tar`; existing `7z`, `rar`, and `iso` archives are read-only (creating `.rar` requires an external `rar` binary).
+- Creating and modifying archives supports `zip`, `7z`, and `tar`; `rar` and `iso` archives are read-only (creating `.rar` requires an external `rar` binary).
 - MTP devices are native on Windows and accessed via GVfs on Linux.
 - External drag-out on Linux requires Wayland.
 

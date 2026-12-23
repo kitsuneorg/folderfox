@@ -1809,6 +1809,19 @@ impl Workspace {
         cx.notify();
     }
 
+    fn on_fullscreen_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        if ks.key.as_str() == "f11"
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift
+            && !ks.modifiers.platform
+        {
+            cx.stop_propagation();
+            window.toggle_fullscreen();
+        }
+    }
+
     fn on_hop_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.hop.is_none() {
             return;
@@ -6212,6 +6225,7 @@ impl Render for Workspace {
             .relative()
             .children(crate::glass::layer(window, cx))
             .key_context(CONTEXT)
+            .capture_key_down(cx.listener(Self::on_fullscreen_key))
             .capture_key_down(cx.listener(Self::on_hop_key))
             .on_action(cx.listener(Self::on_open_workspaces))
             .on_action(cx.listener(Self::on_toggle_hop_mode))

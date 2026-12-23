@@ -248,11 +248,41 @@ fn preview_file() -> Option<std::path::PathBuf> {
     crate::util::config_dir().map(|d| d.join("preview.json"))
 }
 
+/// Loads `preview.json` safely: missing -> defaults; empty/unparsable ->
+/// moved aside as `.corrupt-<ms>` and defaults; other read errors -> marked
+/// unreadable so a later save cannot overwrite the user's file with defaults.
+fn load_preview_settings_from(path: &std::path::Path) -> PreviewSettings {
+    use folderfox_core::config;
+    let text = match config::read_config_retry(path) {
+        Ok(text) => {
+            config::clear_unreadable(path);
+            text
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PreviewSettings::default(),
+        Err(_) => {
+            config::mark_unreadable(path);
+            return PreviewSettings::default();
+        }
+    };
+    if text.trim().is_empty() {
+        if config::backup_corrupt(path).is_none() && path.is_file() {
+            config::mark_unreadable(path);
+        }
+        return PreviewSettings::default();
+    }
+    match serde_json::from_str::<PreviewSettings>(&text) {
+        Ok(settings) => settings,
+        Err(_) => {
+            if config::backup_corrupt(path).is_none() && path.is_file() {
+                config::mark_unreadable(path);
+            }
+            PreviewSettings::default()
+        }
+    }
+}
+
 pub fn init_preview_settings(cx: &mut App) {
-    let saved: PreviewSettings = preview_file()
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let saved = preview_file().map(|f| load_preview_settings_from(&f)).unwrap_or_default();
     cx.set_global(saved);
 }
 
@@ -886,6 +916,43 @@ pub fn set_general(g: General, cx: &mut App) {
     }
     cx.set_global(g);
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod preview_settings_tests {
+    use super::{PreviewSettings, load_preview_settings_from};
+
+    #[test]
+    fn corrupt_preview_json_is_backed_up_before_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preview.json");
+        std::fs::write(&file, "{not json").unwrap();
+        let loaded = load_preview_settings_from(&file);
+        assert_eq!(loaded, PreviewSettings::default());
+        assert!(!file.exists(), "broken preview settings must be moved aside");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("preview.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn unreadable_preview_json_is_marked_and_never_overwritten_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("preview.json");
+        let original = [0xff, 0xfe, 0x80];
+        std::fs::write(&file, original).unwrap();
+
+        let loaded = load_preview_settings_from(&file);
+        assert_eq!(loaded, PreviewSettings::default());
+        assert!(folderfox_core::config::is_unreadable(&file));
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert!(crate::util::write_json_atomic(&file, &loaded, false).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        folderfox_core::config::clear_unreadable(&file);
+    }
 }
 
 #[cfg(test)]

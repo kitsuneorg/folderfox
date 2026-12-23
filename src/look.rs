@@ -23,6 +23,7 @@ use crate::i18n::tr;
 use crate::ops;
 use crate::preview::{LOOK_BAR_H, LookSize, Preview};
 use crate::settings::PreviewSettings;
+use crate::ui::ButtonA11y as _;
 
 /// Height of the title bar, least size of a picture (design px).
 const TITLE_H: f32 = 34.;
@@ -246,7 +247,7 @@ impl Render for LookWindow {
         let (pinned, info) = (self.pinned, self.preview.read(cx).quick_info);
         let button = |id: &'static str, icon: Lucide, tip: &'static str| {
             // Occluded: the title bar around it drags the window.
-            Button::new(id).small().ghost().icon(icon).tooltip(tip)
+            Button::new(id).small().ghost().icon(icon).named_tooltip(tip)
         };
         let show_meta = f32::from(window.viewport_size().width) / crate::ui::scale() >= 480.;
         let bar = TitleBar::new().child(
