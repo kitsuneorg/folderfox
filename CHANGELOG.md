@@ -3,6 +3,23 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.6.4] - 2026-12-23
+
+### Reliability, Data Safety & Security
+
+- **Auto-updater crash protection:** verified updates now confirm only after the main window actually opens (or immediately under `--no-window`), ignore service/CLI invocations (`--api`, `--portal`, `--pick`, `--set-default`), serialize state transitions across concurrent launches with a stale-PID-recovering lock file, automatically roll back and re-exec the previous version if a launch crashes, skip `failed_version` on subsequent checks, and clean up stale `.failed-<pid>` files.
+- **Archives & large files:** fixed extracting archive directories into existing directories without false conflict prompts (preserving the prompt for RAR/ISO), preserved PAX sizes over 8 GiB, promoted surviving hardlinks when deleting or renaming a tar hardlink target, added multi-frame `.zst` decoding, capped growing files during tar packing with a non-fatal warning (while still rejecting truncated files), propagated Mark of the Web (`Zone.Identifier`) on Windows ZIP extraction, and allowed symlinked destination roots while still blocking symlink traversal inside relative paths.
+- **Cloud, MTP & cross-device safety:** sealed cached cloud/MTP copies as read-only and preserved local user edits as `.local-edits-N` on eviction, blocked path-separator injection in cloud entry names, restricted glTF external buffers to the model directory, scanned imported settings for shell presets/toolbar commands and Git submodules for risky hooks, and extended Windows `MoveFileExW` with `\\?\` / `\\?\UNC\` UTF-16 encoding for paths over 240 characters.
+- **Active-job & tray protection:** tray Quit, post-import Restart, and updater Restart now wait for active file operations, downloads, batch renames, and updates; the tray event loop stays responsive while waiting and cancels deferred quit when a window is opened; minimizing to tray only activates when the tray icon is actually registered (and resets if Windows Explorer fails to re-add it).
+- **Disk Cleanup & Undo:** excluded `.bak` files and `%APPDATA%`/`%LOCALAPPDATA%`/`~/.local/share` roots from false-positive leftover cleanup, fixed browser ancestor matching, and snapshotted archive state for consecutive `ArchiveAdd` undos.
+
+### UI Responsiveness, Panes & Polish
+
+- **4,000+ file folders & nested splits:** fixed a panic when `patch_listing` crossed the 4,000-entry threshold; clicking rows in nested split panes now activates the clicked pane immediately, updates the address bar, and tracks the previously active pane deterministically; password-retry dialogs keep the original extraction destination.
+- **Off-UI-thread performance:** moved `.lnk` resolution, file picker scanning, Git UI queries, Disk Usage scans, `general.json` writes (debounced 150 ms, flushed on quit), `BatchRename` previews, and large-folder sorting/filtering (4,000-entry async threshold + 75 ms debounce) off the UI thread; cached `custom_actions.json`.
+- **Accessibility, themes & shortcuts:** enforced WCAG AA (`>= 4.5:1`) accent contrast across all 43 built-in/community themes (`>= 7.0:1` for High Contrast), added `Ctrl+Y` redo, `F11` fullscreen, resilient `keymap.json`/`preview.json` loading, `Enter` confirmation across rename/alias/convert dialogs, accessible tooltips in Preview/Quick Look, and `SECURITY.md` / `CONTRIBUTING.md`.
+- **Packaging & CI:** added `.deb`/`.rpm` runtime dependencies, switched `linux-arm64` builds to `ubuntu-22.04-arm`, and hardened `plugins.yml` so transient network/5xx errors never overwrite the plugin index.
+
 ## [0.6.3] - 2026-12-22
 
 ### New Features & UX Improvements
