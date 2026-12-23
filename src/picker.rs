@@ -328,6 +328,88 @@ fn start_folder(req: &PickRequest) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Result of validating a file selection off the UI thread.
+enum OpenCheck {
+    Accept(Vec<PathBuf>),
+    Navigate(PathBuf),
+    Notify(String),
+}
+
+fn check_open_paths(
+    paths: Vec<PathBuf>,
+    multiple: bool,
+    filter: Option<Filter>,
+    navigate_single_dir: bool,
+) -> OpenCheck {
+    if navigate_single_dir && paths.len() == 1 && paths[0].is_dir() {
+        return OpenCheck::Navigate(paths[0].clone());
+    }
+    let mut paths: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+    if paths.is_empty() {
+        return OpenCheck::Notify(tr("Выберите файл").to_string());
+    }
+    if !multiple {
+        paths.truncate(1);
+    }
+    if let Some(f) = filter.as_ref()
+        && let Some(bad) = paths
+            .iter()
+            .find(|p| !filter_accepts(f, &p.file_name().unwrap_or_default().to_string_lossy()))
+    {
+        let name = bad.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        return OpenCheck::Notify(trf("«{}» не подходит под фильтр", &[&name]));
+    }
+    OpenCheck::Accept(paths)
+}
+
+#[derive(Clone)]
+struct TargetInputs {
+    directory: bool,
+    selected: Option<PathBuf>,
+    pane_path: PathBuf,
+}
+
+fn target_folder_checked(inputs: TargetInputs) -> Option<PathBuf> {
+    if inputs.directory
+        && let Some(one) = inputs.selected.as_ref()
+        && one.is_dir()
+    {
+        return Some(one.clone());
+    }
+    is_real_dir(&inputs.pane_path).then_some(inputs.pane_path)
+}
+
+/// Result of validating save targets off the UI thread.
+enum SaveCheck {
+    InvalidName,
+    DirIsFile(String),
+    Clean(Vec<PathBuf>),
+    Exists { targets: Vec<PathBuf>, existing: Vec<String> },
+}
+
+fn check_save_targets(dir: PathBuf, names: Vec<String>) -> SaveCheck {
+    let targets: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
+    if names.iter().any(|n| !safe_file_name(n))
+        || targets.iter().any(|t| t.parent() != Some(dir.as_path()))
+    {
+        return SaveCheck::InvalidName;
+    }
+    if let Some(d) = targets.iter().find(|t| t.is_dir()) {
+        let n = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        return SaveCheck::DirIsFile(n);
+    }
+    let existing: Vec<String> = targets
+        .iter()
+        .filter(|t| std::fs::symlink_metadata(t).is_ok())
+        .map(|t| t.to_string_lossy().into_owned())
+        .collect();
+    if existing.is_empty() {
+        SaveCheck::Clean(targets)
+    } else {
+        SaveCheck::Exists { targets, existing }
+    }
+}
+
 fn emit(r: &PickResult) {
     if DONE.swap(true, Ordering::SeqCst) {
         return;
@@ -384,15 +466,27 @@ pub struct PickerRoot {
     /// (folder, filter) the pane's mask was last set for.
     applied: Option<(PathBuf, Option<usize>)>,
     asking: bool,
+    /// A filesystem check is running on a background thread.
+    checking: bool,
     _poll: Option<Task<()>>,
 }
 
 impl PickerRoot {
     fn new(req: PickRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ws = cx.new(|cx| Workspace::new(window, cx));
-        let folder = start_folder(&req);
-        let pane = ws.read(cx).active_pane();
-        pane.update(cx, |p, cx| p.navigate(folder, window, cx));
+        let start_req = req.clone();
+        let start_ws = ws.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            let folder = cx
+                .background_executor()
+                .spawn(async move { start_folder(&start_req) })
+                .await;
+            let _ = start_ws.update_in(cx, |ws, window, cx| {
+                let pane = ws.active_pane();
+                pane.update(cx, |p, cx| p.navigate(folder, window, cx));
+            });
+        })
+        .detach();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Имя файла")));
         if req.mode == Mode::Save {
             let initial = if !req.current_name.is_empty() {
@@ -416,7 +510,17 @@ impl PickerRoot {
                 }
             }
         });
-        Self { ws, req, name, _name_sub: name_sub, filter_ix, applied: None, asking: false, _poll: Some(poll) }
+        Self {
+            ws,
+            req,
+            name,
+            _name_sub: name_sub,
+            filter_ix,
+            applied: None,
+            asking: false,
+            checking: false,
+            _poll: Some(poll),
+        }
     }
 
     fn pane(&self, cx: &App) -> Entity<crate::pane::FilePane> {
@@ -483,42 +587,61 @@ impl PickerRoot {
         }
     }
 
-    fn accept_files(&mut self, mut paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        paths.retain(|p| p.is_file());
-        if paths.is_empty() {
-            window.push_notification(tr("Выберите файл"), cx);
-            return;
-        }
-        if !self.req.multiple {
-            paths.truncate(1);
-        }
-        if let Some(f) = self.filter()
-            && let Some(bad) = paths.iter().find(|p| {
-                p.is_file() && !filter_accepts(f, &p.file_name().unwrap_or_default().to_string_lossy())
-            })
-        {
-            let name = bad.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            window.push_notification(trf("«{}» не подходит под фильтр", &[&name]), cx);
-            return;
-        }
-        self.finish(paths, cx);
+    fn accept_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_open_check(paths, false, window, cx);
     }
 
-    /// The folder the user is looking at, or the selected folder.
-    fn target_folder(&self, cx: &App) -> Option<PathBuf> {
+    fn begin_open_check(
+        &mut self,
+        paths: Vec<PathBuf>,
+        navigate_single_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        let filter = self.filter().cloned();
+        let multiple = self.req.multiple;
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { check_open_paths(paths, multiple, filter, navigate_single_dir) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.checking = false;
+                match outcome {
+                    OpenCheck::Accept(paths) => this.finish(paths, cx),
+                    OpenCheck::Navigate(dir) => {
+                        let pane = this.pane(cx);
+                        pane.update(cx, |p, cx| p.navigate(dir, window, cx));
+                    }
+                    OpenCheck::Notify(message) => window.push_notification(message, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn target_inputs(&self, cx: &App) -> TargetInputs {
         let pane = self.pane(cx);
         let pane = pane.read(cx);
-        let sel = pane.selected_paths();
-        if self.req.directory
-            && let [one] = sel.as_slice()
-            && one.is_dir()
-        {
-            return Some(one.clone());
-        }
-        is_real_dir(&pane.path).then(|| pane.path.clone())
+        let selected = if self.req.directory {
+            match pane.selected_paths().as_slice() {
+                [one] => Some(one.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        TargetInputs { directory: self.req.directory, selected, pane_path: pane.path.clone() }
     }
 
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking {
+            return;
+        }
         match self.req.mode {
             Mode::Open if !self.req.directory => {
                 let pane = self.pane(cx);
@@ -526,77 +649,109 @@ impl PickerRoot {
                 if paths.is_empty() {
                     paths.extend(pane.read(cx).cursor_item().map(|(p, _)| p));
                 }
-                // Only folders selected: go inside instead of answering.
-                if !paths.is_empty() && paths.iter().all(|p| p.is_dir()) && paths.len() == 1 {
-                    let dir = paths[0].clone();
-                    pane.update(cx, |p, cx| p.navigate(dir, window, cx));
-                    return;
-                }
-                self.accept_files(paths, window, cx);
+                self.begin_open_check(paths, true, window, cx);
             }
-            Mode::Open => match self.target_folder(cx) {
-                Some(dir) => self.finish(vec![dir], cx),
-                None => window.push_notification(tr("Выберите папку"), cx),
-            },
+            Mode::Open => {
+                let inputs = self.target_inputs(cx);
+                self.checking = true;
+                cx.spawn_in(window, async move |this, cx| {
+                    let folder = cx
+                        .background_executor()
+                        .spawn(async move { target_folder_checked(inputs) })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.checking = false;
+                        match folder {
+                            Some(dir) => this.finish(vec![dir], cx),
+                            None => window.push_notification(tr("Выберите папку"), cx),
+                        }
+                    });
+                })
+                .detach();
+            }
             Mode::Save => {
                 let name = self.name.read(cx).value().trim().to_string();
                 if !safe_file_name(&name) {
                     window.push_notification(tr("Введите имя файла"), cx);
                     return;
                 }
-                let Some(dir) = self.target_folder(cx) else {
-                    window.push_notification(tr("Откройте папку для сохранения"), cx);
-                    return;
-                };
-                self.save_into(dir, vec![name], window, cx);
+                let inputs = self.target_inputs(cx);
+                self.checking = true;
+                cx.spawn_in(window, async move |this, cx| {
+                    let folder = cx
+                        .background_executor()
+                        .spawn(async move { target_folder_checked(inputs) })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.checking = false;
+                        match folder {
+                            Some(dir) => this.save_into(dir, vec![name], window, cx),
+                            None => window.push_notification(tr("Откройте папку для сохранения"), cx),
+                        }
+                    });
+                })
+                .detach();
             }
             Mode::SaveFiles => {
-                let Some(dir) = self.target_folder(cx) else {
-                    window.push_notification(tr("Откройте папку для сохранения"), cx);
-                    return;
-                };
-                self.save_into(dir, self.req.files.clone(), window, cx);
+                let inputs = self.target_inputs(cx);
+                let names = self.req.files.clone();
+                self.checking = true;
+                cx.spawn_in(window, async move |this, cx| {
+                    let folder = cx
+                        .background_executor()
+                        .spawn(async move { target_folder_checked(inputs) })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.checking = false;
+                        match folder {
+                            Some(dir) => this.save_into(dir, names, window, cx),
+                            None => window.push_notification(tr("Откройте папку для сохранения"), cx),
+                        }
+                    });
+                })
+                .detach();
             }
         }
     }
 
     fn save_into(&mut self, dir: PathBuf, names: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        // Names come from the requesting app: they must stay inside `dir`.
-        let targets: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).collect();
-        if names.iter().any(|n| !safe_file_name(n))
-            || targets.iter().any(|t| t.parent() != Some(dir.as_path()))
-        {
-            window.push_notification(tr("Недопустимое имя файла"), cx);
+        if self.checking {
             return;
         }
-        if let Some(d) = targets.iter().find(|t| t.is_dir()) {
-            let n = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            window.push_notification(trf("«{}» — это папка", &[&n]), cx);
-            return;
-        }
-        let existing: Vec<String> = targets
-            .iter()
-            .filter(|t| std::fs::symlink_metadata(t).is_ok())
-            .map(|t| t.to_string_lossy().into_owned())
-            .collect();
-        if existing.is_empty() {
-            self.finish(targets, cx);
-            return;
-        }
-        if self.asking {
-            return;
-        }
-        self.asking = true;
-        let me = cx.entity().downgrade();
-        let text = trf("«{}» уже есть. Заменить?", &[&existing.join(", ")]);
-        ask_overwrite(text, window, cx, move |replace, cx| {
-            let _ = me.update(cx, |r, cx| {
-                r.asking = false;
-                if replace {
-                    r.finish(targets.clone(), cx);
+        self.checking = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let check = cx
+                .background_executor()
+                .spawn(async move { check_save_targets(dir, names) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.checking = false;
+                match check {
+                    SaveCheck::InvalidName => window.push_notification(tr("Недопустимое имя файла"), cx),
+                    SaveCheck::DirIsFile(name) => {
+                        window.push_notification(trf("«{}» — это папка", &[&name]), cx);
+                    }
+                    SaveCheck::Clean(targets) => this.finish(targets, cx),
+                    SaveCheck::Exists { targets, existing } => {
+                        if this.asking {
+                            return;
+                        }
+                        this.asking = true;
+                        let me = cx.entity().downgrade();
+                        let text = trf("«{}» уже есть. Заменить?", &[&existing.join(", ")]);
+                        ask_overwrite(text, window, cx, move |replace, cx| {
+                            let _ = me.update(cx, |r, cx| {
+                                r.asking = false;
+                                if replace {
+                                    r.finish(targets.clone(), cx);
+                                }
+                            });
+                        });
+                    }
                 }
             });
-        });
+        })
+        .detach();
     }
 }
 
@@ -708,10 +863,30 @@ impl Render for PickerRoot {
                                 .ghost()
                                 .label(tr("Закрепить папку для программы"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(dir) = this.target_folder(cx) {
-                                        save_app_pin(&app_id, &dir);
-                                        window.push_notification(tr("Папка закреплена для этой программы"), cx);
+                                    if this.checking {
+                                        return;
                                     }
+                                    let inputs = this.target_inputs(cx);
+                                    let app_id = app_id.clone();
+                                    cx.spawn_in(window, async move |this, cx| {
+                                        let pinned = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let dir = target_folder_checked(inputs)?;
+                                                save_app_pin(&app_id, &dir);
+                                                Some(dir)
+                                            })
+                                            .await;
+                                        let _ = this.update_in(cx, |_, window, cx| {
+                                            if pinned.is_some() {
+                                                window.push_notification(
+                                                    tr("Папка закреплена для этой программы"),
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    })
+                                    .detach();
                                 })),
                         )
                     })
@@ -982,5 +1157,58 @@ mod tests {
     fn reply_json() {
         let r = PickResult { uris: vec!["file:///a".into()], cancelled: false, filter: Some(1) };
         assert_eq!(crate::portal::parse_reply(&reply_line(&r)), Some(r));
+    }
+
+    #[test]
+    fn open_checks_validate_files_and_single_directory_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.path().join("a.png");
+        std::fs::write(&file, "x").unwrap();
+        match check_open_paths(vec![folder.clone()], false, None, true) {
+            OpenCheck::Navigate(got) => assert_eq!(got, folder),
+            _ => panic!("expected navigation into the selected folder"),
+        }
+        match check_open_paths(vec![folder.clone(), file.clone()], false, None, false) {
+            OpenCheck::Accept(paths) => assert_eq!(paths, vec![file.clone()]),
+            _ => panic!("expected the selected file"),
+        }
+        let filter = f(&[(0, "*.txt")]);
+        assert!(matches!(
+            check_open_paths(vec![file], true, Some(filter), false),
+            OpenCheck::Notify(_)
+        ));
+        assert!(matches!(
+            check_open_paths(vec![folder], true, None, false),
+            OpenCheck::Notify(_)
+        ));
+    }
+
+    #[test]
+    fn save_checks_report_existing_and_folder_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let folder = dir.path().join("sub");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(matches!(
+            check_save_targets(dir.path().to_path_buf(), vec!["../escape.txt".into()]),
+            SaveCheck::InvalidName
+        ));
+        match check_save_targets(dir.path().to_path_buf(), vec!["a.txt".into()]) {
+            SaveCheck::Exists { existing, .. } => {
+                assert_eq!(existing, vec![file.to_string_lossy().into_owned()]);
+            }
+            _ => panic!("expected overwrite question"),
+        }
+        match check_save_targets(dir.path().to_path_buf(), vec!["sub".into()]) {
+            SaveCheck::DirIsFile(name) => assert_eq!(name, "sub"),
+            _ => panic!("expected directory target report"),
+        }
+        match check_save_targets(dir.path().to_path_buf(), vec!["new.txt".into()]) {
+            SaveCheck::Clean(targets) => assert_eq!(targets, vec![dir.path().join("new.txt")]),
+            _ => panic!("expected clean save target"),
+        }
     }
 }

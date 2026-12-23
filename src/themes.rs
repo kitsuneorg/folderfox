@@ -24,7 +24,7 @@ pub struct Preset {
     pub colors: [u32; 6],
     /// Community presets are listed apart from the original ones.
     pub community: bool,
-    /// Signature accent of a community preset; None keeps the user's accent.
+    /// Accent chosen for legible (WCAG AA/AAA) contrast on the theme's surfaces.
     pub accent: Option<u32>,
 }
 
@@ -33,22 +33,22 @@ const fn community(key: &'static str, name: &'static str, dark: bool, colors: [u
 }
 
 pub const PRESETS: &[Preset] = &[
-    Preset { key: "carbon", name: "Карбон", dark: true, colors: crate::design::tokens::DesignTokens::CARBON.legacy_six(), community: false, accent: None },
-    Preset { key: "slate", name: "Сланцевая", dark: true, colors: [0x16181d, 0x1e2128, 0xe6e9ef, 0x8e95a5, 0x2c313c, 0x282d37], community: false, accent: None },
-    Preset { key: "graphite", name: "Графит", dark: true, colors: [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x9ea1a6, 0x393b40, 0x35373b], community: false, accent: None },
-    Preset { key: "midnight", name: "Полночь", dark: true, colors: [0x101622, 0x172030, 0xe4e9f2, 0x93a1b7, 0x263248, 0x1e293d], community: false, accent: None },
-    Preset { key: "oled", name: "Чёрная", dark: true, colors: [0x000000, 0x0a0a0a, 0xe5e5e5, 0x8a8a8a, 0x1f1f1f, 0x1a1a1a], community: false, accent: None },
-    Preset { key: "forest", name: "Лес", dark: true, colors: [0x15201b, 0x1b2a23, 0xdce8e0, 0x8aa396, 0x2a3d33, 0x24362d], community: false, accent: None },
-    Preset { key: "coffee", name: "Кофе", dark: true, colors: [0x211b17, 0x2b231e, 0xece3da, 0xa3958a, 0x3d322b, 0x372d26], community: false, accent: None },
-    Preset { key: "plum", name: "Слива", dark: true, colors: [0x1d1724, 0x261e30, 0xe9e1f2, 0x9d90ad, 0x382c46, 0x31263e], community: false, accent: None },
-    Preset { key: "paper", name: "Бумага", dark: false, colors: [0xfbf7ef, 0xf2ecdf, 0x2b2620, 0x6d6255, 0xe0d7c5, 0xe9e1d1], community: false, accent: None },
-    Preset { key: "frost", name: "Иней", dark: false, colors: [0xf7f9fc, 0xeef2f8, 0x1e2633, 0x5e687d, 0xd9e0ea, 0xe3e9f2], community: false, accent: None },
-    Preset { key: "mint", name: "Мята", dark: false, colors: [0xf5fbf8, 0xe9f5ef, 0x1d2a24, 0x546f62, 0xd3e6dc, 0xdeefe6], community: false, accent: None },
-    Preset { key: "contrast", name: "Контрастная", dark: false, colors: [0xffffff, 0xf0f0f0, 0x000000, 0x3a3a3a, 0x8a8a8a, 0xdcdcdc], community: false, accent: None },
+    Preset { key: "carbon", name: "Карбон", dark: true, colors: crate::design::tokens::DesignTokens::CARBON.legacy_six(), community: false, accent: Some(0xe5714a) },
+    Preset { key: "slate", name: "Сланцевая", dark: true, colors: [0x16181d, 0x1e2128, 0xe6e9ef, 0x8e95a5, 0x2c313c, 0x282d37], community: false, accent: Some(0xe6754f) },
+    Preset { key: "graphite", name: "Графит", dark: true, colors: [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x9ea1a6, 0x393b40, 0x35373b], community: false, accent: Some(0xe98766) },
+    Preset { key: "midnight", name: "Полночь", dark: true, colors: [0x101622, 0x172030, 0xe4e9f2, 0x93a1b7, 0x263248, 0x1e293d], community: false, accent: Some(0xe5714a) },
+    Preset { key: "oled", name: "Чёрная", dark: true, colors: [0x000000, 0x0a0a0a, 0xe5e5e5, 0x8a8a8a, 0x1f1f1f, 0x1a1a1a], community: false, accent: Some(0xe5714a) },
+    Preset { key: "forest", name: "Лес", dark: true, colors: [0x15201b, 0x1b2a23, 0xdce8e0, 0x8aa396, 0x2a3d33, 0x24362d], community: false, accent: Some(0xe77f5b) },
+    Preset { key: "coffee", name: "Кофе", dark: true, colors: [0x211b17, 0x2b231e, 0xece3da, 0xa3958a, 0x3d322b, 0x372d26], community: false, accent: Some(0xe67954) },
+    Preset { key: "plum", name: "Слива", dark: true, colors: [0x1d1724, 0x261e30, 0xe9e1f2, 0x9d90ad, 0x382c46, 0x31263e], community: false, accent: Some(0xe5724b) },
+    Preset { key: "paper", name: "Бумага", dark: false, colors: [0xfbf7ef, 0xf2ecdf, 0x2b2620, 0x6d6255, 0xe0d7c5, 0xe9e1d1], community: false, accent: Some(0xae3e19) },
+    Preset { key: "frost", name: "Иней", dark: false, colors: [0xf7f9fc, 0xeef2f8, 0x1e2633, 0x5e687d, 0xd9e0ea, 0xe3e9f2], community: false, accent: Some(0xb5411a) },
+    Preset { key: "mint", name: "Мята", dark: false, colors: [0xf5fbf8, 0xe9f5ef, 0x1d2a24, 0x546f62, 0xd3e6dc, 0xdeefe6], community: false, accent: Some(0xb7421a) },
+    Preset { key: "contrast", name: "Контрастная", dark: false, colors: [0xffffff, 0xf0f0f0, 0x000000, 0x3a3a3a, 0x8a8a8a, 0xdcdcdc], community: false, accent: Some(0x782b11) },
     // Community dark themes.
     community("catppuccin-mocha", "Catppuccin Mocha", true, [0x1e1e2e, 0x181825, 0xcdd6f4, 0xa6adc8, 0x45475a, 0x313244], 0x89b4fa),
     community("catppuccin-macchiato", "Catppuccin Macchiato", true, [0x24273a, 0x1e2030, 0xcad3f5, 0xa5adcb, 0x494d64, 0x363a4f], 0x8aadf4),
-    community("catppuccin-frappe", "Catppuccin Frappé", true, [0x303446, 0x292c3c, 0xc6d0f5, 0xb5bfe2, 0x51576d, 0x414559], 0x8da4e2),
+    community("catppuccin-frappe", "Catppuccin Frappé", true, [0x303446, 0x292c3c, 0xc6d0f5, 0xb5bfe2, 0x51576d, 0x414559], 0xa2b5e7),
     community("tokyo-night", "Tokyo Night", true, [0x1a1b26, 0x16161e, 0xc0caf5, 0xa9b1d6, 0x3b4261, 0x292e42], 0x7aa2f7),
     community("tokyo-night-storm", "Tokyo Night Storm", true, [0x24283b, 0x1f2335, 0xc0caf5, 0xa9b1d6, 0x3b4261, 0x292e42], 0x7aa2f7),
     community("dracula", "Dracula", true, [0x282a36, 0x21222c, 0xf8f8f2, 0xbdc1d8, 0x44475a, 0x343746], 0xbd93f9),
@@ -59,25 +59,25 @@ pub const PRESETS: &[Preset] = &[
     community("rose-pine-moon", "Rosé Pine Moon", true, [0x232136, 0x2a273f, 0xe0def4, 0xa5a1bd, 0x44415a, 0x393552], 0xc4a7e7),
     community("kanagawa", "Kanagawa", true, [0x1f1f28, 0x16161d, 0xdcd7ba, 0xb3b0a0, 0x54546d, 0x2a2a37], 0x7e9cd8),
     community("everforest-dark", "Everforest Dark", true, [0x2d353b, 0x232a2e, 0xd3c6aa, 0xaab5ac, 0x475258, 0x343f44], 0xa7c080),
-    community("solarized-dark", "Solarized Dark", true, [0x002b36, 0x073642, 0xeee8d5, 0x9aa8a8, 0x586e75, 0x0b3a46], 0x268bd2),
+    community("solarized-dark", "Solarized Dark", true, [0x002b36, 0x073642, 0xeee8d5, 0x9aa8a8, 0x586e75, 0x0b3a46], 0x53a6e0),
     community("monokai-pro", "Monokai Pro", true, [0x2d2a2e, 0x221f22, 0xfcfcfa, 0xb5b0b8, 0x403e41, 0x363337], 0xffd866),
     community("ayu-dark", "Ayu Dark", true, [0x0b0e14, 0x0d1017, 0xbfbdb6, 0x9da3ae, 0x1f2430, 0x1a1f29], 0xe6b450),
     community("ayu-mirage", "Ayu Mirage", true, [0x1f2430, 0x171b24, 0xcccac2, 0x9da3ae, 0x2d3441, 0x242936], 0xffcc66),
     community("github-dark", "GitHub Dark", true, [0x0d1117, 0x161b22, 0xc9d1d9, 0x8b949e, 0x30363d, 0x1f242c], 0x58a6ff),
-    community("flexoki-dark", "Flexoki Dark", true, [0x100f0f, 0x1c1b1a, 0xcecdc3, 0x9f9d96, 0x343331, 0x282726], 0x4385be),
+    community("flexoki-dark", "Flexoki Dark", true, [0x100f0f, 0x1c1b1a, 0xcecdc3, 0x9f9d96, 0x343331, 0x282726], 0x5a94c6),
     community("vesper", "Vesper", true, [0x101010, 0x161616, 0xffffff, 0xa0a0a0, 0x2c2c2c, 0x1f1f1f], 0xffc799),
     // Community light themes.
-    community("catppuccin-latte", "Catppuccin Latte", false, [0xeff1f5, 0xe6e9ef, 0x4c4f69, 0x5c5f77, 0xbcc0cc, 0xdce0e8], 0x1e66f5),
-    community("tokyo-night-day", "Tokyo Night Day", false, [0xe1e2e7, 0xd5d6db, 0x24325f, 0x49537d, 0xb4b5be, 0xc8cad4], 0x2e7de9),
-    community("nord-light", "Nord Light", false, [0xeceff4, 0xe5e9f0, 0x2e3440, 0x4c566a, 0xd8dee9, 0xd8dee9], 0x5e81ac),
-    community("gruvbox-light", "Gruvbox Light", false, [0xfbf1c7, 0xf2e5bc, 0x3c3836, 0x504945, 0xd5c4a1, 0xebdbb2], 0xb57614),
-    community("one-light", "One Light", false, [0xfafafa, 0xf0f0f0, 0x383a42, 0x5f626d, 0xd4d4d4, 0xe5e5e6], 0x4078f2),
-    community("rose-pine-dawn", "Rosé Pine Dawn", false, [0xfaf4ed, 0xfffaf3, 0x575279, 0x625e7a, 0xdfdad9, 0xf2e9e1], 0x907aa9),
-    community("everforest-light", "Everforest Light", false, [0xfdf6e3, 0xf4f0d9, 0x3d4a4f, 0x56656d, 0xe0dcc7, 0xefebd4], 0x8da101),
-    community("solarized-light", "Solarized Light", false, [0xfdf6e3, 0xeee8d5, 0x073642, 0x4a6067, 0xd3cbb7, 0xe7e0cd], 0x268bd2),
-    community("ayu-light", "Ayu Light", false, [0xfafafa, 0xf3f4f5, 0x5c6166, 0x61666b, 0xd8dbde, 0xeceef0], 0xff9940),
-    community("github-light", "GitHub Light", false, [0xffffff, 0xf6f8fa, 0x24292f, 0x57606a, 0xd0d7de, 0xeaeef2], 0x0969da),
-    community("flexoki-light", "Flexoki Light", false, [0xfffcf0, 0xf2f0e5, 0x100f0f, 0x5c5b57, 0xd8d3c3, 0xe6e4d9], 0x4385be),
+    community("catppuccin-latte", "Catppuccin Latte", false, [0xeff1f5, 0xe6e9ef, 0x4c4f69, 0x5c5f77, 0xbcc0cc, 0xdce0e8], 0x0a54e8),
+    community("tokyo-night-day", "Tokyo Night Day", false, [0xe1e2e7, 0xd5d6db, 0x24325f, 0x49537d, 0xb4b5be, 0xc8cad4], 0x1251a8),
+    community("nord-light", "Nord Light", false, [0xeceff4, 0xe5e9f0, 0x2e3440, 0x4c566a, 0xd8dee9, 0xd8dee9], 0x456286),
+    community("gruvbox-light", "Gruvbox Light", false, [0xfbf1c7, 0xf2e5bc, 0x3c3836, 0x504945, 0xd5c4a1, 0xebdbb2], 0x84560f),
+    community("one-light", "One Light", false, [0xfafafa, 0xf0f0f0, 0x383a42, 0x5f626d, 0xd4d4d4, 0xe5e5e6], 0x1056ef),
+    community("rose-pine-dawn", "Rosé Pine Dawn", false, [0xfaf4ed, 0xfffaf3, 0x575279, 0x625e7a, 0xdfdad9, 0xf2e9e1], 0x775e92),
+    community("everforest-light", "Everforest Light", false, [0xfdf6e3, 0xf4f0d9, 0x3d4a4f, 0x56656d, 0xe0dcc7, 0xefebd4], 0x616f01),
+    community("solarized-light", "Solarized Light", false, [0xfdf6e3, 0xeee8d5, 0x073642, 0x4a6067, 0xd3cbb7, 0xe7e0cd], 0x1c679b),
+    community("ayu-light", "Ayu Light", false, [0xfafafa, 0xf3f4f5, 0x5c6166, 0x61666b, 0xd8dbde, 0xeceef0], 0xad5000),
+    community("github-light", "GitHub Light", false, [0xffffff, 0xf6f8fa, 0x24292f, 0x57606a, 0xd0d7de, 0xeaeef2], 0x0967d5),
+    community("flexoki-light", "Flexoki Light", false, [0xfffcf0, 0xf2f0e5, 0x100f0f, 0x5c5b57, 0xd8d3c3, 0xe6e4d9], 0x346896),
 ];
 
 pub fn preset(key: &str) -> Option<&'static Preset> {
@@ -813,6 +813,28 @@ mod tests {
                 let r = crate::design::tokens::contrast_ratio(muted, surface);
                 assert!(r >= 4.5, "{}: muted on {what} is {r:.2}", p.key);
             }
+        }
+    }
+
+    #[test]
+    fn all_themes_meet_wcag_aa_accent_contrast() {
+        let fallback = crate::design::tokens::DesignTokens::CARBON.accent;
+        for p in PRESETS {
+            let accent = p.accent.unwrap_or(fallback);
+            let target = if p.key == "contrast" { 7.0 } else { 4.5 };
+            for (surface, what) in [
+                (p.colors[0], "background"),
+                (p.colors[1], "surface"),
+                (p.colors[5], "hover"),
+            ] {
+                let r = crate::design::tokens::contrast_ratio(accent, surface);
+                assert!(
+                    r >= target,
+                    "{}: accent {accent:06x} on {what} {surface:06x} is {r:.2} (need {target:.1})",
+                    p.key
+                );
+            }
+            assert!(p.accent.is_some(), "{} has no accent", p.key);
         }
     }
 

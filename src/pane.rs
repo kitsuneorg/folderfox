@@ -765,7 +765,101 @@ fn apply_header_sort(
 
 /// Folders with at least this many entries are filtered and sorted on a
 /// background thread; smaller ones at once.
-const ASYNC_REBUILD_MIN: usize = 20_000;
+const ASYNC_REBUILD_MIN: usize = 4_000;
+
+/// Folders with at least this many entries wait for a pause in typing before
+/// the filter is applied; smaller ones follow every key at once.
+const FILTER_DEBOUNCE_MIN: usize = 1_000;
+const FILTER_DEBOUNCE: Duration = Duration::from_millis(75);
+
+/// How long the filter text just typed waits before the rows are rebuilt.
+/// Clearing the filter never waits.
+fn filter_delay(entries: usize, filter: &str) -> Option<Duration> {
+    (entries >= FILTER_DEBOUNCE_MIN && !filter.is_empty()).then_some(FILTER_DEBOUNCE)
+}
+
+/// Where the user's cursor and selection were at some moment.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CursorMark {
+    key: Option<String>,
+    row: Option<usize>,
+    /// `FilePane::sel_rev` at that moment.
+    sel_rev: u64,
+}
+
+/// What a rebuild does with the cursor once its rows are ready.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RebuildGoal {
+    /// Item to put the cursor on.
+    cursor_name: Option<String>,
+    /// Row to fall back to when that item is gone.
+    fallback_row: Option<usize>,
+    select_first: bool,
+    reveal: bool,
+    fresh: bool,
+    /// The cursor when the rebuild was asked for.
+    seen: CursorMark,
+    /// The user moved the cursor or changed the selection since then.
+    moved: bool,
+}
+
+impl RebuildGoal {
+    /// The rows are about to be replaced: a cursor the user moved meanwhile
+    /// wins over the item remembered when the rebuild was asked for.
+    fn settle(&mut self, now: CursorMark) {
+        if now.key.is_some() && (now.key != self.seen.key || now.sel_rev != self.seen.sel_rev) {
+            self.moved = true;
+            self.cursor_name = now.key.clone();
+            if self.fallback_row.is_some() {
+                self.fallback_row = now.row;
+            }
+        }
+        self.seen = now;
+    }
+
+    /// Takes over what a rebuild that never finished still had to do: without
+    /// this a folder opened a moment ago would be left without a cursor, and
+    /// an item to select (just renamed or created) would be forgotten.
+    fn supersede(&mut self, mut old: RebuildGoal) {
+        old.settle(self.seen.clone());
+        // Any other name was asked for explicitly by the newer rebuild.
+        if self.cursor_name.is_none() || self.cursor_name == self.seen.key {
+            self.cursor_name = old.cursor_name.or(self.cursor_name.take());
+        }
+        self.fallback_row = self.fallback_row.or(old.fallback_row);
+        self.select_first |= old.select_first;
+        self.reveal |= old.reveal;
+        self.fresh |= old.fresh;
+        self.moved |= old.moved;
+    }
+}
+
+/// A rebuild on its way: sorting on a worker, or waiting for a pause in typing.
+struct RebuildJob {
+    goal: RebuildGoal,
+    /// Not started yet (the filter is still being typed).
+    waiting: bool,
+    _task: Task<()>,
+}
+
+/// What to do with a shortcut once its target is known.
+#[derive(Debug, PartialEq)]
+enum ShortcutAction {
+    Enter(PathBuf),
+    Launch,
+    Ignore,
+}
+
+/// `folder` is the target when it is a folder. Finding it can take long (a
+/// share that is gone), so a pane that shows something else by then is not
+/// pulled away, and a file chooser does not answer with a file left behind.
+fn shortcut_action(folder: Option<PathBuf>, still_here: bool, picking: bool) -> ShortcutAction {
+    match folder {
+        Some(folder) if still_here => ShortcutAction::Enter(folder),
+        None if still_here || !picking => ShortcutAction::Launch,
+        _ => ShortcutAction::Ignore,
+    }
+}
 
 /// How many entries one history popup lists.
 const HISTORY_MENU_MAX: usize = 15;
@@ -1026,6 +1120,10 @@ pub(crate) struct DragActionHint {
     target: Option<PathBuf>,
     text: SharedString,
     forbidden: bool,
+    /// The pane that shows it (none for tabs, the sidebar and the path bar).
+    /// The same folder can be open in one pane and be a row of the other, so
+    /// the folder alone does not tell whose hint it is.
+    pane: Option<EntityId>,
 }
 
 impl Global for DragActionHint {}
@@ -1106,17 +1204,39 @@ pub(crate) fn update_drag_hint(
     ctrl: bool,
     cx: &mut App,
 ) {
+    if inside {
+        show_drag_hint(sources, dest, None, shift, ctrl, cx);
+    } else if cx
+        .try_global::<DragActionHint>()
+        .is_some_and(|h| h.pane.is_none() && h.target.as_deref() == Some(dest))
+    {
+        cx.set_global(DragActionHint::default());
+    }
+}
+
+/// Shows what dropping `sources` onto `dest` will do.
+fn show_drag_hint(
+    sources: &[PathBuf],
+    dest: &Path,
+    pane: Option<EntityId>,
+    shift: bool,
+    ctrl: bool,
+    cx: &mut App,
+) {
     if !crate::settings::General::get(cx).ui.drag_action_hint {
         clear_drag_hint(cx);
         return;
     }
-    if inside {
-        let (text, forbidden) = drag_hint_text(sources, dest, shift, ctrl);
-        let next = DragActionHint { target: Some(dest.to_path_buf()), text, forbidden };
-        if cx.try_global::<DragActionHint>() != Some(&next) {
-            cx.set_global(next);
-        }
-    } else if cx.try_global::<DragActionHint>().is_some_and(|h| h.target.as_deref() == Some(dest)) {
+    let (text, forbidden) = drag_hint_text(sources, dest, shift, ctrl);
+    let next = DragActionHint { target: Some(dest.to_path_buf()), text, forbidden, pane };
+    if cx.try_global::<DragActionHint>() != Some(&next) {
+        cx.set_global(next);
+    }
+}
+
+/// The drag left `pane`: drops the hint of its background or of its rows.
+fn leave_pane_drag_hint(pane: EntityId, cx: &mut App) {
+    if cx.try_global::<DragActionHint>().is_some_and(|h| h.pane == Some(pane)) {
         cx.set_global(DragActionHint::default());
     }
 }
@@ -1817,7 +1937,13 @@ pub struct FilePane {
     disk_view: Option<Entity<crate::disk_usage::DiskView>>,
     _disk_sub: Option<Subscription>,
     downloads_view: Option<Entity<crate::downloads_ui::DownloadsView>>,
-    _rebuild_task: Option<Task<()>>,
+    _rebuild_task: Option<RebuildJob>,
+    /// Entries were added after the rebuild in flight had started.
+    rows_lag: bool,
+    /// Counts the changes of the selection.
+    sel_rev: u64,
+    /// Shortcuts whose target is being looked up off the window's thread.
+    links_opening: HashSet<PathBuf>,
     /// Lazily loaded Windows Property System column values keyed by full path.
     prop_cache: HashMap<PathBuf, Vec<folderfox_core::propcols::PropValue>>,
     prop_pending: HashSet<PathBuf>,
@@ -1835,9 +1961,12 @@ impl FilePane {
                 match ev {
                     InputEvent::Change => {
                         let value = input.read(cx).value().to_lowercase();
-                        this.set_filter(value, cx);
+                        this.filter_typed(value, cx);
                     }
-                    InputEvent::PressEnter { .. } => this.focus(window, cx),
+                    InputEvent::PressEnter { .. } => {
+                        this.flush_filter(cx);
+                        this.focus(window, cx);
+                    }
                     InputEvent::Blur if this.filter_open && input.read(cx).value().is_empty() => {
                         this.filter_open = false;
                         cx.emit(PaneEvent::Changed);
@@ -1990,6 +2119,9 @@ impl FilePane {
             _disk_sub: None,
             downloads_view: None,
             _rebuild_task: None,
+            rows_lag: false,
+            sel_rev: 0,
+            links_opening: HashSet::new(),
             _name_sub: None,
             _subs: subs,
         };
@@ -2373,6 +2505,7 @@ impl FilePane {
                 }
             }
         }
+        self.sel_rev = self.sel_rev.wrapping_add(1);
         self.sel_stats = (count, bytes, first);
         self.sel_paths_cache = None;
     }
@@ -2388,7 +2521,7 @@ impl FilePane {
             return err.clone();
         }
         let l = &self.listing;
-        if self.loading && l.rows.is_empty() {
+        if (self.loading && l.rows.is_empty()) || self.first_rows_pending() {
             return tr("Загрузка…").to_string();
         }
         let label = if self.search.is_some() { tr("Найдено") } else { tr("Элементов") };
@@ -2733,7 +2866,7 @@ impl FilePane {
                                 if is_first {
                                     this.after_rebuild(keep, None, fresh, fresh, fresh, cx);
                                 } else {
-                                    this.after_rebuild(keep, None, false, false, false, cx);
+                                    this.after_more_entries(keep, cx);
                                 }
                             }
                             true
@@ -3101,12 +3234,12 @@ impl FilePane {
             self.error = None;
             self.offline_banner = None;
             self.refresh_git(cx);
-            self.listing.entries = Arc::new(entries.as_ref().clone());
-            let tags = self.tag_store_for_filter(cx);
-            self.listing.rebuild_with(self.freeze_order, &self.path, tags);
+            self.listing.entries = entries;
             let select = self.pending_select.take();
             let last_row = self.last_row.take();
-            self.finish_rebuild(select, last_row, true, true, true, cx);
+            // A big folder is sorted on a worker here too. If the quiet
+            // refresh below comes first, its rebuild takes over this goal.
+            self.after_rebuild(select, last_row, true, true, true, cx);
             self.compute_sizes(cx);
             self.shown += 1;
             self.adapt_timeline(cx);
@@ -3281,41 +3414,108 @@ impl FilePane {
         fresh: bool,
         cx: &mut Context<Self>,
     ) {
-        self.rebuild_rev = self.rebuild_rev.wrapping_add(1);
-        let tags = self.tag_store_for_filter(cx);
-        if self.listing.entries.len() < ASYNC_REBUILD_MIN {
-
-            self._rebuild_task = None;
-            self.listing.rebuild_with(self.freeze_order, &self.path, tags);
-            self.finish_rebuild(cursor_name, fallback_row, select_first, reveal, fresh, cx);
-            return;
-        }
-        // Big folder: sort on a worker; the rows on screen stay until then.
-        let rev = self.rebuild_rev;
-        let input = self.listing.input(self.freeze_order, &self.path, tags);
-        self._rebuild_task = Some(cx.spawn(async move |this, cx| {
-            let out = cx.background_spawn(async move { compute_rows(input) }).await;
-            let _ = this.update(cx, |this, cx| {
-                // A newer rebuild was asked for: this result is stale.
-                if this.rebuild_rev != rev {
-                    return;
-                }
-                this.listing.apply(out);
-                this.finish_rebuild(cursor_name, fallback_row, select_first, reveal, fresh, cx);
-            });
-        }));
+        let goal = self.rebuild_goal(cursor_name, fallback_row, select_first, reveal, fresh);
+        self.start_rebuild(goal, cx);
     }
 
-    /// Restores selection and cursor on freshly rebuilt rows.
-    fn finish_rebuild(
+    /// Collects what the next rebuild has to do, including what one still in
+    /// flight had to; that one is dropped.
+    fn rebuild_goal(
         &mut self,
         cursor_name: Option<String>,
         fallback_row: Option<usize>,
         select_first: bool,
         reveal: bool,
         fresh: bool,
-        cx: &mut Context<Self>,
-    ) {
+    ) -> RebuildGoal {
+        let seen = self.cursor_mark();
+        let mut goal =
+            RebuildGoal { cursor_name, fallback_row, select_first, reveal, fresh, seen, moved: false };
+        if let Some(job) = self._rebuild_task.take() {
+            goal.supersede(job.goal);
+        }
+        goal
+    }
+
+    /// The cursor as the user sees it now.
+    fn cursor_mark(&self) -> CursorMark {
+        // Not `cursor_entry`: a watcher patch empties `view` for a moment.
+        let l = &self.listing;
+        let entry = self.cursor.and_then(|r| l.rows.get(r)).and_then(|&i| l.view.get(i));
+        CursorMark { key: entry.map(|e| e.key()), row: self.cursor, sel_rev: self.sel_rev }
+    }
+
+    fn start_rebuild(&mut self, mut goal: RebuildGoal, cx: &mut Context<Self>) {
+        self.rebuild_rev = self.rebuild_rev.wrapping_add(1);
+        self.rows_lag = false;
+        let tags = self.tag_store_for_filter(cx);
+        if self.listing.entries.len() < ASYNC_REBUILD_MIN {
+            self._rebuild_task = None;
+            goal.settle(self.cursor_mark());
+            self.listing.rebuild_with(self.freeze_order, &self.path, tags);
+            self.finish_rebuild(goal, cx);
+            return;
+        }
+        // Big folder: sort on a worker; the rows on screen stay until then.
+        let rev = self.rebuild_rev;
+        let input = self.listing.input(self.freeze_order, &self.path, tags);
+        let task = cx.spawn(async move |this, cx| {
+            let out = cx.background_spawn(async move { compute_rows(input) }).await;
+            let _ = this.update(cx, |this, cx| {
+                // A newer rebuild was asked for: this result is stale.
+                if this.rebuild_rev != rev {
+                    return;
+                }
+                let Some(RebuildJob { mut goal, .. }) = this._rebuild_task.take() else { return };
+                // The old rows stayed usable meanwhile: keep the cursor where
+                // the user has moved it.
+                goal.settle(this.cursor_mark());
+                this.listing.apply(out);
+                this.finish_rebuild(goal, cx);
+                if this.rows_lag {
+                    let keep = this.cursor_entry().map(|e| e.key());
+                    this.after_rebuild(keep, None, false, false, false, cx);
+                }
+            });
+        });
+        self._rebuild_task = Some(RebuildJob { goal, waiting: false, _task: task });
+    }
+
+    /// Search hits were added. They come faster than a long list is sorted, so
+    /// a sort in flight is let to finish: starting over with every batch would
+    /// leave the rows on screen unchanged until the search ends.
+    fn after_more_entries(&mut self, keep: Option<String>, cx: &mut Context<Self>) {
+        if self._rebuild_task.as_ref().is_some_and(|job| !job.waiting) {
+            self.rows_lag = true;
+        } else {
+            self.after_rebuild(keep, None, false, false, false, cx);
+        }
+    }
+
+    /// Starts the rebuild after `delay`, unless another one comes first.
+    fn rebuild_later(&mut self, goal: RebuildGoal, delay: Duration, cx: &mut Context<Self>) {
+        self.rebuild_rev = self.rebuild_rev.wrapping_add(1);
+        let rev = self.rebuild_rev;
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.rebuild_rev == rev {
+                    this.flush_filter(cx);
+                }
+            });
+        });
+        self._rebuild_task = Some(RebuildJob { goal, waiting: true, _task: task });
+    }
+
+    /// The folder's first rows are still being sorted: nothing to show yet,
+    /// which does not mean that the folder is empty.
+    fn first_rows_pending(&self) -> bool {
+        self._rebuild_task.is_some() && self.listing.view.is_empty() && !self.listing.entries.is_empty()
+    }
+
+    /// Restores selection and cursor on freshly rebuilt rows.
+    fn finish_rebuild(&mut self, goal: RebuildGoal, cx: &mut Context<Self>) {
+        let RebuildGoal { cursor_name, fallback_row, select_first, reveal, fresh, moved, .. } = goal;
         self.rows_rev = self.rows_rev.wrapping_add(1);
         // Selection keys are names, or full paths for search results: the
         // index of the rows has them all already.
@@ -3336,9 +3536,13 @@ impl FilePane {
         }
         // Keep the user's selection as is (also an empty one) unless the cursor
         // entry is gone (deleted, filtered out) or a folder was just opened.
-        let reset = found.is_none() || (fresh && self.selected.is_empty());
+        // What the user selected while the rows were being sorted also stays.
+        let picked = moved && !self.selected.is_empty();
+        let reset = !picked && (found.is_none() || (fresh && self.selected.is_empty()));
+        // A Shift range starts at the cursor's item, wherever its row is now.
+        let anchored = self.anchor == self.cursor;
         self.cursor = row;
-        if reset || self.anchor.is_none_or(|a| a >= count) {
+        if reset || anchored || self.anchor.is_none_or(|a| a >= count) {
             self.anchor = row;
         }
         if let Some(r) = row {
@@ -3671,6 +3875,29 @@ impl FilePane {
         self.after_rebuild(keep, None, true, true, false, cx);
     }
 
+    /// The filter field changed: small folders follow every key, big ones wait
+    /// for a pause in typing.
+    fn filter_typed(&mut self, filter: String, cx: &mut Context<Self>) {
+        let Some(delay) = filter_delay(self.listing.entries.len(), &filter) else {
+            self.set_filter(filter, cx);
+            return;
+        };
+        let keep = self.cursor_entry().map(|e| e.key());
+        self.listing.filter = filter;
+        let goal = self.rebuild_goal(keep, None, true, true, false);
+        self.rebuild_later(goal, delay, cx);
+        // The status bar shows the filter at once.
+        cx.emit(PaneEvent::Changed);
+        cx.notify();
+    }
+
+    /// Applies a typed filter that still waits for a pause.
+    fn flush_filter(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self._rebuild_task.take_if(|job| job.waiting) {
+            self.start_rebuild(job.goal, cx);
+        }
+    }
+
     /// The tag store to snapshot for a rebuild, only when tags are enabled (or
     /// exist) and the filter actually has `tag:` tokens.
     fn tag_store_for_filter(&self, cx: &App) -> Option<folderfox_core::tags::TagStore> {
@@ -3707,7 +3934,7 @@ impl FilePane {
         if !empty || !hints || self.error.is_some() || self.in_timeline() {
             return None;
         }
-        if self.loading {
+        if self.loading || self.first_rows_pending() {
             let muted = cx.theme().muted_foreground;
             return Some(
                 div()
@@ -4494,11 +4721,8 @@ impl FilePane {
             return;
         }
         // A shortcut to a folder opens inside FolderFox, like in Explorer.
-        if !entry.is_dir
-            && entry.ext == "lnk"
-            && let Some(folder) = ops::resolve_shortcut(&target).filter(|t| t.is_dir())
-        {
-            self.navigate(folder, window, cx);
+        if !entry.is_dir && entry.ext == "lnk" {
+            self.open_shortcut(target, window, cx);
             return;
         }
         if entry.is_dir {
@@ -4510,6 +4734,39 @@ impl FilePane {
             return;
         }
         ops::open_reporting(target, window, cx);
+    }
+
+    /// Opens a `.lnk`: a folder it points to in this pane, anything else with
+    /// the system. The target is looked up off the window's thread: it may lie
+    /// on a share that no longer answers.
+    fn open_shortcut(&mut self, link: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Clicked again while it is looked up: do not tie up another worker.
+        if !self.links_opening.insert(link.clone()) {
+            return;
+        }
+        let (from, search) = (self.path.clone(), self.search.clone());
+        let lookup = cx.background_spawn({
+            let link = link.clone();
+            async move { ops::resolve_shortcut(&link).filter(|t| t.is_dir()) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let folder = lookup.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.links_opening.remove(&link);
+                let still_here = crate::util::path_eq(&this.path, &from) && this.search == search;
+                match shortcut_action(folder, still_here, crate::picker::active()) {
+                    ShortcutAction::Enter(folder) => this.navigate(folder, window, cx),
+                    ShortcutAction::Launch => {
+                        // File-chooser window: the file is the answer.
+                        if !crate::picker::try_activate(vec![link.clone()], window, cx) {
+                            ops::open_reporting(link, window, cx);
+                        }
+                    }
+                    ShortcutAction::Ignore => {}
+                }
+            });
+        })
+        .detach();
     }
 
     /// Downloads a cloud file into the cache (a job of the progress panel),
@@ -4859,6 +5116,11 @@ impl FilePane {
     }
 
     fn on_clear_selection(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
+        // Escape during a drag only cancels the drag.
+        if cx.has_active_drag() {
+            self.cancel_drag(window, cx);
+            return;
+        }
         // Escape first ends middle-button autoscroll.
         if self.autoscroll.is_some() {
             self.stop_autoscroll(cx);
@@ -6394,9 +6656,13 @@ impl FilePane {
                 .timer(std::time::Duration::from_millis(600))
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if cx.has_active_drag() && this.spring_target.as_ref() == Some(&dir) {
-                    this.spring_target = None;
-                    this._spring_task = None;
+                if this.spring_target.as_ref() != Some(&dir) {
+                    return;
+                }
+                // Also after a drag that ended elsewhere: a target left behind
+                // would keep this folder from opening in the next drag.
+                this.clear_spring();
+                if cx.has_active_drag() {
                     this.navigate(dir, window, cx);
                 }
             });
@@ -6406,6 +6672,16 @@ impl FilePane {
     fn clear_spring(&mut self) {
         self.spring_target = None;
         self._spring_task = None;
+    }
+
+    /// Ends the drag without a drop; the selection stays as it was.
+    fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_active_drag(window);
+        clear_drag_hint(cx);
+        self.clear_spring();
+        // The button is still down: its release must not count as a click.
+        self.pending_collapse = None;
+        cx.notify();
     }
 
     /// "Open with" a desktop application.
@@ -7091,11 +7367,14 @@ impl FilePane {
         .when(accepts_drop, |d| {
             d.drag_over::<DraggedFiles>(move |style, _, _, _| style.bg(drop_bg))
                 .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_bg))
+                // Runs after the listener of the pane's background, which has
+                // set the hint of the pane's folder or dropped the old one.
                 .on_drag_move(cx.listener(move |_, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
-                    let inside = ev.bounds.contains(&ev.event.position);
-                    let mods = window.modifiers();
-                    let paths = ev.drag(cx).paths.clone();
-                    update_drag_hint(&paths, &hint_dir, inside, mods.shift, mods.control, cx);
+                    if ev.bounds.contains(&ev.event.position) {
+                        let mods = window.modifiers();
+                        let paths = ev.drag(cx).paths.clone();
+                        show_drag_hint(&paths, &hint_dir, Some(cx.entity_id()), mods.shift, mods.control, cx);
+                    }
                 }))
                 .when(is_dir, |d| {
                     d.on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
@@ -8331,13 +8610,25 @@ impl Render for FilePane {
                 }),
             )
             // Drops anywhere else in the pane go into its folder.
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                let pane = cx.entity_id();
+                if ev.bounds.contains(&ev.event.position) {
+                    let mods = window.modifiers();
+                    let paths = ev.drag(cx).paths.clone();
+                    show_drag_hint(&paths, &this.path, Some(pane), mods.shift, mods.control, cx);
+                } else {
+                    leave_pane_drag_hint(pane, cx);
+                }
+            }))
             .on_drop(cx.listener(|this, d: &DraggedFiles, window, cx| {
                 this.pending_collapse = None;
                 this.clear_spring();
+                clear_drag_hint(cx);
                 drop_files(d.paths.to_vec(), this.path.clone(), window, cx);
             }))
             .on_drop(cx.listener(|this, d: &ExternalPaths, window, cx| {
                 this.clear_spring();
+                clear_drag_hint(cx);
                 drop_files(d.paths().to_vec(), this.path.clone(), window, cx);
             }))
             // Windows: a drag that leaves the window becomes a native OLE drag,
@@ -9319,6 +9610,241 @@ mod grid_cache_tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(state, (false, 0, ASYNC_REBUILD_MIN - 2, "f1".to_string()));
+    }
+
+    fn mark(key: &str, row: usize, sel_rev: u64) -> CursorMark {
+        CursorMark { key: Some(key.into()), row: Some(row), sel_rev }
+    }
+
+    fn goal(cursor: Option<&str>, seen: CursorMark) -> RebuildGoal {
+        RebuildGoal { cursor_name: cursor.map(Into::into), seen, ..Default::default() }
+    }
+
+    #[test]
+    fn rebuild_keeps_a_cursor_moved_meanwhile() {
+        // Untouched: the remembered item, also one to select after a rename.
+        let mut g = goal(Some("renamed"), mark("old", 3, 1));
+        g.fallback_row = Some(3);
+        g.settle(mark("old", 3, 1));
+        assert_eq!((g.cursor_name.as_deref(), g.fallback_row, g.moved), (Some("renamed"), Some(3), false));
+        // Moved: the item under the cursor now, with its row as the fallback.
+        g.settle(mark("other", 7, 2));
+        assert_eq!((g.cursor_name.as_deref(), g.fallback_row, g.moved), (Some("other"), Some(7), true));
+        // Only the selection changed: the cursor stays where it is as well.
+        let mut g = goal(Some("renamed"), mark("old", 3, 1));
+        g.settle(mark("old", 3, 2));
+        assert_eq!((g.cursor_name.as_deref(), g.fallback_row, g.moved), (Some("old"), None, true));
+        // No cursor on screen (the folder is just opening): nothing was moved.
+        let mut g = goal(Some("child"), CursorMark::default());
+        g.settle(CursorMark { sel_rev: 5, ..Default::default() });
+        assert_eq!((g.cursor_name.as_deref(), g.moved), (Some("child"), false));
+    }
+
+    #[test]
+    fn newer_rebuild_takes_over_the_unfinished_one() {
+        // A folder is opening; a quiet refresh comes before its first rows.
+        let opening = RebuildGoal { select_first: true, reveal: true, fresh: true, ..Default::default() };
+        let mut g = RebuildGoal::default();
+        g.supersede(opening);
+        assert!(g.select_first && g.reveal && g.fresh && !g.moved);
+        // The item to select after a rename outlives a sort by another column.
+        let mut g = goal(Some("old"), mark("old", 3, 1));
+        g.supersede(goal(Some("renamed"), mark("old", 3, 1)));
+        assert_eq!(g.cursor_name.as_deref(), Some("renamed"));
+        // ... but not a cursor the user has moved since.
+        let mut g = goal(Some("other"), mark("other", 7, 2));
+        g.supersede(goal(Some("renamed"), mark("old", 3, 1)));
+        assert_eq!((g.cursor_name.as_deref(), g.moved), (Some("other"), true));
+        // A name the newer rebuild asks for itself wins.
+        let mut g = goal(Some("created"), mark("old", 3, 1));
+        g.supersede(goal(Some("renamed"), mark("old", 3, 1)));
+        assert_eq!(g.cursor_name.as_deref(), Some("created"));
+    }
+
+    #[test]
+    fn typed_filter_waits_only_in_big_folders() {
+        assert_eq!(filter_delay(FILTER_DEBOUNCE_MIN - 1, "a"), None);
+        assert_eq!(filter_delay(FILTER_DEBOUNCE_MIN, "a"), Some(FILTER_DEBOUNCE));
+        assert_eq!(filter_delay(FILTER_DEBOUNCE_MIN, ""), None, "clearing the filter never waits");
+    }
+
+    #[test]
+    fn late_shortcut_target_does_not_pull_the_pane_away() {
+        let dir = || Some(PathBuf::from("/target"));
+        assert_eq!(shortcut_action(dir(), true, false), ShortcutAction::Enter("/target".into()));
+        assert_eq!(shortcut_action(dir(), false, false), ShortcutAction::Ignore);
+        assert_eq!(shortcut_action(None, true, true), ShortcutAction::Launch);
+        assert_eq!(shortcut_action(None, false, false), ShortcutAction::Launch);
+        assert_eq!(shortcut_action(None, false, true), ShortcutAction::Ignore, "a file chooser moved on");
+    }
+
+    fn numbered(count: usize) -> Vec<Entry> {
+        (0..count).map(|i| Entry::new(format!("f{i}.txt"), false, false, 10, None)).collect()
+    }
+
+    /// A pane on an empty folder filled with `count` made-up entries.
+    fn pane_with(count: usize, dir: &Path, cx: &mut ::gpui::TestAppContext) -> WindowHandle<FilePane> {
+        crate::test_support::init_app(cx);
+        let win = cx.add_window(|w, c| FilePane::new(dir.to_path_buf(), w, c));
+        cx.run_until_parked();
+        win.update(cx, |pane, _, _| {
+            pane.listing.entries = Arc::new(numbered(count));
+            pane.listing.rebuild();
+        })
+        .unwrap();
+        win
+    }
+
+    #[::gpui::test]
+    fn background_sort_keeps_the_cursor_moved_meanwhile(cx: &mut ::gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let win = pane_with(ASYNC_REBUILD_MIN, dir.path(), cx);
+        win.update(cx, |pane, _, cx| {
+            pane.set_cursor(5, false, cx);
+            // The name column is sorted already: this turns the order around.
+            pane.sort_by(COL_NAME, cx);
+            assert!(pane._rebuild_task.is_some(), "sorted on a worker");
+            pane.set_cursor(20, false, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        win.update(cx, |pane, _, _| {
+            assert!(pane._rebuild_task.is_none());
+            assert_eq!(pane.cursor_entry().unwrap().name, "f20.txt");
+            assert_eq!(pane.cursor, Some(ASYNC_REBUILD_MIN - 21));
+            assert_eq!(pane.anchor, pane.cursor);
+            assert_eq!(pane.selected, HashSet::from(["f20.txt".to_string()]));
+        })
+        .unwrap();
+    }
+
+    #[::gpui::test]
+    fn big_read_ahead_listing_is_sorted_on_a_worker(cx: &mut ::gpui::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let big = root.path().join("big");
+        std::fs::create_dir(&big).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(big.join(name), "x").unwrap();
+        }
+        let win = pane_with(0, root.path(), cx);
+        win.update(cx, |pane, window, cx| {
+            read_ahead_put(&big, numbered(ASYNC_REBUILD_MIN));
+            pane.navigate(big.clone(), window, cx);
+            assert!(pane._rebuild_task.is_some(), "not sorted on the window's thread");
+            assert!(pane.listing.rows.is_empty() && pane.first_rows_pending());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        win.update(cx, |pane, _, _| {
+            // The quiet refresh brought what is on disk; the cursor waits on
+            // the first row as in any folder just opened.
+            assert_eq!(pane.listing.rows.len(), 2);
+            assert_eq!(pane.cursor, Some(0));
+            assert!(!pane.first_rows_pending());
+        })
+        .unwrap();
+    }
+
+    #[::gpui::test]
+    fn typed_filter_is_applied_after_a_pause(cx: &mut ::gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let win = pane_with(FILTER_DEBOUNCE_MIN, dir.path(), cx);
+        win.update(cx, |pane, _, cx| {
+            pane.filter_typed("f99".into(), cx);
+            assert_eq!(pane.listing.rows.len(), FILTER_DEBOUNCE_MIN, "waits for a pause");
+            pane.filter_typed("f999".into(), cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(FILTER_DEBOUNCE);
+        cx.run_until_parked();
+        win.update(cx, |pane, _, cx| {
+            assert_eq!(pane.listing.rows.len(), 1);
+            // Enter does not wait, and neither does clearing the filter.
+            pane.filter_typed("f99".into(), cx);
+            pane.flush_filter(cx);
+            assert_eq!(pane.listing.rows.len(), 11);
+            pane.filter_typed(String::new(), cx);
+            assert_eq!(pane.listing.rows.len(), FILTER_DEBOUNCE_MIN);
+            // A small folder follows every key.
+            pane.listing.entries = Arc::new(numbered(20));
+            pane.listing.rebuild();
+            pane.filter_typed("f19".into(), cx);
+            assert_eq!(pane.listing.rows.len(), 1);
+        })
+        .unwrap();
+    }
+
+    #[::gpui::test]
+    fn drag_hint_belongs_to_the_pane_under_the_mouse(cx: &mut ::gpui::TestAppContext) {
+        let (left_dir, right_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let left = pane_with(0, left_dir.path(), cx).entity(cx).unwrap().entity_id();
+        let right = cx.new(|_| ()).entity_id();
+        let files = [right_dir.path().join("a.txt")];
+        cx.update(|cx| {
+            let target = |cx: &App| cx.try_global::<DragActionHint>().and_then(|h| h.target.clone());
+            // The empty area of the left pane; the same folder is also a row
+            // of the right pane and a tab: neither may drop the hint.
+            show_drag_hint(&files, left_dir.path(), Some(left), false, true, cx);
+            leave_pane_drag_hint(right, cx);
+            update_drag_hint(&files, left_dir.path(), false, false, true, cx);
+            assert_eq!(target(cx).as_deref(), Some(left_dir.path()));
+            leave_pane_drag_hint(left, cx);
+            assert_eq!(target(cx), None);
+            // A tab's hint outlives the pane the drag has left.
+            update_drag_hint(&files, left_dir.path(), true, false, true, cx);
+            leave_pane_drag_hint(left, cx);
+            assert_eq!(target(cx).as_deref(), Some(left_dir.path()));
+            update_drag_hint(&files, left_dir.path(), false, false, true, cx);
+            assert_eq!(target(cx), None);
+        });
+    }
+
+    #[::gpui::test]
+    fn dragging_over_the_empty_area_names_the_folder_and_escape_cancels(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        std::fs::create_dir(path.join("sub")).unwrap();
+        std::fs::write(path.join("a.txt"), "x").unwrap();
+        let slot: Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let (pane_slot, opened) = (slot.clone(), path.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(opened, window, cx));
+            *pane_slot.borrow_mut() = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = slot.borrow().clone().unwrap();
+        vcx.run_until_parked();
+        pane.update(vcx, |p, cx| p.show_table(cx));
+        vcx.run_until_parked();
+
+        // Rows: the folder, then the file.
+        let (list, row_h) = pane.read_with(vcx, |p, _| (p.list_geometry().0, p.row_height()));
+        let at = |x: f32, line: f32| point(list.origin.x + px(x), list.origin.y + px(row_h * line));
+        let none = Modifiers::default();
+        let target = |vcx: &mut ::gpui::VisualTestContext| {
+            vcx.update(|_, cx| cx.try_global::<DragActionHint>().and_then(|h| h.target.clone()))
+        };
+        vcx.simulate_mouse_move(at(50., 1.5), None, none);
+        vcx.simulate_mouse_down(at(50., 1.5), MouseButton::Left, none);
+        vcx.simulate_mouse_move(at(65., 1.5), MouseButton::Left, none);
+        assert!(vcx.update(|_, cx| cx.has_active_drag()), "the name of the file starts a drag");
+
+        vcx.simulate_mouse_move(at(65., 4.5), MouseButton::Left, none);
+        assert_eq!(target(vcx), Some(path.clone()), "the empty area is the folder of the pane");
+        vcx.simulate_mouse_move(at(65., 0.5), MouseButton::Left, none);
+        assert_eq!(target(vcx), Some(path.join("sub")), "a folder under the mouse comes first");
+        assert_eq!(pane.read_with(vcx, |p, _| p.spring_target.clone()), Some(path.join("sub")));
+
+        vcx.update(|window, cx| pane.update(cx, |p, cx| p.on_clear_selection(&ClearSelection, window, cx)));
+        assert!(!vcx.update(|_, cx| cx.has_active_drag()));
+        assert_eq!(target(vcx), None);
+        pane.read_with(vcx, |p, _| {
+            assert_eq!(p.spring_target, None);
+            assert_eq!(p.selected, HashSet::from(["a.txt".to_string()]), "only the drag is cancelled");
+        });
+        vcx.simulate_mouse_up(at(65., 0.5), MouseButton::Left, none);
+        assert!(path.join("a.txt").is_file(), "nothing was dropped");
     }
 
     #[::gpui::test]

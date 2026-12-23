@@ -152,6 +152,15 @@ enum Tab {
     Output,
 }
 
+/// Rows drawn at once per changed-files section; the rest is added on demand.
+const CHANGED_PAGE: usize = 250;
+
+/// How many rows of a section are visible, and how many are still hidden.
+fn capped_window(total: usize, shown: usize) -> (usize, usize) {
+    let visible = shown.min(total);
+    (visible, total - visible)
+}
+
 fn git_run(dir: &Path, args: &[&str], read_only: bool) -> Result<String, String> {
     git_run_asking(dir, args, read_only, false)
 }
@@ -420,10 +429,23 @@ pub fn open(dir: PathBuf, window: &mut Window, cx: &mut App) {
 
 /// Opens the history of one file, or the authors of its lines.
 pub fn open_file(path: &Path, blame: bool, window: &mut Window, cx: &mut App) {
-    let Some(root) = path.ancestors().skip(1).find(|a| a.join(".git").exists()) else { return };
-    let Ok(inside) = path.strip_prefix(root) else { return };
-    let inside = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-    open_at(root.to_path_buf(), Some((inside, blame)), window, cx);
+    let path = path.to_path_buf();
+    window
+        .spawn(cx, async move |cx| {
+            let found = cx
+                .background_spawn(async move {
+                    let root = path.ancestors().skip(1).find(|a| a.join(".git").exists())?;
+                    let inside = path.strip_prefix(root).ok()?;
+                    let inside =
+                        inside.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+                    Some((root.to_path_buf(), inside))
+                })
+                .await;
+            if let Some((root, inside)) = found {
+                let _ = cx.update(|window, cx| open_at(root, Some((inside, blame)), window, cx));
+            }
+        })
+        .detach();
 }
 
 /// Debug builds: opens one tab with something picked in it, for screenshots.
@@ -467,11 +489,17 @@ fn open_at(dir: PathBuf, file: Option<(String, bool)>, window: &mut Window, cx: 
 struct GitModal {
     dir: PathBuf,
     tab: Tab,
-    summary: Arc<Mutex<Option<RepoSummary>>>,
+    summary: Arc<Mutex<Option<Arc<RepoSummary>>>>,
     diff: Arc<Mutex<Option<Arc<DiffView>>>>,
     /// Count what was asked for, so a late answer to an old question is dropped.
     shown: Cell<u64>,
     refreshed: Cell<u64>,
+    /// The repository check has answered at least once.
+    loaded: Cell<bool>,
+    /// Whether the repository is trusted; checked off the UI thread.
+    trusted: Cell<Option<bool>>,
+    shown_staged: usize,
+    shown_unstaged: usize,
     diff_state: Entity<DiffState>,
     output: Arc<Mutex<String>>,
     status_line: Arc<Mutex<(String, bool)>>,
@@ -503,6 +531,10 @@ impl GitModal {
             diff,
             shown: Cell::new(0),
             refreshed: Cell::new(0),
+            loaded: Cell::new(false),
+            trusted: Cell::new(None),
+            shown_staged: CHANGED_PAGE,
+            shown_unstaged: CHANGED_PAGE,
             diff_state,
             output,
             status_line,
@@ -529,19 +561,22 @@ impl GitModal {
         let asked = self.refreshed.get() + 1;
         self.refreshed.set(asked);
         cx.spawn(async move |this, cx| {
-            let (info, lists) = cx
+            let (info, lists, trusted) = cx
                 .background_executor()
                 .spawn(async move {
                     let info = inspect_repo(&dir);
                     let lists = info.as_ref().map(|i| more::Lists::read(&i.root)).unwrap_or_default();
-                    (info, lists)
+                    let trusted = crate::gitcmd::repo_root(&dir).is_none_or(|r| crate::gitcmd::is_trusted(&r));
+                    (info, lists, trusted)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.refreshed.get() != asked {
                     return;
                 }
-                *this.summary.lock().unwrap_or_else(|e| e.into_inner()) = info;
+                *this.summary.lock().unwrap_or_else(|e| e.into_inner()) = info.map(Arc::new);
+                this.loaded.set(true);
+                this.trusted.set(Some(trusted));
                 this.set_lists(lists, cx);
                 cx.notify();
             });
@@ -588,7 +623,7 @@ impl GitModal {
                     *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, true);
                 }
             }
-            *sum.lock().unwrap_or_else(|e| e.into_inner()) = info;
+            *sum.lock().unwrap_or_else(|e| e.into_inner()) = info.map(Arc::new);
             busy.store(false, Ordering::SeqCst);
             let _ = weak.update(cx, |this, cx| {
                 this.refresh(cx);
@@ -651,7 +686,7 @@ impl GitModal {
                     *status_line.lock().unwrap_or_else(|e| e.into_inner()) = (first, true);
                 }
             }
-            *sum.lock().unwrap_or_else(|e| e.into_inner()) = info;
+            *sum.lock().unwrap_or_else(|e| e.into_inner()) = info.map(Arc::new);
             busy.store(false, Ordering::SeqCst);
             let _ = cx.update(|window, cx| {
                 if ok {
@@ -885,9 +920,22 @@ impl Render for GitModal {
         let out = self.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (status_msg, status_err) = self.status_line.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let busy = self.busy.load(Ordering::Relaxed);
-        let trusted = crate::gitcmd::repo_root(&self.dir).is_none_or(|r| crate::gitcmd::is_trusted(&r));
+        let loaded = self.loaded.get();
+        let trusted = self.trusted.get().unwrap_or(true);
 
         let Some(repo) = summary else {
+            if !loaded {
+                return v_flex()
+                    .gap_3()
+                    .child(div().text_sm().child(tr("Загрузка…")))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(self.dir.to_string_lossy().into_owned()),
+                    )
+                    .into_any_element();
+            }
             return v_flex()
                 .gap_3()
                 .child(div().text_sm().child(tr("Папка не является Git-репозиторием")))
@@ -1073,8 +1121,19 @@ impl Render for GitModal {
                         .label(tr("Доверять"))
                         .tooltip(tr("Разрешить хуки и фильтры репозитория и автоматический статус git в списке файлов"))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let _ = crate::gitcmd::trust(&this.dir);
-                            this.refresh(cx);
+                            let dir = this.dir.clone();
+                            cx.spawn(async move |this, cx| {
+                                let done = cx
+                                    .background_spawn(async move { crate::gitcmd::trust(&dir).is_ok() })
+                                    .await;
+                                if done {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.refresh(cx);
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .detach();
                         })),
                 )
         });
@@ -1130,8 +1189,10 @@ impl Render for GitModal {
 
         let body: AnyElement = match self.tab {
             Tab::Changes => {
-                let staged = repo.staged.clone();
-                let unstaged = repo.unstaged.clone();
+                let staged = &repo.staged;
+                let unstaged = &repo.unstaged;
+                let (staged_visible, staged_more) = capped_window(staged.len(), self.shown_staged);
+                let (unstaged_visible, unstaged_more) = capped_window(unstaged.len(), self.shown_unstaged);
                 let list_h = px(if diff.is_some() { room * 0.36 } else { room - crate::ui::sf(40.) });
                 let has_staged = !staged.is_empty();
                 let no_conflicts = self.more.lists.conflicts.is_empty();
@@ -1185,7 +1246,7 @@ impl Render for GitModal {
                                                 })),
                                         ),
                                 )
-                                .children(staged.into_iter().enumerate().map(|(i, ch)| {
+                                .children(staged.iter().take(staged_visible).enumerate().map(|(i, ch)| {
                                     let p_diff = ch.path.clone();
                                     let p_unstage = ch.path.clone();
                                     h_flex()
@@ -1209,7 +1270,7 @@ impl Render for GitModal {
                                                 .text_color(status_color(ch.status, cx))
                                                 .child(ch.status.to_string()),
                                         )
-                                        .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path))
+                                        .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path.clone()))
                                         .child(
                                             Button::new(("git-unstage", i))
                                                 .xsmall()
@@ -1225,7 +1286,24 @@ impl Render for GitModal {
                                                     );
                                                 })),
                                         )
-                                })),
+                                }))
+                                .when(staged_more > 0, |d| {
+                                    d.child(
+                                        h_flex().justify_center().py_1().child(
+                                            Button::new("git-st-more")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(trf(
+                                                    "Показать ещё: {}",
+                                                    &[&staged_more.min(CHANGED_PAGE)],
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.shown_staged += CHANGED_PAGE;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    )
+                                }),
                         )
                     })
                     .when(has_unstaged, |d| {
@@ -1257,7 +1335,7 @@ impl Render for GitModal {
                                                 })),
                                         )),
                                 )
-                                .children(unstaged.into_iter().enumerate().map(|(i, ch)| {
+                                .children(unstaged.iter().take(unstaged_visible).enumerate().map(|(i, ch)| {
                                     let p_diff = ch.path.clone();
                                     let p_stage = ch.path.clone();
                                     let p_disc = ch.path.clone();
@@ -1283,7 +1361,7 @@ impl Render for GitModal {
                                                 .text_color(status_color(ch.status, cx))
                                                 .child(if ch.status == '?' { "U".into() } else { ch.status.to_string() }),
                                         )
-                                        .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path))
+                                        .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path.clone()))
                                         .when(!untracked, |row| {
                                             row.child(
                                                 Button::new(("git-disc", i))
@@ -1320,7 +1398,24 @@ impl Render for GitModal {
                                                     );
                                                 })),
                                         )
-                                })),
+                                }))
+                                .when(unstaged_more > 0, |d| {
+                                    d.child(
+                                        h_flex().justify_center().py_1().child(
+                                            Button::new("git-us-more")
+                                                .xsmall()
+                                                .ghost()
+                                                .label(trf(
+                                                    "Показать ещё: {}",
+                                                    &[&unstaged_more.min(CHANGED_PAGE)],
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.shown_unstaged += CHANGED_PAGE;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                    )
+                                }),
                         )
                     });
 
@@ -1632,6 +1727,15 @@ mod tests {
         assert!(load_file_diff(&dir, "bin", false, true).files.is_empty());
         assert!(load_file_diff(&dir, "gone", false, true).note.is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cap_windows_for_large_changed_lists() {
+        use super::capped_window;
+        assert_eq!(capped_window(10_000, 250), (250, 9_750));
+        assert_eq!(capped_window(10_000, 500), (500, 9_500));
+        assert_eq!(capped_window(3, 250), (3, 0));
+        assert_eq!(capped_window(0, 250), (0, 0));
     }
 
     #[test]

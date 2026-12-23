@@ -223,6 +223,37 @@ impl Drop for CategoryScan {
     }
 }
 
+/// The parts of a finished tree that are walked before the view can show it.
+struct PreparedTree {
+    selected: Vec<usize>,
+    at: usize,
+    hints: Vec<(Hint, Vec<usize>, u64)>,
+    children: Arc<Vec<usize>>,
+}
+
+/// Walks the new tree off the UI thread: remaps the selection from `old`,
+/// finds the folder on screen, collects hints and the children of that folder.
+fn prepare_tree(tree: &Tree, old: Option<&Tree>, dir: Option<&Path>, selected: &[usize]) -> PreparedTree {
+    let selected = match old {
+        Some(old) => selected
+            .iter()
+            .filter_map(|&id| {
+                let path = old.path(id);
+                let new = tree.nearest(&path);
+                (!old.node(id).is_small() && tree.path(new) == path).then_some(new)
+            })
+            .collect(),
+        None => selected.to_vec(),
+    };
+    let mut at = dir.map_or(0, |d| tree.nearest(d));
+    while !tree.node(at).is_dir() {
+        at = tree.parent(at).unwrap_or(0);
+    }
+    let hints = disk_tree::hints(tree, disk_tree::now());
+    let children = Arc::new(tree.children(at).collect());
+    PreparedTree { selected, at, hints, children }
+}
+
 /// A place offered on the first page besides the drives.
 struct Spot {
     name: String,
@@ -395,11 +426,29 @@ impl DiskView {
                         })
                     })
                     .await;
-                let _ = this.update(cx, |v, cx| match saved {
+                let saved = match saved {
                     Some((tree, changed)) => {
+                        let Ok((old_tree, selected, leaf)) =
+                            this.update(cx, |v, _| (v.tree.clone(), v.selected.clone(), v.dir.clone()))
+                        else {
+                            return;
+                        };
+                        let (tree, prepared) = cx
+                            .background_spawn(async move {
+                                let prepared =
+                                    prepare_tree(&tree, old_tree.as_deref(), leaf.as_deref(), &selected);
+                                (tree, prepared)
+                            })
+                            .await;
+                        Some((tree, changed, prepared))
+                    }
+                    None => None,
+                };
+                let _ = this.update(cx, |v, cx| match saved {
+                    Some((tree, changed, prepared)) => {
                         let tree = Arc::new(tree);
                         let old = disk_tree::now().saturating_sub(tree.at) > FRESH_FOR;
-                        v.take_tree(tree.clone(), cx);
+                        v.apply_tree(tree.clone(), prepared, cx);
                         let refresh = match &changed {
                             Changed::Folders(f) => !f.is_empty(),
                             _ => old,
@@ -449,7 +498,7 @@ impl DiskView {
                 let skip = crate::index::unsized_paths();
                 let tree = disk_tree::scan(&root, old.as_ref().map(|(t, c)| (&**t, c)), &skip, &shared)?;
                 tree.save();
-                Some(Arc::new(tree))
+                Some(tree)
             });
             let mut work = std::pin::pin!(work);
             let tree = loop {
@@ -464,10 +513,27 @@ impl DiskView {
                     }
                 }
             };
+            let tree = match tree {
+                Some(tree) => {
+                    let Ok((old_tree, selected, leaf)) =
+                        this.update(cx, |v, _| (v.tree.clone(), v.selected.clone(), v.dir.clone()))
+                    else {
+                        return;
+                    };
+                    let (tree, prepared) = cx
+                        .background_spawn(async move {
+                            let prepared = prepare_tree(&tree, old_tree.as_deref(), leaf.as_deref(), &selected);
+                            (tree, prepared)
+                        })
+                        .await;
+                    Some((Arc::new(tree), prepared))
+                }
+                None => None,
+            };
             let _ = this.update(cx, |v, cx| {
                 v.scan = None;
                 match tree {
-                    Some(tree) => v.take_tree(tree, cx),
+                    Some((tree, prepared)) => v.apply_tree(tree, prepared, cx),
                     None => v.failed = v.tree.is_none(),
                 }
                 let late = std::mem::take(&mut v.late);
@@ -480,20 +546,10 @@ impl DiskView {
         self.scan = Some(Scan { progress, _task: task });
     }
 
-    /// Shows a new tree, keeping the place and the selection.
-    fn take_tree(&mut self, tree: Arc<Tree>, cx: &mut Context<Self>) {
-        let same = |id: &usize, old: &Tree| {
-            let path = old.path(*id);
-            let new = tree.nearest(&path);
-            (!old.node(*id).is_small() && tree.path(new) == path).then_some(new)
-        };
-        if let Some(old) = &self.tree {
-            self.selected = self.selected.iter().filter_map(|id| same(id, old)).collect();
-        }
-        self.at = self.dir.as_ref().map_or(0, |d| tree.nearest(d));
-        while !tree.node(self.at).is_dir() {
-            self.at = tree.parent(self.at).unwrap_or(0);
-        }
+    /// Shows a new tree after its walks and aggregations were done off the UI thread.
+    fn apply_tree(&mut self, tree: Arc<Tree>, prepared: PreparedTree, cx: &mut Context<Self>) {
+        self.selected = prepared.selected;
+        self.at = prepared.at;
         self.hover = None;
         self.cursor = None;
         self.duplicates = None;
@@ -507,8 +563,8 @@ impl DiskView {
         if matches!(self.lit, Lit::Nodes(_)) {
             self.lit = Lit::All;
         }
-        self.hints = disk_tree::hints(&tree, disk_tree::now());
-        self.children_rows = Arc::new(tree.children(self.at).collect());
+        self.hints = prepared.hints;
+        self.children_rows = prepared.children;
         self.tree = Some(tree);
         match self.hint {
             Some(h) if h != Hint::Duplicates => self.pick_hint(h, cx),
@@ -2314,7 +2370,7 @@ impl Render for DiskView {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_page, page, page_of_root, target, up};
+    use super::{is_page, page, page_of_root, prepare_tree, target, up};
     use core::prelude::v1::test;
     use std::path::{Path, PathBuf};
 
@@ -2335,5 +2391,28 @@ mod tests {
         assert_eq!(at, page_of_root(Path::new(root)));
         assert_eq!(target(&up(&at).unwrap()), None);
         assert_eq!(up(Path::new("disk:///")), None);
+    }
+
+    #[test]
+    fn prepared_tree_remaps_selection_and_collects_children() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/file.bin"), vec![0u8; 300 * 1024]).unwrap();
+        let tree = crate::disk_tree::scan(
+            dir.path(),
+            None,
+            &[],
+            &crate::disk_tree::Progress::default(),
+        )
+        .unwrap();
+        let sub = tree.nearest(&dir.path().join("sub"));
+        let prepared = prepare_tree(&tree, None, Some(&dir.path().join("sub")), &[sub]);
+        assert_eq!(prepared.at, sub);
+        assert_eq!(prepared.selected, vec![sub]);
+        assert_eq!(*prepared.children, tree.children(sub).collect::<Vec<_>>());
+        // Remapping from an identical old tree keeps the selection.
+        let remapped = prepare_tree(&tree, Some(&tree), Some(dir.path()), &[sub]);
+        assert_eq!(remapped.at, 0);
+        assert_eq!(remapped.selected, vec![sub]);
     }
 }

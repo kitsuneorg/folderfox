@@ -119,9 +119,27 @@ fn store_file() -> Option<PathBuf> {
     crate::util::config_dir().map(|d| d.join("custom_actions.json"))
 }
 
-fn load_store() -> ActionsStore {
-    let mut store: ActionsStore =
-        store_file().map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
+/// Loaded `custom_actions.json` cache. The context menu asks on every
+/// right-click; parsing the file each time is wasted work. A save replaces
+/// the cache, and after a short TTL one metadata call notices outside edits.
+const STORE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct StoreCache {
+    /// (modified, len) of the file the cached store came from; None if missing.
+    signature: Option<(Option<std::time::SystemTime>, u64)>,
+    checked_at: std::time::Instant,
+    store: ActionsStore,
+}
+
+static STORE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, StoreCache>>,
+> = std::sync::OnceLock::new();
+
+fn store_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, StoreCache>> {
+    STORE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn normalize_store(mut store: ActionsStore) -> ActionsStore {
     for (i, entry) in store.actions.iter_mut().enumerate() {
         if entry.id.trim().is_empty() {
             entry.id = format!("act-{}", i + 1);
@@ -130,10 +148,74 @@ fn load_store() -> ActionsStore {
     store
 }
 
-fn save_store(s: &ActionsStore) {
-    if let Some(f) = store_file() {
-        let _ = crate::util::write_json_atomic(&f, s, false);
+fn file_signature(path: Option<&Path>) -> Option<(Option<std::time::SystemTime>, u64)> {
+    let meta = std::fs::metadata(path?).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn load_store_from_at(
+    path: Option<&Path>,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> ActionsStore {
+    let Some(path) = path else {
+        return ActionsStore::default();
+    };
+    let mut cache = store_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = cache.get(path) {
+        if now.saturating_duration_since(cached.checked_at) < ttl {
+            return cached.store.clone();
+        }
+        if file_signature(Some(path)) == cached.signature {
+            let store = cached.store.clone();
+            if let Some(cached) = cache.get_mut(path) {
+                cached.checked_at = now;
+            }
+            return store;
+        }
     }
+    let store: ActionsStore = crate::util::load_json_resilient(path);
+    let store = normalize_store(store);
+    cache.insert(
+        path.to_path_buf(),
+        StoreCache {
+            signature: file_signature(Some(path)),
+            checked_at: now,
+            store: store.clone(),
+        },
+    );
+    store
+}
+
+fn load_store() -> ActionsStore {
+    let path = store_file();
+    load_store_from_at(path.as_deref(), std::time::Instant::now(), STORE_CACHE_TTL)
+}
+
+fn save_store_to(path: Option<&Path>, s: &ActionsStore) {
+    let Some(path) = path else { return };
+    match crate::util::write_json_atomic(path, s, false) {
+        Ok(()) => {
+            let mut cache = store_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                path.to_path_buf(),
+                StoreCache {
+                    signature: file_signature(Some(path)),
+                    checked_at: std::time::Instant::now(),
+                    store: s.clone(),
+                },
+            );
+        }
+        Err(_) => {
+            // Let the next load see what is actually on disk.
+            store_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        }
+    }
+}
+
+fn save_store(s: &ActionsStore) {
+    let path = store_file();
+    save_store_to(path.as_deref(), s);
 }
 
 /// Splits a command line into tokens without a shell. Single and double
@@ -280,6 +362,7 @@ impl ActionEntry {
 }
 
 /// Enabled actions that apply to every item of the selection.
+#[allow(dead_code)]
 pub fn matching_entries(items: &[(PathBuf, bool)]) -> Vec<ActionEntry> {
     if items.is_empty() {
         return Vec::new();
@@ -288,6 +371,30 @@ pub fn matching_entries(items: &[(PathBuf, bool)]) -> Vec<ActionEntry> {
         .actions
         .into_iter()
         .filter(|entry| entry.enabled && items.iter().all(|(path, is_dir)| entry.applies_to(path, *is_dir)))
+        .collect()
+}
+
+/// Enabled actions that apply to every item of the selection. `files.len()`
+/// paths with `selection_dirs` folders is enough to decide without stat'ing
+/// any path again on the UI thread.
+pub fn matching_entries_for_selection(files: &[PathBuf], selection_dirs: usize) -> Vec<ActionEntry> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    if selection_dirs > 0 && selection_dirs < files.len() {
+        // Mixed files and folders: only an Any-scope action without an
+        // extension filter can match every item (a folder rejects filters).
+        return load_store()
+            .actions
+            .into_iter()
+            .filter(|entry| entry.enabled && entry.scope == ActionScope::Any && entry.extension_list().is_empty())
+            .collect();
+    }
+    let is_dir = selection_dirs > 0;
+    load_store()
+        .actions
+        .into_iter()
+        .filter(|entry| entry.enabled && files.iter().all(|path| entry.applies_to(path, is_dir)))
         .collect()
 }
 
@@ -865,6 +972,39 @@ mod tests {
         assert!(act.applies_to(Path::new("/tmp/file.txt"), false));
         act.enabled = false;
         assert!(!act.applies_to(Path::new("/tmp/folder"), true));
+    }
+
+    #[test]
+    fn store_cache_serves_recent_reads_and_notices_saves_and_outside_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom_actions.json");
+        let write = |label: &str| {
+            std::fs::write(
+                &path,
+                format!(r#"{{"actions":[{{"id":"a","label":"{label}","command":"echo"}}]}}"#),
+            )
+            .unwrap()
+        };
+        write("One");
+        let t0 = std::time::Instant::now();
+        let ttl = super::STORE_CACHE_TTL;
+        let first = super::load_store_from_at(Some(&path), t0, ttl);
+        assert_eq!(first.actions[0].label, "One");
+        // Within the TTL the cached copy is served even if the file changed.
+        write("Two-longer");
+        let cached = super::load_store_from_at(Some(&path), t0 + std::time::Duration::from_millis(500), ttl);
+        assert_eq!(cached.actions[0].label, "One");
+        // Once the TTL is over, the metadata check notices outside edits.
+        let reloaded =
+            super::load_store_from_at(Some(&path), t0 + ttl + std::time::Duration::from_millis(1), ttl);
+        assert_eq!(reloaded.actions[0].label, "Two-longer");
+        // Saving replaces the cache immediately.
+        write("Stale-on-disk");
+        let mut store = reloaded;
+        store.actions[0].label = "Three".into();
+        super::save_store_to(Some(&path), &store);
+        let after_save = super::load_store_from_at(Some(&path), std::time::Instant::now(), ttl);
+        assert_eq!(after_save.actions[0].label, "Three");
     }
 
     #[test]

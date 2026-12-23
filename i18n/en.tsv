@@ -1557,7 +1557,7 @@ Mica	Mica
 Перезапустить сейчас	Restart now
 Заменить настройки?	Replace the settings?
 Настройки из файла вступят в силу при следующем запуске. Нынешние сохранятся в папке настроек.	The settings from the file take effect at the next start. The present ones are kept in the settings folder.
-В файле есть команды, которые запускают программы: {} (свои действия, терминал, редактор). Берите такой файл только у тех, кому доверяете.	The file holds commands that run programs: {} (own actions, terminal, editor). Only take such a file from people you trust.
+В файле есть команды, которые запускают программы: {} (свои действия, кнопки панели инструментов, терминал, редактор). Берите такой файл только у тех, кому доверяете.	The file holds commands that run programs: {} (own actions, toolbar buttons, terminal, editor). Only take such a file from people you trust.
 Не всё нашлось в корзине, ничего не возвращено	Not everything was found in the Recycle Bin, nothing was put back
 Готово: применится при следующем запуске.	Ready: it will be applied at the next start.
 Это не файл настроек FolderFox.	This is not a FolderFox settings file.

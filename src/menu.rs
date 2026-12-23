@@ -497,22 +497,7 @@ fn custom_action_rows(rows: &mut Rows, files: &[PathBuf], selection_dirs: usize)
     if files.is_empty() {
         return;
     }
-    let any_dirs = selection_dirs > 0;
-    let all_dirs = selection_dirs >= files.len();
-    let items: Vec<(PathBuf, bool)> = files
-        .iter()
-        .map(|p| {
-            let is_dir = if !any_dirs {
-                false
-            } else if all_dirs {
-                true
-            } else {
-                p.is_dir()
-            };
-            (p.clone(), is_dir)
-        })
-        .collect();
-    let entries = crate::custom_actions_ui::matching_entries(&items);
+    let entries = crate::custom_actions_ui::matching_entries_for_selection(files, selection_dirs);
     if entries.is_empty() {
         return;
     }

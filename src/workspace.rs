@@ -2,7 +2,7 @@
 
 use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 use crate::i18n::{tr, trf};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -1220,18 +1220,10 @@ impl Workspace {
     /// the start page first.
     fn eject_removable(&mut self, drive: fs::DriveInfo, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dev) = drive.device.clone() else { return };
-        let mut panes: Vec<Entity<FilePane>> = Vec::new();
-        for tab in &self.tabs {
-            panes.push(tab.left.clone());
-            panes.extend(tab.right.clone());
-        }
-        for side in &self.side_tabs {
-            panes.extend(side.iter().cloned());
-        }
         // Panes inside the drive keep it busy, so they must leave first; a
         // failed eject then says so (they stay on the start page).
         let mut moved = false;
-        for pane in panes {
+        for pane in self.all_panes() {
             if pane.read(cx).path.starts_with(&drive.path) {
                 moved = true;
                 pane.update(cx, |p, cx| p.navigate(PathBuf::from(fs::HOME), window, cx));
@@ -1280,32 +1272,58 @@ impl Workspace {
             return;
         }
         // Folders from the command line (primary instance) open on top.
-        let args: Vec<TabSpec> = if self.owner {
-            crate::instance::arg_paths().iter().filter_map(|p| resolve_target(p)).collect()
+        let (args, args_local) = if self.owner {
+            split_targets(crate::instance::arg_paths())
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let saved = session::load().filter(|_| self.owner).filter(|s| !s.tabs.is_empty());
         let Some(saved) = saved else {
-            if args.is_empty() {
+            let has_ready = !args.is_empty();
+            if !has_ready && args_local.is_empty() {
                 self.add_tab(start_path(), window, cx);
             }
             for spec in args {
                 self.open_spec(spec, window, cx);
             }
+            self.open_local_targets(args_local, !has_ready, window, cx);
             return;
         };
         self.restore_saved(saved, window, cx);
         for spec in args {
             self.open_spec(spec, window, cx);
         }
+        self.open_local_targets(args_local, false, window, cx);
+    }
+
+    /// Resolves local command-line paths off the UI thread, then opens them.
+    fn open_local_targets(
+        &mut self,
+        paths: Vec<PathBuf>,
+        fallback_start: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let specs = cx
+                .background_spawn(async move { paths.iter().filter_map(|p| resolve_local_target(p)).collect::<Vec<_>>() })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                for spec in specs {
+                    this.open_spec(spec, window, cx);
+                }
+                if fallback_start && this.tabs.is_empty() {
+                    this.add_tab(start_path(), window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn restore_saved(&mut self, saved: Session, window: &mut Window, cx: &mut Context<Self>) {
-        // Folders that are gone (unplugged drive, deleted) fall back to home.
-        let existing = |p: PathBuf| {
-            if p.is_dir() || fs::is_home(&p) || crate::trash::is_trash(&p) || crate::disk_usage::is_page(&p) || crate::downloads_ui::is_page(&p) { p } else { start_path() }
-        };
         self.preview_bottom = saved.preview_bottom;
         self.wide_preview_off = saved.wide_preview_off;
         self.preview_h = saved.preview_h.unwrap_or(PREVIEW_H).clamp(120., 1200.);
@@ -1314,7 +1332,7 @@ impl Workspace {
         if saved.per_pane && saved.side_tabs.iter().all(|s| !s.is_empty()) {
             for side in 0..2 {
                 for p in &saved.side_tabs[side] {
-                    let pane = self.new_pane(existing(p.clone()), window, cx);
+                    let pane = self.new_pane(restore_session_path(p.clone()), window, cx);
                     self.side_tabs[side].push(pane);
                 }
                 self.side_active[side] = saved.side_active[side].min(self.side_tabs[side].len() - 1);
@@ -1340,7 +1358,7 @@ impl Workspace {
                 Some(v) if v.starts_with("timeline") => Some(crate::pane::ViewMode::Timeline),
                 _ => None,
             };
-            self.add_tab(existing(tab.left), window, cx);
+            self.add_tab(restore_session_path(tab.left), window, cx);
             let ix = self.tabs.len() - 1;
             self.tabs[ix].pinned = tab.pinned;
             self.tabs[ix].custom_title = tab.custom_title.filter(|s| !s.trim().is_empty());
@@ -1359,7 +1377,7 @@ impl Workspace {
             };
             apply_view(&self.tabs[ix].left.clone(), cx);
             if let Some(right) = tab.right {
-                self.open_right(ix, existing(right), window, cx);
+                self.open_right(ix, restore_session_path(right), window, cx);
                 if let Some(rpane) = self.tabs[ix].right.clone() {
                     apply_view(&rpane, cx);
                 }
@@ -2044,15 +2062,7 @@ impl Workspace {
     }
 
     fn reload_cloud_panes(&self, cx: &mut Context<Self>) {
-        let mut panes: Vec<Entity<FilePane>> = Vec::new();
-        for t in &self.tabs {
-            panes.push(t.left.clone());
-            panes.extend(t.right.clone());
-        }
-        for side in &self.side_tabs {
-            panes.extend(side.iter().cloned());
-        }
-        for p in panes {
+        for p in self.all_panes() {
             if crate::cloud_vfs::is_cloud(&p.read(cx).path) {
                 p.update(cx, |pane, cx| pane.reload(cx));
             }
@@ -2061,15 +2071,7 @@ impl Workspace {
 
     fn reload_affected_panes(&self, dirs: &[PathBuf], cx: &mut Context<Self>) {
         crate::tags::apply_pending(cx);
-        let mut panes: Vec<Entity<FilePane>> = Vec::new();
-        for t in &self.tabs {
-            panes.push(t.left.clone());
-            panes.extend(t.right.clone());
-        }
-        for side in &self.side_tabs {
-            panes.extend(side.iter().cloned());
-        }
-        for p in panes {
+        for p in self.all_panes() {
             let cur = p.read(cx).path.clone();
             if dirs.is_empty() || dirs.iter().any(|d| crate::util::path_eq(&cur, d)) {
                 p.update(cx, |pane, cx| pane.reload(cx));
@@ -2077,15 +2079,30 @@ impl Workspace {
         }
     }
 
-    /// Panes of every tab, also those not shown now.
+    /// Every live pane, also in hidden tabs, split trees and per-side tabs.
     fn all_panes(&self) -> Vec<Entity<FilePane>> {
         let mut panes: Vec<Entity<FilePane>> = Vec::new();
+        let mut seen: HashSet<EntityId> = HashSet::new();
+        let mut push = |p: Entity<FilePane>| {
+            if seen.insert(p.entity_id()) {
+                panes.push(p);
+            }
+        };
         for t in &self.tabs {
-            panes.push(t.left.clone());
-            panes.extend(t.right.clone());
+            push(t.left.clone());
+            if let Some(right) = &t.right {
+                push(right.clone());
+            }
+            if let Some(split) = &t.split {
+                for p in split.panes.values() {
+                    push(p.clone());
+                }
+            }
         }
         for side in &self.side_tabs {
-            panes.extend(side.iter().cloned());
+            for p in side {
+                push(p.clone());
+            }
         }
         panes
     }
@@ -2337,14 +2354,7 @@ impl Workspace {
 
     /// Drops the subscriptions of panes no tab holds any more.
     fn forget_closed_panes(&mut self) {
-        let mut live: Vec<EntityId> = Vec::new();
-        for t in &self.tabs {
-            live.push(t.left.entity_id());
-            live.extend(t.right.as_ref().map(|r| r.entity_id()));
-        }
-        for side in &self.side_tabs {
-            live.extend(side.iter().map(|p| p.entity_id()));
-        }
+        let live: HashSet<EntityId> = self.all_panes().into_iter().map(|p| p.entity_id()).collect();
         self.pane_subs.retain(|id, _| live.contains(id));
     }
 
@@ -7796,10 +7806,38 @@ impl Render for QuickJump {
     }
 }
 
-/// The folder given on the command line, else the start page.
-/// Folder (or the folder of a file, with the cursor on it) to open for `p`.
-fn resolve_target(p: &Path) -> Option<TabSpec> {
-    if crate::gvfs::is_uri(p) || crate::cloud_vfs::is_cloud(p) || p.is_dir() {
+/// A path from the saved session, kept exactly as saved. Virtual tabs have no
+/// filesystem folder to probe and must never fall back to Home; network/UNC
+/// paths would block the UI thread. The pane's async loader reports a missing
+/// local folder.
+fn restore_session_path(p: PathBuf) -> PathBuf {
+    // No filesystem probe here: virtual URIs have no folder to check, and
+    // probing network/UNC paths blocks the UI thread. The pane loader reports
+    // missing folders once the tab opens.
+    p
+}
+
+/// Paths that are places rather than local filesystem entries and can be
+/// resolved without touching the disk.
+fn is_virtual_path(p: &Path) -> bool {
+    fs::is_home(p)
+        || fs::is_shell_path(p)
+        || crate::gvfs::is_uri(p)
+        || crate::cloud_vfs::is_cloud(p)
+        || crate::trash::is_trash(p)
+        || crate::disk_usage::is_page(p)
+        || crate::downloads_ui::is_page(p)
+        || crate::recent_files::is_recent(p)
+}
+
+fn resolve_virtual_target(p: &Path) -> Option<TabSpec> {
+    is_virtual_path(p).then(|| TabSpec::folder(p.to_path_buf()))
+}
+
+/// Resolves a local folder (or a file's folder with the cursor on it).
+/// Blocking filesystem checks: call it off the UI thread.
+fn resolve_local_target(p: &Path) -> Option<TabSpec> {
+    if p.is_dir() {
         return Some(TabSpec::folder(p.to_path_buf()));
     }
     if p.is_file() {
@@ -7807,6 +7845,25 @@ fn resolve_target(p: &Path) -> Option<TabSpec> {
         return Some(TabSpec { left: parent, select: Some(fs::display_name(p)), ..TabSpec::default() });
     }
     None
+}
+
+/// Splits paths into virtual targets that can open immediately and local
+/// paths that have to be checked on a background thread.
+fn split_targets(paths: Vec<PathBuf>) -> (Vec<TabSpec>, Vec<PathBuf>) {
+    let mut ready = Vec::new();
+    let mut local = Vec::new();
+    for p in paths {
+        match resolve_virtual_target(&p) {
+            Some(spec) => ready.push(spec),
+            None => local.push(p),
+        }
+    }
+    (ready, local)
+}
+
+/// Folder (or the folder of a file, with the cursor on it) to open for `p`.
+fn resolve_target(p: &Path) -> Option<TabSpec> {
+    resolve_virtual_target(p).or_else(|| resolve_local_target(p))
 }
 
 /// First-run window size: about 70% of the primary display (logical px),
@@ -7881,6 +7938,7 @@ fn window_options(cx: &App) -> WindowOptions {
     });
     WindowOptions {
         window_bounds: Some(window_bounds),
+        window_min_size: Some(size(px(640.), px(420.))),
         window_background: crate::glass::behind(cx),
         // Matches folderfox.desktop, so Linux docks show the icon.
         app_id: Some("folderfox".into()),
@@ -7939,15 +7997,9 @@ fn open_workspace(tabs: Option<Vec<TabSpec>>, cx: &mut App) {
     .detach();
 }
 
-/// Applies the folders another launch handed over, as the setting says.
-fn handle_request(req: crate::instance::Request, cx: &mut App) {
-    if let Some(id) = &req.plugin {
-        // A link from the browser must not pull the window over the page.
-        crate::plugins::wake(id);
-        return;
-    }
-    let specs: Vec<TabSpec> = req.paths.iter().filter_map(|p| resolve_target(p)).collect();
-    let in_window = req.new_window || crate::settings::General::get(cx).folder_target == "window";
+/// Opens resolved request targets, or brings the window forward when a plain
+/// second launch handed over nothing usable.
+fn present_request_specs(specs: Vec<TabSpec>, in_window: bool, cx: &mut App) {
     let main = Mains::latest(cx);
     if specs.is_empty() {
         // A plain second launch just brings the window forward.
@@ -7978,6 +8030,38 @@ fn handle_request(req: crate::instance::Request, cx: &mut App) {
         }
     }
     open_window_tabs(specs, cx);
+}
+
+/// Applies the folders another launch handed over, as the setting says.
+fn handle_request(req: crate::instance::Request, cx: &mut App) {
+    if let Some(id) = &req.plugin {
+        // A link from the browser must not pull the window over the page.
+        crate::plugins::wake(id);
+        return;
+    }
+    let in_window = req.new_window || crate::settings::General::get(cx).folder_target == "window";
+    let (ready, local) = split_targets(req.paths);
+    let had_ready = !ready.is_empty();
+    if had_ready {
+        present_request_specs(ready, in_window, cx);
+    }
+    if local.is_empty() {
+        if !had_ready {
+            present_request_specs(Vec::new(), in_window, cx);
+        }
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let specs = cx
+            .background_spawn(async move { local.iter().filter_map(|p| resolve_local_target(p)).collect::<Vec<_>>() })
+            .await;
+        cx.update(|cx| {
+            if !had_ready || !specs.is_empty() {
+                present_request_specs(specs, in_window, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Handles requests from other launches on the UI thread.
@@ -8079,16 +8163,7 @@ pub fn api_state(cx: &mut App) -> serde_json::Value {
     })
 }
 
-/// Navigates the active window (or opens a new tab/window) to `path` via the JSON API.
-pub fn api_open(path: PathBuf, new_tab: bool, select: Option<String>, cx: &mut App) {
-    let spec = if let Some(sel) = select {
-        let dir = if path.is_dir() { path } else { path.parent().map(Path::to_path_buf).unwrap_or(path) };
-        TabSpec { left: dir, select: Some(sel), ..TabSpec::default() }
-    } else if let Some(resolved) = resolve_target(&path) {
-        resolved
-    } else {
-        TabSpec::folder(path)
-    };
+fn apply_api_open(spec: TabSpec, new_tab: bool, cx: &mut App) {
     if let Some((handle, ws)) = Mains::latest(cx) {
         let _ = handle.update(cx, move |_, window, cx| {
             let _ = ws.update(cx, |ws, cx| {
@@ -8112,6 +8187,37 @@ pub fn api_open(path: PathBuf, new_tab: bool, select: Option<String>, cx: &mut A
         open_window_tabs(vec![spec], cx);
         cx.activate(true);
     }
+}
+
+/// Navigates the active window (or opens a new tab/window) to `path` via the JSON API.
+pub fn api_open(path: PathBuf, new_tab: bool, select: Option<String>, cx: &mut App) {
+    if select.is_none() {
+        if let Some(spec) = resolve_virtual_target(&path) {
+            apply_api_open(spec, new_tab, cx);
+            return;
+        }
+    } else if is_virtual_path(&path) {
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone());
+        apply_api_open(TabSpec { left: dir, select, ..TabSpec::default() }, new_tab, cx);
+        return;
+    }
+    let path = path;
+    cx.spawn(async move |cx| {
+        let spec = cx
+            .background_spawn(async move {
+                if let Some(sel) = select {
+                    let dir = if path.is_dir() { path } else { path.parent().map(Path::to_path_buf).unwrap_or(path) };
+                    TabSpec { left: dir, select: Some(sel), ..TabSpec::default() }
+                } else if let Some(resolved) = resolve_target(&path) {
+                    resolved
+                } else {
+                    TabSpec::folder(path)
+                }
+            })
+            .await;
+        cx.update(|cx| apply_api_open(spec, new_tab, cx));
+    })
+    .detach();
 }
 
 /// Executes a whitelisted non-destructive command by its keymap ID on the active FolderFox window.
@@ -8566,6 +8672,40 @@ mod scale_window_tests {
         assert_eq!(compact[1].1, PathBuf::from("/p3"));
         assert_eq!(compact[2].0, "folderfox");
         assert_eq!(compact[3].0, "src");
+    }
+
+    #[test]
+    fn restore_keeps_virtual_and_network_paths() {
+        for p in [
+            "cloud://nas/Documents",
+            "smb://nas/media",
+            "trash:///",
+            "disk:///home/me",
+            "downloads:///",
+            "recent:///",
+            "folderfox:home",
+            r"\\server\share\folder",
+            "/mnt/network/dir",
+            "/definitely/missing/local/folder",
+        ] {
+            let path = PathBuf::from(p);
+            assert_eq!(super::restore_session_path(path.clone()), path);
+        }
+    }
+
+    #[test]
+    fn virtual_targets_resolve_without_filesystem_checks() {
+        for p in ["cloud://nas/Documents", "trash:///", "disk:///home/me", "downloads:///", "folderfox:home"] {
+            let spec = super::resolve_virtual_target(Path::new(p)).expect(p);
+            assert_eq!(spec.left, PathBuf::from(p));
+        }
+        assert!(super::resolve_virtual_target(Path::new("/definitely/missing/local/folder")).is_none());
+        let (ready, local) = super::split_targets(vec![
+            PathBuf::from("cloud://nas/Documents"),
+            PathBuf::from("/tmp/some-local-folder"),
+        ]);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(local, vec![PathBuf::from("/tmp/some-local-folder")]);
     }
 }
 

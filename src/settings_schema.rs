@@ -793,6 +793,68 @@ fn apply_explorer_catch(on: bool) {
 
 static SAVE_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Write `general.json` on a background worker, coalescing rapid changes
+/// (typing in the terminal/editor fields) into one debounced write.
+const GENERAL_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+struct PendingGeneralSave {
+    path: std::path::PathBuf,
+    value: General,
+    due: std::time::Instant,
+}
+
+static PENDING_GENERAL_SAVE: std::sync::Mutex<Option<PendingGeneralSave>> = std::sync::Mutex::new(None);
+static PENDING_GENERAL_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+static GENERAL_WRITER_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static GENERAL_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn start_general_writer() {
+    let _ = GENERAL_WRITER_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("general-save".into())
+            .spawn(general_writer_loop);
+    });
+}
+
+fn general_writer_loop() {
+    loop {
+        let (path, value) = {
+            let mut pending = PENDING_GENERAL_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let Some(due) = pending.as_ref().map(|p| p.due) else {
+                    pending = PENDING_GENERAL_WAKE.wait(pending).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                let now = std::time::Instant::now();
+                if now >= due {
+                    let job = pending.take().expect("checked above");
+                    break (job.path, job.value);
+                }
+                let (guard, _) = PENDING_GENERAL_WAKE
+                    .wait_timeout(pending, due - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                pending = guard;
+            }
+        };
+        let saved = {
+            let _guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            crate::util::write_json_atomic(&path, &value, false)
+        };
+        *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = saved.err().map(|e| e.to_string());
+    }
+}
+
+fn schedule_general_save(path: std::path::PathBuf, value: General) {
+    start_general_writer();
+    let mut pending = PENDING_GENERAL_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    *pending = Some(PendingGeneralSave {
+        path,
+        value,
+        due: std::time::Instant::now() + GENERAL_SAVE_DEBOUNCE,
+    });
+    PENDING_GENERAL_WAKE.notify_one();
+}
+
 /// Why the last change of the settings is not on the disk.
 pub fn save_error() -> Option<String> {
     SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -820,8 +882,7 @@ pub fn set_general(g: General, cx: &mut App) {
     #[cfg(windows)]
     apply_explorer_catch(g.catch_explorer);
     if let Some(path) = general_file() {
-        let saved = crate::util::write_json_atomic(&path, &g, false);
-        *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = saved.err().map(|e| e.to_string());
+        schedule_general_save(path, g.clone());
     }
     cx.set_global(g);
     cx.refresh_windows();
@@ -900,6 +961,42 @@ mod appearance_default_tests {
         let a = a.with_defaults(Some(raw));
         assert_eq!(a.preset_of(true), Some("graphite"));
         assert_eq!(a.preset_of(false), Some("x"));
+    }
+}
+
+#[cfg(test)]
+mod general_save_tests {
+    use super::{General, schedule_general_save};
+    use core::prelude::v1::test;
+
+    #[test]
+    fn general_save_is_debounced_and_coalesces_to_the_latest_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("general.json");
+        for editor in ["first", "second", "third"] {
+            let mut g = General::default();
+            g.editor = editor.into();
+            schedule_general_save(path.clone(), g);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(g) = serde_json::from_str::<General>(&text)
+                && g.editor == "third"
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "debounced save did not write the latest value"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // A later read still sees the last value, not an older queued one.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let g: General = serde_json::from_str(&text).unwrap();
+        assert_eq!(g.editor, "third");
     }
 }
 
