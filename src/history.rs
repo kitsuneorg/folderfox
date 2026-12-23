@@ -3,7 +3,7 @@
 //! never overwrites existing files, and copy undo moves items to Trash/Recycle
 //! rather than permanently deleting them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, mpsc};
 
@@ -277,7 +277,78 @@ pub fn invalidate_replaced(paths: &[PathBuf]) {
     }
 }
 
+/// Identity of an archive file at the moment entries were added to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArchiveStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    dev_ino: Option<(u64, u64)>,
+}
+
+fn archive_stamp(path: &Path) -> Option<ArchiveStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let dev_ino = None;
+    Some(ArchiveStamp { len: meta.len(), modified: meta.modified().ok(), dev_ino })
+}
+
+fn archive_stamps() -> &'static Mutex<HashMap<PathBuf, Vec<Option<ArchiveStamp>>>> {
+    static STAMPS: OnceLock<Mutex<HashMap<PathBuf, Vec<Option<ArchiveStamp>>>>> = OnceLock::new();
+    STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remembers the archive state right after an "add to archive" job, so Undo
+/// can refuse when the archive was changed externally since then.
+fn remember_archive_stamp(archive: &Path) {
+    let mut stamps = archive_stamps().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = stamps.entry(archive.to_path_buf()).or_default();
+    if entry.len() >= MAX_STACK {
+        let drop = entry.len() + 1 - MAX_STACK;
+        entry.drain(..drop);
+    }
+    entry.push(archive_stamp(archive));
+}
+
+fn remember_entry_stamp(entry: &UndoEntry) {
+    match entry {
+        UndoEntry::ArchiveAdd { archive, .. } => remember_archive_stamp(archive),
+        UndoEntry::Partial { reversible: Some(inner), .. } => remember_entry_stamp(inner),
+        _ => {}
+    }
+}
+
+fn check_archive_unchanged(archive: &Path) -> Result<(), String> {
+    let stamps = archive_stamps().lock().unwrap_or_else(|e| e.into_inner());
+    let expected = stamps.get(archive).and_then(|v| v.last()).cloned();
+    let Some(expected) = expected else {
+        return Err(tr("Не удалось проверить состояние архива: записи не удалены").to_string());
+    };
+    if expected.is_none() || archive_stamp(archive) != expected {
+        return Err(tr("Архив изменён после добавления: отмена остановлена, записи не удалены").to_string());
+    }
+    Ok(())
+}
+
+fn pop_archive_stamp(archive: &Path) {
+    let mut stamps = archive_stamps().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = stamps.get_mut(archive) {
+        v.pop();
+        if v.is_empty() {
+            stamps.remove(archive);
+        }
+    }
+}
+
 pub fn record(entry: UndoEntry) {
+    remember_entry_stamp(&entry);
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
     s.record_gen = s.record_gen.wrapping_add(1);
     s.undo.push(entry);
@@ -595,7 +666,11 @@ fn apply_inverse_with(
             ))
         }
         UndoEntry::ArchiveAdd { archive, entries } => {
+            // The archive may have been rewritten by another program since the
+            // add job: never delete entries from a file we no longer know.
+            check_archive_unchanged(archive)?;
             crate::fs::archive::remove_observed(archive, entries, &folderfox_archive::NoObserver)?;
+            pop_archive_stamp(archive);
             let dirs = archive_dirs(archive, entries.iter().map(String::as_str));
             crate::ops::note_changed_dirs(dirs.clone());
             let msg = trf("Удалено: {}", &[&entries.join(", ")]);
@@ -1204,6 +1279,7 @@ mod tests {
         assert!(before.contains(&"keep.txt".to_string()));
         assert!(before.contains(&"in/added.txt".to_string()));
         assert!(before.contains(&"in/folder/sub/inner.txt".to_string()));
+        remember_archive_stamp(&zip);
         let entry = UndoEntry::ArchiveAdd { archive: zip.clone(), entries };
         let (redo, res) = apply_inverse(&entry, false, &mut None).unwrap();
         assert!(redo.is_none(), "archive add has no redo");
@@ -1213,6 +1289,41 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         let kept = crate::fs::archive::extract(&zip, "keep.txt", &out).unwrap();
         assert_eq!(std::fs::read_to_string(kept).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_add_undo_refuses_when_archive_changed_externally() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ff-arc-add-changed-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("added.txt"), "new").unwrap();
+        let zip = dir.join("add.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("keep.txt", b"keep")]).unwrap();
+        let entries =
+            crate::fs::archive::add_observed(&zip, "in", &[dir.join("added.txt")], &folderfox_archive::NoObserver).unwrap();
+        let entry = UndoEntry::ArchiveAdd { archive: zip.clone(), entries };
+        record(entry.clone());
+        // Isolate this test from the global undo stack.
+        STACKS.lock().unwrap_or_else(|e| e.into_inner()).undo.pop();
+        // Another program rewrites the archive after the add operation.
+        folderfox_archive::zip_arc::write_memory_entries(
+            &zip,
+            &[("keep.txt", b"keep"), ("in/added.txt", b"new"), ("external.txt", b"changed")],
+        )
+        .unwrap();
+        let err = apply_inverse(&entry, false, &mut None).unwrap_err();
+        assert!(err.contains("Архив изменён"), "{err}");
+        let mut names: Vec<String> = folderfox_archive::zip_arc::list(&zip)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.path)
+            .collect();
+        names.sort();
+        assert!(names.contains(&"in/added.txt".to_string()), "entries must not be deleted: {names:?}");
+        assert!(names.contains(&"external.txt".to_string()), "external edit must survive: {names:?}");
+        pop_archive_stamp(&zip);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

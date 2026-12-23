@@ -32,6 +32,73 @@ pub fn demo(sink: Sink, names: &[&str]) -> Result<(), String> {
 
 pub const DEMO_FILES: [&str; 5] = ["folderfox.exe", "folderfox-look.exe", "folderfox-preview-worker.exe", "folderfox_dialog.dll", "README.md"];
 
+fn is_folderfox_dialog_dll(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("folderfox_dialog.dll")
+}
+
+/// Removes the per-user HKCU `folderfox_dialog.dll` Open/Save dialog COM hook
+/// (same keys as `folderfox_win::dialog_reg::disable()`), so uninstalling
+/// FolderFox never leaves Windows pointing at a missing DLL.
+#[cfg(windows)]
+fn remove_dialog_hook() {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegDeleteTreeW, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    const CLSIDS: [&str; 2] = ["{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}", "{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"];
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+    fn registered_path(clsid: &str) -> Option<String> {
+        let key = wide(&format!(r"Software\Classes\CLSID\{clsid}\InprocServer32"));
+        let mut h = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), Some(0), KEY_READ, &mut h) } != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let empty = wide("");
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut len = 0u32;
+        let mut out = None;
+        if unsafe { RegQueryValueExW(h, PCWSTR(empty.as_ptr()), None, Some(&mut ty), None, Some(&mut len)) }
+            == ERROR_SUCCESS
+            && len >= 2
+        {
+            let mut buf = vec![0u8; len as usize];
+            let ok = unsafe {
+                RegQueryValueExW(
+                    h,
+                    PCWSTR(empty.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some(buf.as_mut_ptr()),
+                    Some(&mut len),
+                )
+            } == ERROR_SUCCESS;
+            if ok {
+                let words: Vec<u16> =
+                    buf.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let n = words.iter().position(|&c| c == 0).unwrap_or(words.len());
+                out = Some(String::from_utf16_lossy(&words[..n]));
+            }
+        }
+        unsafe { let _ = RegCloseKey(h); }
+        out
+    }
+    for clsid in CLSIDS {
+        if registered_path(clsid).is_some_and(|p| is_folderfox_dialog_dll(&p)) {
+            let key = wide(&format!(r"Software\Classes\CLSID\{clsid}"));
+            unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr())); }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_dialog_hook() {}
+
 /// The folder of an install is safe to touch, and in all-users mode lies under Program Files.
 fn check_install(opts: &Options) -> Result<(), String> {
     safety::is_safe_install_dir(&opts.dir)?;
@@ -101,6 +168,7 @@ pub fn uninstall(
     if !elevated_child {
         // Puts the previous default file manager back; does nothing when FolderFox is not the default.
         win::run_folderfox(dir, "--restore-default");
+        remove_dialog_hook();
     }
     if all_users && !win::is_elevated() {
         let args = ["--uninstall", "--silent", "--elevated-child", "--from-copy", "--all-users", "--dir", dir]
@@ -191,4 +259,17 @@ pub fn uninstall_target(cli: &crate::options::Cli) -> Option<(String, bool)> {
         .all_users
         .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.all_users && e.dir.eq_ignore_ascii_case(&dir)));
     Some((dir, all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_folderfox_dialog_dll;
+
+    #[test]
+    fn identifies_only_folderfox_dialog_dll() {
+        assert!(is_folderfox_dialog_dll(r"C:\Users\u\AppData\Local\FolderFox\dialog\1\folderfox_dialog.dll"));
+        assert!(is_folderfox_dialog_dll(r"C:\x\FOLDERFOX_DIALOG.DLL"));
+        assert!(!is_folderfox_dialog_dll(r"C:\Windows\System32\comdlg32.dll"));
+        assert!(!is_folderfox_dialog_dll(""));
+    }
 }

@@ -64,11 +64,17 @@ pub fn get_alias(path: &Path, cx: &App) -> Option<String> {
         .and_then(|s| s.map.get(&key).cloned())
 }
 
+/// Trimmed alias, or `None` when blank (restores the automatic label).
+fn cleaned_alias(raw: &str) -> Option<String> {
+    let val = raw.trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
 /// Sets (or clears when `None`/empty) the custom display alias for `path`.
 pub fn set(path: &Path, alias: Option<String>, cx: &mut App) {
     let key = normalize_key(path);
     let mut store = cx.try_global::<PlaceNames>().cloned().unwrap_or_default();
-    match alias.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    match alias.as_deref().and_then(cleaned_alias) {
         Some(clean) => {
             store.map.insert(key, clean);
         }
@@ -104,10 +110,17 @@ pub fn open_rename_dialog(
         let muted = cx.theme().muted_foreground;
         let (p_save, in_save) = (path.clone(), input.clone());
         let (p_enter, in_enter) = (path.clone(), input.clone());
+        let (p_dialog, in_dialog) = (path.clone(), input.clone());
         let p_reset = path.clone();
         dialog
             .title(tr("Псевдоним отображения"))
             .w(crate::ui::s(440.))
+            .on_ok(move |_, window, cx| {
+                let val = in_dialog.read(cx).value().to_string();
+                set(&p_dialog, Some(val), cx);
+                window.close_dialog(cx);
+                false
+            })
             .child(
                 v_flex()
                     .gap_2()
@@ -124,6 +137,7 @@ pub fn open_rename_dialog(
                                     let val = in_enter.read(cx).value().to_string();
                                     set(&p_enter, Some(val), cx);
                                     window.close_dialog(cx);
+                                    cx.stop_propagation();
                                 }
                             })
                             .child(Input::new(&input)),
@@ -176,8 +190,14 @@ pub fn open_rename_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_key;
+    use super::{cleaned_alias, normalize_key};
     use std::path::Path;
+
+    #[test]
+    fn dialog_enter_clears_blank_and_trims_alias() {
+        assert_eq!(cleaned_alias("  "), None);
+        assert_eq!(cleaned_alias("  My Folder  "), Some("My Folder".to_string()));
+    }
 
     #[test]
     fn normalize_key_handles_slashes_and_case() {

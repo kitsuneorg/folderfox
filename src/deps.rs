@@ -31,6 +31,8 @@ pub struct Dep {
     pub size: u64,
     /// Files taken out of it, by their names.
     pub files: &'static [&'static str],
+    /// Target architecture of the archive (`x86_64` or `aarch64`).
+    pub arch: &'static str,
 }
 
 #[cfg(windows)]
@@ -43,6 +45,7 @@ pub const LIST: &[Dep] = &[
         sha256: "b99e0d183024ae479d1b36a93fa262c0297dfb025b99715b98da377ffb6c2913",
         size: 65_742_725,
         files: &["libmpv-2.dll"],
+        arch: "x86_64",
     },
     Dep {
         id: "ffmpeg",
@@ -52,6 +55,7 @@ pub const LIST: &[Dep] = &[
         sha256: "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
         size: 119_467_219,
         files: &["ffmpeg.exe", "ffprobe.exe"],
+        arch: "x86_64",
     },
     Dep {
         id: "fzf",
@@ -61,6 +65,7 @@ pub const LIST: &[Dep] = &[
         sha256: "e3fb809d48094bea7f9f4df03b2fea33ae6e28a6cd32fdad9970cd79e1103901",
         size: 2_546_105,
         files: &["fzf.exe"],
+        arch: "x86_64",
     },
 ];
 
@@ -74,10 +79,29 @@ pub const LIST: &[Dep] = &[Dep {
     sha256: "0d6640f83582d991cf429754baad64b07e3a4e439a6019670f4b91da1314141c",
     size: 2_294_235,
     files: &["fzf"],
+    arch: "x86_64",
 }];
 
+fn normalized_arch(arch: &str) -> &'static str {
+    match arch {
+        "x86_64" | "x64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => "other",
+    }
+}
+
+/// True when `dep` was built for `arch`.
+pub fn dep_supports_arch(dep: &Dep, arch: &str) -> bool {
+    let target = normalized_arch(dep.arch);
+    target != "other" && target == normalized_arch(arch)
+}
+
+fn dep_for_arch(id: &str, arch: &str) -> Option<&'static Dep> {
+    LIST.iter().find(|d| d.id == id && dep_supports_arch(d, arch))
+}
+
 pub fn by_id(id: &str) -> Option<&'static Dep> {
-    LIST.iter().find(|d| d.id == id)
+    dep_for_arch(id, std::env::consts::ARCH)
 }
 
 /// Largest file taken out of an archive.
@@ -128,6 +152,9 @@ fn stamp(dir: &Path) -> Option<Stamp> {
 
 /// The downloaded version of a program. May read its files, see `path`.
 pub fn installed(dep: &Dep) -> Option<String> {
+    if !dep_supports_arch(dep, std::env::consts::ARCH) {
+        return None;
+    }
     let dir = root()?.join(dep.id);
     let stamp = stamp(&dir)?;
     // A damaged one is offered for download again.
@@ -144,7 +171,10 @@ pub fn path(file: &str) -> Option<PathBuf> {
     if let Some(known) = found.get(file) {
         return known.clone();
     }
-    let path = LIST.iter().find(|d| d.files.contains(&file)).and_then(|d| checked(&root()?.join(d.id), file));
+    let path = LIST
+        .iter()
+        .find(|d| d.files.contains(&file) && dep_supports_arch(d, std::env::consts::ARCH))
+        .and_then(|d| checked(&root()?.join(d.id), file));
     found.insert(file.to_string(), path.clone());
     path
 }
@@ -175,6 +205,9 @@ fn forget() {
 
 /// Downloads a program as a job of the operations list. Blocks.
 pub fn install(dep: &'static Dep, mirror: &str) -> Result<(), String> {
+    if !dep_supports_arch(dep, std::env::consts::ARCH) {
+        return Err(trf("{} не поддерживается на этой архитектуре", &[&dep.name]));
+    }
     let root = root().ok_or("no folder for programs")?;
     let home = root.join(dep.id);
     let job = crate::ops::plugin_job(home.clone());
@@ -502,7 +535,7 @@ mod tests {
 
     fn dep(data: &[u8], files: &'static [&'static str]) -> Dep {
         let sha256: &'static str = hex(&sha2::Sha256::digest(data)).leak();
-        Dep { id: "demo", name: "demo", version: "1", url: "x.zip", sha256, size: data.len() as u64, files }
+        Dep { id: "demo", name: "demo", version: "1", url: "x.zip", sha256, size: data.len() as u64, files, arch: "x86_64" }
     }
 
     fn with_job<T>(f: impl FnOnce(&Arc<Job>) -> T) -> T {
@@ -580,10 +613,28 @@ mod tests {
     }
 
     #[test]
+    fn downloads_match_the_running_architecture() {
+        assert!(dep_for_arch("fzf", "x86_64").is_some());
+        assert!(dep_for_arch("fzf", "aarch64").is_none());
+        let x64 = dep(b"x", &["tool.exe"]);
+        assert!(dep_supports_arch(&x64, "x86_64"));
+        assert!(!dep_supports_arch(&x64, "aarch64"));
+        let arm = Dep { id: "demo", name: "demo", version: "1", url: "x.zip", sha256: "", size: 0, files: &["tool"], arch: "aarch64" };
+        assert!(dep_supports_arch(&arm, "aarch64"));
+        assert!(!dep_supports_arch(&arm, "x86_64"));
+        // Aliases map to the same target.
+        assert!(dep_supports_arch(&x64, "amd64"));
+        assert!(dep_supports_arch(&arm, "arm64"));
+        // Unsupported architectures never get an x64 download.
+        assert!(!dep_supports_arch(&x64, "riscv64"));
+    }
+
+    #[test]
     fn the_list_is_complete() {
         for d in LIST {
             assert!(d.url.starts_with("https://github.com/") && d.url.contains(d.version), "{}", d.id);
             assert!(d.sha256.len() == 64 && d.size > 0 && !d.files.is_empty(), "{}", d.id);
+            assert!(matches!(d.arch, "x86_64" | "aarch64"), "{}", d.id);
         }
     }
 

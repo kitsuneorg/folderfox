@@ -72,10 +72,16 @@ pub fn open(files: Vec<PathBuf>, pane: WeakEntity<FilePane>, window: &mut Window
         focus: cx.focus_handle(),
     });
     let focus = view.read(cx).focus.clone();
+    let view_enter = view.clone();
     window.open_centered(cx, move |dialog, _, _| {
+        let view_ok = view_enter.clone();
         dialog
             .title(tr("Быстрая конвертация"))
             .width(s(656.))
+            .on_ok(move |_, window, cx| {
+                let _ = view_ok.update(cx, |this, cx| this.run_active(window, cx));
+                false
+            })
             .child(view.clone())
     });
     window.focus(&focus, cx);

@@ -4,7 +4,7 @@
 //! to zoom.
 
 use crate::i18n::{tr, trf};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 type V3 = [f32; 3];
 
@@ -297,11 +297,62 @@ fn load_3mf(path: &Path) -> Result<Vec<[V3; 3]>, String> {
     Ok(tris)
 }
 
+/// The file a glTF names with `uri`: only one in the folder of the model, or
+/// below it. A crafted model could otherwise make the preview read any file,
+/// a device without an end, or a server that then gets the user's login.
+fn gltf_file(dir: &Path, uri: &str) -> Result<PathBuf, String> {
+    let refused = || {
+        let shown: String = uri.chars().take(80).collect();
+        trf("glTF ссылается на файл вне своей папки: {}", &[&shown.escape_debug()])
+    };
+    let name = crate::portable_props::percent_decode(uri);
+    // `:` is part of schemes, drive letters and NTFS streams. Checked before
+    // the disk is touched: only looking at `\\server` already connects to it.
+    if name.is_empty()
+        || name.starts_with(['/', '\\'])
+        || name.contains([':', '\0'])
+        || name.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(refused());
+    }
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    // Links are followed here, and may not lead out either.
+    let file = std::fs::canonicalize(dir.join(&name)).map_err(|e| format!("{}: {e}", name.escape_debug()))?;
+    if file.starts_with(&dir) { Ok(file) } else { Err(refused()) }
+}
+
+/// The buffers of a glTF. `gltf::import_buffers` would open whatever path the
+/// model names, and read it to the end.
+fn gltf_buffers(doc: &gltf::Document, dir: &Path, mut blob: Option<Vec<u8>>) -> Result<Vec<gltf::buffer::Data>, String> {
+    let mut out = Vec::new();
+    let mut left = MAX_MODEL_BYTES;
+    for buffer in doc.buffers() {
+        let data = match buffer.source() {
+            gltf::buffer::Source::Uri(uri) if !uri.starts_with("data:") => {
+                // Refuses all but regular files.
+                let mut bytes = crate::util::read_limited(&gltf_file(dir, uri)?, left)?;
+                left -= bytes.len() as u64;
+                bytes.resize(bytes.len().next_multiple_of(4), 0);
+                gltf::buffer::Data(bytes)
+            }
+            // In the model itself.
+            source => gltf::buffer::Data::from_source_and_blob(source, None, &mut blob).map_err(|e| e.to_string())?,
+        };
+        if data.len() < buffer.length() {
+            let e = gltf::Error::BufferLength { buffer: buffer.index(), expected: buffer.length(), actual: data.len() };
+            return Err(e.to_string());
+        }
+        out.push(data);
+    }
+    Ok(out)
+}
+
 fn load_gltf(path: &Path) -> Result<Vec<[V3; 3]>, String> {
     const MAX_DEPTH: usize = 64;
     const MAX_NODES: usize = 65_536;
     let gltf::Gltf { document: doc, blob } = gltf::Gltf::open(path).map_err(|e| e.to_string())?;
-    let buffers = gltf::import_buffers(&doc, path.parent(), blob).map_err(|e| e.to_string())?;
+    let buffers = gltf_buffers(&doc, path.parent().unwrap_or(Path::new("")), blob)?;
     let mut out = Vec::new();
     let scene = doc.default_scene().or_else(|| doc.scenes().next()).ok_or(tr("нет сцены"))?;
     let mut stack: Vec<(gltf::Node, [[f32; 4]; 4], usize, Vec<usize>)> =
@@ -483,6 +534,107 @@ mod tests {
         let mesh = Mesh::new(vec![[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]]).unwrap();
         let img = render(&mesh, View { yaw: 0., pitch: -1.5, zoom: 1. }, 64, [200, 200, 200]);
         assert!(img.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+    }
+
+    /// A model of one triangle whose points are in the buffer `uri`.
+    fn gltf_with(uri: &str) -> String {
+        serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0] }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+            "buffers": [{ "uri": uri, "byteLength": 36 }],
+        })
+        .to_string()
+    }
+
+    fn triangle_bytes() -> Vec<u8> {
+        [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].iter().flat_map(|c| c.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn gltf_reads_buffers_next_to_it() {
+        use base64::Engine as _;
+        let d = tempfile::tempdir().unwrap();
+        let model = d.path().join("m.gltf");
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("my mesh.bin"), triangle_bytes()).unwrap();
+        std::fs::write(d.path().join("sub/x..y.bin"), triangle_bytes()).unwrap();
+        let inline = format!("data:application/octet-stream;base64,{}", base64::engine::general_purpose::STANDARD.encode(triangle_bytes()));
+        for uri in ["my%20mesh.bin", "./my mesh.bin", "sub/x..y.bin", inline.as_str()] {
+            std::fs::write(&model, gltf_with(uri)).unwrap();
+            assert_eq!(load(&model, "gltf").unwrap().tris.len(), 1, "{uri}");
+        }
+        // Shorter than the model says.
+        std::fs::write(d.path().join("short.bin"), [0; 8]).unwrap();
+        std::fs::write(&model, gltf_with("short.bin")).unwrap();
+        assert!(load(&model, "gltf").is_err());
+    }
+
+    #[test]
+    fn gltf_reads_nothing_from_elsewhere() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("model");
+        std::fs::create_dir(&dir).unwrap();
+        // It would load if it were read.
+        let secret = d.path().join("secret.bin");
+        std::fs::write(&secret, triangle_bytes()).unwrap();
+        let (absolute, file_uri) = (secret.to_string_lossy().into_owned(), format!("file://{}", secret.display()));
+        let refused = [
+            "../secret.bin",
+            "%2e%2e/secret.bin",
+            "..%2Fsecret.bin",
+            "..\\secret.bin",
+            "a/../../secret.bin",
+            "/dev/zero",
+            "%2Fdev%2Fzero",
+            "\\\\server\\share\\x.bin",
+            "%5C%5Cserver%5Cshare%5Cx.bin",
+            "//server/share/x.bin",
+            "C:\\x.bin",
+            "C:x.bin",
+            "x.bin:stream",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "FILE:///etc/passwd",
+            "http://host/x.bin",
+            "",
+            absolute.as_str(),
+            file_uri.as_str(),
+        ];
+        let model = dir.join("m.gltf");
+        for uri in refused {
+            let e = gltf_file(&dir, uri).unwrap_err();
+            assert!(e.contains("glTF"), "{uri}: {e}");
+            std::fs::write(&model, gltf_with(uri)).unwrap();
+            assert!(load(&model, "gltf").is_err(), "{uri}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gltf_links_do_not_lead_out() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("model");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(d.path().join("secret.bin"), triangle_bytes()).unwrap();
+        std::fs::write(dir.join("real.bin"), triangle_bytes()).unwrap();
+        symlink("../secret.bin", dir.join("out.bin")).unwrap();
+        symlink("..", dir.join("up")).unwrap();
+        symlink("/dev/zero", dir.join("zero.bin")).unwrap();
+        symlink("real.bin", dir.join("in.bin")).unwrap();
+        for uri in ["out.bin", "up/secret.bin", "zero.bin"] {
+            assert!(gltf_file(&dir, uri).unwrap_err().contains("glTF"), "{uri}");
+        }
+        assert!(gltf_file(&dir, "in.bin").is_ok());
+        // Nor is anything but a regular file read.
+        std::fs::write(dir.join("m.gltf"), gltf_with("sub")).unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        assert!(load(&dir.join("m.gltf"), "gltf").is_err());
     }
 
     #[test]

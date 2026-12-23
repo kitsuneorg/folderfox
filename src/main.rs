@@ -366,6 +366,12 @@ fn main() {
                     linux_ext::trim_memory();
                     return;
                 }
+                // Do not silently abort active transfers: keep the process alive
+                // until they finish, then quit.
+                if has_active_jobs() {
+                    wait_for_jobs_then_quit(cx);
+                    return;
+                }
                 cx.quit();
             }
         })
@@ -399,6 +405,48 @@ fn main() {
             cx.activate(true);
         }
     });
+}
+
+/// True while any file operation, download, or updater work is in progress.
+pub(crate) fn has_active_jobs() -> bool {
+    any_active_job(
+        ops::has_active_jobs(),
+        downloads::running().is_some() || download_list::all().iter().any(|r| r.job.is_some()),
+        updater::progress().is_some() || mft_build::running(),
+    )
+}
+
+fn any_active_job(file_ops: bool, downloads: bool, updater_or_index: bool) -> bool {
+    file_ops || downloads || updater_or_index
+}
+
+/// Keeps the process alive after the last window closed while transfers run.
+fn wait_for_jobs_then_quit(cx: &mut App) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    if WAITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+            let done = cx.update(|cx| {
+                if !workspace::no_windows(cx) {
+                    WAITING.store(false, Ordering::Release);
+                    true
+                } else if has_active_jobs() {
+                    false
+                } else {
+                    cx.quit();
+                    true
+                }
+            });
+            if done {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Every line is kept in memory for a problem report (`report::note`). With
@@ -627,12 +675,21 @@ pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
         // After gpui_kit::init: the keymap snapshots the library's bindings.
         keymap::init(cx);
         f(cx);
+        updater::confirm_startup_ok();
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_home_with, redact_path_prefix};
+    use super::{any_active_job, redact_home_with, redact_path_prefix};
+
+    #[test]
+    fn active_jobs_cover_operations_downloads_and_updates() {
+        assert!(!any_active_job(false, false, false));
+        assert!(any_active_job(true, false, false));
+        assert!(any_active_job(false, true, false));
+        assert!(any_active_job(false, false, true));
+    }
 
     #[test]
     fn debug_log_redacts_home_paths() {

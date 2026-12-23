@@ -197,6 +197,56 @@ pub(super) fn run_batch_rename(todo: &[(PathBuf, String)]) -> RenameOutcome {
     out
 }
 
+/// Everything that changes the batch rename preview. The cached plan below is
+/// recomputed only when this key changes, never on ordinary render frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanKey {
+    pattern: String,
+    find: String,
+    replace: String,
+    example_0: String,
+    example_1: String,
+    example_mode: bool,
+    regex: bool,
+    case: u8,
+}
+
+#[derive(Debug)]
+struct CachedRenamePlan {
+    plan: Vec<(PathBuf, String)>,
+    error: Option<String>,
+    confidence: Option<Vec<bool>>,
+}
+
+#[derive(Default)]
+struct RenamePlanCache {
+    key: Option<PlanKey>,
+    plan: Option<std::rc::Rc<CachedRenamePlan>>,
+    #[cfg(test)]
+    computes: usize,
+}
+
+impl RenamePlanCache {
+    fn matches(&self, key: &PlanKey) -> bool {
+        self.plan.is_some() && self.key.as_ref() == Some(key)
+    }
+
+    fn store(&mut self, key: PlanKey, value: CachedRenamePlan) -> std::rc::Rc<CachedRenamePlan> {
+        #[cfg(test)]
+        {
+            self.computes += 1;
+        }
+        let plan = std::rc::Rc::new(value);
+        self.key = Some(key);
+        self.plan = Some(plan.clone());
+        plan
+    }
+
+    fn current(&self) -> Option<std::rc::Rc<CachedRenamePlan>> {
+        self.plan.clone()
+    }
+}
+
 /// Batch rename (F2 with several items selected): a name pattern or a rename
 /// by example, find and replace (optionally regex), case, with a live preview.
 pub struct BatchRename {
@@ -211,6 +261,9 @@ pub struct BatchRename {
     regex: bool,
     /// 0 as is, 1 lower, 2 upper.
     case: u8,
+    cache: RenamePlanCache,
+    /// A background rename is running; ignore repeated Enter/click.
+    busy: bool,
     pane: WeakEntity<FilePane>,
     _subs: Vec<Subscription>,
 }
@@ -332,54 +385,65 @@ impl BatchRename {
             example_mode: false,
             regex: false,
             case: 0,
+            cache: RenamePlanCache::default(),
+            busy: false,
             pane,
             _subs: subs,
+        }
+    }
+
+    fn plan_key(&self, cx: &App) -> PlanKey {
+        PlanKey {
+            pattern: self.pattern.read(cx).value().to_string(),
+            find: self.find.read(cx).value().to_string(),
+            replace: self.replace.read(cx).value().to_string(),
+            example_0: self.example_0.read(cx).value().to_string(),
+            example_1: self.example_1.read(cx).value().to_string(),
+            example_mode: self.example_mode,
+            regex: self.regex,
+            case: self.case,
         }
     }
 
     /// Names inferred from the examples, or `None` while no first example is typed.
     fn example_predictions(
         &self,
-        cx: &App,
+        example_0: &str,
+        example_1: &str,
     ) -> Option<Vec<folderfox_core::batch_rename::ExamplePrediction>> {
-        let first = self.example_0.read(cx).value().to_string();
-        if first.trim().is_empty() {
+        if example_0.trim().is_empty() {
             return None;
         }
-        let second = self.example_1.read(cx).value().to_string();
-        let second = (!second.trim().is_empty()).then_some(second);
+        let second = (!example_1.trim().is_empty()).then(|| example_1.to_string());
         let names: Vec<String> = self.items.iter().map(|(p, _)| fs::display_name(p)).collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         Some(folderfox_core::batch_rename::infer_from_example(
             &refs,
-            &first,
+            example_0,
             second.as_deref(),
         ))
     }
 
     /// Names, first error and (in example mode) per-row confidence flags.
-    fn computed_plan(
-        &self,
-        cx: &App,
-    ) -> (Vec<(PathBuf, String)>, Option<String>, Option<Vec<bool>>) {
-        if !self.example_mode {
+    fn computed_plan(&self, key: &PlanKey) -> CachedRenamePlan {
+        if !key.example_mode {
             let (plan, error) = build_rename_plan(
                 &self.items,
-                &self.pattern.read(cx).value(),
-                &self.find.read(cx).value(),
-                &self.replace.read(cx).value(),
-                self.regex,
-                self.case,
+                &key.pattern,
+                &key.find,
+                &key.replace,
+                key.regex,
+                key.case,
             );
-            return (plan, error, None);
+            return CachedRenamePlan { plan, error, confidence: None };
         }
-        let Some(predictions) = self.example_predictions(cx) else {
+        let Some(predictions) = self.example_predictions(&key.example_0, &key.example_1) else {
             let plan = self
                 .items
                 .iter()
                 .map(|(path, _)| (path.clone(), fs::display_name(path)))
                 .collect();
-            return (plan, None, None);
+            return CachedRenamePlan { plan, error: None, confidence: None };
         };
         let plan: Vec<(PathBuf, String)> = self
             .items
@@ -389,54 +453,83 @@ impl BatchRename {
             .collect();
         let error = validate_rename_targets(&plan);
         let confidence = Some(predictions.into_iter().map(|p| p.confident).collect());
-        (plan, error, confidence)
+        CachedRenamePlan { plan, error, confidence }
     }
 
-    /// New names, or an error describing the first problem.
-    fn plan(&self, cx: &App) -> (Vec<(PathBuf, String)>, Option<String>) {
-        let (plan, error, _) = self.computed_plan(cx);
-        (plan, error)
+    /// Preview plan from the cache, recomputed only when an input or rule changed.
+    fn ensure_plan(&mut self, cx: &App) -> std::rc::Rc<CachedRenamePlan> {
+        let key = self.plan_key(cx);
+        if self.cache.matches(&key) {
+            return self.cache.current().expect("matching cache has a plan");
+        }
+        let computed = self.computed_plan(&key);
+        self.cache.store(key, computed)
     }
 
     /// Renames in two passes through temporary names, so swaps (a↔b) work.
+    /// The filesystem loop runs on a background thread; the dialog stays
+    /// responsive and the pane reloads when it finishes.
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.example_mode && self.example_0.read(cx).value().trim().is_empty() {
+        if self.busy || (self.example_mode && self.example_0.read(cx).value().trim().is_empty()) {
             return;
         }
-        let (plan, error) = self.plan(cx);
-        if let Some(e) = error {
+        // Use a fresh plan at submit time: the filesystem may have changed
+        // since the last preview frame.
+        let key = self.plan_key(cx);
+        let plan = self.computed_plan(&key);
+        if let Some(e) = plan.error {
             window.push_notification(crate::i18n::say(&e), cx);
             return;
         }
         let todo: Vec<(PathBuf, String)> =
-            plan.into_iter().filter(|(p, new)| fs::display_name(p) != *new).collect();
-        let outcome = run_batch_rename(&todo);
-        if let Some(e) = outcome.error {
-            window.push_notification(e, cx);
-            if outcome.done.is_empty() {
-                return;
-            }
+            plan.plan.into_iter().filter(|(p, new)| fs::display_name(p) != *new).collect();
+        if todo.is_empty() {
+            window.close_dialog(cx);
+            let _ = self.pane.update(cx, |p, cx| p.reload(cx));
+            return;
         }
-        let history_pairs = outcome.done;
-        let failed = outcome.failed;
-        for kept in &outcome.kept_as {
-            window.push_notification(trf("Не удалось вернуть прежнее имя, файл сохранён как {}", &[&kept.display()]), cx);
-        }
-        if !history_pairs.is_empty() {
-            crate::tags::remap(&history_pairs, cx);
-            crate::history::record(crate::history::UndoEntry::BatchRename(history_pairs));
-        }
-        if failed > 0 {
-            window.push_notification(trf("Не переименовано: {}", &[&failed]), cx);
-        }
-        window.close_dialog(cx);
-        let _ = self.pane.update(cx, |p, cx| p.reload(cx));
+        self.busy = true;
+        cx.notify();
+        let pane = self.pane.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx.background_spawn(async move { run_batch_rename(&todo) }).await;
+            let RenameOutcome { done: history_pairs, error, failed, kept_as } = outcome;
+            let _ = cx.update(|window, cx| {
+                if let Some(e) = error {
+                    window.push_notification(e, cx);
+                    if history_pairs.is_empty() && kept_as.is_empty() {
+                        let _ = this.update(cx, |this, cx| {
+                            this.busy = false;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+                for kept in &kept_as {
+                    window.push_notification(
+                        trf("Не удалось вернуть прежнее имя, файл сохранён как {}", &[&kept.display()]),
+                        cx,
+                    );
+                }
+                if !history_pairs.is_empty() {
+                    crate::tags::remap(&history_pairs, cx);
+                    crate::history::record(crate::history::UndoEntry::BatchRename(history_pairs));
+                }
+                if failed > 0 {
+                    window.push_notification(trf("Не переименовано: {}", &[&failed]), cx);
+                }
+                window.close_dialog(cx);
+                let _ = pane.update(cx, |p, cx| p.reload(cx));
+            });
+        })
+        .detach();
     }
 }
 
 impl Render for BatchRename {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (plan, error, confidence) = self.computed_plan(cx);
+        let cached = self.ensure_plan(cx);
+        let (plan, error, confidence) = (&cached.plan, &cached.error, &cached.confidence);
         let theme = cx.theme();
         let (muted, danger, success, warning) = (
             theme.muted_foreground,
@@ -546,7 +639,7 @@ impl Render for BatchRename {
                     )
                 })
             })
-            .children(error.clone().map(|e| div().text_xs().text_color(danger).child(crate::i18n::say(&e))))
+            .children(error.as_ref().map(|e| div().text_xs().text_color(danger).child(crate::i18n::say(e))))
             .child(
                 v_flex()
                     .id("rename-preview")
@@ -621,7 +714,7 @@ impl Render for BatchRename {
                         Button::new("rn-ok")
                             .primary()
                             .label(trf("Переименовать ({})", &[&plan.len()]))
-                            .disabled(error.is_some() || no_example)
+                            .disabled(self.busy || error.is_some() || no_example)
                             .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
                     ),
             )
@@ -912,5 +1005,33 @@ mod batch_rename_tests {
         assert_eq!(read(&d.join("a")), "A");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn preview_plan_cache_recomputes_only_when_inputs_change() {
+        let key = |pattern: &str| PlanKey {
+            pattern: pattern.to_string(),
+            find: String::new(),
+            replace: String::new(),
+            example_0: String::new(),
+            example_1: String::new(),
+            example_mode: false,
+            regex: false,
+            case: 0,
+        };
+        let mut cache = RenamePlanCache::default();
+        let a = key("{name}{ext}");
+        assert!(!cache.matches(&a));
+        cache.store(a.clone(), CachedRenamePlan { plan: Vec::new(), error: None, confidence: None });
+        assert_eq!(cache.computes, 1);
+        // Same inputs on another render frame reuse the cached plan.
+        assert!(cache.matches(&a));
+        assert_eq!(cache.computes, 1);
+        // A changed input misses the cache and computes once more.
+        let b = key("{name}_new{ext}");
+        assert!(!cache.matches(&b));
+        cache.store(b.clone(), CachedRenamePlan { plan: Vec::new(), error: None, confidence: None });
+        assert_eq!(cache.computes, 2);
+        assert!(cache.matches(&b));
     }
 }

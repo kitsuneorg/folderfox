@@ -2885,26 +2885,43 @@ impl Workspace {
             let input_ok = input.clone();
             let input_enter = input.clone();
             let ws_enter = ws.clone();
+            let ws_dialog = ws.clone();
+            let input_dialog = input.clone();
             if first_render.replace(false) {
                 input_focus.update(cx, |s, cx| s.focus(window, cx));
             }
             d.title(tr("Переименовать вкладку"))
                 .w(crate::ui::s(400.))
+                .on_ok(move |_, w, cx| {
+                    let raw = input_dialog.read(cx).value().trim().to_string();
+                    let title = tab_custom_title(&raw);
+                    let _ = ws_dialog.update(cx, |this, cx| {
+                        if let Some(t) = this.tabs.get_mut(ix) {
+                            t.custom_title = title;
+                            this.schedule_save(cx);
+                            cx.notify();
+                        }
+                    });
+                    w.close_dialog(cx);
+                    false
+                })
                 .child(
                     v_flex()
                         .gap_2()
                         .child(Input::new(&input))
                         .on_key_down(move |ev, w, cx| {
                             if ev.keystroke.key == "enter" {
-                                let val = input_enter.read(cx).value().trim().to_string();
+                                let raw = input_enter.read(cx).value().trim().to_string();
+                                let title = tab_custom_title(&raw);
                                 let _ = ws_enter.update(cx, |this, cx| {
                                     if let Some(t) = this.tabs.get_mut(ix) {
-                                        t.custom_title = (!val.is_empty()).then_some(val);
+                                        t.custom_title = title;
                                         this.schedule_save(cx);
                                         cx.notify();
                                     }
                                 });
                                 w.close_dialog(cx);
+                                cx.stop_propagation();
                             }
                         }),
                 )
@@ -2922,10 +2939,11 @@ impl Workspace {
                                 .primary()
                                 .label(tr("Сохранить"))
                                 .on_click(move |_, w, cx| {
-                                    let val = input_ok.read(cx).value().trim().to_string();
+                                    let raw = input_ok.read(cx).value().trim().to_string();
+                                    let title = tab_custom_title(&raw);
                                     let _ = ws_ok.update(cx, |this, cx| {
                                         if let Some(t) = this.tabs.get_mut(ix) {
-                                            t.custom_title = (!val.is_empty()).then_some(val);
+                                            t.custom_title = title;
                                             this.schedule_save(cx);
                                             cx.notify();
                                         }
@@ -8228,6 +8246,13 @@ fn env_var(name: &str) -> Option<String> {
     None
 }
 
+/// Custom tab title from the dialog field: whitespace-only means the
+/// automatic title (no custom title).
+fn tab_custom_title(raw: &str) -> Option<String> {
+    let val = raw.trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
 /// Whether typed address-bar text is a URI (scheme `://` or a virtual page),
 /// whose `%` characters must stay as typed rather than be expanded as variables.
 fn is_uri_input(text: &str) -> bool {
@@ -8249,6 +8274,13 @@ fn is_uri_input(text: &str) -> bool {
 mod env_expansion_tests {
     use super::{expand_env_vars, is_uri_input};
     use core::prelude::v1::test;
+
+    #[test]
+    fn tab_custom_title_trims_and_clears_blank() {
+        assert_eq!(super::tab_custom_title("  Work  "), Some("Work".to_string()));
+        assert_eq!(super::tab_custom_title("   \t"), None);
+        assert_eq!(super::tab_custom_title(""), None);
+    }
 
     #[test]
     fn expands_known_vars_and_keeps_unknown_and_malformed() {

@@ -799,11 +799,35 @@ pub fn events() -> futures::channel::mpsc::UnboundedReceiver<Event> {
     rx
 }
 
+/// Validates `APPIMAGE` like the updater does: children inherit both `APPIMAGE`
+/// and `APPDIR` from another AppImage (a terminal, a file manager), so trust
+/// the image only when the running program lies inside its `APPDIR` mount and
+/// the image itself is a regular full-path file.
+fn own_appimage_from(
+    exe: &std::path::Path,
+    image: Option<PathBuf>,
+    mount: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let image = image.filter(|p| {
+        p.is_absolute() && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+    })?;
+    let mount = mount.filter(|p| p.parent().is_some())?;
+    let real_mount = std::fs::canonicalize(&mount).ok()?;
+    let real_exe = std::fs::canonicalize(exe).ok()?;
+    real_exe.starts_with(&real_mount).then_some(image)
+}
+
 /// The file to start FolderFox with later: inside an AppImage the program
 /// itself lies in a folder that goes away.
 fn own_program() -> PathBuf {
-    let image = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file());
-    image.or_else(|| std::env::current_exe().ok()).unwrap_or_default()
+    let env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    if let Some(exe) = &exe
+        && let Some(image) = own_appimage_from(exe, env("APPIMAGE"), env("APPDIR"))
+    {
+        return image;
+    }
+    exe.unwrap_or_default()
 }
 
 fn start(plugin: &Installed) -> Result<(), String> {
@@ -1221,5 +1245,36 @@ pub(crate) mod tests {
         assert!(!old.exists(), ".old backup must be moved back into place");
         assert_eq!(std::fs::read(dir.join("demo/marker.txt")).unwrap(), b"v1");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inherited_appimage_is_trusted_only_from_its_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let (mount, other) = (base.join("mount"), base.join("other"));
+        let exe = mount.join("usr/bin/folderfox");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(&exe, b"EXE").unwrap();
+        let image = base.join("folderfox.AppImage");
+        std::fs::write(&image, b"IMAGE").unwrap();
+        let from = |image: Option<PathBuf>, mount: Option<PathBuf>| {
+            own_appimage_from(&exe, image, mount)
+        };
+        assert_eq!(from(Some(image.clone()), Some(mount.clone())), Some(image.clone()));
+        // Inherited from another AppImage or set by hand.
+        assert_eq!(from(Some(image.clone()), Some(other)), None);
+        assert_eq!(from(Some(image.clone()), Some(PathBuf::from("/"))), None);
+        assert_eq!(from(Some(image.clone()), None), None);
+        assert_eq!(from(None, Some(mount.clone())), None);
+        // Only a regular full-path file counts, never a folder or a link.
+        assert_eq!(from(Some(mount.clone()), Some(mount.clone())), None);
+        assert_eq!(from(Some(PathBuf::from("relative.AppImage")), Some(mount.clone())), None);
+        #[cfg(unix)]
+        {
+            let link = base.join("link.AppImage");
+            std::os::unix::fs::symlink(&image, &link).unwrap();
+            assert_eq!(from(Some(link), Some(mount)), None);
+        }
     }
 }

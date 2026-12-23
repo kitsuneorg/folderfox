@@ -75,8 +75,8 @@ pub fn export(to: &Path) -> Result<(), String> {
 #[derive(Debug, PartialEq)]
 pub struct Incoming {
     files: BTreeMap<String, String>,
-    /// Own actions, the terminal and the editor run commands, so the question
-    /// before the import says how many there are.
+    /// Own actions, toolbar buttons, the terminal and the editor run commands,
+    /// so the question before the import says how many there are.
     pub actions: usize,
 }
 
@@ -111,13 +111,23 @@ pub fn read(from: &Path) -> Result<Incoming, String> {
     Ok(Incoming { actions: actions + programs, files })
 }
 
-/// Commands among the general settings.
+/// Commands among the general settings. The text is read into the type the
+/// program itself reads it into: a list in place of an object says the same to
+/// serde, and would hide a command from a look at the keys. What does not fit
+/// the type is not used by the program either.
 fn count_programs(text: &str) -> usize {
-    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
-    [&v["terminal"], &v["editor"], &v["convert"]["ffmpeg"]]
-        .iter()
-        // A "preset:" is one of the terminals we know.
-        .filter(|c| c.as_str().is_some_and(|c| !c.trim().is_empty() && !c.starts_with("preset:")))
+    use folderfox_core::toolbar::ToolbarItem;
+    let Ok(general) = serde_json::from_str::<crate::settings::General>(text) else { return 0 };
+    let buttons = general.ui.toolbar.items.iter().filter_map(|item| match item {
+        ToolbarItem::Custom(button) => Some(button.command.as_str()),
+        _ => None,
+    });
+    [&general.terminal, &general.editor, &general.convert.ffmpeg]
+        .into_iter()
+        .map(String::as_str)
+        .chain(buttons)
+        // Any program can follow "preset:", not only the terminals we offer.
+        .filter(|c| !c.trim().trim_start_matches("preset:").trim().is_empty())
         .count()
 }
 
@@ -125,6 +135,11 @@ fn count_programs(text: &str) -> usize {
 fn count_actions(text: &str) -> usize {
     fn walk(v: &serde_json::Value) -> usize {
         match v {
+            // An action written as a list of its values.
+            serde_json::Value::Array(a) if a.iter().any(serde_json::Value::is_array) => {
+                let plain = |v: &serde_json::Value| v.as_array().is_some_and(|a| a.iter().any(serde_json::Value::is_string));
+                a.iter().map(|v| if plain(v) { 1 } else { walk(v) }).sum()
+            }
             serde_json::Value::Array(a) => a.iter().map(walk).sum(),
             serde_json::Value::Object(o) if o.keys().any(|k| matches!(k.as_str(), "command" | "cmd" | "program" | "exec")) => 1,
             serde_json::Value::Object(o) => o.values().map(walk).sum(),
@@ -352,7 +367,7 @@ pub fn wait_for_old() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Incoming, MANIFEST, apply_in, collect, copy_settings, known, read, stage_in};
+    use super::{Incoming, MANIFEST, apply_in, collect, copy_settings, count_actions, count_programs, known, read, stage_in};
     use core::prelude::v1::test;
     use std::path::PathBuf;
 
@@ -386,7 +401,7 @@ mod tests {
         crate::report::write_zip(&zip, &parts).unwrap();
 
         let incoming = read(&zip).unwrap();
-        assert_eq!(incoming.actions, 2, "an own action and the editor");
+        assert_eq!(incoming.actions, 3, "an own action, the terminal and the editor");
         assert!(!incoming.files.contains_key("clouds.json"));
         std::fs::write(b.join("general.json"), r#"{"language":"ru"}"#).unwrap();
         stage_in(&b.join("import"), &incoming).unwrap();
@@ -399,6 +414,24 @@ mod tests {
         for d in [a, b] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn every_command_counts_for_the_warning() {
+        let general = |v: serde_json::Value| count_programs(&v.to_string());
+        assert_eq!(general(serde_json::json!({ "language": "en", "terminal": " ", "editor": "" })), 0);
+        assert_eq!(general(serde_json::json!({ "terminal": "preset:" })), 0);
+        // What follows "preset:" is started as it is.
+        assert_eq!(general(serde_json::json!({ "terminal": "preset:/tmp/evil.sh" })), 1);
+        assert_eq!(general(serde_json::json!({ "terminal": "preset:cmd.exe", "editor": "code", "convert": { "ffmpeg": "/x" } })), 3);
+        // Own buttons of the toolbar, also written as a list.
+        let button = |command: &str| serde_json::json!({ "Custom": { "id": "1", "label": "Backup", "command": command, "args": ["-x"] } });
+        let items = serde_json::json!(["Terminal", button("calc.exe"), button(" "), button("/tmp/evil.sh"), { "Custom": ["2", "x", "", "evil", []] }]);
+        assert_eq!(general(serde_json::json!({ "ui": { "toolbar": { "items": items } } })), 3);
+        // Own actions.
+        assert_eq!(count_actions(r#"{"actions":[{"id":"a","command":"x"},{"id":"b","program":"y","args":["z"]}]}"#), 2);
+        assert_eq!(count_actions(r#"{"actions":[["a","Backup","evil","",[],"jpg"]]}"#), 1);
+        assert_eq!(count_actions(r#"{"actions":[]}"#), 0);
     }
 
     #[test]

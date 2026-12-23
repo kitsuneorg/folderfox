@@ -71,6 +71,7 @@ Priority: optional
 Maintainer: FolderFox developers <kitsuneorg@users.noreply.github.com>
 Installed-Size: $installed_size
 Homepage: https://github.com/kitsuneorg/folderfox
+Depends: libc6, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libwayland-client0, libxcb1, libvulkan1 | libgl1
 Description: Fast native file manager
  FolderFox is a GPU-drawn file manager written in Rust with GPUI.
 EOF

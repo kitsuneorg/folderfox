@@ -2712,3 +2712,11 @@ TAR: пропущено записей: {} (символические ссыл�
 Не удалось сохранить запись «{}» при пересборке 7z-архива	Could not preserve entry "{}" while rebuilding 7z archive
 Пересобранный 7z-архив неполный: записей {}, ожидалось {}	Rebuilt 7z archive is incomplete: {} entries, expected {}
 Не удалось проверить пересобранный 7z-архив: {}	Could not verify rebuilt 7z archive: {}
+Правки «{}» не попали в облако, они сохранены в файле {}	Your changes to "{}" did not reach the cloud; they are saved in {}
+glTF ссылается на файл вне своей папки: {}	The glTF refers to a file outside its folder: {}
+{} не поддерживается на этой архитектуре	{} is not supported on this architecture
+Плагины для этой архитектуры пока не выпускаются	Plugins are not yet released for this architecture
+Не удалось проверить состояние архива: записи не удалены	Could not verify the archive state: entries were not removed
+Архив изменён после добавления: отмена остановлена, записи не удалены	The archive changed after adding: undo stopped, entries were not removed
+{}: слишком много изменённых копий	{}: too many edited copies
+{}: файл был изменён локально	{}: file was edited locally

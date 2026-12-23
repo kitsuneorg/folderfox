@@ -34,9 +34,10 @@ pub fn is_cloud(path: &Path) -> bool {
 }
 
 /// `(account, path inside the account)`; the account is an id or a name.
+/// Only `/` separates: on a server `\` is an ordinary character of a name, and
+/// reading `a\b` as `a/b` would delete or move another file.
 pub fn parse(path: &Path) -> Option<(String, String)> {
-    let text = path.to_str()?.replace('\\', "/");
-    let (account, rel) = folderfox_cloud::parse_uri(&text)?;
+    let (account, rel) = folderfox_cloud::parse_uri(path.to_str()?)?;
     Some((account.to_string(), rel.to_string()))
 }
 
@@ -586,6 +587,167 @@ pub fn cache_is_fresh(cached_len: u64, cached_time: Option<SystemTime>, remote_s
     }
 }
 
+// ---------------------------------------------------------- opened copies
+
+/// In the name of a copy that was set aside because it was edited.
+const EDITS_MARK: &str = ".local-edits-";
+
+/// The note next to `copy` with the size and time it had when it was made.
+fn stamp_path(copy: &Path) -> PathBuf {
+    let name = copy.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    copy.with_file_name(format!(".{}.stamp", short_hash("", &name)))
+}
+
+pub fn is_stamp(name: &str) -> bool {
+    name.len() == 15 && name.starts_with('.') && name.ends_with(".stamp")
+}
+
+fn stamp_of(m: &std::fs::Metadata) -> String {
+    let time = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
+    format!("{} {}", m.len(), time.as_nanos())
+}
+
+/// Switches the read-only state of a file.
+fn set_read_only(path: &Path, on: bool) -> io::Result<()> {
+    let mut perm = std::fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    if !on {
+        use std::os::unix::fs::PermissionsExt as _;
+        // For the owner only, not for everyone as `set_readonly(false)` does.
+        perm.set_mode(perm.mode() | 0o200);
+        return std::fs::set_permissions(path, perm);
+    }
+    perm.set_readonly(on);
+    std::fs::set_permissions(path, perm)
+}
+
+/// Marks a local copy of a file that lives elsewhere (cloud, phone) before a
+/// program gets it: read-only, as nothing saved to it goes back, and with a
+/// note by which [`copy_edited`] tells later whether it was changed anyway.
+/// `made` is how the copy looked when it was known to be unchanged.
+pub fn seal_copy(copy: &Path, made: &std::fs::Metadata) {
+    // Best effort: without the note or the flag (some file systems have none)
+    // the copy still opens, and counts as edited rather than as unchanged.
+    let _ = std::fs::write(stamp_path(copy), stamp_of(made));
+    let _ = set_read_only(copy, true);
+}
+
+/// Whether a sealed copy was changed since. When in doubt, it was.
+pub fn copy_edited(copy: &Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(copy) else { return true };
+    if !m.is_file() {
+        return true;
+    }
+    match std::fs::read_to_string(stamp_path(copy)) {
+        Ok(stamp) => stamp != stamp_of(&m),
+        // Made by a version that left no note: it gave the file the time of
+        // the server, in whole seconds, which a saving program does not.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).is_none_or(|t| t.subsec_nanos() != 0)
+        }
+        Err(_) => true,
+    }
+}
+
+/// Deletes a sealed copy, unless it was edited.
+pub fn discard_copy(copy: &Path) -> bool {
+    if copy_edited(copy) {
+        return false;
+    }
+    // Windows does not delete read-only files.
+    #[cfg(windows)]
+    let _ = set_read_only(copy, false);
+    let gone = std::fs::remove_file(copy).is_ok();
+    if gone {
+        let _ = std::fs::remove_file(stamp_path(copy));
+    } else {
+        let _ = set_read_only(copy, true);
+    }
+    gone
+}
+
+/// Renames an edited copy, so that the name is free for a new download.
+fn set_aside(copy: &Path) -> Result<PathBuf, String> {
+    let name = copy.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (stem, ext) = match name.rfind('.') {
+        Some(d) if d > 0 => name.split_at(d),
+        _ => (name.as_str(), ""),
+    };
+    for n in 1..10_000 {
+        let to = copy.with_file_name(format!("{stem}{EDITS_MARK}{n}{ext}"));
+        match folderfox_core::fsmove::rename_no_replace(copy, &to) {
+            Ok(()) => {
+                let _ = set_read_only(&to, false);
+                return Ok(to);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", copy.display())),
+        }
+    }
+    Err(trf("{}: слишком много изменённых копий", &[&copy.display()]))
+}
+
+/// Puts the finished download `fresh` in the place of the cached copy `dest`
+/// and seals it. An edited copy is never replaced: it is set aside and its new
+/// path returned, or with `keep_edits` off nothing is done at all.
+fn publish_copy(fresh: &Path, dest: &Path, keep_edits: bool) -> Result<Option<PathBuf>, String> {
+    // A thumbnail and an open may finish the same file at the same time.
+    static PUBLISH: Mutex<()> = Mutex::new(());
+    let _one = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = None;
+    if std::fs::symlink_metadata(dest).is_ok() {
+        if copy_edited(dest) {
+            if !keep_edits {
+                return Err(trf("{}: файл был изменён локально", &[&dest.display()]));
+            }
+            kept = Some(set_aside(dest)?);
+        } else {
+            // Windows does not replace read-only files.
+            #[cfg(windows)]
+            let _ = set_read_only(dest, false);
+        }
+    }
+    let made = std::fs::metadata(fresh).map_err(|e| e.to_string())?;
+    // Sealed before it gets its name, so it is never there without.
+    let _ = std::fs::write(stamp_path(dest), stamp_of(&made));
+    let _ = set_read_only(fresh, true);
+    if let Err(e) = std::fs::rename(fresh, dest) {
+        let _ = set_read_only(fresh, false);
+        return Err(e.to_string());
+    }
+    crate::history::invalidate_replaced(std::slice::from_ref(&dest.to_path_buf()));
+    Ok(kept)
+}
+
+/// The cached copy at `dest` if it can be used as it is: like the file on the
+/// server and not edited. Sealed again, as older versions left it writable.
+fn usable_copy(dest: &Path, entry: &RemoteEntry) -> bool {
+    let Ok(m) = std::fs::metadata(dest) else { return false };
+    if !cache_is_fresh(m.len(), m.modified().ok(), entry.size, entry.modified_unix) || copy_edited(dest) {
+        return false;
+    }
+    seal_copy(dest, &m);
+    true
+}
+
+/// Downloads `entry` into the cache, see [`publish_copy`].
+fn download_to_cache(
+    prof: &CloudProfile,
+    entry: &RemoteEntry,
+    dest: &Path,
+    keep_edits: bool,
+    limit: Option<u64>,
+    progress: &dyn Progress,
+) -> Result<Option<PathBuf>, String> {
+    let fresh = dest.with_file_name(part_name());
+    download_to(prof, entry, &fresh, true, false, limit, progress)?;
+    let result = publish_copy(&fresh, dest, keep_edits);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&fresh);
+    }
+    result
+}
+
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn part_name() -> String {
@@ -757,7 +919,8 @@ fn verify_remote_entry_size(found: Option<&RemoteEntry>, name: &str, expected: u
 }
 
 /// Downloads the file at `path` into the cache (unless a fresh copy is there)
-/// and returns the local path. Sets the job's total and name. Blocks.
+/// and returns the local path, a read-only file. A copy the user edited is
+/// kept next to it, which the job tells. Sets the job's total and name. Blocks.
 pub fn run_fetch(job: &Job, path: &Path) -> Result<PathBuf, String> {
     let (key, rel) = parse(path).ok_or_else(|| tr("Некорректный адрес облака").to_string())?;
     let prof = profile(&key)?;
@@ -769,47 +932,70 @@ pub fn run_fetch(job: &Job, path: &Path) -> Result<PathBuf, String> {
     job.total_bytes.store(entry.size, Ordering::Relaxed);
     job.total_files.store(1, Ordering::Relaxed);
     let dest = cache_path_in(&cache_root(), &prof.id, &entry.rel_path);
-    if let Ok(m) = std::fs::metadata(&dest)
-        && cache_is_fresh(m.len(), m.modified().ok(), entry.size, entry.modified_unix)
-    {
+    if usable_copy(&dest, &entry) {
         job.done_bytes.store(entry.size, Ordering::Relaxed);
         return Ok(dest);
     }
     prune_cache_once();
-    download_to(&prof, &entry, &dest, true, false, None, &JobProgress(job)).map_err(|e| describe_err(&e))?;
+    let kept = download_to_cache(&prof, &entry, &dest, true, None, &JobProgress(job)).map_err(|e| describe_err(&e))?;
     job.done_files.fetch_add(1, Ordering::Relaxed);
+    if let Some(kept) = kept {
+        // The file opens all the same; the message stays in the panel.
+        *job.error.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(trf("Правки «{}» не попали в облако, они сохранены в файле {}", &[&entry.name, &kept.display()]));
+    }
     Ok(dest)
 }
 
 /// Removes cached files not touched for a week (once per run, in the
-/// background).
+/// background). Edited copies stay.
 fn prune_cache_once() {
     static DONE: AtomicBool = AtomicBool::new(false);
     if DONE.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(|| {
-        fn walk(dir: &Path, limit: Duration) {
-            let Ok(items) = std::fs::read_dir(dir) else { return };
-            for item in items.flatten() {
-                let p = item.path();
-                match item.file_type() {
-                    Ok(t) if t.is_dir() => {
-                        walk(&p, limit);
-                        let _ = std::fs::remove_dir(&p);
-                    }
-                    Ok(_) => {
-                        let old = item.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-                        if old.is_some_and(|age| age > limit) {
-                            let _ = std::fs::remove_file(&p);
-                        }
-                    }
-                    Err(_) => {}
+    std::thread::spawn(|| prune_cache(&cache_root(), Duration::from_secs(7 * 24 * 3600)));
+}
+
+fn prune_cache(root: &Path, limit: Duration) {
+    // Downloads of this run have the time of the server already.
+    let running = format!(".folderfox-cloud-{}-", std::process::id());
+    fn walk(dir: &Path, limit: Duration, opened: bool, running: &str) {
+        let Ok(items) = std::fs::read_dir(dir) else { return };
+        let old = |p: &Path| {
+            let time = std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+            time.and_then(|t| t.elapsed().ok()).is_some_and(|age| age > limit)
+        };
+        for item in items.flatten() {
+            let p = item.path();
+            let name = item.file_name().to_string_lossy().into_owned();
+            match item.file_type() {
+                Ok(t) if t.is_dir() => {
+                    // Previews and halves of a transfer: no program gets them.
+                    let ours = matches!(name.as_str(), ".thumbs" | ".tmp");
+                    walk(&p, limit, opened && !ours, running);
+                    let _ = std::fs::remove_dir(&p);
                 }
+                Ok(_) if !old(&p) || name.starts_with(running) => {}
+                Ok(_) if !opened || name.ends_with(".part") => {
+                    let _ = std::fs::remove_file(&p);
+                }
+                // The note goes with its file.
+                Ok(_) if is_stamp(&name) => {}
+                Ok(_) if name.contains(EDITS_MARK) => {}
+                // The file has the time of the server, the note that of the
+                // last use.
+                Ok(_) => {
+                    let stamp = stamp_path(&p);
+                    if !stamp.exists() || old(&stamp) {
+                        discard_copy(&p);
+                    }
+                }
+                Err(_) => {}
             }
         }
-        walk(&cache_root(), Duration::from_secs(7 * 24 * 3600));
-    });
+    }
+    walk(root, limit, true, &running);
 }
 
 // -------------------------------------------------------------- thumbnails
@@ -890,16 +1076,15 @@ pub fn thumbnail_source(path: &Path) -> Option<PathBuf> {
         return Some(dest);
     }
     let dest = cache_path_in(&cache_root(), &prof.id, &entry.rel_path);
-    if let Ok(m) = std::fs::metadata(&dest)
-        && cache_is_fresh(m.len(), m.modified().ok(), entry.size, entry.modified_unix)
-    {
+    if usable_copy(&dest, &entry) {
         return Some(dest);
     }
-    if !thumb_size_ok(entry.size) {
+    // No picture is worth moving the user's edits.
+    if !thumb_size_ok(entry.size) || (dest.exists() && copy_edited(&dest)) {
         return None;
     }
     prune_cache_once();
-    download_to(&prof, &entry, &dest, true, false, Some(THUMB_MAX_BYTES), &folderfox_cloud::NoProgress).ok()?;
+    download_to_cache(&prof, &entry, &dest, false, Some(THUMB_MAX_BYTES), &folderfox_cloud::NoProgress).ok()?;
     Some(dest)
 }
 
@@ -1827,8 +2012,34 @@ mod tests {
         assert_eq!(parse(Path::new("cloud://cloud-1/")), Some(("cloud-1".into(), String::new())));
         assert_eq!(parse(Path::new("cloud://")), None);
         assert_eq!(parse(Path::new("/tmp/x")), None);
-        // Backslashes (a joined Windows path) are read as separators.
-        assert_eq!(parse(Path::new("cloud://c\\a\\b")), Some(("c".into(), "a/b".into())));
+    }
+
+    #[test]
+    fn a_backslash_in_a_name_is_not_a_separator() {
+        let file = |rel: &str| RemoteEntry {
+            name: folderfox_cloud::split_rel(rel).1.into(),
+            rel_path: rel.into(),
+            is_dir: false,
+            size: 1,
+            modified_unix: None,
+            remote_id: None,
+            thumbnail_url: None,
+            parent_id: None,
+            media: None,
+        };
+        // The folder Docs holds the file `a\b`, its folder `a` another file `b`.
+        remember("bs", "Docs", &[file("Docs/a\\b")]);
+        remember("bs", "Docs/a", &[file("Docs/a/b")]);
+        let p = to_entry("bs", &file("Docs/a\\b")).full().unwrap().clone();
+        // The way of delete, rename and move: the path of the row back to the item.
+        let (acc, rel) = parse(&p).unwrap();
+        assert_eq!((acc.as_str(), rel.as_str()), ("bs", "Docs/a\\b"));
+        assert_eq!(cached_entry(&acc, &rel).unwrap().rel_path, "Docs/a\\b");
+        assert_eq!(Place::of(&p), Place::Remote { acc: "bs".into(), rel: "Docs/a\\b".into() });
+        assert_eq!(parent(&p), Some(make("bs", "Docs")));
+        assert_eq!(display_name(&p), "a\\b");
+        assert_eq!(crumbs_with(&p, "X").len(), 3);
+        assert_eq!(join(&make("bs", "Docs"), "a\\b"), p);
     }
 
     #[test]
@@ -1893,6 +2104,119 @@ mod tests {
         assert!(cache_is_fresh(10, t(200), 10, None), "size known, no date");
         assert!(!cache_is_fresh(0, None, 0, None), "nothing to compare");
         assert!(cache_is_fresh(5, t(200), 0, Some(100)), "size unknown, date ok");
+    }
+
+    /// A finished download of `text` with the server time `secs`.
+    fn downloaded(dir: &Path, text: &str, secs: u64) -> PathBuf {
+        let p = dir.join(part_name());
+        std::fs::write(&p, text).unwrap();
+        set_time(&p, UNIX_EPOCH + Duration::from_secs(secs));
+        p
+    }
+
+    fn set_time(p: &Path, t: SystemTime) {
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    /// What a user does who insists on saving to a read-only file.
+    fn edit(p: &Path, text: &str) {
+        set_read_only(p, false).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn server_file(size: u64, time: i64) -> RemoteEntry {
+        RemoteEntry {
+            name: "a.txt".into(),
+            rel_path: "a.txt".into(),
+            is_dir: false,
+            size,
+            modified_unix: Some(time),
+            remote_id: None,
+            thumbnail_url: None,
+            parent_id: None,
+            media: None,
+        }
+    }
+
+    #[test]
+    fn cached_copies_are_read_only() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("a~1.txt");
+        assert_eq!(publish_copy(&downloaded(d.path(), "one", 1000), &dest, true), Ok(None));
+        assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
+        assert!(!copy_edited(&dest) && usable_copy(&dest, &server_file(3, 1000)));
+        // A newer file on the server replaces the read-only copy.
+        assert!(!usable_copy(&dest, &server_file(4, 2000)));
+        assert_eq!(publish_copy(&downloaded(d.path(), "more", 2000), &dest, true), Ok(None));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "more");
+        assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
+        // A copy an older version left writable is sealed when it is used.
+        let old = d.path().join("b~1.txt");
+        std::fs::rename(downloaded(d.path(), "old", 1000), &old).unwrap();
+        assert!(usable_copy(&old, &server_file(3, 1000)));
+        assert!(std::fs::metadata(&old).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn edited_cached_copies_are_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("a~1.txt");
+        publish_copy(&downloaded(d.path(), "one", 1000), &dest, true).unwrap();
+        // The same size and a later time once passed for a fresh copy.
+        edit(&dest, "two");
+        assert!(copy_edited(&dest) && !usable_copy(&dest, &server_file(3, 1000)));
+        // A thumbnail leaves the edits where they are.
+        assert!(publish_copy(&downloaded(d.path(), "new", 2000), &dest, false).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "two");
+        // Opening moves them out of the way of the new download.
+        let kept = publish_copy(&downloaded(d.path(), "new", 2000), &dest, true).unwrap().unwrap();
+        assert_eq!(kept, d.path().join("a~1.local-edits-1.txt"));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "two");
+        assert!(!std::fs::metadata(&kept).unwrap().permissions().readonly());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+        // And again, without touching the first ones.
+        edit(&dest, "three");
+        let second = publish_copy(&downloaded(d.path(), "new", 2000), &dest, true).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "three");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "two");
+        // Edits made before there were notes are known by their time.
+        let old = d.path().join("b~1.txt");
+        std::fs::write(&old, "mine").unwrap();
+        set_time(&old, UNIX_EPOCH + Duration::from_millis(1_000_500));
+        assert!(copy_edited(&old));
+    }
+
+    #[test]
+    fn pruning_the_cache_spares_edited_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let (root, week) = (d.path(), Duration::from_secs(7 * 24 * 3600));
+        let sub = root.join("acc");
+        std::fs::create_dir_all(root.join(".thumbs")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let long_ago = SystemTime::now() - week * 3;
+        let copy = |name: &str| {
+            let dest = sub.join(name);
+            publish_copy(&downloaded(&sub, "one", 1000), &dest, true).unwrap();
+            set_time(&stamp_path(&dest), long_ago);
+            dest
+        };
+        let (unused, edited, aside, recent) = (copy("u~1.txt"), copy("e~1.txt"), copy("k~1.txt"), copy("r~1.txt"));
+        edit(&edited, "two");
+        set_time(&edited, long_ago);
+        edit(&aside, "three");
+        let aside = set_aside(&aside).unwrap();
+        // Whole seconds, as some file systems store it.
+        set_time(&aside, UNIX_EPOCH + Duration::from_secs(5000));
+        assert!(usable_copy(&recent, &server_file(3, 1000)), "used again");
+        let thumb = root.join(".thumbs/t.jpg");
+        std::fs::write(&thumb, "t").unwrap();
+        set_time(&thumb, long_ago);
+
+        prune_cache(root, week);
+        assert!(!unused.exists() && !stamp_path(&unused).exists() && !thumb.exists());
+        assert_eq!(std::fs::read_to_string(&edited).unwrap(), "two");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "three");
+        assert!(recent.exists(), "opened a moment ago, though the file itself is old");
     }
 
     #[test]

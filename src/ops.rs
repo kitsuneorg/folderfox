@@ -26,6 +26,41 @@ fn open_temp_dir(key_a: &str, key_b: &str) -> PathBuf {
     base.join(format!("{h:016x}"))
 }
 
+/// A new folder in `base` for the copy of a file from a phone. The copies of
+/// earlier opens go, except those that were edited: they stay where they are,
+/// a program may still have them open. So do those younger than `keep`.
+#[cfg(any(windows, test))]
+fn new_copy_dir(base: &Path, keep: std::time::Duration) -> std::io::Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    fn clear(dir: &Path) {
+        for item in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let is_file = item.file_type().is_ok_and(|t| t.is_file());
+            if is_file && !crate::cloud_vfs::is_stamp(&item.file_name().to_string_lossy()) {
+                crate::cloud_vfs::discard_copy(&item.path());
+            }
+        }
+    }
+    // Older versions put the copy right here.
+    clear(base);
+    for item in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let young = item.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age < keep));
+        if !young && item.file_type().is_ok_and(|t| t.is_dir()) {
+            clear(&item.path());
+            let _ = std::fs::remove_dir(item.path());
+        }
+    }
+    std::fs::create_dir_all(base)?;
+    loop {
+        let dir = base.join(format!("{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            // Edits left by an earlier run that had the same process number.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub fn open(path: &Path) -> Result<(), String> {
     open_with(path, imp::open)
 }
@@ -1996,10 +2031,19 @@ use std::path::{Path, PathBuf};
     }
 
     /// Copies a shell item (a file on a phone) into a temp folder and returns
-    /// its path there, for opening with the default app.
+    /// its path there, for opening with the default app. The copy is
+    /// read-only: what is saved to it does not get back to the phone.
     pub fn copy_out(path: &Path) -> Result<PathBuf, String> {
-        let dir = super::open_temp_dir("shell", &path.to_string_lossy());
-        let _ = std::fs::create_dir_all(&dir);
+        let base = super::open_temp_dir("shell", &path.to_string_lossy());
+        let dir = super::new_copy_dir(&base, std::time::Duration::from_secs(60)).map_err(|e| e.to_string())?;
+        let copy = copy_into(path, &dir)?;
+        if let Ok(made) = std::fs::metadata(&copy) {
+            crate::cloud_vfs::seal_copy(&copy, &made);
+        }
+        Ok(copy)
+    }
+
+    fn copy_into(path: &Path, dir: &Path) -> Result<PathBuf, String> {
         let raw_name = crate::fs::display_name(path);
         let safe_name = Path::new(&raw_name)
             .file_name()
@@ -2008,13 +2052,12 @@ use std::path::{Path, PathBuf};
             .unwrap_or("item")
             .to_string();
         let target = dir.join(&safe_name);
-        let _ = std::fs::remove_file(&target);
-        shell_op(FileOp::Copy, &[path.to_path_buf()], Some(&dir))?;
+        shell_op(FileOp::Copy, &[path.to_path_buf()], Some(dir))?;
         if target.exists() {
             return Ok(target);
         }
         // Explorer display name can omit extensions on some MTP devices: fall back to the file created inside `dir`.
-        if let Ok(mut rd) = std::fs::read_dir(&dir)
+        if let Ok(mut rd) = std::fs::read_dir(dir)
             && let Some(Ok(first)) = rd.next()
             && first.path().is_file()
         {
@@ -3157,6 +3200,33 @@ mod imp {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn copies_from_a_phone_are_sealed_and_edits_kept() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let base = tempfile::tempdir().unwrap();
+        let copy = |keep: u64| {
+            let p = new_copy_dir(base.path(), Duration::from_secs(keep)).unwrap().join("a.jpg");
+            assert!(!p.exists(), "a folder of its own each time");
+            std::fs::write(&p, "photo").unwrap();
+            // The time of the phone, whole seconds.
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(1000)).unwrap();
+            crate::cloud_vfs::seal_copy(&p, &std::fs::metadata(&p).unwrap());
+            assert!(std::fs::metadata(&p).unwrap().permissions().readonly());
+            p
+        };
+        let first = copy(0);
+        // Saved to in spite of the flag, by way of a new file.
+        std::fs::write(first.with_extension("new"), "my edit").unwrap();
+        std::fs::rename(first.with_extension("new"), &first).unwrap();
+        let second = copy(0);
+        let third = copy(60);
+        assert!(second.exists(), "a program may be starting with it");
+        let fourth = copy(0);
+        assert!(!second.exists() && !third.exists() && fourth.exists());
+        assert!(!second.parent().unwrap().exists());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "my edit");
+    }
 
     #[test]
     fn protected_delete_rejects_system_roots() {

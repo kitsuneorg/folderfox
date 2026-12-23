@@ -262,12 +262,153 @@ fn settings_cached(file: &Path) -> std::io::Result<Vec<(String, String)>> {
     Ok(found)
 }
 
-/// Program-running keys found in the repo-local config of the repository
-/// rooted at `root`. An unreadable (but existing) config counts as risky.
+/// Program-running keys found in the config of the repository rooted at
+/// `root` and of its submodules. An unreadable (but existing) config counts
+/// as risky.
 pub fn repo_risk(root: &Path) -> Vec<String> {
+    let keys = own_risk(root);
+    if keys.is_empty() { submodule_risk(root) } else { keys }
+}
+
+/// More submodules than this are not looked through, the answer is "risky".
+const MAX_SUBMODULES: usize = 2000;
+
+/// `repo_risk` for the submodules, and theirs. `git add -A`, `git stash -u`
+/// and others start `git status` inside every submodule, where its own config
+/// counts. Which folders are submodules is up to the index: `.gitmodules` need
+/// not name them, and their git directory need not be in `.git/modules`.
+fn submodule_risk(root: &Path) -> Vec<String> {
     let unreadable = || vec!["config.unreadable".to_string()];
-    let Some(gd) = resolve_git_dir(root) else { return unreadable() };
-    let Some(files) = local_config_files(&gd) else { return unreadable() };
+    let mut todo = vec![root.to_path_buf()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(dir) = todo.pop() {
+        if !seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
+            continue;
+        }
+        let Some(gd) = resolve_git_dir(&dir) else { return unreadable() };
+        let mut keys = gitmodules_risk(&dir);
+        let mut modules = Vec::new();
+        module_git_dirs(&gd.join("modules"), &mut modules);
+        if let Some(common) = pointer(&gd.join("commondir")) {
+            module_git_dirs(&gd.join(common).join("modules"), &mut modules);
+        }
+        if seen.len() + modules.len() > MAX_SUBMODULES {
+            return unreadable();
+        }
+        for module in modules {
+            keys.extend(config_risk(&module, None));
+        }
+        // Git itself runs here only once all that is known to be harmless.
+        if keys.is_empty() {
+            let Ok(links) = gitlinks(&dir, &gd) else { return unreadable() };
+            for sub in links.into_iter().map(|l| dir.join(l)).filter(|s| s.join(".git").exists()) {
+                keys.extend(own_risk(&sub));
+                todo.push(sub);
+            }
+        }
+        if !keys.is_empty() {
+            return keys;
+        }
+    }
+    Vec::new()
+}
+
+/// What has no place in a `.gitmodules`. Git reads only `submodule.*` from it,
+/// and a broken one (a merge conflict) stops git, so that is no risk.
+fn gitmodules_risk(dir: &Path) -> Vec<String> {
+    let found = settings_cached(&dir.join(".gitmodules")).unwrap_or_default();
+    let odd = |name: &str, value: &str| {
+        let name = name.to_ascii_lowercase();
+        if name.starts_with("submodule.") && name.ends_with(".update") {
+            // "rebase", "merge" and the like are fine, "!command" is not.
+            return value.trim_start().starts_with('!');
+        }
+        runs_programs(&name) || matches!(name.as_str(), "core.fsmonitor" | "core.hookspath")
+    };
+    found.into_iter().filter(|(name, value)| odd(name, value)).map(|(name, _)| name).collect()
+}
+
+/// The git directories below `modules`. The name of a submodule may have
+/// slashes, and a submodule has `modules` of its own.
+fn module_git_dirs(modules: &Path, out: &mut Vec<PathBuf>) {
+    for item in std::fs::read_dir(modules).into_iter().flatten().flatten() {
+        if out.len() > MAX_SUBMODULES {
+            return;
+        }
+        let p = item.path();
+        if !item.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if p.join("HEAD").exists() || p.join("config").exists() {
+            module_git_dirs(&p.join("modules"), out);
+            out.push(p);
+        } else {
+            module_git_dirs(&p, out);
+        }
+    }
+}
+
+/// The submodules in the index of the repository `dir` with the git directory
+/// `gd`, remembered until the index changes.
+fn gitlinks(dir: &Path, gd: &Path) -> std::io::Result<Vec<PathBuf>> {
+    type Links = std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, Vec<PathBuf>)>;
+    static SEEN: OnceLock<Mutex<Links>> = OnceLock::new();
+    let index = gd.join("index");
+    let Ok(meta) = std::fs::metadata(&index) else { return Ok(Vec::new()) };
+    let stamp = (meta.modified()?, meta.len());
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some((time, len, found)) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(&index)
+        && (*time, *len) == stamp
+    {
+        return Ok(found.clone());
+    }
+    let out = match git(dir).args(["ls-files", "--stage", "-z"]).output() {
+        Ok(out) => out,
+        // Without git nothing can be run either.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    // An index that git cannot read here is of no use to its other commands.
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    // "<mode> <object> <stage>\t<path>"
+    let links = out.stdout.split(|b| *b == 0).filter(|r| r.starts_with(b"160000 "));
+    let found: Vec<PathBuf> =
+        links.filter_map(|r| r.iter().position(|b| *b == b'\t').map(|tab| os_path(&r[tab + 1..]))).collect();
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() > 500 {
+        seen.clear();
+    }
+    seen.insert(index, (stamp.0, stamp.1, found.clone()));
+    Ok(found)
+}
+
+fn os_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::OsStr::from_bytes(bytes).into()
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8_lossy(bytes).into_owned().into()
+    }
+}
+
+/// `repo_risk` without the submodules.
+fn own_risk(root: &Path) -> Vec<String> {
+    match resolve_git_dir(root) {
+        Some(gd) => config_risk(&gd, Some(root)),
+        None => vec!["config.unreadable".to_string()],
+    }
+}
+
+/// Program-running keys in the config of the git directory `gd`, whose work
+/// tree should be `root`, if that is known.
+fn config_risk(gd: &Path, root: Option<&Path>) -> Vec<String> {
+    let unreadable = || vec!["config.unreadable".to_string()];
+    let Some(files) = local_config_files(gd) else { return unreadable() };
     let mut keys = Vec::new();
     for f in files {
         if std::fs::symlink_metadata(&f).is_err() {
@@ -279,7 +420,7 @@ pub fn repo_risk(root: &Path) -> Vec<String> {
                     // Files of another folder would be changed as if they
                     // belonged here. Submodules name their own folder.
                     let elsewhere = name.eq_ignore_ascii_case("core.worktree")
-                        && std::fs::canonicalize(gd.join(&value)).ok() != std::fs::canonicalize(root).ok();
+                        && root.is_some_and(|r| std::fs::canonicalize(gd.join(&value)).ok() != std::fs::canonicalize(r).ok());
                     if (elsewhere || runs_programs(&name)) && !keys.contains(&name) {
                         keys.push(name);
                     }
@@ -364,6 +505,12 @@ pub mod submodule_trap {
             git(&trap.repo, &["status", "--porcelain"]);
             assert!(trap.sprung(), "the trap must work, or the tests prove nothing");
             std::fs::remove_file(&trap.ran).unwrap();
+            // The trust check sees it. The tests are about what is left when
+            // the user trusts the repository (in memory only, not saved).
+            assert_eq!(super::repo_risk(&trap.repo), ["filter.trap.clean"]);
+            let mut trusted = super::trusted_cache().lock().unwrap_or_else(|e| e.into_inner());
+            trusted.get_or_insert_with(super::load_trusted).push(super::norm(&trap.repo));
+            drop(trusted);
             trap
         }
 
@@ -390,7 +537,7 @@ mod tests {
     #[test]
     fn status_runs_nothing_from_a_submodule() {
         let trap = submodule_trap::Trap::new();
-        // The outer config is clean, so the check of it does not stop this.
+        // Trusted, so the check does not stop this.
         assert!(auto_query_allowed(&trap.repo));
         let out = git(&trap.repo).args(["status", "--porcelain=v1", "-z", IGNORE_SUBMODULES]).output().unwrap();
         assert!(out.status.success());
@@ -485,6 +632,88 @@ mod tests {
         assert_eq!(repo_risk(&d.repo("b", "\u{feff}[filter \"x\"]\n\tclean = evil")), ["filter.x.clean"]);
         assert_eq!(repo_risk(&d.repo("c", "[filter \"x\"] clean = evil")), ["filter.x.clean"]);
         assert_eq!(repo_risk(&d.repo("d", "[broken")), ["config.unreadable"]);
+    }
+
+    /// `outer` with the committed submodule `sub`, whose git directory is in
+    /// `.git/modules`, or in `sub` itself as in an unpacked archive.
+    fn with_submodule(d: &Dir, outer: &str, absorbed: bool, gitmodules: bool) -> PathBuf {
+        let outer = d.repo(outer, "");
+        let sub = outer.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let mut cmd = build(dir, false);
+            let out = cmd.args(["-c", "user.name=Ann", "-c", "user.email=ann@example.org", "-c", "commit.gpgsign=false"]).args(args).output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&sub, &["init", "-q"]);
+        run(&sub, &["commit", "-q", "--allow-empty", "-m", "sub"]);
+        if gitmodules {
+            let text = "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n\tupdate = rebase\n";
+            std::fs::write(outer.join(".gitmodules"), text).unwrap();
+        }
+        run(&outer, &["add", "-A"]);
+        if absorbed {
+            run(&outer, &["submodule", "absorbgitdirs"]);
+            assert!(outer.join(".git/modules/sub/config").is_file() && sub.join(".git").is_file());
+        }
+        outer
+    }
+
+    fn add_line(file: &Path, line: &str) {
+        let old = std::fs::read_to_string(file).unwrap_or_default();
+        std::fs::write(file, format!("{old}{line}\n")).unwrap();
+    }
+
+    #[test]
+    fn submodule_config_counts() {
+        let d = Dir::new("submodules");
+        let evil = "[filter \"x\"]\n\tclean = evil";
+        // The usual place, `core.worktree` of the submodule included.
+        let a = with_submodule(&d, "a", true, true);
+        assert_eq!(repo_risk(&a), Vec::<String>::new());
+        assert!(auto_query_allowed(&a) && auto_query_allowed(&a.join("sub")));
+        add_line(&a.join(".git/modules/sub/config"), evil);
+        assert_eq!(repo_risk(&a), ["filter.x.clean"]);
+        assert!(!auto_query_allowed(&a));
+        // Its own git directory, not named in a `.gitmodules`.
+        let b = with_submodule(&d, "b", false, false);
+        assert_eq!(repo_risk(&b), Vec::<String>::new());
+        add_line(&b.join("sub/.git/config"), evil);
+        assert_eq!(repo_risk(&b), ["filter.x.clean"]);
+        // A submodule of a submodule.
+        let c = with_submodule(&d, "c", false, true);
+        let inner = c.join("sub/deep");
+        std::fs::create_dir_all(&inner).unwrap();
+        assert!(build(&inner, false).args(["init", "-q"]).status().unwrap().success());
+        let ident = ["-c", "user.name=Ann", "-c", "user.email=ann@example.org", "-c", "commit.gpgsign=false"];
+        assert!(build(&inner, false).args(ident).args(["commit", "-q", "--allow-empty", "-m", "x"]).status().unwrap().success());
+        assert!(build(&c.join("sub"), false).args(["add", "-A"]).output().unwrap().status.success());
+        assert_eq!(repo_risk(&c), Vec::<String>::new());
+        add_line(&inner.join(".git/config"), evil);
+        assert_eq!(repo_risk(&c), ["filter.x.clean"]);
+        // A name with a slash, not checked out.
+        let e = d.repo("e", "");
+        std::fs::create_dir_all(e.join(".git/modules/libs/foo")).unwrap();
+        add_line(&e.join(".git/modules/libs/foo/config"), "[core]\n\tsshCommand = nc");
+        assert_eq!(repo_risk(&e), ["core.sshcommand"]);
+    }
+
+    #[test]
+    fn gitmodules_with_commands_counts() {
+        let d = Dir::new("gitmodules");
+        let r = d.repo("r", "");
+        let with = |text: &str| {
+            std::fs::write(r.join(".gitmodules"), text).unwrap();
+            repo_risk(&r)
+        };
+        assert_eq!(with("[submodule \"s\"]\n\tpath = s\n\turl = https://x/y\n\tupdate = merge\n"), Vec::<String>::new());
+        assert_eq!(with("[submodule \"s\"]\n\tpath = s\n\tupdate = !evil -a\n"), ["submodule.s.update"]);
+        assert_eq!(with("[core]\n\tfsmonitor = ./evil.sh\n"), ["core.fsmonitor"]);
+        assert_eq!(with("[core]\n\thooksPath = hooks/evil\n"), ["core.hookspath"]);
+        assert_eq!(with("[filter \"some\"]\n\tclean = evil\n"), ["filter.some.clean"]);
+        // In the middle of a merge the repository must stay usable.
+        assert_eq!(with("<<<<<<< HEAD\n[submodule \"s\"]\n=======\n>>>>>>> x\n"), Vec::<String>::new());
     }
 
     #[test]

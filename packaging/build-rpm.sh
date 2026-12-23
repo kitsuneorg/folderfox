@@ -82,6 +82,7 @@ License: MIT
 URL: https://github.com/kitsuneorg/folderfox
 BuildArch: $rpm_arch
 AutoReqProv: no
+Requires: libxkbcommon, libxkbcommon-x11, fontconfig, freetype, libwayland-client, libxcb, vulkan-loader
 %global debug_package %{nil}
 %define __os_install_post %{nil}
 

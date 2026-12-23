@@ -158,7 +158,8 @@ pub fn status_notice() -> Option<String> {
 /// - Handles `--verify-update`: exits immediately with code 0 (proves OS/AV allowed the new binary to execute).
 /// - If a verified package is staged, installs it (see the module docs) and
 ///   rolls every file back if the new exe does not start.
-/// - If we are booting right after a successful swap (`pending_verify`), cleans up `<exe>.bak`.
+/// - If we are booting right after a successful swap (`pending_verify`), waits
+///   for `confirm_startup_ok()` before removing the `.bak` files.
 pub fn startup_guard() {
     if std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) == Some("--verify-update") {
         std::process::exit(0);
@@ -168,35 +169,22 @@ pub fn startup_guard() {
     let mine = install_key(kind, &target);
     let mut state = load_state();
     let owned = state_belongs_to(&state, &mine);
-    let bak = sidecar_path(&target, "bak");
 
     if state.stage == "pending_verify" {
-        if !owned {
-            return;
-        }
-        // The updated binary started cleanly: drop the backups.
-        if let Some(dir) = target.parent() {
-            // Never touch bare names next to an AppImage: that folder is not ours.
-            for name in kind.files() {
-                let _ = std::fs::remove_file(sidecar_path(&dir.join(name), "bak"));
-            }
-            let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
-        }
-        let _ = std::fs::remove_file(&bak);
-        let ver = state.to_version.clone();
-        state.stage = "idle".into();
-        state.install = mine.clone();
-        state.rollback_reason = None;
-        save_state(&state);
-        if !ver.is_empty() {
-            set_status_banner(Some(trf("FolderFox обновлён до v{}", &[&ver])));
-        }
+        // The updated binary has started, but deleting the `.bak` files waits for
+        // `confirm_startup_ok()` after GPUI initializes: if this start fails
+        // before that, the backups must stay for a rollback.
         return;
     }
 
     if state.stage == "staged" {
         // The file may have been swapped since the download.
         if !owned || (kind == PackageKind::AppImage && !is_replaceable(&target)) {
+            return;
+        }
+        // Never replace files under a running FolderFox instance; that instance
+        // will apply the staged update on its next restart.
+        if another_instance_running() {
             return;
         }
         let result = apply_staged_package(kind, &target, &state.to_version);
@@ -211,34 +199,7 @@ pub fn startup_guard() {
                     std::process::exit(0);
                 }
                 // Handoff failed: actually roll back from .bak before clearing pending_verify.
-                let mut restore_errs = Vec::new();
-                match kind {
-                    PackageKind::AppImage => {
-                        let bak = sidecar_path(&target, "bak");
-                        if bak.exists()
-                            && let Err(e) = std::fs::rename(&bak, &target)
-                        {
-                            restore_errs.push(format!("{}: {e}", bak.display()));
-                        }
-                    }
-                    PackageKind::WindowsZip | PackageKind::LinuxTar => {
-                        if let Some(dir) = target.parent()
-                            && let Ok(rd) = std::fs::read_dir(dir)
-                        {
-                            for entry in rd.flatten() {
-                                let p = entry.path();
-                                if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                                    && let Some(orig) = name.strip_suffix(".bak")
-                                {
-                                    let dst = dir.join(orig);
-                                    if let Err(e) = std::fs::rename(&p, &dst) {
-                                        restore_errs.push(format!("{}: {e}", p.display()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let restore_errs = restore_known_backups(kind, &target);
                 if restore_errs.is_empty() {
                     state.stage = "rolled_back".into();
                     state.rollback_reason = Some(tr("Не удалось перезапустить обновлённый FolderFox").into());
@@ -276,6 +237,74 @@ pub fn startup_guard() {
 
     if (state.stage == "rolled_back" || state.stage == "rollback_failed") && owned {
         set_status_banner(state.rollback_reason);
+    }
+}
+
+/// True when another FolderFox instance answers from the shared instance file.
+fn another_instance_running() -> bool {
+    let Some(file) = crate::instance::info_file() else { return false };
+    let Ok(text) = std::fs::read_to_string(&file) else { return false };
+    let Ok(info) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    let Some(port) = info["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else { return false };
+    let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+/// Restores only FolderFox's own swapped files from `<name>.bak`. Any other
+/// `.bak` file in the folder belongs to the user and is never touched.
+fn restore_known_backups(kind: PackageKind, target: &Path) -> Vec<String> {
+    let mut errs = Vec::new();
+    match kind {
+        PackageKind::AppImage => {
+            let bak = sidecar_path(target, "bak");
+            if bak.exists()
+                && let Err(e) = std::fs::rename(&bak, target)
+            {
+                errs.push(format!("{}: {e}", bak.display()));
+            }
+        }
+        PackageKind::WindowsZip | PackageKind::LinuxTar => {
+            let Some(dir) = target.parent() else { return errs };
+            for name in kind.files() {
+                let dst = dir.join(name);
+                let bak = sidecar_path(&dst, "bak");
+                if bak.exists()
+                    && let Err(e) = std::fs::rename(&bak, &dst)
+                {
+                    errs.push(format!("{}: {e}", bak.display()));
+                }
+            }
+        }
+    }
+    errs
+}
+
+/// Called after GPUI finished initializing: the updated binary really runs, so
+/// the `.bak` backups and the staging folder may be removed.
+pub fn confirm_startup_ok() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let (kind, target) = install_target(&exe);
+    let mine = install_key(kind, &target);
+    let mut state = load_state();
+    if state.stage != "pending_verify" || !state_belongs_to(&state, &mine) {
+        return;
+    }
+    if let Some(dir) = target.parent() {
+        for name in kind.files() {
+            let _ = std::fs::remove_file(sidecar_path(&dir.join(name), "bak"));
+        }
+        let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
+    }
+    if kind == PackageKind::AppImage {
+        let _ = std::fs::remove_file(sidecar_path(&target, "bak"));
+    }
+    let ver = state.to_version.clone();
+    state.stage = "idle".into();
+    state.install = mine;
+    state.rollback_reason = None;
+    save_state(&state);
+    if !ver.is_empty() {
+        set_status_banner(Some(trf("FolderFox обновлён до v{}", &[&ver])));
     }
 }
 
@@ -650,7 +679,27 @@ fn install_target(exe: &Path) -> (PackageKind, PathBuf) {
         return (PackageKind::WindowsZip, exe.to_path_buf());
     }
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    linux_install_target(exe, var("APPIMAGE"), var("APPDIR"))
+    match validated_appimage_path_for(exe, var("APPIMAGE"), var("APPDIR")) {
+        Some(image) => (PackageKind::AppImage, image),
+        None => (PackageKind::LinuxTar, exe.to_path_buf()),
+    }
+}
+
+/// The `APPIMAGE` path when this process really runs from that image's mount
+/// (`APPDIR`), by the same rules as `install_target`.
+#[allow(dead_code)]
+pub(crate) fn validated_appimage_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    validated_appimage_path_for(&exe, var("APPIMAGE"), var("APPDIR"))
+}
+
+fn validated_appimage_path_for(exe: &Path, image: Option<PathBuf>, mount: Option<PathBuf>) -> Option<PathBuf> {
+    let (kind, target) = linux_install_target(exe, image, mount);
+    (kind == PackageKind::AppImage).then_some(target)
 }
 
 /// `APPIMAGE` counts only when `exe` runs from the folder that image is mounted
@@ -1549,9 +1598,11 @@ mod tests {
         let of = |mount: Option<&Path>| linux_install_target(&exe, Some(image.clone()), mount.map(Path::to_path_buf));
 
         assert_eq!(of(Some(&mount)), (PackageKind::AppImage, image.clone()));
+        assert_eq!(validated_appimage_path_for(&exe, Some(image.clone()), Some(mount.clone())), Some(image.clone()));
         // Inherited from another AppImage, or set by hand.
         let own = (PackageKind::LinuxTar, exe.clone());
         assert_eq!(of(Some(&other)), own);
+        assert_eq!(validated_appimage_path_for(&exe, Some(image.clone()), Some(other.clone())), None);
         assert_eq!(of(Some(Path::new("/"))), own);
         assert_eq!(of(None), own);
         assert_eq!(linux_install_target(&exe, None, Some(mount.clone())), own);
@@ -1572,6 +1623,30 @@ mod tests {
             std::os::unix::fs::symlink(&image, &link).unwrap();
             assert!(!is_replaceable(&link), "a link");
         }
+    }
+
+    #[test]
+    fn rollback_only_touches_folderfox_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("folderfox");
+        let notes = dir.path().join("notes.txt");
+        std::fs::write(&exe, b"NEW_EXE").unwrap();
+        std::fs::write(sidecar_path(&exe, "bak"), b"OLD_EXE").unwrap();
+        std::fs::write(&notes, b"user notes").unwrap();
+        std::fs::write(sidecar_path(&notes, "bak"), b"user backup").unwrap();
+        let unrelated = dir.path().join("other-program");
+        std::fs::write(&unrelated, b"OTHER_NEW").unwrap();
+        std::fs::write(sidecar_path(&unrelated, "bak"), b"OTHER_OLD").unwrap();
+
+        let errs = restore_known_backups(PackageKind::LinuxTar, &exe);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"OLD_EXE");
+        assert!(!sidecar_path(&exe, "bak").exists());
+        // User files and unrelated `.bak` files are left alone.
+        assert_eq!(std::fs::read(&notes).unwrap(), b"user notes");
+        assert_eq!(std::fs::read(sidecar_path(&notes, "bak")).unwrap(), b"user backup");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"OTHER_NEW");
+        assert_eq!(std::fs::read(sidecar_path(&unrelated, "bak")).unwrap(), b"OTHER_OLD");
     }
 
     #[test]

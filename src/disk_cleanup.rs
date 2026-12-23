@@ -496,7 +496,8 @@ fn is_junk_file(name: &str) -> bool {
     if lower == ".ds_store" {
         return true;
     }
-    matches!(lower.rsplit_once('.').map(|(_, ext)| ext), Some("tmp" | "bak" | "dmp"))
+    // `.bak` is not junk: users keep real backup files with that suffix.
+    matches!(lower.rsplit_once('.').map(|(_, ext)| ext), Some("tmp" | "dmp"))
 }
 
 fn is_temp_dir(path: &Path, lower: &str) -> bool {
@@ -511,15 +512,31 @@ fn is_temp_dir(path: &Path, lower: &str) -> bool {
     fs::canonicalize(path).is_ok_and(|p| p == tmp) && !crate::ops::is_protected_delete_target(path)
 }
 
+/// Checks a whole directory-name token sequence: "Opera Software" matches
+/// "opera", but "Operations" does not match "opera".
+fn component_matches_marker(component: &str, marker: &str) -> bool {
+    let tokens = |text: &str| -> Vec<String> {
+        text.to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let have = tokens(component);
+    let want = tokens(marker);
+    !want.is_empty() && have.windows(want.len()).any(|window| window == want.as_slice())
+}
+
 fn has_browser_ancestor(path: &Path) -> bool {
     const MARKERS: &[&str] = &[
         "google-chrome", "chromium", "chrome", "msedge", "microsoft-edge", "firefox", "mozilla", "opera", "brave",
         "vivaldi", "yandex", "user data", "profiles", "temporary internet files",
     ];
-    path.ancestors().skip(1).filter_map(|p| p.as_os_str().to_str()).any(|part| {
-        let lower = part.to_ascii_lowercase();
-        MARKERS.iter().any(|marker| lower.contains(marker))
-    })
+    path.ancestors()
+        .skip(1)
+        .filter_map(|p| p.file_name())
+        .filter_map(|name| name.to_str())
+        .any(|part| MARKERS.iter().any(|marker| component_matches_marker(part, marker)))
 }
 
 fn is_cache_dir(path: &Path, lower: &str) -> bool {
@@ -597,27 +614,29 @@ fn scan_junk(root: &Path, cancel: &AtomicBool) -> Vec<CleanupEntry> {
     out
 }
 
+#[cfg(not(windows))]
+fn leftover_bases_from(cache: Option<PathBuf>, _data: Option<PathBuf>) -> Vec<PathBuf> {
+    // ~/.local/share (XDG data) is never a leftover base: apps and scripts
+    // without a .desktop file keep real user data there, so a missing desktop
+    // entry does not make an arbitrary folder junk.
+    cache.into_iter().collect()
+}
+
+#[cfg(windows)]
 fn leftover_bases() -> Vec<PathBuf> {
     let mut bases = Vec::new();
-    #[cfg(windows)]
-    {
-        if let Some(d) = dirs::config_dir() {
-            bases.push(d);
-        }
-        if let Some(d) = dirs::data_local_dir() {
-            bases.push(d);
-        }
+    if let Some(d) = dirs::config_dir() {
+        bases.push(d);
     }
-    #[cfg(not(windows))]
-    {
-        if let Some(d) = dirs::cache_dir() {
-            bases.push(d);
-        }
-        if let Some(d) = dirs::data_dir() {
-            bases.push(d);
-        }
+    if let Some(d) = dirs::data_local_dir() {
+        bases.push(d);
     }
     bases
+}
+
+#[cfg(not(windows))]
+fn leftover_bases() -> Vec<PathBuf> {
+    leftover_bases_from(dirs::cache_dir(), dirs::data_dir())
 }
 
 fn normalize_app_name(name: &str) -> String {
@@ -1173,7 +1192,7 @@ mod tests {
         let items = scan_category(root, Category::Junk, &cancel);
         let paths: Vec<&PathBuf> = items.iter().map(|e| &e.path).collect();
         assert!(paths.contains(&&temp_file));
-        assert!(paths.contains(&&backup));
+        assert!(!paths.contains(&&backup), ".bak is a real user backup, not junk");
         assert!(paths.contains(&&crash));
         assert!(paths.contains(&&ds));
         assert!(paths.contains(&&thumbs));
@@ -1185,6 +1204,7 @@ mod tests {
                 || s.ends_with("Desktop.ini")
                 || s.ends_with("keep.txt")
                 || s.ends_with("ignored.tmp")
+                || s.ends_with("old.BAK")
         }));
         assert!(!paths.iter().any(|p| p.starts_with(root.join(".git"))));
         // Matched directories are reported as a whole with their size.
@@ -1194,6 +1214,44 @@ mod tests {
         let temp_entry = items.iter().find(|e| e.path == temp_dir).unwrap();
         assert!(temp_entry.is_dir);
         assert_eq!(temp_entry.size, 7);
+    }
+
+    #[test]
+    fn junk_never_flags_bak_operations_or_unknown_share_dirs() {
+        let dir = Sandbox::new();
+        let root = dir.0.path();
+        let notes = root.join("notes.bak");
+        fs::write(&notes, b"real backup").unwrap();
+        let operations_cache = root.join("Operations/Cache");
+        fs::create_dir_all(&operations_cache).unwrap();
+        fs::write(operations_cache.join("data_0"), b"keep").unwrap();
+        let share_app = root.join(".local/share/my-app");
+        fs::create_dir_all(&share_app).unwrap();
+        fs::write(share_app.join("settings.ini"), b"keep").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let junk = scan_category(root, Category::Junk, &cancel);
+        assert!(junk.is_empty(), "real user data must not be offered as junk: {junk:?}");
+
+        // An apparent Opera ancestor still matches cache folders, so the fix
+        // does not disable browser cache detection altogether.
+        let opera_cache = root.join("Opera Software/Opera Stable/Cache");
+        fs::create_dir_all(&opera_cache).unwrap();
+        fs::write(opera_cache.join("data_0"), b"cache").unwrap();
+        let junk = scan_category(root, Category::Junk, &cancel);
+        assert_eq!(junk.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![opera_cache]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn leftover_bases_never_include_xdg_data_share() {
+        let cache = PathBuf::from("/home/user/.cache");
+        let share = PathBuf::from("/home/user/.local/share");
+        let bases = leftover_bases_from(Some(cache.clone()), Some(share));
+        assert_eq!(bases, vec![cache]);
+        for base in leftover_bases() {
+            assert_ne!(Some(&base), dirs::data_dir().as_ref());
+        }
     }
 
     #[test]
