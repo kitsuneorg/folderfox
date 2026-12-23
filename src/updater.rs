@@ -757,6 +757,7 @@ fn signed_comment(data: &[u8], sig_text: &str, pubkey: &str) -> Result<String, S
 
 /// Downloads `url` and `url.minisig`. The caller checks them.
 pub fn download_pair(mirror: &str, url: &str, max_bytes: u64) -> Result<(Vec<u8>, String), String> {
+    crate::util::ensure_tls_provider();
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(300)))
@@ -1312,6 +1313,7 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
     if !force && is_metered_connection() {
         return CheckOutcome::SkippedMetered;
     }
+    crate::util::ensure_tls_provider();
     let api_url = build_api_url(mirror);
     let agent = ureq::Agent::config_builder()
         .https_only(true)
@@ -1472,6 +1474,7 @@ fn fetch_release_via_api(agent: &ureq::Agent, api_url: &str) -> Result<ReleaseIn
 /// `github.com/.../releases/latest` responds with 302 `Location: .../releases/tag/vX.Y.Z`
 /// without consuming GitHub REST API rate-limit quota.
 fn fetch_release_via_redirect(mirror: &str) -> Result<ReleaseInfo, String> {
+    crate::util::ensure_tls_provider();
     let url = apply_mirror(mirror, RELEASES_LATEST_WEB);
     let agent = ureq::Agent::config_builder()
         .https_only(true)

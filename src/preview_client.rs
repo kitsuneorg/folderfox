@@ -963,8 +963,18 @@ mod tests {
             }
             // Local dev runs: build so the binary next to the test exe cannot predate test hooks.
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("crates/folderfox-preview-worker/Cargo.toml");
+            let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
             let out = Command::new(cargo)
-                .args(["build", "-p", "folderfox-preview-worker", "--message-format=json"])
+                .arg("build")
+                .arg("--manifest-path")
+                .arg(&manifest)
+                .arg("--target-dir")
+                .arg(&target_dir)
+                .args(["--locked", "--message-format=json"])
                 .stderr(Stdio::inherit())
                 .output()
                 .expect("run cargo build");

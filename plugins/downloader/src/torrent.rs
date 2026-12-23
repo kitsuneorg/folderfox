@@ -118,6 +118,7 @@ fn link(program: &Path, data: &Path, proxy: &str) -> Result<Link, Stop> {
     cmd.arg(format!("--conf-path={}", conf.display())).current_dir(data);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = cmd.spawn()?;
+    crate::common::ensure_tls_provider();
     let client = ureq::Agent::config_builder()
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(10)))

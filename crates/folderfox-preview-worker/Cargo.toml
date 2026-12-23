@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "folderfox-preview-worker"
 version = "0.6.4"
@@ -14,23 +16,23 @@ stl_io = "0.11"
 tobj = "4"
 syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
-craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
 truck-stepio = "0.3"
 truck-meshalgo = { version = "0.4", default-features = false, features = ["analyzers", "filters", "tessellation"] }
-wordcraft-doc = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-doc", rev = "bdc7fc614bc86e0a6967605851a62e9bcc60d1a6" }
-wordcraft-docx = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-docx", rev = "bdc7fc614bc86e0a6967605851a62e9bcc60d1a6" }
-wordcraft-docbin = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-docbin", rev = "bdc7fc614bc86e0a6967605851a62e9bcc60d1a6" }
-wordcraft-formats = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-formats", rev = "bdc7fc614bc86e0a6967605851a62e9bcc60d1a6" }
-wordcraft-layout = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-layout", rev = "bdc7fc614bc86e0a6967605851a62e9bcc60d1a6" }
-wordcraft-render = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-render", rev = "bdc7fc614bc86e0a6967605851a62e9bcc60d1a6" }
-deckcraft-model = { git = "https://github.com/storytold/deckcraft", package = "deckcraft-model", rev = "d35f2a87829daacc876cc76e3a057bbd02030a21" }
-deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", package = "deckcraft-pptx", rev = "d35f2a87829daacc876cc76e3a057bbd02030a21" }
-deckcraft-ppt = { git = "https://github.com/storytold/deckcraft", package = "deckcraft-ppt", rev = "d35f2a87829daacc876cc76e3a057bbd02030a21" }
-deckcraft-render = { git = "https://github.com/storytold/deckcraft", package = "deckcraft-render", rev = "d35f2a87829daacc876cc76e3a057bbd02030a21" }
-figcraft-doc = { git = "https://github.com/storytold/figcraft", package = "figcraft-doc", rev = "330aaeebdb3591edabc9ff969df481adb8a878df" }
-figcraft-format = { git = "https://github.com/storytold/figcraft", package = "figcraft-format", rev = "330aaeebdb3591edabc9ff969df481adb8a878df" }
-figcraft-render = { git = "https://github.com/storytold/figcraft", package = "figcraft-render", rev = "330aaeebdb3591edabc9ff969df481adb8a878df" }
-figcraft-geom = { git = "https://github.com/storytold/figcraft", package = "figcraft-geom", rev = "330aaeebdb3591edabc9ff969df481adb8a878df" }
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-doc", rev = "ced7afaff157ba4f6e516fec3a3fc3f765fac771" }
+wordcraft-docx = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-docx", rev = "ced7afaff157ba4f6e516fec3a3fc3f765fac771" }
+wordcraft-docbin = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-docbin", rev = "ced7afaff157ba4f6e516fec3a3fc3f765fac771" }
+wordcraft-formats = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-formats", rev = "ced7afaff157ba4f6e516fec3a3fc3f765fac771" }
+wordcraft-layout = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-layout", rev = "ced7afaff157ba4f6e516fec3a3fc3f765fac771" }
+wordcraft-render = { git = "https://github.com/storytold/wordcraft", package = "wordcraft-render", rev = "ced7afaff157ba4f6e516fec3a3fc3f765fac771" }
+deckcraft-model = { git = "https://github.com/storytold/deckcraft", package = "deckcraft-model", rev = "e26adcac8c633d4c84476c1c86a93edc62b5c6d6" }
+deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", package = "deckcraft-pptx", rev = "e26adcac8c633d4c84476c1c86a93edc62b5c6d6" }
+deckcraft-ppt = { git = "https://github.com/storytold/deckcraft", package = "deckcraft-ppt", rev = "e26adcac8c633d4c84476c1c86a93edc62b5c6d6" }
+deckcraft-render = { git = "https://github.com/storytold/deckcraft", package = "deckcraft-render", rev = "e26adcac8c633d4c84476c1c86a93edc62b5c6d6" }
+figcraft-doc = { git = "https://github.com/storytold/figcraft", package = "figcraft-doc", rev = "8a5c462f8bdc80a5356182d29219079750101aa1" }
+figcraft-format = { git = "https://github.com/storytold/figcraft", package = "figcraft-format", rev = "8a5c462f8bdc80a5356182d29219079750101aa1" }
+figcraft-render = { git = "https://github.com/storytold/figcraft", package = "figcraft-render", rev = "8a5c462f8bdc80a5356182d29219079750101aa1" }
+figcraft-geom = { git = "https://github.com/storytold/figcraft", package = "figcraft-geom", rev = "8a5c462f8bdc80a5356182d29219079750101aa1" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -40,3 +42,18 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
+# unwind: STEP tessellation (truck) may panic on odd geometry; caught per shell.
+panic = "unwind"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

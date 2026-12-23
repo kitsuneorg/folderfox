@@ -10,7 +10,8 @@ publish = false
 folderfox-plugin = { path = "../../crates/folderfox-plugin" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-ureq = { version = "3", default-features = false, features = ["rustls", "json", "gzip", "socks-proxy"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "gzip", "socks-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.11"
 base64 = "0.22"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }

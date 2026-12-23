@@ -115,6 +115,7 @@ fn cache_path() -> Option<PathBuf> {
 }
 
 fn agent() -> ureq::Agent {
+    crate::util::ensure_tls_provider();
     ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .max_redirects(0)

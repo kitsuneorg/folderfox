@@ -45,9 +45,14 @@ jobs:
         with:
           shared-key: "test-${{ matrix.os }}"
           cache-on-failure: true
+          workspaces: |
+            .
+            crates/folderfox-preview-worker -> target
       - uses: taiki-e/install-action@nextest
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked
+      - name: Clippy (preview worker)
+        run: cargo clippy --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target --all-targets --locked
       # Separate steps, so the step that fails or hangs shows in the run.
       - name: Build tests
         run: cargo nextest run --workspace --locked --no-run
@@ -56,7 +61,7 @@ jobs:
         id: worker
         shell: bash
         run: |
-          cargo build -p folderfox-preview-worker --locked
+          cargo build --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target --locked
           if [ "${RUNNER_OS}" = "Windows" ]; then
             echo "path=${GITHUB_WORKSPACE}/target/debug/folderfox-preview-worker.exe" >> "${GITHUB_OUTPUT}"
           else
@@ -67,6 +72,9 @@ jobs:
         env:
           FOLDERFOX_PREBUILT_WORKER: ${{ steps.worker.outputs.path }}
         run: cargo nextest run --profile ci --workspace --locked
+      - name: Test (preview worker)
+        timeout-minutes: 15
+        run: cargo nextest run --profile ci --config-file .config/nextest.toml --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target --locked
       - name: Doc tests
         timeout-minutes: 10
         run: cargo test --doc --workspace --locked
@@ -75,3 +83,6 @@ jobs:
       - name: Release check
         if: runner.os == 'Linux'
         run: cargo check --workspace --release --locked
+      - name: Release check (preview worker)
+        if: runner.os == 'Linux'
+        run: cargo check --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target --release --locked

@@ -1,6 +1,10 @@
 //! Self-signed TLS 1.3/1.2 identity and certificate fingerprint verification
 //! for LocalSend Protocol v2.
 
+// rustls 0.23.49 deprecates ring's provider and builder() over missing
+// post-quantum support; ring keeps aws-lc-rs out of the build.
+#![allow(deprecated)]
+
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};

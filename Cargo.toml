@@ -9,12 +9,14 @@ members = [
     "crates/folderfox-cloud",
     "crates/folderfox-localsend",
     "crates/folderfox-preview-protocol",
-    "crates/folderfox-preview-worker",
     "crates/folderfox-setup",
     "crates/folderfox-plugin",
     "plugins/downloader",
     "plugins/semantic",
 ]
+# Standalone workspace: `deckcraft` -> `craft-i18n` pins `icu_locale_core ~2.3`,
+# while `gpui-kit 1.1` -> `gpui-fast` requires `icu_locale_core ^2.4`.
+exclude = ["crates/folderfox-preview-worker"]
 
 [package]
 name = "folderfox"
@@ -36,26 +38,26 @@ path = "src/bin/folderfox_look.rs"
 folderfox-core = { path = "crates/folderfox-core" }
 folderfox-archive = { path = "crates/folderfox-archive" }
 folderfox-cloud = { path = "crates/folderfox-cloud" }
-craft-xlsx = { git = "https://github.com/storytold/craft-libs", package = "craft-xlsx", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-xlsx = { git = "https://github.com/storytold/craft-libs", package = "craft-xlsx", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["test-support"] }
 # Format conversion backend (src/convert_craft.rs).
-craft-wordmodel = { git = "https://github.com/storytold/craft-libs", package = "craft-wordmodel", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-docx = { git = "https://github.com/storytold/craft-libs", package = "craft-docx", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-markdown = { git = "https://github.com/storytold/craft-libs", package = "craft-markdown", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-html = { git = "https://github.com/storytold/craft-libs", package = "craft-html", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9", features = ["flow"] }
-craft-rtf = { git = "https://github.com/storytold/craft-libs", package = "craft-rtf", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9", features = ["doc"] }
-craft-odf = { git = "https://github.com/storytold/craft-libs", package = "craft-odf", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9", features = ["text"] }
-craft-doc-binary = { git = "https://github.com/storytold/craft-libs", package = "craft-doc-binary", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-epub = { git = "https://github.com/storytold/craft-libs", package = "craft-epub", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-ods = { git = "https://github.com/storytold/craft-libs", package = "craft-ods", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-xls = { git = "https://github.com/storytold/craft-libs", package = "craft-xls", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-csv = { git = "https://github.com/storytold/craft-libs", package = "craft-csv", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
-craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft-heif", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9", features = ["metadata"] }
-craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "a9949872bd91ecf6bcec4e86339e3f50ad007fb9" }
+craft-wordmodel = { git = "https://github.com/storytold/craft-libs", package = "craft-wordmodel", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-docx = { git = "https://github.com/storytold/craft-libs", package = "craft-docx", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-markdown = { git = "https://github.com/storytold/craft-libs", package = "craft-markdown", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-html = { git = "https://github.com/storytold/craft-libs", package = "craft-html", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["flow"] }
+craft-rtf = { git = "https://github.com/storytold/craft-libs", package = "craft-rtf", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["doc"] }
+craft-odf = { git = "https://github.com/storytold/craft-libs", package = "craft-odf", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["text"] }
+craft-doc-binary = { git = "https://github.com/storytold/craft-libs", package = "craft-doc-binary", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-epub = { git = "https://github.com/storytold/craft-libs", package = "craft-epub", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-ods = { git = "https://github.com/storytold/craft-libs", package = "craft-ods", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-xls = { git = "https://github.com/storytold/craft-libs", package = "craft-xls", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-csv = { git = "https://github.com/storytold/craft-libs", package = "craft-csv", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
+craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft-heif", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["metadata"] }
+craft-psd = { git = "https://github.com/storytold/craft-libs", package = "craft-psd", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec" }
 folderfox-localsend = { path = "crates/folderfox-localsend" }
 folderfox-preview-protocol = { path = "crates/folderfox-preview-protocol" }
 folderfox-plugin = { path = "crates/folderfox-plugin" }
 libloading = "0.9"
-gpui-kit = "0.13.0"
+gpui-kit = "1.1.0"
 notify = "9"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -77,10 +79,11 @@ hayro-jpeg2000 = "0.6"
 avif-parse = "2.1"
 ravif = { version = "0.13", default-features = false, features = ["threading"] }
 libwebp-sys = "0.14"
-moxcms = "0.8"
+moxcms = "0.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
-ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 minisign-verify = "0.3"
 # Linux self-update: reads the signed .tar.gz release package in memory.
 tar = "0.4.46"
@@ -117,7 +120,7 @@ tempfile = "3"
 base64 = "0.22"
 blake2 = "0.11"
 ed25519-dalek = "3"
-gpui = { package = "gpui-pre", version = "0.3.16", default-features = false, features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

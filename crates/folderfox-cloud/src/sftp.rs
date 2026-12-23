@@ -338,12 +338,11 @@ async fn log_in(to: Login<'_>, via: Option<&client::Handle<Handler>>) -> Result<
     if let Some(keys) = preferred_algorithms(&known_hosts::recorded_types(&known, &host, port)) {
         preferred.key = std::borrow::Cow::Owned(keys);
     }
-    let config = Arc::new(client::Config {
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        preferred,
-        ..Default::default()
-    });
+    let mut cfg = client::Config::default();
+    cfg.keepalive_interval = Some(Duration::from_secs(30));
+    cfg.keepalive_max = 3;
+    cfg.preferred = preferred;
+    let config = Arc::new(cfg);
     let late = || format!("SFTP: {host}:{port}: время ожидания подключения истекло");
     // The 20 s limit covers the TCP connect only: the trust prompt inside the
     // handshake can legitimately wait much longer.
@@ -864,7 +863,9 @@ mod tests {
     async fn serve(seed: u8, inner: Option<u16>, log: Arc<Mutex<Vec<String>>>) -> u16 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let config = Arc::new(russh::server::Config { keys: vec![key(seed)], ..Default::default() });
+        let mut server_cfg = russh::server::Config::default();
+        server_cfg.keys = vec![key(seed)];
+        let config = Arc::new(server_cfg);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let server = Server { inner, log: log.clone(), channel: None };

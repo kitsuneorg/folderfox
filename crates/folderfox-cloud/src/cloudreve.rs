@@ -45,6 +45,7 @@ fn v4_cache() -> &'static Mutex<HashMap<String, bool>> {
 
 /// Short-timeout agent for API calls; transfers use `transfer_agent`.
 fn api_agent() -> ureq::Agent {
+    crate::ensure_tls_provider();
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
@@ -52,6 +53,7 @@ fn api_agent() -> ureq::Agent {
 }
 
 fn transfer_agent() -> ureq::Agent {
+    crate::ensure_tls_provider();
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(120)))

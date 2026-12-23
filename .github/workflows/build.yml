@@ -19,6 +19,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "release-windows"
+          workspaces: |
+            .
+            crates/folderfox-preview-worker -> target
       - name: Check tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -33,7 +36,9 @@ jobs:
         shell: bash
         run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
       - name: Build
-        run: cargo build --release --locked -p folderfox -p folderfox-preview-worker -p folderfox-dialog
+        run: cargo build --release --locked -p folderfox -p folderfox-dialog
+      - name: Build preview worker
+        run: cargo build --release --locked --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target
       - uses: actions/upload-artifact@v7
         id: unsigned-binaries
         with:
@@ -162,6 +167,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "release-windows-arm64"
+          workspaces: |
+            .
+            crates/folderfox-preview-worker -> target
       - name: Check tag matches Cargo.toml version
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -176,7 +184,9 @@ jobs:
         shell: bash
         run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
       - name: Build
-        run: cargo build --release --locked -p folderfox -p folderfox-preview-worker -p folderfox-dialog
+        run: cargo build --release --locked -p folderfox -p folderfox-dialog
+      - name: Build preview worker
+        run: cargo build --release --locked --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target
       - uses: actions/upload-artifact@v7
         id: unsigned-binaries
         with:
@@ -243,8 +253,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "release-linux"
+          workspaces: |
+            .
+            crates/folderfox-preview-worker -> target
       - name: Build
-        run: cargo build --release --locked -p folderfox -p folderfox-preview-worker
+        run: cargo build --release --locked -p folderfox
+      - name: Build preview worker
+        run: cargo build --release --locked --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target
       - name: Package
         run: |
           ref="${GITHUB_REF_NAME//\//-}"
@@ -304,8 +319,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: "release-linux-arm64"
+          workspaces: |
+            .
+            crates/folderfox-preview-worker -> target
       - name: Build
-        run: cargo build --release --locked -p folderfox -p folderfox-preview-worker
+        run: cargo build --release --locked -p folderfox
+      - name: Build preview worker
+        run: cargo build --release --locked --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target
       - name: Package
         run: |
           ref="${GITHUB_REF_NAME//\//-}"

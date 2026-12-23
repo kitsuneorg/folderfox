@@ -165,6 +165,7 @@ enum Body<'a> {
 fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
         ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)

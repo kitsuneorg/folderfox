@@ -45,7 +45,9 @@ fn parse_target(endpoint: &str) -> Target {
     Target { addr, host, tls }
 }
 
+#[allow(deprecated)] // ring is required to keep aws-lc-rs out of the build
 fn tls_connector() -> RustlsConnector {
+    crate::ensure_tls_provider();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let cfg = rustls::ClientConfig::builder()
         .with_root_certificates(roots)

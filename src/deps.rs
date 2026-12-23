@@ -273,6 +273,7 @@ pub fn remove(dep: &Dep) -> Result<(), String> {
 }
 
 fn agent() -> ureq::Agent {
+    crate::util::ensure_tls_provider();
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))

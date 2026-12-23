@@ -139,6 +139,7 @@ fn transfer_agent(p: &CloudProfile) -> ureq::Agent {
 }
 
 fn build_agent(p: &CloudProfile, global: Option<std::time::Duration>) -> ureq::Agent {
+    crate::ensure_tls_provider();
     let tls = ureq::tls::TlsConfig::builder()
         .disable_verification(p.insecure_tls)
         .build();

@@ -28,6 +28,7 @@ pub struct EmbedRuntime {
 
 impl EmbedRuntime {
     pub fn new() -> Self {
+        models::ensure_tls_provider();
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(Duration::from_secs(30)))

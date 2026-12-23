@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static TLS_ONCE: std::sync::Once = std::sync::Once::new();
+
+/// Installs the ring CryptoProvider for rustls. `ureq` is built with
+/// `rustls-no-provider`, so its agents use this process-wide default.
+#[allow(deprecated)] // ring is required to keep aws-lc-rs out of the build
+pub fn ensure_tls_provider() {
+    TLS_ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
 
 /// `<config>/FolderFox` (or portable folder / `FOLDERFOX_CONFIG_DIR` override).
 pub fn config_dir() -> Option<PathBuf> {

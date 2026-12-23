@@ -12,7 +12,7 @@ name = "folderfox-setup"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = "0.13.0"
+gpui-kit = "1.1.0"
 # Same build as the main crate's (already in the tree): the embedded payload is a zip.
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 

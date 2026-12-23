@@ -147,6 +147,7 @@ impl Drop for Seat<'_> {
 }
 
 pub fn client(proxy: &str) -> Result<ureq::Agent, String> {
+    crate::common::ensure_tls_provider();
     let mut config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         // Followed here: cookies must not go to another host.

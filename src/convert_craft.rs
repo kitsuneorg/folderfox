@@ -857,7 +857,8 @@ fn write_xlsx(sheets: &[Sheet]) -> Result<Vec<u8>, String> {
     }
     let sheet_args: Vec<(&str, &str)> = names.iter().map(String::as_str).zip(bodies.iter().map(String::as_str)).collect();
     let string_args: Vec<&str> = strings.iter().map(String::as_str).collect();
-    let bytes = craft_xlsx::testing::workbook(&sheet_args, &string_args);
+    let bytes = craft_xlsx::testing::workbook(&sheet_args, &string_args)
+        .map_err(|e| format!("{}: {e}", tr("Не удалось создать XLSX")))?;
     if bytes.is_empty() { Err(tr("Не удалось создать XLSX").to_string()) } else { Ok(bytes) }
 }
 

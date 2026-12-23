@@ -22,6 +22,7 @@ fn auth_header(p: &CloudProfile) -> Option<String> {
 /// Agent for WebDAV verbs (`PROPFIND`, `MKCOL`, `MOVE`), which ureq refuses
 /// unless non-standard methods are allowed.
 fn dav_agent() -> ureq::Agent {
+    crate::ensure_tls_provider();
     ureq::Agent::config_builder()
         .max_redirects(0)
         .allow_non_standard_methods(true)
@@ -32,6 +33,7 @@ fn dav_agent() -> ureq::Agent {
 
 /// Agent for file bodies: no overall deadline, but a dead server is noticed.
 fn transfer_agent() -> ureq::Agent {
+    crate::ensure_tls_provider();
     ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_connect(Some(std::time::Duration::from_secs(15)))

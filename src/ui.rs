@@ -522,6 +522,31 @@ fn resize_dialog_overlay(
     root
 }
 
+/// Paints the resize handles above the dialog they belong to. A separate
+/// component because `layer_priority` only knows the dialog's layer while the
+/// dialog's content is being laid out, not while the dialog is being built.
+#[derive(IntoElement)]
+struct ResizeOverlay {
+    state: Rc<ResizeState>,
+    viewport: Size<Pixels>,
+    surface: Bounds<Pixels>,
+}
+
+impl RenderOnce for ResizeOverlay {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        // Idle handles stay below the dialog's own popups; the drag shield
+        // covers them.
+        let priority = if self.state.drag.borrow().is_some() {
+            gpui_kit::base::POPUP_PRIORITY + 1
+        } else {
+            50
+        };
+        let overlay = resize_dialog_overlay(self.state, self.viewport, self.surface);
+        deferred(anchored().position(point(px(0.), px(0.))).child(overlay))
+            .with_priority(gpui_kit::base::layer_priority(priority))
+    }
+}
+
 fn decorate_resizable_dialog(
     dialog: gpui_kit::component::dialog::Dialog,
     state: Rc<ResizeState>,
@@ -549,19 +574,10 @@ fn decorate_resizable_dialog(
     let top = paddings.top + view_size.height / 2. - height / 2.;
     let surface = Bounds::new(point(left, top), size(width, height));
 
-    let priority = if state.drag.borrow().is_some() {
-        gpui_kit::base::POPUP_PRIORITY + 1
-    } else {
-        50
-    };
-    let overlay = resize_dialog_overlay(state.clone(), viewport, surface);
-
     dialog
         .w(width)
         .h(height)
-        .child(
-            deferred(anchored().position(point(px(0.), px(0.))).child(overlay)).with_priority(priority),
-        )
+        .child(ResizeOverlay { state, viewport, surface })
 }
 
 impl CenteredDialog for Window {
@@ -790,5 +806,66 @@ mod tests {
         let reset = cx.debug_bounds("dialog-0").expect("dialog surface after reset");
         assert_eq!(reset.size, size(px(600.), px(500.)));
         assert_eq!(reset.origin, before.origin);
+    }
+
+    /// The outer half of a handle lies over the backdrop, which closes the
+    /// dialog when clicked: the handle must be painted above it, also in a
+    /// dialog opened over another one.
+    #[::gpui::test]
+    fn clicking_a_resize_handle_keeps_the_dialog_open(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| DialogHost);
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        cx.run_until_parked();
+
+        // The second dialog is smaller, so its handles lie over the first.
+        for (surface, initial) in [("dialog-0", size(px(800.), px(700.))), ("dialog-1", size(px(600.), px(500.)))] {
+            let spec = ResizableSpec::new(initial, size(px(400.), px(300.)));
+            let id = cx.update(|window, cx| {
+                window.open_resizable_centered(cx, spec, |dialog, _, _| dialog.title("Handle test"))
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+
+            let b = cx.debug_bounds(surface).expect("dialog surface is drawn");
+            assert_eq!(b.size, initial, "{surface} {id:?}");
+            let (mid, out) = (b.center(), s(2.));
+            let sides = [point(b.left() - out, mid.y), point(b.right() + out, mid.y)];
+            let rest = [
+                point(mid.x, b.top() - out),
+                point(mid.x, b.bottom() + out),
+                point(b.left() - out, b.top() - out),
+                point(b.right() + out, b.top() - out),
+                point(b.left() - out, b.bottom() + out),
+                point(b.right() + out, b.bottom() + out),
+            ];
+            // The UI kit moves a stacked dialog down a little, which the handles
+            // do not follow: only its side handles are where its edges are.
+            let rest = if surface == "dialog-0" { &rest[..] } else { &[] };
+            for &at in sides.iter().chain(rest) {
+                cx.simulate_click(at, Modifiers::default());
+                cx.run_until_parked();
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let after = cx.debug_bounds(surface);
+                assert_eq!(after, Some(b), "{surface} after a click at {at:?}");
+            }
+        }
+
+        // Past the handles the backdrop still closes the dialogs, top first.
+        for left_open in [true, false] {
+            cx.simulate_click(point(px(20.), px(450.)), Modifiers::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(cx.update(|window, cx| window.has_active_dialog(cx)), left_open);
+        }
     }
 }

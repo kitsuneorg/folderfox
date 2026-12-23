@@ -10,11 +10,11 @@ string_slice = "warn"
 
 [dependencies]
 rarchive = "0.1"
-hadris-iso = { version = "3.0.0-rc.3", default-features = false, features = ["std", "sync"] }
-hadris-udf = { version = "3.0.0-rc.3", default-features = false, features = ["std", "sync"] }
-hadris-fs = "3.0.0-rc.3"
-hadris-io = "3.0.0-rc.3"
-hadris-storage = "3.0.0-rc.3"
+hadris-iso = { version = "3.0.0-rc.5", default-features = false, features = ["std", "sync"] }
+hadris-udf = { version = "3.0.0-rc.5", default-features = false, features = ["std", "sync"] }
+hadris-fs = "3.0.0-rc.5"
+hadris-io = "3.0.0-rc.5"
+hadris-storage = "3.0.0-rc.5"
 crc32fast = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate", "aes-crypto", "lzma"] }

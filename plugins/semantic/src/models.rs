@@ -227,6 +227,14 @@ impl VerifiedCache {
     }
 }
 
+#[allow(deprecated)] // ring is required to keep aws-lc-rs out of the build
+pub(crate) fn ensure_tls_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// Ensures both the `llama.cpp` server binary and the EmbeddingGemma 2 GGUF
 /// model files exist and match their pinned SHA-256 digests.
 pub fn ensure_assets(
@@ -239,6 +247,7 @@ pub fn ensure_assets(
     fs::create_dir_all(cfg.runtime_dir()).map_err(|e| e.to_string())?;
 
     // Large downloads may take minutes, but a stalled read fails after 60 s.
+    ensure_tls_provider();
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(20)))
