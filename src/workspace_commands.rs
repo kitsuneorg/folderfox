@@ -50,7 +50,8 @@ pub(super) fn tidy_jobs(center: bool) -> (bool, usize, u64) {
     let mut jobs = ops::JOBS.lock().unwrap_or_else(|e| e.into_inner());
     if !center {
         jobs.retain(|j| {
-            let ok = j.error.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+            let ok = j.error.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+                && j.warnings.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
             let expired = j
                 .finished_at
                 .lock()
@@ -1046,6 +1047,7 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
     let speed = job_speed(job, done, job.paused.load(Relaxed) || job.queued.load(Relaxed) || finished);
     let eta = if speed > 0. && total > done { ((total - done) as f64 / speed) as u64 } else { 0 };
     let error = job.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let warnings = job.warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let paused = job.paused.load(Relaxed);
     let queued = job.queued.load(Relaxed);
     let title = job.title.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1088,7 +1090,13 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
             "{} → {} · проверка копии · {} из {}{}",
             &[&verb, &place, &fs::format_size(checked), &fs::format_size(to_check), &if paused { tr(" · пауза") } else { "" }],
         ),
-        (None, true, _) => trf("{} → {}: готово", &[&verb, &place]),
+        (None, true, _) => match warnings.first() {
+            Some(first) => trf(
+                "{} → {}: готово, предупреждений: {}. {}",
+                &[&verb, &place, &warnings.len(), &crate::i18n::say(first)],
+            ),
+            None => trf("{} → {}: готово", &[&verb, &place]),
+        },
         (None, false, true) if job.kind == ops::JobKind::Plugin => trf("{}: в очереди", &[&verb]),
         (None, false, false) if job.kind == ops::JobKind::Plugin => {
             let size = match (done, total) {

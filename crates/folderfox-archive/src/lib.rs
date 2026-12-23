@@ -200,6 +200,8 @@ pub trait Observer: Sync {
     fn bytes(&self, _n: u64) {}
     /// An entry was written completely.
     fn file_done(&self) {}
+    /// Something the user should know that does not stop the work: "path: what".
+    fn warning(&self, _message: &str) {}
 }
 
 /// An [`Observer`] that never cancels and ignores progress.

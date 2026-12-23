@@ -8062,6 +8062,7 @@ fn open_window_tabs(tabs: Vec<TabSpec>, cx: &mut App) {
 
 fn open_workspace(tabs: Option<Vec<TabSpec>>, cx: &mut App) {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::cancel_quit_wait();
     let options = window_options(cx);
     OPENING.fetch_add(1, Relaxed);
     let opened = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::build(tabs, window, cx)));
@@ -8084,6 +8085,7 @@ fn open_workspace(tabs: Option<Vec<TabSpec>>, cx: &mut App) {
 /// Opens resolved request targets, or brings the window forward when a plain
 /// second launch handed over nothing usable.
 fn present_request_specs(specs: Vec<TabSpec>, in_window: bool, cx: &mut App) {
+    crate::cancel_quit_wait();
     let main = Mains::latest(cx);
     if specs.is_empty() {
         // A plain second launch just brings the window forward.
@@ -8248,6 +8250,7 @@ pub fn api_state(cx: &mut App) -> serde_json::Value {
 }
 
 fn apply_api_open(spec: TabSpec, new_tab: bool, cx: &mut App) {
+    crate::cancel_quit_wait();
     if let Some((handle, ws)) = Mains::latest(cx) {
         let _ = handle.update(cx, move |_, window, cx| {
             let _ = ws.update(cx, |ws, cx| {

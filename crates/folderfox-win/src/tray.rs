@@ -33,9 +33,11 @@ pub enum TrayEvent {
 }
 
 type TrayHandler = Box<dyn Fn(TrayEvent) + Send>;
+type ShownHandler = Box<dyn Fn() + Send>;
 
 static TRAY_HWND: OnceLock<Mutex<isize>> = OnceLock::new();
 static HANDLER: OnceLock<Mutex<Option<TrayHandler>>> = OnceLock::new();
+static SHOWN: Mutex<Option<ShownHandler>> = Mutex::new(None);
 
 /// "Open", "Quit" in the language of the program.
 static LABELS: OnceLock<Mutex<[String; 2]>> = OnceLock::new();
@@ -46,8 +48,11 @@ pub fn set_labels(open: &str, quit: &str) {
     *cell.lock().unwrap_or_else(|e| e.into_inner()) = [open.to_string(), quit.to_string()];
 }
 
-/// Shows the FolderFox tray icon (idempotent).
-pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static) {
+/// Shows the FolderFox tray icon (idempotent). `on_shown` runs each time the
+/// taskbar has accepted the icon (again after Explorer restarts), and never
+/// when it could not be added.
+pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static, on_shown: impl Fn() + Send + 'static) {
+    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_shown));
     let h_cell = HANDLER.get_or_init(|| Mutex::new(None));
     *h_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_event));
 
@@ -89,7 +94,7 @@ pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static) {
             std::sync::atomic::Ordering::Relaxed,
         );
         let nid = build_tray_nid(hwnd, hinst);
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        add_icon(&nid);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -122,6 +127,15 @@ fn emit(ev: TrayEvent) {
     }
 }
 
+/// Adds the icon and reports it once the taskbar has taken it.
+unsafe fn add_icon(nid: &NOTIFYICONDATAW) {
+    if unsafe { Shell_NotifyIconW(NIM_ADD, nid) }.as_bool()
+        && let Some(f) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        f();
+    }
+}
+
 unsafe fn build_tray_nid(hwnd: HWND, hinst: windows::Win32::Foundation::HMODULE) -> NOTIFYICONDATAW {
     // build.rs embeds the app icon at resource ID 1 (`MAKEINTRESOURCEW(1)`).
     let icon = unsafe {
@@ -151,7 +165,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let nid = build_tray_nid(hwnd, hinst);
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            add_icon(&nid);
         }
         return LRESULT(0);
     }

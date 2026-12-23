@@ -25,6 +25,10 @@
 //!   is written as `<appimage>.new`, probed, swapped in, probed again and
 //!   restored from `<appimage>.bak` if that fails. The `.bak` files and the
 //!   stage folder are removed once the new version starts cleanly.
+//! - The first window launch after a swap records its PID; when it ends without
+//!   reaching `confirm_startup_ok`, the next window launch restores the `.bak`
+//!   files and starts the restored version. Service modes (`--api`, `--portal`,
+//!   ...) take no part in this: they never confirm a start.
 //! - Where FolderFox cannot replace its own files (Program Files without
 //!   elevation, read-only folders, system packages) it only reports the new
 //!   version.
@@ -91,6 +95,10 @@ struct UpdateState {
     /// `confirm_startup_ok()`.
     #[serde(default)]
     verify_attempted: bool,
+    /// The process that made this attempt: while it is alive the attempt is
+    /// still under way, not crashed.
+    #[serde(default)]
+    verify_pid: Option<u32>,
     /// A version rolled back after failing to start; skipped when checking.
     #[serde(default)]
     failed_version: String,
@@ -129,6 +137,66 @@ fn state_belongs_to(state: &UpdateState, key: &str) -> bool {
     state.install.is_empty() || state.install == key
 }
 
+/// First arguments of the modes that pass `startup_guard` but never open the
+/// main window, so they never reach `confirm_startup_ok()`.
+const SERVICE_MODES: &[&str] = &[
+    "--api",
+    "--look",
+    "--open-with-folder",
+    "--pick",
+    "--pick-pipe",
+    "--portal",
+    "--restore-default",
+    "--set-default",
+];
+
+/// Whether `first_arg` starts a service mode instead of the main window.
+fn is_service_mode(first_arg: Option<&std::ffi::OsStr>) -> bool {
+    first_arg.and_then(|a| a.to_str()).is_some_and(|a| SERVICE_MODES.contains(&a))
+}
+
+/// Whether a process with this ID exists. An unclear answer counts as alive:
+/// it only puts a rollback off, while a wrong "dead" would undo a good update.
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    // 0 and negative values address process groups.
+    let Some(id) = libc::pid_t::try_from(pid).ok().filter(|id| *id > 0) else { return false };
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(id, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    }
+    // A zombie has ended, only its parent has not collected it yet.
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some((_, rest)) = stat.rsplit_once(')')
+    {
+        return !matches!(rest.trim_start().chars().next(), Some('Z' | 'X'));
+    }
+    true
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: plain calls; the handle is closed before returning.
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(process) => {
+                // Signaled once the process has ended, even while others hold it open.
+                let ended = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+                let _ = CloseHandle(process);
+                !ended
+            }
+            // No such process; anything else (access denied) means there is one.
+            Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingVerifyAction {
     Ignore,
@@ -136,15 +204,51 @@ enum PendingVerifyAction {
     RollBack,
 }
 
-fn pending_verify_action(state: &UpdateState, owned: bool) -> PendingVerifyAction {
-    if !owned {
+/// What a launch as process `me` does about an update that has not been
+/// confirmed yet.
+fn pending_verify_action(
+    state: &UpdateState,
+    owned: bool,
+    service_mode: bool,
+    me: u32,
+    alive: &dyn Fn(u32) -> bool,
+) -> PendingVerifyAction {
+    if !owned || service_mode {
         return PendingVerifyAction::Ignore;
     }
-    if state.verify_attempted {
-        PendingVerifyAction::RollBack
-    } else {
-        PendingVerifyAction::RecordAttempt
+    match state.verify_pid.filter(|_| state.verify_attempted) {
+        // Another launch is still starting (such as a quick double click).
+        Some(pid) if pid != me && alive(pid) => PendingVerifyAction::Ignore,
+        // Our own ID was recorded by an earlier process that had it before us.
+        Some(_) => PendingVerifyAction::RollBack,
+        // No attempt, or nothing that proves it crashed.
+        None => PendingVerifyAction::RecordAttempt,
     }
+}
+
+/// Applies `pending_verify_action` to `state` and the files of `target`; the
+/// caller saves the state unless the action is `Ignore`.
+fn track_pending_verify(
+    kind: PackageKind,
+    target: &Path,
+    state: &mut UpdateState,
+    owned: bool,
+    service_mode: bool,
+    me: u32,
+    alive: &dyn Fn(u32) -> bool,
+) -> PendingVerifyAction {
+    let action = pending_verify_action(state, owned, service_mode, me, alive);
+    match action {
+        PendingVerifyAction::Ignore => {}
+        PendingVerifyAction::RecordAttempt => {
+            state.verify_attempted = true;
+            state.verify_pid = Some(me);
+        }
+        PendingVerifyAction::RollBack => {
+            rollback_failed_start(kind, target, state);
+        }
+    }
+    action
 }
 
 fn version_failed_before(state: &UpdateState, version: &str) -> bool {
@@ -187,19 +291,30 @@ pub fn status_notice() -> Option<String> {
     status_cell().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Starts `target` with the arguments of this process; true when it runs.
+fn hand_off_to(target: &Path) -> bool {
+    std::process::Command::new(target).args(std::env::args_os().skip(1)).spawn().is_ok()
+}
+
 /// Runs BEFORE GPUI starts on every process launch.
 /// - Handles `--verify-update`: exits immediately with code 0 (proves OS/AV allowed the new binary to execute).
 /// - If a verified package is staged, installs it (see the module docs) and
 ///   rolls every file back if the new exe does not start.
 /// - If we are booting right after a successful swap (`pending_verify`), waits
-///   for `confirm_startup_ok()` before removing the `.bak` files.
+///   for `confirm_startup_ok()` before removing the `.bak` files. When the
+///   launch before this one crashed, restores them and starts the old version.
 pub fn startup_guard() {
-    if std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) == Some("--verify-update") {
+    let first_arg = std::env::args_os().nth(1);
+    if first_arg.as_deref().and_then(|a| a.to_str()) == Some("--verify-update") {
         std::process::exit(0);
     }
+    let service_mode = is_service_mode(first_arg.as_deref());
     let Ok(exe) = std::env::current_exe() else { return };
     let (kind, target) = install_target(&exe);
     let mine = install_key(kind, &target);
+    if !service_mode {
+        remove_failed_leftovers(kind, &target);
+    }
     let mut state = load_state();
     let owned = state_belongs_to(&state, &mine);
 
@@ -207,21 +322,20 @@ pub fn startup_guard() {
         // The updated binary has started, but deleting the `.bak` files waits for
         // `confirm_startup_ok()` after GPUI initializes: if this start fails
         // before that, the backups must stay for a rollback.
-        match pending_verify_action(&state, owned) {
-            PendingVerifyAction::RecordAttempt => {
-                state.verify_attempted = true;
-                save_state(&state);
-            }
-            PendingVerifyAction::RollBack => {
-                // The previous launch under pending_verify never reached
-                // confirm_startup_ok(): restore the old binaries and remember
-                // that this version cannot start.
-                let reason = rollback_failed_start(kind, &target, &mut state);
-                state.install = mine.clone();
-                save_state(&state);
-                set_status_banner(Some(reason));
-            }
+        let had_backup = main_backup(kind, &target).is_some_and(|bak| bak.exists());
+        match track_pending_verify(kind, &target, &mut state, owned, service_mode, std::process::id(), &is_pid_alive) {
             PendingVerifyAction::Ignore => {}
+            PendingVerifyAction::RecordAttempt => save_state(&state),
+            PendingVerifyAction::RollBack => {
+                state.install = mine;
+                save_state(&state);
+                // This process still runs the version that cannot start: go on
+                // in the restored one. Without a backup `target` is unchanged.
+                if had_backup && state.stage == "rolled_back" && hand_off_to(&target) {
+                    std::process::exit(0);
+                }
+                set_status_banner(state.rollback_reason);
+            }
         }
         return;
     }
@@ -241,11 +355,11 @@ pub fn startup_guard() {
             Ok(()) => {
                 state.stage = "pending_verify".into();
                 state.verify_attempted = false;
+                state.verify_pid = None;
                 state.install = mine.clone();
                 save_state(&state);
                 // Hand off execution to the new binary with the original arguments.
-                let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-                if std::process::Command::new(&target).args(args).spawn().is_ok() {
+                if hand_off_to(&target) {
                     std::process::exit(0);
                 }
                 // Handoff failed: actually roll back from .bak before clearing pending_verify.
@@ -313,7 +427,8 @@ fn restore_one_backup(dst: &Path, bak: &Path) -> Result<(), String> {
         }
         match std::fs::rename(bak, dst) {
             Ok(()) => {
-                // The old process may still hold the renamed binary.
+                // The old process may still hold the renamed binary; then a
+                // later start removes it (`remove_failed_leftovers`).
                 let _ = std::fs::remove_file(&aside);
             }
             Err(e) => {
@@ -348,9 +463,49 @@ fn restore_known_backups(kind: PackageKind, target: &Path) -> Vec<String> {
     errs
 }
 
+/// The backup of the program itself: the file a rollback has to bring back.
+fn main_backup(kind: PackageKind, target: &Path) -> Option<PathBuf> {
+    match kind {
+        PackageKind::AppImage => Some(sidecar_path(target, "bak")),
+        PackageKind::WindowsZip | PackageKind::LinuxTar => {
+            Some(sidecar_path(&target.parent()?.join(kind.files().first()?), "bak"))
+        }
+    }
+}
+
+/// Removes `<name>.failed-<pid>` files of earlier rollbacks: Windows keeps the
+/// replaced program locked until the process that rolled it back has ended
+/// (see `restore_one_backup`). Only FolderFox's own files are looked at.
+fn remove_failed_leftovers(kind: PackageKind, target: &Path) {
+    let Some(dir) = target.parent() else { return };
+    if is_system_path(target) {
+        return;
+    }
+    let image = target.file_name().and_then(|n| n.to_str()).filter(|_| kind == PackageKind::AppImage);
+    let names: Vec<&str> = kind.files().iter().copied().chain(image).collect();
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        let Some(pid) = names
+            .iter()
+            .find_map(|name| file.strip_prefix(name)?.strip_prefix(".failed-"))
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // Its process may be in the middle of the rollback and need it back.
+        if (pid == std::process::id() || !is_pid_alive(pid)) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Rolls back an update whose new binary crashed before `confirm_startup_ok`
-/// and marks its version as failed so it is not staged again.
-fn rollback_failed_start(kind: PackageKind, target: &Path, state: &mut UpdateState) -> String {
+/// and marks its version as failed so it is not staged again. The reason for
+/// the user is left in `state.rollback_reason`.
+fn rollback_failed_start(kind: PackageKind, target: &Path, state: &mut UpdateState) {
     let restore_errs = restore_known_backups(kind, target);
     if let Some(dir) = target.parent() {
         let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
@@ -366,12 +521,31 @@ fn rollback_failed_start(kind: PackageKind, target: &Path, state: &mut UpdateSta
         state.failed_version = state.to_version.clone();
     }
     state.verify_attempted = false;
-    state.rollback_reason = Some(reason.clone());
-    reason
+    state.verify_pid = None;
+    state.rollback_reason = Some(reason);
 }
 
-/// Called after GPUI finished initializing: the updated binary really runs, so
-/// the `.bak` backups and the staging folder may be removed.
+/// This launch ends on purpose before `confirm_startup_ok()` (a running
+/// FolderFox took over its request): its attempt must not look like a crash.
+pub fn withdraw_startup_attempt() {
+    let mut state = load_state();
+    if withdraw_attempt(&mut state, std::process::id()) {
+        save_state(&state);
+    }
+}
+
+fn withdraw_attempt(state: &mut UpdateState, me: u32) -> bool {
+    let ours = state.stage == "pending_verify" && state.verify_attempted && state.verify_pid == Some(me);
+    if ours {
+        state.verify_attempted = false;
+        state.verify_pid = None;
+    }
+    ours
+}
+
+/// Called by the main window's launch after GPUI finished initializing: the
+/// updated binary really runs, so the `.bak` backups and the staging folder may
+/// be removed.
 pub fn confirm_startup_ok() {
     let Ok(exe) = std::env::current_exe() else { return };
     let (kind, target) = install_target(&exe);
@@ -392,6 +566,7 @@ pub fn confirm_startup_ok() {
     let ver = state.to_version.clone();
     state.stage = "idle".into();
     state.verify_attempted = false;
+    state.verify_pid = None;
     state.failed_version.clear();
     state.install = mine;
     state.rollback_reason = None;
@@ -1776,40 +1951,168 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn crashed_startup_restores_backups_and_marks_version_failed() {
+    /// No system hands out this process ID.
+    const DEAD_PID: u32 = 999_999_999;
+
+    /// A folder with a swapped-in update to 0.13.0 that nobody confirmed yet.
+    fn pending_update() -> (tempfile::TempDir, PathBuf, UpdateState) {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("folderfox");
         let look = dir.path().join("folderfox-look");
-        std::fs::write(&exe, b"NEW_CRASHING").unwrap();
+        std::fs::write(&exe, b"NEW_EXE").unwrap();
         std::fs::write(&look, b"NEW_LOOK").unwrap();
-        std::fs::write(sidecar_path(&exe, "bak"), b"OLD_WORKING").unwrap();
+        std::fs::write(sidecar_path(&exe, "bak"), b"OLD_EXE").unwrap();
         std::fs::write(sidecar_path(&look, "bak"), b"OLD_LOOK").unwrap();
         std::fs::create_dir_all(dir.path().join(STAGE_DIR)).unwrap();
-
-        let first = UpdateState {
+        let state = UpdateState {
             stage: "pending_verify".into(),
             to_version: "0.13.0".into(),
             install: "linux-tar|/tmp/folderfox".into(),
             ..Default::default()
         };
-        assert_eq!(pending_verify_action(&first, true), PendingVerifyAction::RecordAttempt);
-        let crashed = UpdateState { verify_attempted: true, ..first };
-        assert_eq!(pending_verify_action(&crashed, true), PendingVerifyAction::RollBack);
-        assert_eq!(pending_verify_action(&crashed, false), PendingVerifyAction::Ignore);
+        (dir, exe, state)
+    }
 
-        let mut state = crashed;
-        let reason = rollback_failed_start(PackageKind::LinuxTar, &exe, &mut state);
-        assert_eq!(std::fs::read(&exe).unwrap(), b"OLD_WORKING");
-        assert_eq!(std::fs::read(&look).unwrap(), b"OLD_LOOK");
+    fn launch(exe: &Path, state: &mut UpdateState, args: &[&str], me: u32, alive: &dyn Fn(u32) -> bool) -> PendingVerifyAction {
+        let service = is_service_mode(args.first().map(std::ffi::OsStr::new));
+        track_pending_verify(PackageKind::LinuxTar, exe, state, true, service, me, alive)
+    }
+
+    #[test]
+    fn pid_liveness() {
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(DEAD_PID));
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX));
+        // Ended but not collected yet (a zombie on Unix, an open handle on Windows).
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = std::time::Instant::now();
+        while is_pid_alive(pid) && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ended = !is_pid_alive(pid);
+        let _ = child.wait();
+        assert!(ended || !cfg!(any(target_os = "linux", windows)));
+    }
+
+    #[test]
+    fn service_modes_never_attempt_or_roll_back() {
+        let (dir, exe, mut state) = pending_update();
+        let dead = |_: u32| false;
+        for round in 0..3 {
+            for mode in SERVICE_MODES {
+                assert_eq!(launch(&exe, &mut state, &[mode, "x"], 100 + round, &dead), PendingVerifyAction::Ignore, "{mode}");
+                assert!(!state.verify_attempted && state.verify_pid.is_none(), "{mode}");
+            }
+        }
+        // Not even after a window launch that did crash: the next one handles it.
+        assert_eq!(launch(&exe, &mut state, &[], 200, &dead), PendingVerifyAction::RecordAttempt);
+        assert_eq!(launch(&exe, &mut state, &["--api", "{}"], 201, &dead), PendingVerifyAction::Ignore);
+        assert_eq!((state.stage.as_str(), state.verify_pid), ("pending_verify", Some(200)));
+        assert!(state.failed_version.is_empty());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"NEW_EXE");
+        assert!(sidecar_path(&exe, "bak").exists() && dir.path().join(STAGE_DIR).exists());
+
+        for window in [None, Some("/home/u"), Some("--no-window"), Some("--new-window"), Some("--wake-plugin=x")] {
+            assert!(!is_service_mode(window.map(std::ffi::OsStr::new)), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn live_attempt_is_not_rolled_back() {
+        let (_dir, exe, mut state) = pending_update();
+        assert_eq!(launch(&exe, &mut state, &[], 300, &is_pid_alive), PendingVerifyAction::RecordAttempt);
+        // The first launch is still starting: this test's own process stands in for it.
+        state.verify_pid = Some(std::process::id());
+        for _ in 0..2 {
+            assert_eq!(launch(&exe, &mut state, &[], DEAD_PID, &is_pid_alive), PendingVerifyAction::Ignore);
+        }
+        assert_eq!((state.stage.as_str(), state.verify_pid), ("pending_verify", Some(std::process::id())));
+        assert!(state.failed_version.is_empty());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"NEW_EXE");
+        // An attempt without a process proves nothing: it is made again.
+        state.verify_pid = None;
+        assert_eq!(launch(&exe, &mut state, &[], 301, &is_pid_alive), PendingVerifyAction::RecordAttempt);
+        assert_eq!(state.verify_pid, Some(301));
+    }
+
+    #[test]
+    fn dead_attempt_restores_backups_and_marks_version_failed() {
+        let (dir, exe, mut state) = pending_update();
+        state.verify_attempted = true;
+        state.verify_pid = Some(DEAD_PID);
+        let me = std::process::id();
+        assert_eq!(pending_verify_action(&state, false, false, me, &is_pid_alive), PendingVerifyAction::Ignore);
+        assert_eq!(main_backup(PackageKind::LinuxTar, &exe), Some(sidecar_path(&exe, "bak")));
+
+        assert_eq!(launch(&exe, &mut state, &[], me, &is_pid_alive), PendingVerifyAction::RollBack);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"OLD_EXE");
+        assert_eq!(std::fs::read(dir.path().join("folderfox-look")).unwrap(), b"OLD_LOOK");
         assert!(!sidecar_path(&exe, "bak").exists());
         assert!(!dir.path().join(STAGE_DIR).exists());
         assert_eq!(state.stage, "rolled_back");
         assert_eq!(state.failed_version, "0.13.0");
-        assert!(!state.verify_attempted);
-        assert!(reason.contains("новая версия не запустилась"));
+        assert!(!state.verify_attempted && state.verify_pid.is_none());
+        assert!(state.rollback_reason.as_deref().unwrap().contains("новая версия не запустилась"));
         assert!(version_failed_before(&state, "0.13.0"));
         assert!(!version_failed_before(&state, "0.13.1"));
+    }
+
+    #[test]
+    fn reused_own_pid_counts_as_a_dead_attempt() {
+        let (_dir, _exe, mut state) = pending_update();
+        state.verify_attempted = true;
+        state.verify_pid = Some(7);
+        assert_eq!(pending_verify_action(&state, true, false, 7, &|_| true), PendingVerifyAction::RollBack);
+    }
+
+    #[test]
+    fn handed_over_launch_withdraws_only_its_own_attempt() {
+        let (_dir, exe, mut state) = pending_update();
+        assert_eq!(launch(&exe, &mut state, &[], 400, &|_| false), PendingVerifyAction::RecordAttempt);
+        assert!(!withdraw_attempt(&mut state, 401));
+        assert_eq!(state.verify_pid, Some(400));
+        assert!(withdraw_attempt(&mut state, 400));
+        // The next launch starts over instead of rolling back.
+        assert_eq!(launch(&exe, &mut state, &[], 402, &|_| false), PendingVerifyAction::RecordAttempt);
+    }
+
+    #[test]
+    fn stale_failed_files_are_removed_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("folderfox");
+        let at = |name: String| dir.path().join(name);
+        let stale = [
+            at(format!("folderfox.failed-{DEAD_PID}")),
+            at(format!("folderfox.failed-{}", std::process::id())),
+            at(format!("folderfox-look.failed-{DEAD_PID}")),
+        ];
+        let kept = [
+            exe.clone(),
+            at("folderfox.bak".into()),
+            at("folderfox.failed-".into()),
+            at("folderfox.failed-notes".into()),
+            at("folderfox.failed-+5".into()),
+            at(format!("other.failed-{DEAD_PID}")),
+        ];
+        for p in stale.iter().chain(&kept) {
+            std::fs::write(p, b"x").unwrap();
+        }
+        remove_failed_leftovers(PackageKind::LinuxTar, &exe);
+        assert!(stale.iter().all(|p| !p.exists()), "{stale:?}");
+        assert!(kept.iter().all(|p| p.exists()), "{kept:?}");
+
+        let image = at("My.AppImage".into());
+        let old = at(format!("My.AppImage.failed-{DEAD_PID}"));
+        std::fs::write(&old, b"x").unwrap();
+        remove_failed_leftovers(PackageKind::AppImage, &image);
+        assert!(!old.exists());
     }
 
     #[test]

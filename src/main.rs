@@ -235,7 +235,10 @@ fn main() {
     }
     // A second launch hands its folders to the running window and exits.
     let (requests, api_rx) = match instance::acquire() {
-        instance::Role::Handed => std::process::exit(0),
+        instance::Role::Handed => {
+            updater::withdraw_startup_attempt();
+            std::process::exit(0)
+        }
         instance::Role::Primary(rx, api_rx, api_tx) => {
             #[cfg(windows)]
             api::start_wm_copydata_listener(api_tx);
@@ -274,10 +277,12 @@ fn main() {
         let tray_rx: Option<futures::channel::mpsc::UnboundedReceiver<folderfox_win::tray::TrayEvent>> = {
             let (tx, rx) = futures::channel::mpsc::unbounded();
             if settings::General::get(cx).keep_in_tray || start_hidden {
-                TRAY_STARTED.store(true, Ordering::Release);
-                folderfox_win::tray::start(move |ev| {
-                    let _ = tx.unbounded_send(ev);
-                });
+                folderfox_win::tray::start(
+                    move |ev| {
+                        let _ = tx.unbounded_send(ev);
+                    },
+                    || TRAY_STARTED.store(true, Ordering::Release),
+                );
                 Some(rx)
             } else {
                 None
@@ -289,23 +294,11 @@ fn main() {
             cx.spawn(async move |cx| {
                 while let Some(ev) = rx.next().await {
                     match ev {
-                        folderfox_win::tray::TrayEvent::OpenWindow => {
-                            cx.update(|cx| {
-                                if workspace::no_windows(cx) {
-                                    workspace::open_main_window(cx);
-                                }
-                                cx.activate(true);
-                            });
-                        }
+                        folderfox_win::tray::TrayEvent::OpenWindow => cx.update(open_from_tray),
                         folderfox_win::tray::TrayEvent::QuitApp => {
-                            cx.update(|cx| match tray_quit_decision(has_active_jobs()) {
-                                QuitDecision::WaitForJobs => wait_for_jobs_then_quit(cx, true),
-                                _ => {
-                                    folderfox_win::tray::stop();
-                                    cx.quit();
-                                }
-                            });
-                            break;
+                            if cx.update(|cx| quit_from_tray(folderfox_win::tray::stop, cx)) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -317,10 +310,12 @@ fn main() {
         let linux_tray_rx: Option<futures::channel::mpsc::UnboundedReceiver<linux_ext::TrayEvent>> = {
             let (tx, rx) = futures::channel::mpsc::unbounded();
             if settings::General::get(cx).keep_in_tray || start_hidden {
-                TRAY_STARTED.store(true, Ordering::Release);
-                linux_ext::start_tray(move |ev| {
-                    let _ = tx.unbounded_send(ev);
-                });
+                linux_ext::start_tray(
+                    move |ev| {
+                        let _ = tx.unbounded_send(ev);
+                    },
+                    || TRAY_STARTED.store(true, Ordering::Release),
+                );
                 Some(rx)
             } else {
                 None
@@ -332,23 +327,11 @@ fn main() {
             cx.spawn(async move |cx| {
                 while let Some(ev) = rx.next().await {
                     match ev {
-                        linux_ext::TrayEvent::OpenWindow => {
-                            cx.update(|cx| {
-                                if workspace::no_windows(cx) {
-                                    workspace::open_main_window(cx);
-                                }
-                                cx.activate(true);
-                            });
-                        }
+                        linux_ext::TrayEvent::OpenWindow => cx.update(open_from_tray),
                         linux_ext::TrayEvent::QuitApp => {
-                            cx.update(|cx| match tray_quit_decision(has_active_jobs()) {
-                                QuitDecision::WaitForJobs => wait_for_jobs_then_quit(cx, true),
-                                _ => {
-                                    linux_ext::stop_tray();
-                                    cx.quit();
-                                }
-                            });
-                            break;
+                            if cx.update(|cx| quit_from_tray(linux_ext::stop_tray, cx)) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -413,6 +396,8 @@ fn main() {
         if !start_hidden {
             cx.activate(true);
         }
+        // Only here: the other users of `run_app` are not tracked by the guard.
+        updater::confirm_startup_ok();
     });
 }
 
@@ -429,9 +414,10 @@ fn any_active_job(file_ops: bool, downloads: bool, updater_or_index: bool) -> bo
     file_ops || downloads || updater_or_index
 }
 
-/// True once this process actually started a tray icon. Toggling "Keep in
-/// tray" on while no icon exists must never trap the app as an invisible
-/// process after the last window closes.
+/// True once the system has accepted this process's tray icon. Without one
+/// ("Keep in tray" just switched on, or a desktop without a tray, such as
+/// GNOME without AppIndicator) closing the last window must never leave the
+/// app behind as an invisible process.
 static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn tray_icon_started() -> bool {
@@ -459,6 +445,27 @@ fn window_closed_decision(active_jobs: bool, keep_in_tray: bool, tray_started: b
     }
 }
 
+/// The tray icon asks for a window: opens one, or brings the open one forward.
+fn open_from_tray(cx: &mut App) {
+    cancel_quit_wait();
+    if workspace::no_windows(cx) {
+        workspace::open_main_window(cx);
+    }
+    cx.activate(true);
+}
+
+/// "Quit" of the tray icon. True: the program ends now. False: it waits for
+/// running jobs, and the icon has to keep answering until then.
+fn quit_from_tray(stop_tray: fn(), cx: &mut App) -> bool {
+    if tray_quit_decision(has_active_jobs()) == QuitDecision::WaitForJobs {
+        wait_for_jobs_then_quit(cx, true);
+        return false;
+    }
+    stop_tray();
+    cx.quit();
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitAction {
     KeepWaiting,
@@ -476,32 +483,73 @@ fn waiting_quit_action(active_jobs: bool, windows_open: bool, force: bool) -> Wa
     }
 }
 
+/// A pending "quit once the jobs are done".
+struct QuitWait {
+    /// Number of the current wait: the loop of a cancelled one stops by it.
+    ticket: u64,
+    waiting: bool,
+    /// Asked for in the tray: quits even if a window is open.
+    force: bool,
+}
+
+impl QuitWait {
+    const fn new() -> Self {
+        Self { ticket: 0, waiting: false, force: false }
+    }
+
+    /// The ticket of a new wait; `None` when one runs already (`force` then
+    /// applies to it).
+    fn begin(&mut self, force: bool) -> Option<u64> {
+        self.force |= force;
+        if self.waiting {
+            return None;
+        }
+        self.waiting = true;
+        self.ticket += 1;
+        Some(self.ticket)
+    }
+
+    fn cancel(&mut self) {
+        self.waiting = false;
+        self.force = false;
+    }
+
+    /// Whether the wait `ticket` is a forced one; `None` once it was cancelled.
+    fn force_of(&self, ticket: u64) -> Option<bool> {
+        (self.waiting && self.ticket == ticket).then_some(self.force)
+    }
+}
+
+static QUIT_WAIT: std::sync::Mutex<QuitWait> = std::sync::Mutex::new(QuitWait::new());
+
+fn quit_wait() -> std::sync::MutexGuard<'static, QuitWait> {
+    QUIT_WAIT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The user is back (a window opens or comes forward): the program must not
+/// end under them when the jobs it was waiting for finish.
+pub(crate) fn cancel_quit_wait() {
+    quit_wait().cancel();
+}
+
 /// Keeps the process alive after the last window closed while transfers run.
 /// `force` is a tray Quit: it quits once jobs finish even if a window is open.
+/// `cancel_quit_wait` calls it off.
 fn wait_for_jobs_then_quit(cx: &mut App, force: bool) {
-    static WAITING: AtomicBool = AtomicBool::new(false);
-    static FORCE: AtomicBool = AtomicBool::new(false);
-    if force {
-        FORCE.store(true, Ordering::Release);
-    }
-    if WAITING.swap(true, Ordering::AcqRel) {
-        return;
-    }
+    let Some(ticket) = quit_wait().begin(force) else { return };
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
-            let force = FORCE.load(Ordering::Acquire);
             let done = cx.update(|cx| {
+                let Some(force) = quit_wait().force_of(ticket) else { return true };
                 match waiting_quit_action(has_active_jobs(), !workspace::no_windows(cx), force) {
                     WaitAction::KeepWaiting => false,
                     WaitAction::CancelWait => {
-                        WAITING.store(false, Ordering::Release);
-                        FORCE.store(false, Ordering::Release);
+                        cancel_quit_wait();
                         true
                     }
                     WaitAction::Quit => {
-                        WAITING.store(false, Ordering::Release);
-                        FORCE.store(false, Ordering::Release);
+                        cancel_quit_wait();
                         cx.quit();
                         true
                     }
@@ -741,14 +789,13 @@ pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
         // After gpui_kit::init: the keymap snapshots the library's bindings.
         keymap::init(cx);
         f(cx);
-        updater::confirm_startup_ok();
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        QuitDecision, WaitAction, any_active_job, redact_home_with, redact_path_prefix, tray_quit_decision,
+        QuitDecision, QuitWait, WaitAction, any_active_job, redact_home_with, redact_path_prefix, tray_quit_decision,
         waiting_quit_action, window_closed_decision,
     };
 
@@ -777,6 +824,23 @@ mod tests {
         assert_eq!(waiting_quit_action(false, true, false), WaitAction::CancelWait);
         assert_eq!(waiting_quit_action(false, true, true), WaitAction::Quit);
         assert_eq!(waiting_quit_action(false, false, false), WaitAction::Quit);
+    }
+
+    #[test]
+    fn opening_a_window_cancels_the_pending_quit() {
+        let mut wait = QuitWait::new();
+        let first = wait.begin(false).unwrap();
+        assert_eq!(wait.force_of(first), Some(false));
+        // A tray Quit joins the wait that runs already.
+        assert_eq!(wait.begin(true), None);
+        assert_eq!(wait.force_of(first), Some(true));
+        // A window opened: the running loop ends, also after the window is gone.
+        wait.cancel();
+        assert_eq!(wait.force_of(first), None);
+        // Quit works again, and the old loop does not wake up with it.
+        let second = wait.begin(false).unwrap();
+        assert_eq!(wait.force_of(first), None);
+        assert_eq!(wait.force_of(second), Some(false));
     }
 
     #[test]

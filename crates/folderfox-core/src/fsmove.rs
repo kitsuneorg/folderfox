@@ -13,43 +13,44 @@ use std::path::Path;
 #[cfg(any(windows, test))]
 const WIN_LONG_PATH_LIMIT: usize = 240;
 
-/// Rewrites an absolute Windows drive or UNC path into the extended-length
-/// form when it is long enough to approach `MAX_PATH`. Short paths, relative
-/// paths, and already-extended/device (`\\?\`, `\\.\`) paths stay unchanged.
+/// Rewrites an absolute Windows drive or UNC path (UTF-16 units) into the
+/// extended-length form when it is long enough to approach `MAX_PATH`. That
+/// form is taken literally by the system, so `/` becomes `\` in it. Short
+/// paths, relative paths, and already-extended/device (`\\?\`, `\\.\`) paths
+/// stay unchanged.
 #[cfg(any(windows, test))]
-fn windows_long_path(path: &str) -> String {
-    if path.encode_utf16().count() < WIN_LONG_PATH_LIMIT
-        || path.starts_with(r"\\?\")
-        || path.starts_with(r"\\.\")
-    {
-        return path.to_string();
+fn windows_long_path(path: Vec<u16>) -> Vec<u16> {
+    const SEP: u16 = b'\\' as u16;
+    if path.len() < WIN_LONG_PATH_LIMIT {
+        return path;
     }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return format!(r"\\?\{}", path);
-    }
-    if let Some(rest) = path.strip_prefix(r"\\") {
-        let mut parts = rest.splitn(3, '\\');
-        let server = parts.next().unwrap_or("");
-        let share = parts.next().unwrap_or("");
-        if !server.is_empty() && !share.is_empty() {
-            return format!(r"\\?\UNC\{}", rest);
+    let full: Vec<u16> = path.iter().map(|&u| if u == u16::from(b'/') { SEP } else { u }).collect();
+    let extended = |prefix: &str, rest: &[u16]| prefix.encode_utf16().chain(rest.iter().copied()).collect();
+    match full.as_slice() {
+        // `\\?\...` and `\\.\...`
+        [SEP, SEP, kind, SEP, ..] if [u16::from(b'?'), u16::from(b'.')].contains(kind) => path,
+        [SEP, SEP, rest @ ..] => {
+            let mut parts = rest.split(|&u| u == SEP);
+            let mut named = || parts.next().is_some_and(|p| !p.is_empty());
+            if named() && named() { extended(r"\\?\UNC\", rest) } else { path }
         }
+        [drive, colon, SEP, ..]
+            if u8::try_from(*drive).is_ok_and(|d| d.is_ascii_alphabetic()) && *colon == u16::from(b':') =>
+        {
+            extended(r"\\?\", &full)
+        }
+        _ => path,
     }
-    path.to_string()
 }
 
-#[cfg(any(windows, test))]
+/// `path` for a wide system call: extended when long, NUL-terminated. Names
+/// that are not valid Unicode (unpaired surrogates) are kept as they are.
+#[cfg(windows)]
 fn wide_long(path: &Path) -> Vec<u16> {
-    let path = path.to_string_lossy();
-    windows_long_path(&path)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect()
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut wide = windows_long_path(path.as_os_str().encode_wide().collect());
+    wide.push(0);
+    wide
 }
 
 /// Renames `src` to `dst` within the same filesystem/volume, failing with
@@ -207,39 +208,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    fn long(path: &str) -> String {
+        String::from_utf16(&windows_long_path(path.encode_utf16().collect())).unwrap()
+    }
+
     #[test]
     fn long_windows_paths_get_extended_prefix() {
         let tail = "a\\".repeat(120) + "file.txt";
-        let drive = format!(r"C:\{}", tail);
-        assert_eq!(windows_long_path(&drive), format!(r"\\?\{}", drive));
-        let unc = format!(r"\\server\share\{}", tail);
-        assert_eq!(windows_long_path(&unc), format!(r"\\?\UNC\server\share\{}", tail));
-        // Short, relative, already-extended and device paths stay unchanged.
-        assert_eq!(windows_long_path(r"C:\temp\a.txt"), r"C:\temp\a.txt");
-        assert_eq!(
-            windows_long_path(&format!(r"relative\{}", tail)),
-            format!(r"relative\{}", tail)
-        );
-        assert_eq!(
-            windows_long_path(&format!(r"\\?\{}", drive)),
-            format!(r"\\?\{}", drive)
-        );
-        assert_eq!(
-            windows_long_path(&format!(r"\\.\{}", tail)),
-            format!(r"\\.\{}", tail)
-        );
+        let drive = format!(r"C:\{tail}");
+        assert_eq!(long(&drive), format!(r"\\?\{drive}"));
+        let unc = format!(r"\\server\share\{tail}");
+        assert_eq!(long(&unc), format!(r"\\?\UNC\server\share\{tail}"));
+        // Short, relative, already-extended, device and malformed paths stay unchanged.
+        for same in [
+            r"C:\temp\a.txt".to_string(),
+            "C:/temp/a.txt".to_string(),
+            format!(r"relative\{tail}"),
+            format!(r"C:{tail}"),
+            format!(r"\{tail}"),
+            format!(r"\\?\{drive}"),
+            format!(r"\\.\{tail}"),
+            format!(r"\\\share\{tail}"),
+        ] {
+            assert_eq!(long(&same), same);
+        }
         // Threshold is 240 UTF-16 units.
         let below = format!(r"C:\{}", "b".repeat(236));
-        assert_eq!(windows_long_path(&below), below);
+        assert_eq!(long(&below), below);
         let at_limit = format!(r"C:\{}", "b".repeat(237));
-        assert_eq!(windows_long_path(&at_limit), format!(r"\\?\{}", at_limit));
-        // wide_long is NUL-terminated UTF-16 of the extended path.
-        let wide = wide_long(Path::new(&drive));
-        assert_eq!(wide.last(), Some(&0));
-        let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
-        assert_eq!(text, format!(r"\\?\{}", drive));
-        let short = wide_long(Path::new(r"C:\short"));
-        assert_eq!(short.last(), Some(&0));
-        assert_eq!(String::from_utf16(&short[..short.len() - 1]).unwrap(), r"C:\short");
+        assert_eq!(long(&at_limit), format!(r"\\?\{at_limit}"));
+    }
+
+    #[test]
+    fn long_windows_paths_get_backslashes() {
+        let (slashes, tail) = ("a/".repeat(120) + "file.txt", "a\\".repeat(120) + "file.txt");
+        assert_eq!(long(&format!("C:/{slashes}")), format!(r"\\?\C:\{tail}"));
+        assert_eq!(long(&format!(r"C:\{slashes}")), format!(r"\\?\C:\{tail}"));
+        assert_eq!(long(&format!("//server/share/{slashes}")), format!(r"\\?\UNC\server\share\{tail}"));
+        assert_eq!(long(&format!(r"\\server\share/{slashes}")), format!(r"\\?\UNC\server\share\{tail}"));
+        // Without the prefix the system reads `/` itself: nothing is changed.
+        let relative = format!("dir/{slashes}");
+        assert_eq!(long(&relative), relative);
+    }
+
+    #[test]
+    fn long_windows_paths_keep_unpaired_surrogates() {
+        let mut path: Vec<u16> = format!("C:/{}/", "b".repeat(240)).encode_utf16().collect();
+        path.extend([0xD800, u16::from(b'x')]);
+        let got = windows_long_path(path);
+        assert!(got.starts_with(&r"\\?\C:\b".encode_utf16().collect::<Vec<_>>()));
+        assert_eq!(got[got.len() - 3..], [u16::from(b'\\'), 0xD800, u16::from(b'x')]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wide_paths_are_nul_terminated_and_lossless() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let name: Vec<u16> = r"C:\x".encode_utf16().chain([0xDC00]).collect();
+        let mut want = name.clone();
+        want.push(0);
+        assert_eq!(wide_long(Path::new(&std::ffi::OsString::from_wide(&name))), want);
     }
 }

@@ -225,6 +225,8 @@ pub struct Job {
     pub finished: AtomicBool,
     pub finished_at: Mutex<Option<Instant>>,
     pub error: Mutex<Option<String>>,
+    /// What the user should know although the job went on: "path: what".
+    pub warnings: Mutex<Vec<String>>,
     pub current: Mutex<String>,
     /// A move to another drive checks its copy before deleting the source:
     /// on while it does, with the bytes checked of `verify_total`.
@@ -376,6 +378,7 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         finished: AtomicBool::new(false),
         finished_at: Mutex::new(None),
         error: Mutex::new(None),
+        warnings: Mutex::new(Vec::new()),
         current: Mutex::new(String::new()),
         verifying: AtomicBool::new(false),
         verified: AtomicU64::new(0),
@@ -659,6 +662,9 @@ impl folderfox_archive::Observer for Job {
     }
     fn file_done(&self) {
         self.done_files.fetch_add(1, Ordering::Relaxed);
+    }
+    fn warning(&self, message: &str) {
+        self.warnings.lock().unwrap_or_else(|e| e.into_inner()).push(message.to_string());
     }
 }
 

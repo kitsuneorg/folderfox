@@ -2721,5 +2721,6 @@ glTF ссылается на файл вне своей папки: {}	The glTF 
 {}: слишком много изменённых копий	{}: too many edited copies
 {}: файл был изменён локально	{}: file was edited locally
 файл уменьшился во время упаковки	file shrank while packing
-файл увеличился во время упаковки	file grew while packing
+файл увеличился во время упаковки, дописанное в архив не вошло	file grew while packing; what was added to it is not in the archive
+{} → {}: готово, предупреждений: {}. {}	{} → {}: done, warnings: {}. {}
 Версия v{} откачена после сбоя запуска и пропущена; скачайте вручную: {}	Version v{} was rolled back after a startup crash and is skipped; download it manually: {}

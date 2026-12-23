@@ -730,7 +730,19 @@ impl<'a> ExtractResolver<'a> {
     }
 
     /// Resolves an existing destination for `logical`; `None` means skip it.
+    /// A folder meeting an existing folder is merged into it without asking.
     fn resolve(&self, logical: &Path, is_dir: bool) -> Result<Option<PathBuf>, String> {
+        self.resolve_with(logical, is_dir, true)
+    }
+
+    /// `resolve` for the new folder of a format that is unpacked without this
+    /// resolver (RAR, ISO): files already there would silently get "name (2)"
+    /// copies, so an existing folder is asked about like a file.
+    fn resolve_unmerged_folder(&self, logical: &Path) -> Result<Option<PathBuf>, String> {
+        self.resolve_with(logical, true, false)
+    }
+
+    fn resolve_with(&self, logical: &Path, is_dir: bool, merge_folders: bool) -> Result<Option<PathBuf>, String> {
         if self.is_cancelled() {
             return Err(folderfox_archive::CANCELLED.into());
         }
@@ -745,7 +757,7 @@ impl<'a> ExtractResolver<'a> {
         };
         // An extracted folder meeting an existing real folder is a merge, not
         // a conflict; only files (or a folder colliding with a non-folder) ask.
-        if is_dir && meta.is_dir() && !meta.file_type().is_symlink() {
+        if merge_folders && is_dir && meta.is_dir() && !meta.file_type().is_symlink() {
             return Ok(Some(actual));
         }
         let choice = (self.on_conflict)(&crate::fs::display_name(&actual), &actual);
@@ -897,7 +909,7 @@ fn extract_all_with_resolver(
             let base = dest.join(stem(arc));
             let target = if subfolder {
                 match resolver {
-                    Some(r) => match r.resolve(&base, true)? {
+                    Some(r) => match r.resolve_unmerged_folder(&base)? {
                         Some(p) => p,
                         None => return Ok(base),
                     },
@@ -920,7 +932,7 @@ fn extract_all_with_resolver(
             let base = dest.join(stem(arc));
             let target = if subfolder {
                 match resolver {
-                    Some(r) => match r.resolve(&base, true)? {
+                    Some(r) => match r.resolve_unmerged_folder(&base)? {
                         Some(p) => p,
                         None => return Ok(base),
                     },
@@ -1464,6 +1476,9 @@ impl Observer for AddProgress<'_> {
         if self.current_new.load(std::sync::atomic::Ordering::Relaxed) {
             self.inner.bytes(n);
         }
+    }
+    fn warning(&self, message: &str) {
+        self.inner.warning(message);
     }
     fn file_done(&self) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2932,6 +2947,48 @@ mod tests {
         assert_eq!(std::fs::read_to_string(out.join("pack/x.txt")).unwrap(), "new");
         assert!(!out.join("pack (1)").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RAR and ISO do not ask about single files, so the folder itself is
+    /// asked about; the other formats merge into it (see the tests around).
+    #[test]
+    fn rar_and_iso_ask_before_an_existing_folder() {
+        for ext in ["rar", "iso"] {
+            let dir = scratch(&format!("conflict-folder-{ext}"));
+            // Never read when the answer stops the extraction first.
+            let arc = dir.join(format!("pack.{ext}"));
+            std::fs::write(&arc, b"not an archive").unwrap();
+            let out = dir.join("out");
+            std::fs::create_dir_all(out.join("pack")).unwrap();
+            std::fs::write(out.join("pack/old.txt"), "old").unwrap();
+            let asked = std::sync::Mutex::new(Vec::new());
+            let run = |answer: ExtractConflict| {
+                let cb = |_name: &str, target: &Path| {
+                    asked.lock().unwrap().push(target.to_path_buf());
+                    answer
+                };
+                extract_all_interactive(&arc, &out, true, None, &NoObserver, Some(&cb))
+            };
+            assert_eq!(run(ExtractConflict::Skip).unwrap(), out.join("pack"), "{ext}");
+            assert!(folderfox_archive::is_cancelled(&run(ExtractConflict::Cancel).unwrap_err()), "{ext}");
+            assert_eq!(*asked.lock().unwrap(), [out.join("pack"), out.join("pack")], "{ext}");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "{ext}");
+            assert_eq!(std::fs::read_dir(out.join("pack")).unwrap().count(), 1, "{ext}");
+
+            // "Keep both" and "Replace" unpack next to the folder, never into it.
+            for answer in [ExtractConflict::Rename, ExtractConflict::Replace] {
+                let cb = |_: &str, _: &Path| answer;
+                let resolver = ExtractResolver::new(&cb);
+                assert_eq!(resolver.resolve_unmerged_folder(&out.join("pack")).unwrap(), Some(out.join("pack (1)")));
+                assert_eq!(resolver.resolve(&out.join("pack"), true).unwrap(), Some(out.join("pack (1)")));
+            }
+            // A free name needs no question.
+            let never = |_: &str, _: &Path| -> ExtractConflict { panic!("asked about a free name") };
+            let resolver = ExtractResolver::new(&never);
+            assert_eq!(resolver.resolve_unmerged_folder(&out.join("new")).unwrap(), Some(out.join("new")));
+            assert_eq!(resolver.resolve(&out.join("pack"), true).unwrap(), Some(out.join("pack")));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

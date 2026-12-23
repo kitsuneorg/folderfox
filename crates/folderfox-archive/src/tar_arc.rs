@@ -1,7 +1,7 @@
 //! TAR archive reading, extraction, and creation (plain, `.gz`, `.zst`, `.xz`, `.bz2`)
 //! inside `folderfox-archive` (`FEN-010`).
 
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -100,11 +100,12 @@ impl<R: io::Read> io::Read for CappedReader<'_, R> {
 }
 
 const SHRUNK_ERR: &str = "файл уменьшился во время упаковки";
-const GROWN_ERR: &str = "файл увеличился во время упаковки";
+const GROWN_WARNING: &str = "файл увеличился во время упаковки, дописанное в архив не вошло";
 
 /// Appends exactly `size` bytes of `reader` as a tar entry. A file that shrank
-/// (too few bytes) or grew (extra byte remains) is refused instead of writing
-/// a misaligned/corrupt tar archive.
+/// (too few bytes) is refused instead of writing a corrupt archive. One that
+/// grew, such as a log being written, is packed as it was when its size was
+/// read, and `obs` gets a warning.
 #[allow(clippy::too_many_arguments)]
 fn append_exact<W: io::Write, R: io::Read>(
     b: &mut tar::Builder<W>,
@@ -123,15 +124,11 @@ fn append_exact<W: io::Write, R: io::Read>(
     if capped.remaining != 0 {
         return Err(format!("{}: {SHRUNK_ERR}", src.display()));
     }
-    let mut extra = [0u8; 1];
-    loop {
-        match reader.read(&mut extra) {
-            Ok(0) => return Ok(()),
-            Ok(_) => return Err(format!("{}: {GROWN_ERR}", src.display())),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("{}: {e}", src.display())),
-        }
+    // The entry is complete: a failure to look past its end changes nothing.
+    if reader.take(1).read_to_end(&mut Vec::new()).is_ok_and(|n| n > 0) {
+        obs.warning(&format!("{}: {GROWN_WARNING}", src.display()));
     }
+    Ok(())
 }
 
 fn rewritable_path<R: io::Read>(e: &tar::Entry<'_, R>) -> Result<String, String> {
@@ -609,39 +606,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[derive(Default)]
+    struct Warnings(std::sync::Mutex<Vec<String>>);
+    impl crate::Observer for Warnings {
+        fn warning(&self, message: &str) {
+            self.0.lock().unwrap().push(message.to_string());
+        }
+    }
+
+    /// Packs `body` as `f.bin` under a header that says `size` bytes.
+    fn pack_as(b: &mut tar::Builder<Vec<u8>>, mut body: &[u8], size: u64, obs: &Warnings) -> Result<(), String> {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(size);
+        h.set_mode(0o644);
+        append_exact(b, &mut h, "f.bin", Path::new("f.bin"), &mut body, size, obs)
+    }
+
     #[test]
-    fn pack_refuses_file_that_grows_or_shrinks() {
-        let obs = crate::NoObserver;
-        // Grew after its size was recorded: header says 4, the file has 5.
-        let mut b = tar::Builder::new(Vec::new());
-        let mut h = tar::Header::new_gnu();
-        h.set_size(4);
-        h.set_mode(0o644);
-        let mut grew = &b"12345"[..];
-        let err = append_exact(&mut b, &mut h, "f.bin", Path::new("f.bin"), &mut grew, 4, &obs).unwrap_err();
-        assert!(err.contains(GROWN_ERR), "{err}");
-        // Shrank: header says 5, the file has 4.
-        let mut b = tar::Builder::new(Vec::new());
-        let mut h = tar::Header::new_gnu();
-        h.set_size(5);
-        h.set_mode(0o644);
-        let mut shrank = &b"1234"[..];
-        let err = append_exact(&mut b, &mut h, "f.bin", Path::new("f.bin"), &mut shrank, 5, &obs).unwrap_err();
+    fn pack_caps_a_growing_file_and_refuses_a_shrinking_one() {
+        // (bytes in the file now, warnings): the header says 4 in each case.
+        for (body, warnings) in [(&b"abcd"[..], 0), (b"abcdNEW LOG LINES", 1)] {
+            let obs = Warnings::default();
+            let mut b = tar::Builder::new(Vec::new());
+            pack_as(&mut b, body, 4, &obs).unwrap();
+            // What follows is still in its place.
+            pack_as(&mut b, b"next", 4, &obs).unwrap();
+            let bytes = b.into_inner().unwrap();
+            let mut ar = tar::Archive::new(io::Cursor::new(bytes));
+            let mut got = Vec::new();
+            for e in ar.entries().unwrap() {
+                let mut text = String::new();
+                e.unwrap().read_to_string(&mut text).unwrap();
+                got.push(text);
+            }
+            assert_eq!(got, ["abcd", "next"]);
+            let told = obs.0.lock().unwrap();
+            assert_eq!(told.len(), warnings, "{told:?}");
+            assert!(told.iter().all(|w| w == &format!("f.bin: {GROWN_WARNING}")), "{told:?}");
+        }
+        // Shrank: the entry cannot be filled, the archive would be corrupt.
+        let obs = Warnings::default();
+        let err = pack_as(&mut tar::Builder::new(Vec::new()), b"123", 4, &obs).unwrap_err();
         assert!(err.contains(SHRUNK_ERR), "{err}");
-        // Exact size still produces a readable entry.
-        let mut b = tar::Builder::new(Vec::new());
-        let mut h = tar::Header::new_gnu();
-        h.set_size(4);
-        h.set_mode(0o644);
-        let mut exact = &b"abcd"[..];
-        append_exact(&mut b, &mut h, "f.bin", Path::new("f.bin"), &mut exact, 4, &obs).unwrap();
-        let bytes = b.into_inner().unwrap();
-        let mut ar = tar::Archive::new(io::Cursor::new(bytes));
-        let mut entries = ar.entries().unwrap();
-        let mut e = entries.next().unwrap().unwrap();
-        let mut body = Vec::new();
-        io::Read::read_to_end(&mut e, &mut body).unwrap();
-        assert_eq!(body, b"abcd");
+        assert!(obs.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn packing_goes_on_when_a_log_grows_meanwhile() {
+        /// Appends to the file as soon as its entry has been started.
+        struct Writer(PathBuf, Warnings);
+        impl crate::Observer for Writer {
+            fn begin_file(&self, name: &str) {
+                if name == "app.log" {
+                    let mut f = std::fs::OpenOptions::new().append(true).open(&self.0).unwrap();
+                    f.write_all(b"second line\n").unwrap();
+                }
+            }
+            fn warning(&self, message: &str) {
+                self.1.warning(message);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (log, other) = (dir.path().join("app.log"), dir.path().join("b.txt"));
+        std::fs::write(&log, b"first line\n").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let plan = [(log.clone(), "app.log".to_string()), (other, "b.txt".to_string())];
+        let (arc, tmp) = (dir.path().join("a.tar.gz"), dir.path().join("a.part"));
+        let obs = Writer(log.clone(), Warnings::default());
+        let made = write_plan_observed(&arc, &tmp, &dir.path().join("p.tar"), Comp::Gz, &plan, 1, &obs).unwrap();
+        let mut got = Vec::new();
+        for_each_entry(&made, Comp::Gz, |path, _, r| {
+            let mut text = String::new();
+            r.read_to_string(&mut text).map_err(|e| e.to_string())?;
+            got.push((path.to_string(), text));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, [("app.log".into(), "first line\n".into()), ("b.txt".into(), "other".to_string())]);
+        assert_eq!(*obs.1.0.lock().unwrap(), [format!("{}: {GROWN_WARNING}", log.display())]);
     }
 
     #[test]

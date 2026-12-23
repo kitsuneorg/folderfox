@@ -846,7 +846,8 @@ impl FolderFoxSni {
 }
 
 /// Registers a StatusNotifierItem tray icon on the session D-Bus (KDE, GNOME AppIndicator, Waybar, XFCE).
-pub fn start_tray(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) {
+/// `on_shown` runs once a tray has accepted it; on a desktop without one it never does.
+pub fn start_tray(on_event: impl Fn(TrayEvent) + Send + Sync + 'static, on_shown: impl FnOnce() + Send + 'static) {
     let cell = TRAY_HANDLER.get_or_init(|| Mutex::new(None));
     *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_event));
     if TRAY_RUNNING.swap(true, Ordering::SeqCst) {
@@ -864,7 +865,7 @@ pub fn start_tray(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) {
                     .serve_at("/StatusNotifierItem", FolderFoxSni)
                     .build()
                     .await?;
-                let _ = conn
+                let registered = conn
                     .call_method(
                         Some("org.kde.StatusNotifierWatcher"),
                         "/StatusNotifierWatcher",
@@ -873,6 +874,10 @@ pub fn start_tray(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) {
                         &(service.as_str(),),
                     )
                     .await;
+                match registered {
+                    Ok(_) => on_shown(),
+                    Err(e) => crate::debug_log!("tray: not registered: {e}"),
+                }
                 // Never block here: this thread also answers the calls.
                 let _ = stopped.await;
                 Ok::<(), zbus::Error>(())
