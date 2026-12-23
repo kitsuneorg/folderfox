@@ -265,6 +265,58 @@ fn my_state_owned(state: &UpdateState, mine: Option<&str>) -> bool {
     mine.is_none_or(|key| state_belongs_to(state, key))
 }
 
+/// Cross-process lock file serializing `update_state.json` read-modify-write
+/// transitions and backup/rollback file operations across concurrent launches.
+struct StateLock(PathBuf);
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_state_lock() -> Option<StateLock> {
+    let lock_path = state_file()?.with_extension("lock");
+    acquire_lock_at(&lock_path, &is_pid_alive, 50)
+}
+
+fn acquire_lock_at(lock_path: &Path, alive: &dyn Fn(u32) -> bool, max_attempts: usize) -> Option<StateLock> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let me = std::process::id();
+    for attempt in 0..max_attempts {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(lock_path) {
+            Ok(mut f) => {
+                use std::io::Write as _;
+                let _ = write!(f, "{me}");
+                return Some(StateLock(lock_path.to_path_buf()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Recover stale locks left by a crashed holder (dead PID or old mtime).
+                let stale_pid = std::fs::read_to_string(lock_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .is_some_and(|pid| pid != me && !alive(pid));
+                let stale_age = std::fs::metadata(lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(30));
+                if stale_pid || stale_age {
+                    let _ = std::fs::remove_file(lock_path);
+                    continue;
+                }
+                if attempt + 1 < max_attempts {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn load_state() -> UpdateState {
     state_file()
         .map(|p| crate::util::load_json_resilient(&p))
@@ -315,6 +367,7 @@ pub fn startup_guard() {
     if !service_mode {
         remove_failed_leftovers(kind, &target);
     }
+    let _lock = acquire_state_lock();
     let mut state = load_state();
     let owned = state_belongs_to(&state, &mine);
 
@@ -332,6 +385,7 @@ pub fn startup_guard() {
                 // This process still runs the version that cannot start: go on
                 // in the restored one. Without a backup `target` is unchanged.
                 if had_backup && state.stage == "rolled_back" && hand_off_to(&target) {
+                    drop(_lock);
                     std::process::exit(0);
                 }
                 set_status_banner(state.rollback_reason);
@@ -360,6 +414,7 @@ pub fn startup_guard() {
                 save_state(&state);
                 // Hand off execution to the new binary with the original arguments.
                 if hand_off_to(&target) {
+                    drop(_lock);
                     std::process::exit(0);
                 }
                 // Handoff failed: actually roll back from .bak before clearing pending_verify.
@@ -528,14 +583,17 @@ fn rollback_failed_start(kind: PackageKind, target: &Path, state: &mut UpdateSta
 /// This launch ends on purpose before `confirm_startup_ok()` (a running
 /// FolderFox took over its request): its attempt must not look like a crash.
 pub fn withdraw_startup_attempt() {
+    let mine = current_install_key();
+    let _lock = acquire_state_lock();
     let mut state = load_state();
-    if withdraw_attempt(&mut state, std::process::id()) {
+    let owned = my_state_owned(&state, mine.as_deref());
+    if withdraw_attempt(&mut state, owned, std::process::id()) {
         save_state(&state);
     }
 }
 
-fn withdraw_attempt(state: &mut UpdateState, me: u32) -> bool {
-    let ours = state.stage == "pending_verify" && state.verify_attempted && state.verify_pid == Some(me);
+fn withdraw_attempt(state: &mut UpdateState, owned: bool, me: u32) -> bool {
+    let ours = owned && state.stage == "pending_verify" && state.verify_attempted && state.verify_pid == Some(me);
     if ours {
         state.verify_attempted = false;
         state.verify_pid = None;
@@ -543,13 +601,14 @@ fn withdraw_attempt(state: &mut UpdateState, me: u32) -> bool {
     ours
 }
 
-/// Called by the main window's launch after GPUI finished initializing: the
-/// updated binary really runs, so the `.bak` backups and the staging folder may
-/// be removed.
+/// Called by the main window's launch after the window opens (or immediately in
+/// `--no-window` mode): the updated binary really runs, so the `.bak` backups
+/// and the staging folder may be removed.
 pub fn confirm_startup_ok() {
     let Ok(exe) = std::env::current_exe() else { return };
     let (kind, target) = install_target(&exe);
     let mine = install_key(kind, &target);
+    let _lock = acquire_state_lock();
     let mut state = load_state();
     if state.stage != "pending_verify" || !state_belongs_to(&state, &mine) {
         return;
@@ -2076,11 +2135,29 @@ mod tests {
     fn handed_over_launch_withdraws_only_its_own_attempt() {
         let (_dir, exe, mut state) = pending_update();
         assert_eq!(launch(&exe, &mut state, &[], 400, &|_| false), PendingVerifyAction::RecordAttempt);
-        assert!(!withdraw_attempt(&mut state, 401));
+        assert!(!withdraw_attempt(&mut state, true, 401));
+        assert!(!withdraw_attempt(&mut state, false, 400));
         assert_eq!(state.verify_pid, Some(400));
-        assert!(withdraw_attempt(&mut state, 400));
+        assert!(withdraw_attempt(&mut state, true, 400));
         // The next launch starts over instead of rolling back.
         assert_eq!(launch(&exe, &mut state, &[], 402, &|_| false), PendingVerifyAction::RecordAttempt);
+    }
+
+    #[test]
+    fn state_lock_serializes_and_recovers_from_dead_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("update_state.lock");
+        let guard = acquire_lock_at(&lock, &|_| true, 2).expect("initial lock");
+        // Live holder blocks a second acquisition.
+        assert!(acquire_lock_at(&lock, &|_| true, 2).is_none());
+        drop(guard);
+        assert!(!lock.exists());
+
+        // Stale lock left by a dead PID is recovered automatically.
+        std::fs::write(&lock, format!("{DEAD_PID}")).unwrap();
+        let recovered = acquire_lock_at(&lock, &|pid| pid != DEAD_PID, 2).expect("recover dead lock");
+        drop(recovered);
+        assert!(!lock.exists());
     }
 
     #[test]

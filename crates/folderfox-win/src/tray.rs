@@ -33,7 +33,7 @@ pub enum TrayEvent {
 }
 
 type TrayHandler = Box<dyn Fn(TrayEvent) + Send>;
-type ShownHandler = Box<dyn Fn() + Send>;
+type ShownHandler = Box<dyn Fn(bool) + Send>;
 
 static TRAY_HWND: OnceLock<Mutex<isize>> = OnceLock::new();
 static HANDLER: OnceLock<Mutex<Option<TrayHandler>>> = OnceLock::new();
@@ -48,10 +48,10 @@ pub fn set_labels(open: &str, quit: &str) {
     *cell.lock().unwrap_or_else(|e| e.into_inner()) = [open.to_string(), quit.to_string()];
 }
 
-/// Shows the FolderFox tray icon (idempotent). `on_shown` runs each time the
-/// taskbar has accepted the icon (again after Explorer restarts), and never
-/// when it could not be added.
-pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static, on_shown: impl Fn() + Send + 'static) {
+/// Shows the FolderFox tray icon (idempotent). `on_shown` runs with `true`
+/// when the taskbar accepts the icon (and `false` if adding or re-adding it
+/// after an Explorer restart fails).
+pub fn start(on_event: impl Fn(TrayEvent) + Send + 'static, on_shown: impl Fn(bool) + Send + 'static) {
     *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_shown));
     let h_cell = HANDLER.get_or_init(|| Mutex::new(None));
     *h_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_event));
@@ -127,12 +127,11 @@ fn emit(ev: TrayEvent) {
     }
 }
 
-/// Adds the icon and reports it once the taskbar has taken it.
+/// Adds the icon and reports whether the taskbar accepted it.
 unsafe fn add_icon(nid: &NOTIFYICONDATAW) {
-    if unsafe { Shell_NotifyIconW(NIM_ADD, nid) }.as_bool()
-        && let Some(f) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-    {
-        f();
+    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, nid) }.as_bool();
+    if let Some(f) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        f(ok);
     }
 }
 

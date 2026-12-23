@@ -281,7 +281,7 @@ fn main() {
                     move |ev| {
                         let _ = tx.unbounded_send(ev);
                     },
-                    || TRAY_STARTED.store(true, Ordering::Release),
+                    |shown| TRAY_STARTED.store(shown, Ordering::Release),
                 );
                 Some(rx)
             } else {
@@ -393,11 +393,13 @@ fn main() {
         }
         updater::start_background(cx);
         plugin_updates::start_background(cx);
-        if !start_hidden {
+        if start_hidden {
+            // `--no-window` opens no window; confirm here once GPUI is up.
+            // Normal launches confirm inside `open_workspace` after the window opens.
+            updater::confirm_startup_ok();
+        } else {
             cx.activate(true);
         }
-        // Only here: the other users of `run_app` are not tracked by the guard.
-        updater::confirm_startup_ok();
     });
 }
 
@@ -420,7 +422,7 @@ fn any_active_job(file_ops: bool, downloads: bool, updater_or_index: bool) -> bo
 /// app behind as an invisible process.
 static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
 
-fn tray_icon_started() -> bool {
+pub(crate) fn tray_icon_started() -> bool {
     TRAY_STARTED.load(Ordering::Acquire)
 }
 

@@ -8069,14 +8069,19 @@ fn open_workspace(tabs: Option<Vec<TabSpec>>, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = opened.await;
         OPENING.fetch_sub(1, Relaxed);
-        if let Err(e) = result {
-            eprintln!("folderfox: cannot open the window: {e}");
-            crate::report::note(format!("cannot open the window: {e}"));
-            cx.update(|cx| {
-                if no_windows(cx) && !crate::settings::General::get(cx).keep_in_tray {
-                    cx.quit();
-                }
-            });
+        match result {
+            Ok(_) => crate::updater::confirm_startup_ok(),
+            Err(e) => {
+                eprintln!("folderfox: cannot open the window: {e}");
+                crate::report::note(format!("cannot open the window: {e}"));
+                cx.update(|cx| {
+                    if no_windows(cx)
+                        && !(crate::settings::General::get(cx).keep_in_tray && crate::tray_icon_started())
+                    {
+                        cx.quit();
+                    }
+                });
+            }
         }
     })
     .detach();
