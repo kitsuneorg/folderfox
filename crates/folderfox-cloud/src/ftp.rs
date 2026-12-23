@@ -337,7 +337,7 @@ pub fn put(
                     .list(Some(&dir))
                     .map_err(|e| format!("FTP LIST error: {e}"))?
                     .iter()
-                    .any(|l| FtpFile::try_from(l.as_str()).is_ok_and(|f| f.name() == name));
+                    .any(|l| FtpFile::try_from(l.as_str()).is_ok_and(|f| ftp_name_taken(f.name(), name, None)));
                 if taken {
                     let _ = c.rm(&temp);
                     return Err(format!("FTP: «{name}» уже существует"));
@@ -374,6 +374,17 @@ pub fn rename(p: &CloudProfile, rel_path: &str, new_name: &str) -> Result<(), St
     move_to(p, rel_path, parent, new_name)
 }
 
+/// Case-insensitive name match for FTP collision checks (many FTP servers run
+/// on Windows/FAT/exFAT where `RNTO` replaces a case-differing sibling).
+/// `ignore_self` skips the source file itself so an in-place case-only rename
+/// (`photo.jpg` -> `Photo.jpg`) still succeeds.
+fn ftp_name_taken(existing: &str, target: &str, ignore_self: Option<&str>) -> bool {
+    if ignore_self == Some(existing) && existing != target {
+        return false;
+    }
+    existing == target || existing.to_lowercase() == target.to_lowercase()
+}
+
 /// Server-side move (RNFR/RNTO) of `rel_path` into the folder `dest_dir` as
 /// `new_name`. Refuses to replace anything: a taken target is an error.
 pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str) -> Result<(), String> {
@@ -384,10 +395,12 @@ pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str)
     let from = remote_full(p, rel_path);
     let to = remote_full(p, &join_rel(dest_dir, new_name));
     // RNTO replaces on many servers: check the target is free first.
+    let (src_parent, src_name) = crate::split_rel(rel_path);
+    let ignore_self = (src_parent.trim_matches('/') == dest_dir.trim_matches('/')).then_some(src_name);
     let (dir, name) = (remote_full(p, dest_dir), new_name.to_string());
     let taken = on_conn!(&mut ftp, f => f.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}")))?
         .iter()
-        .any(|l| FtpFile::try_from(l.as_str()).is_ok_and(|f| f.name() == name));
+        .any(|l| FtpFile::try_from(l.as_str()).is_ok_and(|f| ftp_name_taken(f.name(), &name, ignore_self)));
     if taken {
         release(p, ftp);
         return Err(format!("FTP: «{name}» уже существует"));

@@ -163,7 +163,9 @@ fn cache_push_bounded(
         if cache.len() <= max_archives && entries <= max_entries {
             break;
         }
-        if cache.is_empty() {
+        // Always keep at least the most recently opened archive so browsing or
+        // extracting a >250k-entry archive does not re-index it on every step.
+        if cache.len() <= 1 {
             break;
         }
         cache.remove(0);
@@ -3786,8 +3788,10 @@ mod tests {
         assert_eq!(cache.last().unwrap().0, PathBuf::from("b3.zip"));
 
         let mut cache = Vec::new();
+        cache_push_bounded(&mut cache, entry("small.zip", 2), 8, 7);
         cache_push_bounded(&mut cache, entry("huge.iso", 50), 8, 7);
-        assert!(cache.is_empty(), "single oversized index is not kept");
+        assert_eq!(cache.len(), 1, "most recent oversized archive stays cached alone");
+        assert_eq!(cache[0].0, PathBuf::from("huge.iso"));
         assert_eq!(CACHE_MAX_ARCHIVES, 8);
         assert_eq!(CACHE_MAX_ENTRIES, 250_000);
     }

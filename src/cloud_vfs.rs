@@ -1465,9 +1465,23 @@ fn folder_names(entries: impl IntoIterator<Item = RemoteEntry>) -> HashMap<Strin
     entries.into_iter().map(|e| (e.name, e.is_dir)).collect()
 }
 
+/// Whether a remote name is present in a folder listing. When `case_insensitive`
+/// is true (FTP, where many servers run on Windows/FAT/exFAT), a case-only match
+/// is also treated as taken so `RNTO` never silently overwrites another file.
+fn folder_kind_for(names: &HashMap<String, bool>, name: &str, case_insensitive: bool) -> Option<bool> {
+    if let Some(&is_dir) = names.get(name) {
+        return Some(is_dir);
+    }
+    if case_insensitive {
+        let lower = name.to_lowercase();
+        return names.iter().find(|(k, _)| k.to_lowercase() == lower).map(|(_, &is_dir)| is_dir);
+    }
+    None
+}
+
 /// Whether an exact remote name is present in a folder listing.
 fn folder_kind(names: &HashMap<String, bool>, name: &str) -> Option<bool> {
-    names.get(name).copied()
+    folder_kind_for(names, name, false)
 }
 
 enum Src {
@@ -1699,7 +1713,10 @@ impl Ctx<'_> {
         // None: free; Some(is_folder): taken.
         let taken: Option<bool> = match to {
             Place::Local(dir) => std::fs::symlink_metadata(dir.join(name)).ok().map(|m| m.is_dir()),
-            Place::Remote { acc, rel } => folder_kind(self.existing(acc, rel)?, name),
+            Place::Remote { acc, rel } => {
+                let ci = self.prof(acc)?.kind == CloudKind::Ftp;
+                folder_kind_for(self.existing(acc, rel)?, name, ci)
+            }
         };
         if same {
             target = self.free_name(to, name)?;
@@ -1817,7 +1834,8 @@ impl Ctx<'_> {
             self.job.done_files.fetch_add(1, Ordering::Relaxed);
             return Ok(true);
         }
-        if self.existing(dacc, drel)?.contains_key(&name) {
+        let ci = prof.kind == CloudKind::Ftp;
+        if folder_kind_for(self.existing(dacc, drel)?, &name, ci).is_some() {
             return Ok(false);
         }
         *self.job.current.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
@@ -1836,8 +1854,9 @@ impl Ctx<'_> {
         Ok(match to {
             Place::Local(dir) => unique_name(|n| std::fs::symlink_metadata(dir.join(n)).is_ok(), name),
             Place::Remote { acc, rel } => {
+                let ci = self.prof(acc)?.kind == CloudKind::Ftp;
                 let taken = self.existing(acc, rel)?.clone();
-                unique_name(|n| taken.contains_key(n), name)
+                unique_name(|n| folder_kind_for(&taken, n, ci).is_some(), name)
             }
         })
     }

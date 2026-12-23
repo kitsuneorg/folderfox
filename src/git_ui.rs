@@ -179,8 +179,10 @@ fn git_timeout(args: &[&str]) -> Duration {
     }
 }
 
-/// Runs `cmd` with captured output and kills the child if it exceeds `timeout`.
-fn run_git_output(mut cmd: std::process::Command, timeout: Duration) -> Result<std::process::Output, String> {
+/// Runs `cmd` with captured output. When `timeout` is `Some`, kills the child
+/// if it exceeds the limit (used for read-only queries so mutating commands
+/// like `add`/`commit`/`checkout` are never aborted mid-write).
+fn run_git_output(mut cmd: std::process::Command, timeout: Option<Duration>) -> Result<std::process::Output, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -207,7 +209,7 @@ fn run_git_output(mut cmd: std::process::Command, timeout: Duration) -> Result<s
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() >= timeout => {
+            Ok(None) if timeout.is_some_and(|t| started.elapsed() >= t) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -224,11 +226,18 @@ fn run_git_output(mut cmd: std::process::Command, timeout: Duration) -> Result<s
         return Err(tr("Команда git превысила время ожидания и была остановлена").to_string());
     };
     // Bound pipe drain too: a background hook child may have inherited stdout/stderr.
+    // When git itself exited with success, never turn a lingering hook pipe into a timeout error.
     let recv_pipe = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| -> Result<Vec<u8>, String> {
         let Some(rx) = rx else { return Ok(Vec::new()) };
-        let left = timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(200));
-        rx.recv_timeout(left)
-            .map_err(|_| tr("Команда git превысила время ожидания и была остановлена").to_string())
+        let left = match timeout {
+            Some(t) => t.saturating_sub(started.elapsed()).max(Duration::from_millis(200)),
+            None => Duration::from_secs(2),
+        };
+        match rx.recv_timeout(left) {
+            Ok(buf) => Ok(buf),
+            Err(_) if timeout.is_none() && status.success() => Ok(Vec::new()),
+            Err(_) => Err(tr("Команда git превысила время ожидания и была остановлена").to_string()),
+        }
     };
     let stdout = recv_pipe(stdout_rx)?;
     let stderr = recv_pipe(stderr_rx)?;
@@ -261,7 +270,7 @@ fn git_run_asking(dir: &Path, args: &[&str], read_only: bool, ask: bool) -> Resu
         cmd.arg("--no-optional-locks");
     }
     cmd.args(args);
-    let out = run_git_output(cmd, git_timeout(args))?;
+    let out = run_git_output(cmd, read_only.then(|| git_timeout(args)))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if out.status.success() {
@@ -277,7 +286,7 @@ fn git_read_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     }
     let mut cmd = crate::gitcmd::git(dir);
     cmd.arg("--no-optional-locks").args(args);
-    let out = run_git_output(cmd, git_timeout(args))?;
+    let out = run_git_output(cmd, Some(git_timeout(args)))?;
     if out.status.success() { Ok(out.stdout) } else { Err(git_output_error(&out)) }
 }
 
@@ -1867,7 +1876,7 @@ mod tests {
             c
         };
         let started = std::time::Instant::now();
-        let err = run_git_output(cmd, std::time::Duration::from_millis(150)).unwrap_err();
+        let err = run_git_output(cmd, Some(std::time::Duration::from_millis(150))).unwrap_err();
         let elapsed = started.elapsed();
         assert!(!err.is_empty());
         assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
