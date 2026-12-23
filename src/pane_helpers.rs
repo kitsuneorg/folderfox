@@ -492,7 +492,12 @@ impl BatchRename {
         cx.notify();
         let pane = self.pane.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let outcome = cx.background_spawn(async move { run_batch_rename(&todo) }).await;
+            let outcome = cx
+                .background_spawn(async move {
+                    let _guard = ActiveBatchRenameGuard::enter();
+                    run_batch_rename(&todo)
+                })
+                .await;
             let RenameOutcome { done: history_pairs, error, failed, kept_as } = outcome;
             let _ = cx.update(|window, cx| {
                 if let Some(e) = error {
@@ -518,11 +523,36 @@ impl BatchRename {
                 if failed > 0 {
                     window.push_notification(trf("Не переименовано: {}", &[&failed]), cx);
                 }
-                window.close_dialog(cx);
+                // Only close the dialog if this BatchRename view is still open.
+                if this.upgrade().is_some() {
+                    window.close_dialog(cx);
+                }
                 let _ = pane.update(cx, |p, cx| p.reload(cx));
             });
         })
         .detach();
+    }
+}
+
+static ACTIVE_BATCH_RENAMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True while a background batch-rename is mutating files on disk.
+pub(crate) fn batch_rename_active() -> bool {
+    ACTIVE_BATCH_RENAMES.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+struct ActiveBatchRenameGuard;
+
+impl ActiveBatchRenameGuard {
+    fn enter() -> Self {
+        ACTIVE_BATCH_RENAMES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveBatchRenameGuard {
+    fn drop(&mut self) {
+        ACTIVE_BATCH_RENAMES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 

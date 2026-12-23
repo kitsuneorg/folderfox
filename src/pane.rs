@@ -363,7 +363,7 @@ mod helpers;
 #[path = "timeline.rs"]
 mod timeline;
 pub use helpers::{BatchRename, DateBand, FilterSpec, Group, SizeBand};
-pub(crate) use helpers::{COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE};
+pub(crate) use helpers::{COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE, batch_rename_active};
 pub(crate) const COL_LINK_TARGET: usize = 4;
 pub(crate) const COLUMNS: [&str; 5] = ["Имя", "Изменён", "Тип", "Размер", "Цель ссылки"];
 use helpers::*;

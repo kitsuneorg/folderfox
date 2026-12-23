@@ -341,7 +341,12 @@ fn pop_archive_stamp(archive: &Path) {
     let mut stamps = archive_stamps().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = stamps.get_mut(archive) {
         v.pop();
-        if v.is_empty() {
+        if let Some(prev) = v.last_mut() {
+            // Rewriting the archive during this undo changed its mtime/len;
+            // refresh the next older ArchiveAdd entry for the same archive so
+            // consecutive undos keep working.
+            *prev = archive_stamp(archive);
+        } else {
             stamps.remove(archive);
         }
     }

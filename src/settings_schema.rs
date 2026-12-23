@@ -885,6 +885,21 @@ fn schedule_general_save(path: std::path::PathBuf, value: General) {
     PENDING_GENERAL_WAKE.notify_one();
 }
 
+/// Flushes any pending debounced `general.json` save immediately (called on app quit).
+pub fn flush_general_save() {
+    let job = {
+        let mut pending = PENDING_GENERAL_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+        pending.take()
+    };
+    if let Some(job) = job {
+        let saved = {
+            let _guard = GENERAL_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            crate::util::write_json_atomic(&job.path, &job.value, false)
+        };
+        *SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = saved.err().map(|e| e.to_string());
+    }
+}
+
 /// Why the last change of the settings is not on the disk.
 pub fn save_error() -> Option<String> {
     SAVE_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()

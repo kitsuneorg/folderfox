@@ -250,8 +250,16 @@ impl SkipCounts {
             .join(", ")
     }
 
-    fn pack_error(&self) -> Option<String> {
-        let total = self.total();
+    fn pack_error(&self, planned_count: usize) -> Option<String> {
+        // Symlinks inside folders (e.g. node_modules/.bin, .venv) are safely
+        // skipped without following so archiving a project folder still works,
+        // unless nothing at all could be packed.
+        let hard = self.too_deep.get() + self.unreadable.get() + self.special.get() + self.rejected.get();
+        let total = if hard > 0 || planned_count == 0 {
+            self.total()
+        } else {
+            0
+        };
         (total > 0).then(|| {
             trf(
                 "Не удалось добавить в архив; пропущено элементов: {} ({})",
@@ -1368,7 +1376,7 @@ fn plan_of(
             tops.push(target);
         }
     }
-    if let Some(err) = skipped.pack_error() {
+    if let Some(err) = skipped.pack_error(plan.len()) {
         return Err(err);
     }
     Ok((plan, tops))
@@ -2587,7 +2595,7 @@ mod tests {
     }
 
     #[test]
-    fn unpack_reports_tar_symlink_skips() {
+    fn unpack_extracts_regular_files_and_skips_tar_symlinks() {
         let dir = scratch("tar-skip");
         let arc = dir.join("links.tar");
         {
@@ -2606,16 +2614,17 @@ mod tests {
         }
         let out = dir.join("out");
         std::fs::create_dir_all(&out).unwrap();
-        let err = extract_all(&arc, &out, false).unwrap_err();
-        assert!(err.contains("пропущено"), "{err}");
+        extract_all(&arc, &out, false).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("ok.txt")).unwrap(), "payload");
+        assert!(!out.join("link").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn pack_reports_skipped_symlinks_and_deep_items() {
+    fn pack_skips_symlinks_safely_and_rejects_deep_items() {
         let dir = scratch("pack-skip");
-        // A source folder with a symlink must not silently create an archive
-        // missing that item.
+        // A source folder with a symlink (e.g. node_modules/.bin) packs its
+        // regular files while safely omitting the symlink.
         let src = dir.join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("ok.txt"), "ok").unwrap();
@@ -2623,9 +2632,15 @@ mod tests {
         {
             std::os::unix::fs::symlink(src.join("ok.txt"), src.join("link.txt")).unwrap();
             let arc = dir.join("links.zip");
-            let err = create(&arc, &[src.clone()], Level::Fast).unwrap_err();
+            create(&arc, &[src.clone()], Level::Fast).unwrap();
+            let names: Vec<String> = index(&arc).unwrap().iter().map(|i| i.path.clone()).collect();
+            assert!(names.iter().any(|n| n.ends_with("ok.txt")), "{names:?}");
+            assert!(!names.iter().any(|n| n.ends_with("link.txt")), "{names:?}");
+            // Passing ONLY a symlink still refuses to create an empty archive.
+            let only_link = dir.join("only-link.zip");
+            let err = create(&only_link, &[src.join("link.txt")], Level::Fast).unwrap_err();
             assert!(err.contains("пропущено"), "{err}");
-            assert!(!arc.exists());
+            assert!(!only_link.exists());
         }
         // Depth beyond 64 is reported, not truncated.
         let mut deep = dir.join("deep");

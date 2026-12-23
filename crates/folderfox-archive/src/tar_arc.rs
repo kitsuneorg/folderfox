@@ -8,12 +8,6 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::ArchiveItem;
 use crate::streams::{Comp, compress_file, open_stream};
 
-/// Error for a TAR that carries entries extraction cannot represent
-/// (symlinks, hardlinks, device nodes, ...) instead of silently dropping them.
-fn skipped_entries_error(skipped: usize) -> String {
-    format!("TAR: пропущено записей: {skipped} (символические ссылки и специальные файлы)")
-}
-
 /// Copies an entry's header while preserving the logical size from PAX / GNU
 /// extensions (plain header size fields truncate sizes above 8 GiB).
 fn copied_header<R: io::Read>(e: &tar::Entry<'_, R>) -> tar::Header {
@@ -23,16 +17,16 @@ fn copied_header<R: io::Read>(e: &tar::Entry<'_, R>) -> tar::Header {
 }
 
 /// Lists file and directory entries inside a TAR (optionally compressed) archive.
+/// Non-regular entries (symlinks, hardlinks, PAX global headers) are skipped so
+/// tarballs created by `tar` or `git archive` remain browsable and editable.
 pub fn list(arc: &Path, comp: Comp) -> Result<Vec<ArchiveItem>, String> {
     let mut ar = tar::Archive::new(open_stream(arc, comp)?);
     let mut out = Vec::new();
-    let mut skipped = 0usize;
     for e in ar.entries().map_err(|e| e.to_string())? {
         let e = e.map_err(|e| e.to_string())?;
         let h = e.header();
         let et = h.entry_type();
         if !(et.is_file() || et.is_dir()) {
-            skipped += 1;
             continue;
         }
         let path = e.path().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
@@ -44,33 +38,25 @@ pub fn list(arc: &Path, comp: Comp) -> Result<Vec<ArchiveItem>, String> {
             encrypted: false,
         });
     }
-    if skipped > 0 {
-        return Err(skipped_entries_error(skipped));
-    }
     Ok(out)
 }
 
-/// Streams every file/directory entry of a TAR archive into `f`. Fails when
-/// entries extraction cannot represent were skipped, so a successful call
-/// means every entry was processed.
+/// Streams every regular file and directory entry of a TAR archive into `f`.
+/// Metadata headers (PAX global/extended) and non-regular entries (symlinks,
+/// hardlinks, special files) are safely skipped instead of failing extraction.
 pub fn for_each_entry<F>(arc: &Path, comp: Comp, mut f: F) -> Result<(), String>
 where
     F: FnMut(&str, bool, &mut dyn io::Read) -> Result<(), String>,
 {
     let mut ar = tar::Archive::new(open_stream(arc, comp)?);
-    let mut skipped = 0usize;
     for e in ar.entries().map_err(|e| e.to_string())? {
         let mut e = e.map_err(|e| e.to_string())?;
         let et = e.header().entry_type();
         if !(et.is_file() || et.is_dir()) {
-            skipped += 1;
             continue;
         }
         let path = e.path().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
         f(&path, et.is_dir(), &mut e)?;
-    }
-    if skipped > 0 {
-        return Err(skipped_entries_error(skipped));
     }
     Ok(())
 }
@@ -516,21 +502,21 @@ mod tests {
     }
 
     #[test]
-    fn symlink_entries_are_reported_not_silently_skipped() {
+    fn list_and_extract_skip_symlinks_without_failing() {
         let dir = std::env::temp_dir().join(format!("folderfox-tar-skip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let arc = dir.join("in.tar");
         tar_with_symlink(&arc);
-        let err = list(&arc, Comp::Plain).unwrap_err();
-        assert!(err.contains("пропущено"), "{err}");
+        let items = list(&arc, Comp::Plain).unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(!items.iter().any(|i| i.path.contains("link")));
         let mut seen = 0usize;
-        let err = for_each_entry(&arc, Comp::Plain, |_, _, _| {
+        for_each_entry(&arc, Comp::Plain, |_, _, _| {
             seen += 1;
             Ok(())
         })
-        .unwrap_err();
-        assert!(err.contains("пропущено"), "{err}");
+        .unwrap();
         assert_eq!(seen, 4);
         let _ = std::fs::remove_dir_all(&dir);
     }

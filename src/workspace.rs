@@ -1280,7 +1280,9 @@ impl Workspace {
         let saved = session::load().filter(|_| self.owner).filter(|s| !s.tabs.is_empty());
         let Some(saved) = saved else {
             let has_ready = !args.is_empty();
-            if !has_ready && args_local.is_empty() {
+            if !has_ready {
+                // Keep at least one tab open before the first frame; if local
+                // CLI paths resolve below, the first one replaces this tab.
                 self.add_tab(start_path(), window, cx);
             }
             for spec in args {
@@ -1300,7 +1302,7 @@ impl Workspace {
     fn open_local_targets(
         &mut self,
         paths: Vec<PathBuf>,
-        fallback_start: bool,
+        replace_initial: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1312,11 +1314,17 @@ impl Workspace {
                 .background_spawn(async move { paths.iter().filter_map(|p| resolve_local_target(p)).collect::<Vec<_>>() })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                for spec in specs {
-                    this.open_spec(spec, window, cx);
+                let mut iter = specs.into_iter();
+                if replace_initial && this.tabs.len() == 1
+                    && let Some(first) = iter.next()
+                {
+                    this.navigate(first.left, window, cx);
+                    if let Some(name) = first.select {
+                        this.pane().update(cx, |p, _| p.select_name(name));
+                    }
                 }
-                if fallback_start && this.tabs.is_empty() {
-                    this.add_tab(start_path(), window, cx);
+                for spec in iter {
+                    this.open_spec(spec, window, cx);
                 }
             });
         })

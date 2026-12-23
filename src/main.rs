@@ -382,6 +382,7 @@ fn main() {
             #[cfg(target_os = "linux")]
             linux_ext::stop_tray();
             index::flush();
+            settings::flush_general_save();
             instance::release();
         })
         .detach();
@@ -410,7 +411,7 @@ fn main() {
 /// True while any file operation, download, or updater work is in progress.
 pub(crate) fn has_active_jobs() -> bool {
     any_active_job(
-        ops::has_active_jobs(),
+        ops::has_active_jobs() || pane::batch_rename_active(),
         downloads::running().is_some() || download_list::all().iter().any(|r| r.job.is_some()),
         updater::progress().is_some() || mft_build::running(),
     )

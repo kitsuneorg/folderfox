@@ -3216,7 +3216,14 @@ mod tests {
             p
         };
         let first = copy(0);
-        // Saved to in spite of the flag, by way of a new file.
+        // Saved to in spite of the flag, by way of a new file. On Windows,
+        // overwriting a read-only target requires clearing its attribute first.
+        #[cfg(windows)]
+        {
+            let mut perms = std::fs::metadata(&first).unwrap().permissions();
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&first, perms);
+        }
         std::fs::write(first.with_extension("new"), "my edit").unwrap();
         std::fs::rename(first.with_extension("new"), &first).unwrap();
         let second = copy(0);
