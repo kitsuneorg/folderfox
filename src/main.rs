@@ -133,6 +133,7 @@ mod viewers;
 mod workspace;
 
 use gpui_kit::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "dhat-heap")]
 #[global_allocator]
@@ -273,6 +274,7 @@ fn main() {
         let tray_rx: Option<futures::channel::mpsc::UnboundedReceiver<folderfox_win::tray::TrayEvent>> = {
             let (tx, rx) = futures::channel::mpsc::unbounded();
             if settings::General::get(cx).keep_in_tray || start_hidden {
+                TRAY_STARTED.store(true, Ordering::Release);
                 folderfox_win::tray::start(move |ev| {
                     let _ = tx.unbounded_send(ev);
                 });
@@ -296,9 +298,12 @@ fn main() {
                             });
                         }
                         folderfox_win::tray::TrayEvent::QuitApp => {
-                            cx.update(|cx| {
-                                folderfox_win::tray::stop();
-                                cx.quit();
+                            cx.update(|cx| match tray_quit_decision(has_active_jobs()) {
+                                QuitDecision::WaitForJobs => wait_for_jobs_then_quit(cx, true),
+                                _ => {
+                                    folderfox_win::tray::stop();
+                                    cx.quit();
+                                }
                             });
                             break;
                         }
@@ -312,6 +317,7 @@ fn main() {
         let linux_tray_rx: Option<futures::channel::mpsc::UnboundedReceiver<linux_ext::TrayEvent>> = {
             let (tx, rx) = futures::channel::mpsc::unbounded();
             if settings::General::get(cx).keep_in_tray || start_hidden {
+                TRAY_STARTED.store(true, Ordering::Release);
                 linux_ext::start_tray(move |ev| {
                     let _ = tx.unbounded_send(ev);
                 });
@@ -335,9 +341,12 @@ fn main() {
                             });
                         }
                         linux_ext::TrayEvent::QuitApp => {
-                            cx.update(|cx| {
-                                linux_ext::stop_tray();
-                                cx.quit();
+                            cx.update(|cx| match tray_quit_decision(has_active_jobs()) {
+                                QuitDecision::WaitForJobs => wait_for_jobs_then_quit(cx, true),
+                                _ => {
+                                    linux_ext::stop_tray();
+                                    cx.quit();
+                                }
                             });
                             break;
                         }
@@ -349,27 +358,26 @@ fn main() {
 
         cx.on_window_closed(|cx, _| {
             if workspace::no_windows(cx) {
-                #[cfg(windows)]
-                if settings::General::get(cx).keep_in_tray {
+                let decision = window_closed_decision(
+                    has_active_jobs(),
+                    settings::General::get(cx).keep_in_tray,
+                    tray_icon_started(),
+                );
+                if decision == QuitDecision::HideToTray {
                     // Trim caches & working set so background tray mode uses minimal RAM.
                     index::release_memory();
                     icons::IconCache::global(cx).update(cx, |c, cx| c.clear_cache(cx));
                     preview::ThumbCache::global(cx).update(cx, |c, cx| c.clear_all(cx));
+                    #[cfg(windows)]
                     folderfox_win::memory::trim_working_set();
-                    return;
-                }
-                #[cfg(target_os = "linux")]
-                if settings::General::get(cx).keep_in_tray {
-                    index::release_memory();
-                    icons::IconCache::global(cx).update(cx, |c, cx| c.clear_cache(cx));
-                    preview::ThumbCache::global(cx).update(cx, |c, cx| c.clear_all(cx));
+                    #[cfg(target_os = "linux")]
                     linux_ext::trim_memory();
                     return;
                 }
                 // Do not silently abort active transfers: keep the process alive
                 // until they finish, then quit.
-                if has_active_jobs() {
-                    wait_for_jobs_then_quit(cx);
+                if decision == QuitDecision::WaitForJobs {
+                    wait_for_jobs_then_quit(cx, false);
                     return;
                 }
                 cx.quit();
@@ -421,25 +429,82 @@ fn any_active_job(file_ops: bool, downloads: bool, updater_or_index: bool) -> bo
     file_ops || downloads || updater_or_index
 }
 
+/// True once this process actually started a tray icon. Toggling "Keep in
+/// tray" on while no icon exists must never trap the app as an invisible
+/// process after the last window closes.
+static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn tray_icon_started() -> bool {
+    TRAY_STARTED.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuitDecision {
+    QuitNow,
+    WaitForJobs,
+    HideToTray,
+}
+
+fn tray_quit_decision(active_jobs: bool) -> QuitDecision {
+    if active_jobs { QuitDecision::WaitForJobs } else { QuitDecision::QuitNow }
+}
+
+fn window_closed_decision(active_jobs: bool, keep_in_tray: bool, tray_started: bool) -> QuitDecision {
+    if keep_in_tray && tray_started {
+        QuitDecision::HideToTray
+    } else if active_jobs {
+        QuitDecision::WaitForJobs
+    } else {
+        QuitDecision::QuitNow
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitAction {
+    KeepWaiting,
+    CancelWait,
+    Quit,
+}
+
+fn waiting_quit_action(active_jobs: bool, windows_open: bool, force: bool) -> WaitAction {
+    if active_jobs {
+        WaitAction::KeepWaiting
+    } else if !force && windows_open {
+        WaitAction::CancelWait
+    } else {
+        WaitAction::Quit
+    }
+}
+
 /// Keeps the process alive after the last window closed while transfers run.
-fn wait_for_jobs_then_quit(cx: &mut App) {
-    use std::sync::atomic::{AtomicBool, Ordering};
+/// `force` is a tray Quit: it quits once jobs finish even if a window is open.
+fn wait_for_jobs_then_quit(cx: &mut App, force: bool) {
     static WAITING: AtomicBool = AtomicBool::new(false);
+    static FORCE: AtomicBool = AtomicBool::new(false);
+    if force {
+        FORCE.store(true, Ordering::Release);
+    }
     if WAITING.swap(true, Ordering::AcqRel) {
         return;
     }
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+            let force = FORCE.load(Ordering::Acquire);
             let done = cx.update(|cx| {
-                if !workspace::no_windows(cx) {
-                    WAITING.store(false, Ordering::Release);
-                    true
-                } else if has_active_jobs() {
-                    false
-                } else {
-                    cx.quit();
-                    true
+                match waiting_quit_action(has_active_jobs(), !workspace::no_windows(cx), force) {
+                    WaitAction::KeepWaiting => false,
+                    WaitAction::CancelWait => {
+                        WAITING.store(false, Ordering::Release);
+                        FORCE.store(false, Ordering::Release);
+                        true
+                    }
+                    WaitAction::Quit => {
+                        WAITING.store(false, Ordering::Release);
+                        FORCE.store(false, Ordering::Release);
+                        cx.quit();
+                        true
+                    }
                 }
             });
             if done {
@@ -682,7 +747,10 @@ pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::{any_active_job, redact_home_with, redact_path_prefix};
+    use super::{
+        QuitDecision, WaitAction, any_active_job, redact_home_with, redact_path_prefix, tray_quit_decision,
+        waiting_quit_action, window_closed_decision,
+    };
 
     #[test]
     fn active_jobs_cover_operations_downloads_and_updates() {
@@ -690,6 +758,25 @@ mod tests {
         assert!(any_active_job(true, false, false));
         assert!(any_active_job(false, true, false));
         assert!(any_active_job(false, false, true));
+    }
+
+    #[test]
+    fn tray_quit_and_window_close_wait_for_active_jobs() {
+        assert_eq!(tray_quit_decision(false), QuitDecision::QuitNow);
+        assert_eq!(tray_quit_decision(true), QuitDecision::WaitForJobs);
+        // Keep in tray only when the tray icon really exists.
+        assert_eq!(window_closed_decision(false, true, true), QuitDecision::HideToTray);
+        assert_eq!(window_closed_decision(false, true, false), QuitDecision::QuitNow);
+        assert_eq!(window_closed_decision(true, true, false), QuitDecision::WaitForJobs);
+        assert_eq!(window_closed_decision(false, false, true), QuitDecision::QuitNow);
+        assert_eq!(window_closed_decision(true, false, false), QuitDecision::WaitForJobs);
+        // Waiting never quits while jobs run; a reopened window cancels a
+        // plain wait but a tray Quit still quits once jobs finish.
+        assert_eq!(waiting_quit_action(true, true, true), WaitAction::KeepWaiting);
+        assert_eq!(waiting_quit_action(true, false, false), WaitAction::KeepWaiting);
+        assert_eq!(waiting_quit_action(false, true, false), WaitAction::CancelWait);
+        assert_eq!(waiting_quit_action(false, true, true), WaitAction::Quit);
+        assert_eq!(waiting_quit_action(false, false, false), WaitAction::Quit);
     }
 
     #[test]

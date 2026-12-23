@@ -8,6 +8,50 @@
 use std::io;
 use std::path::Path;
 
+/// Windows paths at or above this many UTF-16 units use the extended-length
+/// (`\\?\`) form so paths near/over `MAX_PATH` still work.
+#[cfg(any(windows, test))]
+const WIN_LONG_PATH_LIMIT: usize = 240;
+
+/// Rewrites an absolute Windows drive or UNC path into the extended-length
+/// form when it is long enough to approach `MAX_PATH`. Short paths, relative
+/// paths, and already-extended/device (`\\?\`, `\\.\`) paths stay unchanged.
+#[cfg(any(windows, test))]
+fn windows_long_path(path: &str) -> String {
+    if path.encode_utf16().count() < WIN_LONG_PATH_LIMIT
+        || path.starts_with(r"\\?\")
+        || path.starts_with(r"\\.\")
+    {
+        return path.to_string();
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return format!(r"\\?\{}", path);
+    }
+    if let Some(rest) = path.strip_prefix(r"\\") {
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if !server.is_empty() && !share.is_empty() {
+            return format!(r"\\?\UNC\{}", rest);
+        }
+    }
+    path.to_string()
+}
+
+#[cfg(any(windows, test))]
+fn wide_long(path: &Path) -> Vec<u16> {
+    let path = path.to_string_lossy();
+    windows_long_path(&path)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 /// Renames `src` to `dst` within the same filesystem/volume, failing with
 /// `AlreadyExists` if `dst` exists and `CrossesDevices` across volumes.
 ///
@@ -91,19 +135,14 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use std::os::windows::ffi::OsStrExt as _;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
 
-    fn wide(p: &Path) -> Vec<u16> {
-        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-    }
-
     pub fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
-        let (s, d) = (wide(src), wide(dst));
+        let (s, d) = (wide_long(src), wide_long(dst));
         // SAFETY: both buffers are NUL-terminated UTF-16 and outlive the call.
         // Flags = 0: strictly same-volume, never replaces, never copies.
         let ok = unsafe { MoveFileExW(s.as_ptr(), d.as_ptr(), 0) };
@@ -166,5 +205,41 @@ mod tests {
         }
         assert!(d.join("a").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn long_windows_paths_get_extended_prefix() {
+        let tail = "a\\".repeat(120) + "file.txt";
+        let drive = format!(r"C:\{}", tail);
+        assert_eq!(windows_long_path(&drive), format!(r"\\?\{}", drive));
+        let unc = format!(r"\\server\share\{}", tail);
+        assert_eq!(windows_long_path(&unc), format!(r"\\?\UNC\server\share\{}", tail));
+        // Short, relative, already-extended and device paths stay unchanged.
+        assert_eq!(windows_long_path(r"C:\temp\a.txt"), r"C:\temp\a.txt");
+        assert_eq!(
+            windows_long_path(&format!(r"relative\{}", tail)),
+            format!(r"relative\{}", tail)
+        );
+        assert_eq!(
+            windows_long_path(&format!(r"\\?\{}", drive)),
+            format!(r"\\?\{}", drive)
+        );
+        assert_eq!(
+            windows_long_path(&format!(r"\\.\{}", tail)),
+            format!(r"\\.\{}", tail)
+        );
+        // Threshold is 240 UTF-16 units.
+        let below = format!(r"C:\{}", "b".repeat(236));
+        assert_eq!(windows_long_path(&below), below);
+        let at_limit = format!(r"C:\{}", "b".repeat(237));
+        assert_eq!(windows_long_path(&at_limit), format!(r"\\?\{}", at_limit));
+        // wide_long is NUL-terminated UTF-16 of the extended path.
+        let wide = wide_long(Path::new(&drive));
+        assert_eq!(wide.last(), Some(&0));
+        let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(text, format!(r"\\?\{}", drive));
+        let short = wide_long(Path::new(r"C:\short"));
+        assert_eq!(short.last(), Some(&0));
+        assert_eq!(String::from_utf16(&short[..short.len() - 1]).unwrap(), r"C:\short");
     }
 }

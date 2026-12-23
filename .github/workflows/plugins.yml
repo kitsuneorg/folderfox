@@ -170,8 +170,18 @@ jobs:
       - name: Add the version to the list of plugins
         if: ${{ !contains(needs.meta.outputs.version, '-') }}
         run: |
+          mkdir -p old
           if gh release view plugins > /dev/null 2>&1; then
-            gh release download plugins -p plugins.json -D old || true
+            # Only a real HTTP 404 (no plugins.json asset yet) starts an empty
+            # list. Any network or 5xx failure must fail the job instead of
+            # silently signing and publishing a fresh serial-0 index.
+            status=$(curl -sS -L -o old/plugins.json.tmp -w '%{http_code}' \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/plugins/plugins.json")
+            case "$status" in
+              200) mv old/plugins.json.tmp old/plugins.json ;;
+              404) rm -f old/plugins.json.tmp ;;
+              *) echo "plugins.json download failed: HTTP $status" >&2; rm -f old/plugins.json.tmp; exit 1 ;;
+            esac
           else
             gh release create plugins --title "Plugin list" --prerelease --latest=false \
               --notes "The list of plugin versions FolderFox reads. Nothing here to download by hand."

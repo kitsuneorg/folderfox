@@ -719,7 +719,7 @@ impl Listing {
     }
 
     fn entry(&self, row: usize) -> Option<&Entry> {
-        self.rows.get(row).map(|&i| &self.view[i])
+        self.rows.get(row).and_then(|&i| self.view.get(i))
     }
 
     fn row_of(&self, name: &str) -> Option<usize> {
@@ -3835,7 +3835,11 @@ impl FilePane {
 
         // Small folder: drop `view`'s shared Arc before mutating so `Arc::make_mut`
         // updates in place without cloning, keeping only the last event per name.
-        if Arc::ptr_eq(&self.listing.entries, &self.listing.view) {
+        // Not when the patch may grow the folder to `ASYNC_REBUILD_MIN`: that
+        // rebuild runs in the background and the rows on screen need their
+        // `view` until it is done.
+        let stays_small = self.listing.entries.len().saturating_add(changed.len()) < ASYNC_REBUILD_MIN;
+        if stays_small && Arc::ptr_eq(&self.listing.entries, &self.listing.view) {
             self.listing.view = Arc::new(Vec::new());
         }
         let mut latest: HashMap<String, Option<Entry>> = HashMap::with_capacity(changed.len());
@@ -4114,6 +4118,13 @@ impl FilePane {
     fn list_geometry(&self) -> (Bounds<Pixels>, Point<Pixels>) {
         let handle = self.scroll.0.borrow().base_handle.clone();
         (handle.bounds(), handle.offset())
+    }
+
+    /// Where to click a Details row (window coordinates).
+    #[cfg(test)]
+    pub(crate) fn row_point(&self, row: usize) -> Point<Pixels> {
+        let (b, off) = self.list_geometry();
+        point(b.origin.x + off.x + px(50.), b.origin.y + off.y + px(self.row_height() * (row as f32 + 0.5)))
     }
 
     fn to_content(&self, pos: Point<Pixels>) -> Point<Pixels> {
@@ -5048,7 +5059,7 @@ impl FilePane {
             .listing
             .rows
             .iter()
-            .map(|&i| &self.listing.view[i])
+            .filter_map(|&i| self.listing.view.get(i))
             .filter(|e| !is_parent_entry(e))
             .map(|e| e.key())
             .collect();
@@ -5063,7 +5074,7 @@ impl FilePane {
             .listing
             .rows
             .iter()
-            .map(|&i| &self.listing.view[i])
+            .filter_map(|&i| self.listing.view.get(i))
             .filter(|e| !is_parent_entry(e))
             .map(|e| e.key())
             .filter(|k| !prev.contains(k))
@@ -5076,8 +5087,7 @@ impl FilePane {
     fn on_select_same_ext(&mut self, _: &SelectSameExt, _: &mut Window, cx: &mut Context<Self>) {
         let anchor = self
             .cursor
-            .and_then(|r| self.listing.rows.get(r).copied())
-            .map(|i| &self.listing.view[i])
+            .and_then(|r| self.listing.entry(r))
             .or_else(|| self.selected_entries().into_iter().next());
         let Some(anchor) = anchor else { return };
         if is_parent_entry(anchor) {
@@ -5089,7 +5099,7 @@ impl FilePane {
             .listing
             .rows
             .iter()
-            .map(|&i| &self.listing.view[i])
+            .filter_map(|&i| self.listing.view.get(i))
             .filter(|e| !is_parent_entry(e))
             .filter(|e| {
                 if want_dir {
@@ -5898,18 +5908,20 @@ impl FilePane {
     /// Unpacks the archives into the current folder in the background, prompting
     /// for a password when an encrypted ZIP/7z/RAR archive is encountered.
     fn unpack(&mut self, archives: Vec<PathBuf>, subfolder: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.unpack_with_password(archives, subfolder, None, window, cx);
+        self.unpack_with_password(archives, self.path.clone(), subfolder, None, window, cx);
     }
 
+    /// `dest` is the folder the extraction was started in: a retry with another
+    /// password keeps it, wherever the pane has gone meanwhile.
     fn unpack_with_password(
         &mut self,
         archives: Vec<PathBuf>,
+        dest: PathBuf,
         subfolder: bool,
         password: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dest = self.path.clone();
         let expected_dest = dest.clone();
         let had_password = password.is_some();
         let label = match archives.as_slice() {
@@ -5968,7 +5980,7 @@ impl FilePane {
                         }
                         // Ask again for the archive that failed and those after it.
                         let rest = archives[at.min(archives.len())..].to_vec();
-                        pane.prompt_archive_password(rest, subfolder, had_password, window, cx);
+                        pane.prompt_archive_password(rest, expected_dest, subfolder, had_password, window, cx);
                         return;
                     }
                     Some((_, e)) => window.push_notification(trf("Не удалось распаковать: {}", &[&crate::i18n::say(&e)]), cx),
@@ -5984,6 +5996,7 @@ impl FilePane {
     fn prompt_archive_password(
         &mut self,
         archives: Vec<PathBuf>,
+        dest: PathBuf,
         subfolder: bool,
         wrong_attempt: bool,
         window: &mut Window,
@@ -6013,7 +6026,7 @@ impl FilePane {
                 let pwd = input.read(cx).value().to_string();
                 window.close_dialog(cx);
                 let _ = pane.update(cx, |p, cx| {
-                    p.unpack_with_password(archives.clone(), subfolder, Some(pwd), window, cx);
+                    p.unpack_with_password(archives.clone(), dest.clone(), subfolder, Some(pwd), window, cx);
                 });
             })
         };
@@ -6788,12 +6801,13 @@ impl FilePane {
             return;
         }
         let prefix = self.typeahead.as_str();
-        let hit = l.rows.iter().position(|&i| l.view[i].starts_with(prefix) && !is_parent_entry(&l.view[i])).or_else(|| {
+        let matches = |row: usize, text: &str| l.entry(row).is_some_and(|e| e.starts_with(text) && !is_parent_entry(e));
+        let hit = (0..count).find(|&r| matches(r, prefix)).or_else(|| {
             if same_char_repeat {
                 let start = self.cursor.map(|c| (c + 1) % count).unwrap_or(0);
                 (0..count)
                     .map(|off| (start + off) % count)
-                    .find(|&r| l.view[l.rows[r]].starts_with(&low) && !is_parent_entry(&l.view[l.rows[r]]))
+                    .find(|&r| matches(r, &low))
             } else {
                 None
             }
@@ -9716,6 +9730,116 @@ mod grid_cache_tests {
             assert_eq!(pane.selected, HashSet::from(["f20.txt".to_string()]));
         })
         .unwrap();
+    }
+
+    #[::gpui::test]
+    fn patch_growing_past_the_async_limit_keeps_the_rows_usable(cx: &mut ::gpui::TestAppContext) {
+        for frozen in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let win = pane_with(ASYNC_REBUILD_MIN - 1, dir.path(), cx);
+            win.update(cx, |pane, window, cx| {
+                pane.freeze_order = frozen;
+                pane.set_cursor(5, false, cx);
+                assert!(Arc::ptr_eq(&pane.listing.entries, &pane.listing.view), "the case that used to drop `view`");
+                let new = |name: &str| (name.to_string(), Some(Entry::new(name.into(), false, false, 1, None)));
+                pane.patch_listing(dir.path(), vec![new("new1.txt"), new("new2.txt")], cx);
+                assert_eq!(pane.listing.entries.len(), ASYNC_REBUILD_MIN + 1);
+                assert!(pane._rebuild_task.is_some(), "sorted on a worker");
+
+                // Until the worker is done the old rows stay on screen and work.
+                assert_eq!(pane.listing.rows.len(), ASYNC_REBUILD_MIN - 1);
+                assert!((0..pane.listing.rows.len()).all(|r| pane.listing.entry(r).is_some()));
+                assert_eq!(pane.cursor_entry().unwrap().name, "f5.txt");
+                pane.on_select_same_ext(&SelectSameExt, window, cx);
+                assert_eq!(pane.selected.len(), ASYNC_REBUILD_MIN - 1);
+                pane.on_invert_selection(&InvertSelection, window, cx);
+                assert!(pane.selected.is_empty());
+                pane.on_select_all(&SelectAll, window, cx);
+                assert_eq!(pane.selected.len(), ASYNC_REBUILD_MIN - 1);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            win.update(cx, |pane, _, _| {
+                assert!(pane._rebuild_task.is_none());
+                assert_eq!(pane.listing.rows.len(), ASYNC_REBUILD_MIN + 1);
+                assert!(pane.listing.row_of("new1.txt").is_some() && pane.listing.row_of("new2.txt").is_some());
+                assert_eq!(pane.cursor_entry().unwrap().name, "f5.txt");
+            })
+            .unwrap();
+        }
+    }
+
+    #[::gpui::test]
+    fn stale_row_indices_are_skipped(cx: &mut ::gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let win = pane_with(3, dir.path(), cx);
+        win.update(cx, |pane, window, cx| {
+            pane.listing.view = Arc::new(numbered(1));
+            assert_eq!(pane.listing.entry(0).unwrap().name, "f0.txt");
+            assert!(pane.listing.entry(1).is_none());
+            pane.on_select_all(&SelectAll, window, cx);
+            assert_eq!(pane.selected, HashSet::from(["f0.txt".to_string()]));
+            pane.on_invert_selection(&InvertSelection, window, cx);
+            assert!(pane.selected.is_empty());
+            pane.cursor = Some(2);
+            pane.on_select_same_ext(&SelectSameExt, window, cx);
+            assert!(pane.selected.is_empty(), "no item under the cursor, nothing to compare with");
+        })
+        .unwrap();
+    }
+
+    #[::gpui::test]
+    fn password_retry_extracts_into_the_original_folder(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let root = tempfile::tempdir().unwrap();
+        let (first, second) = (root.path().join("first"), root.path().join("second"));
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let zip = first.join("locked.zip");
+        folderfox_archive::zip_arc::write_aes256_entry(&zip, "inside.txt", b"hello", "secret").unwrap();
+
+        let slot: Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let (pane_slot, opened) = (slot.clone(), first.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(opened, window, cx));
+            *pane_slot.borrow_mut() = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = slot.borrow().clone().unwrap();
+        vcx.run_until_parked();
+        // The jobs run on threads of their own.
+        let wait = |vcx: &mut ::gpui::VisualTestContext, done: &dyn Fn(&mut ::gpui::VisualTestContext) -> bool| {
+            for _ in 0..500 {
+                vcx.run_until_parked();
+                if done(vcx) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        let asked = |vcx: &mut ::gpui::VisualTestContext| vcx.update(|window, cx| window.has_active_dialog(cx));
+
+        // The pane has gone elsewhere by the time the password is asked for.
+        vcx.update(|window, cx| {
+            pane.update(cx, |p, cx| {
+                p.unpack(vec![zip.clone()], false, window, cx);
+                p.navigate(second.clone(), window, cx);
+            })
+        });
+        assert!(wait(vcx, &asked), "asks for the password");
+
+        // A wrong password first: the folder must outlive every retry.
+        vcx.simulate_input("wrong");
+        vcx.simulate_keystrokes("enter");
+        assert!(wait(vcx, &asked), "asks again after a wrong password");
+        vcx.simulate_input("secret");
+        vcx.simulate_keystrokes("enter");
+        let out = first.join("inside.txt");
+        assert!(wait(vcx, &|_| out.is_file() || second.join("inside.txt").exists()), "extracted");
+        assert!(out.is_file(), "into the folder it was started in");
+        assert!(!second.join("inside.txt").exists(), "not into the folder open now");
+        assert_eq!(pane.read_with(vcx, |p, _| p.path.clone()), second);
     }
 
     #[::gpui::test]

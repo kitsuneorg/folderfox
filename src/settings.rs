@@ -24,6 +24,11 @@ use pages::Page;
 pub use schema::*;
 
 
+/// Post-import restart waits for running transfers instead of aborting them.
+fn restart_blocked_note(active_jobs: bool) -> Option<&'static str> {
+    active_jobs.then(|| tr("Сначала дождитесь конца файловых операций"))
+}
+
 /// Supplement the searchable rows with links for custom controls and common aliases.
 /// Reuse existing Russian captions as keywords so the translation table covers them.
 const SEARCH_LINKS: &[(Page, &str, &str, &str)] = &[
@@ -2050,7 +2055,13 @@ impl SettingsView {
             .when(self.import_ready, |d| {
                 d.child(h_flex().child(
                     Button::new("settings-restart").small().primary().label(tr("Перезапустить сейчас")).on_click(
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
+                            if let Some(note) = restart_blocked_note(crate::has_active_jobs()) {
+                                this.transfer_note = Some(note.into());
+                                gpui_kit::component::WindowExt::push_notification(window, note.to_string(), cx);
+                                cx.notify();
+                                return;
+                            }
                             if let Err(e) = settings_file::restart(cx) {
                                 this.transfer_note = Some(crate::i18n::say(&e).into());
                                 cx.notify();
@@ -3142,5 +3153,19 @@ impl SettingsView {
                         },
                     ))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    #[test]
+    fn post_import_restart_waits_for_active_jobs() {
+        assert_eq!(
+            super::restart_blocked_note(true),
+            Some("Сначала дождитесь конца файловых операций")
+        );
+        assert!(super::restart_blocked_note(false).is_none());
     }
 }

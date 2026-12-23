@@ -2720,3 +2720,6 @@ glTF ссылается на файл вне своей папки: {}	The glTF 
 Архив изменён после добавления: отмена остановлена, записи не удалены	The archive changed after adding: undo stopped, entries were not removed
 {}: слишком много изменённых копий	{}: too many edited copies
 {}: файл был изменён локально	{}: file was edited locally
+файл уменьшился во время упаковки	file shrank while packing
+файл увеличился во время упаковки	file grew while packing
+Версия v{} откачена после сбоя запуска и пропущена; скачайте вручную: {}	Version v{} was rolled back after a startup crash and is skipped; download it manually: {}

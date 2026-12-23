@@ -401,7 +401,8 @@ pub fn numbered_path(path: &Path, n: u32) -> PathBuf {
 
 /// Creates `dir` and any missing parent directories under `root`, refusing to
 /// traverse or create through any pre-existing symbolic link (or Windows
-/// junction/reparse point) at or below `root`.
+/// junction/reparse point) below `root`. `root` itself may be a symlink when
+/// the user explicitly extracts into a symlinked folder.
 pub fn create_dir_all_no_symlink(root: &Path, dir: &Path) -> std::io::Result<()> {
     let rel = dir.strip_prefix(root).map_err(|_| {
         std::io::Error::new(
@@ -410,12 +411,6 @@ pub fn create_dir_all_no_symlink(root: &Path, dir: &Path) -> std::io::Result<()>
         )
     })?;
     match std::fs::symlink_metadata(root) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing to extract into symlink: {}", root.display()),
-            ));
-        }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(root)?;
@@ -568,6 +563,31 @@ mod tests {
         create_dir_all_no_symlink(&root, &root.join("real/nested")).unwrap();
         assert!(root.join("real/nested").is_dir());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_no_symlink_allows_symlinked_root() {
+        let base = std::env::temp_dir().join(format!("folderfox-arc-rootsym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let root = base.join("root");
+        std::os::unix::fs::symlink(&real, &root).unwrap();
+
+        // The explicitly chosen destination root may be a symlink; relative
+        // components below it are created in the real target directory.
+        create_dir_all_no_symlink(&root, &root.join("nested/dir")).unwrap();
+        assert!(real.join("nested/dir").is_dir());
+
+        // A symlink below the root is still refused.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("nested/link")).unwrap();
+        let err = create_dir_all_no_symlink(&root, &root.join("nested/link/dir")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!outside.join("dir").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

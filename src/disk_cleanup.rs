@@ -622,16 +622,18 @@ fn leftover_bases_from(cache: Option<PathBuf>, _data: Option<PathBuf>) -> Vec<Pa
     cache.into_iter().collect()
 }
 
+#[cfg(any(windows, test))]
+fn windows_leftover_bases(_roaming: Option<PathBuf>, _local: Option<PathBuf>) -> Vec<PathBuf> {
+    // %APPDATA% and %LOCALAPPDATA% hold real application settings and data,
+    // including portable apps; guessing leftovers there by installed-app name
+    // is never safe (the same reason ~/.local/share is excluded on Unix).
+    // Only explicit safe cache locations may be scanned.
+    Vec::new()
+}
+
 #[cfg(windows)]
 fn leftover_bases() -> Vec<PathBuf> {
-    let mut bases = Vec::new();
-    if let Some(d) = dirs::config_dir() {
-        bases.push(d);
-    }
-    if let Some(d) = dirs::data_local_dir() {
-        bases.push(d);
-    }
-    bases
+    windows_leftover_bases(dirs::config_dir(), dirs::data_local_dir())
 }
 
 #[cfg(not(windows))]
@@ -1252,6 +1254,23 @@ mod tests {
         for base in leftover_bases() {
             assert_ne!(Some(&base), dirs::data_dir().as_ref());
         }
+    }
+
+    #[test]
+    fn windows_appdata_roots_are_never_leftover_bases() {
+        let dir = Sandbox::new();
+        let roaming = dir.0.path().join("AppData/Roaming");
+        let local = dir.0.path().join("AppData/Local");
+        // Real settings/data of programs that may have no uninstall entry.
+        for path in [roaming.join("PortableEditor/settings.ini"), local.join("PortableEditor/data.db")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"keep me").unwrap();
+        }
+        let bases = windows_leftover_bases(Some(roaming), Some(local));
+        assert!(bases.is_empty(), "AppData roots must not be leftover bases: {bases:?}");
+        let installed = HashSet::new();
+        let cancel = AtomicBool::new(false);
+        assert!(scan_leftover_bases(&bases, &installed, &cancel).is_empty());
     }
 
     #[test]

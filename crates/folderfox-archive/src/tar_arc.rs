@@ -81,6 +81,59 @@ fn open_regular_nofollow(path: &Path, lmeta: &std::fs::Metadata) -> io::Result<(
     Ok((f, fmeta))
 }
 
+/// Caps reads at the header size so a growing file cannot overrun the entry.
+struct CappedReader<'a, R: io::Read> {
+    inner: &'a mut R,
+    remaining: u64,
+}
+
+impl<R: io::Read> io::Read for CappedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let max = usize::try_from(self.remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let n = self.inner.read(&mut buf[..max])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+const SHRUNK_ERR: &str = "файл уменьшился во время упаковки";
+const GROWN_ERR: &str = "файл увеличился во время упаковки";
+
+/// Appends exactly `size` bytes of `reader` as a tar entry. A file that shrank
+/// (too few bytes) or grew (extra byte remains) is refused instead of writing
+/// a misaligned/corrupt tar archive.
+#[allow(clippy::too_many_arguments)]
+fn append_exact<W: io::Write, R: io::Read>(
+    b: &mut tar::Builder<W>,
+    h: &mut tar::Header,
+    name: &str,
+    src: &Path,
+    reader: &mut R,
+    size: u64,
+    obs: &dyn crate::Observer,
+) -> Result<(), String> {
+    let mut capped = CappedReader { inner: reader, remaining: size };
+    {
+        let mut r = crate::ObservedReader::new(&mut capped, obs, true);
+        b.append_data(h, name, &mut r).map_err(|e| format!("{}: {e}", src.display()))?;
+    }
+    if capped.remaining != 0 {
+        return Err(format!("{}: {SHRUNK_ERR}", src.display()));
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match reader.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(format!("{}: {GROWN_ERR}", src.display())),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{}: {e}", src.display())),
+        }
+    }
+}
+
 fn rewritable_path<R: io::Read>(e: &tar::Entry<'_, R>) -> Result<String, String> {
     let raw = e.path_bytes();
     let Ok(path) = std::str::from_utf8(&raw) else {
@@ -169,12 +222,13 @@ pub fn write_plan_observed(
                     obs.file_done();
                     continue;
                 }
-                let (f, meta) = open_regular_nofollow(src, &lmeta).map_err(|e| format!("{}: {e}", src.display()))?;
+                let (mut f, meta) = open_regular_nofollow(src, &lmeta).map_err(|e| format!("{}: {e}", src.display()))?;
                 let mut h = tar::Header::new_gnu();
                 h.set_metadata(&meta);
+                let size = meta.len();
+                h.set_size(size);
                 obs.begin_file(name);
-                let mut r = crate::ObservedReader::new(f, obs, true);
-                b.append_data(&mut h, name, &mut r).map_err(|e| format!("{}: {e}", src.display()))?;
+                append_exact(&mut b, &mut h, name, src, &mut f, size, obs)?;
                 obs.file_done();
             }
         }
@@ -261,6 +315,15 @@ pub fn rewrite_observed(
             }
         };
         let outcomes: Vec<Option<String>> = metas.iter().map(&outcome).collect();
+        // Renamed entries so hardlinks pointing at them follow the new path.
+        let renamed: std::collections::HashMap<&str, &str> = metas
+            .iter()
+            .zip(&outcomes)
+            .filter_map(|(m, out)| match out {
+                Some(new) if new != &m.path => Some((m.path.as_str(), new.as_str())),
+                _ => None,
+            })
+            .collect();
         let dropped_regular: std::collections::HashSet<&str> = metas
             .iter()
             .zip(&outcomes)
@@ -319,7 +382,12 @@ pub fn rewrite_observed(
                     }
                 }
                 let mut h = copied_header(&e);
-                b.append_link(&mut h, &path, &m.link).map_err(|e| e.to_string())?;
+                let link = if kind.is_hard_link() {
+                    renamed.get(m.link.as_str()).copied().unwrap_or(m.link.as_str())
+                } else {
+                    m.link.as_str()
+                };
+                b.append_link(&mut h, &path, link).map_err(|e| e.to_string())?;
             } else {
                 let mut h = copied_header(&e);
                 let counted = kind.is_file();
@@ -538,6 +606,114 @@ mod tests {
         let out2 = rewrite_observed(&src, &out, &dir.join("p.tar"), Comp::Plain, 1, &edit, &crate::NoObserver).unwrap();
         assert!(!names(&out2).iter().any(|n| n.starts_with('d')));
         assert_eq!(out2, dir.join("b (2).tar"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_refuses_file_that_grows_or_shrinks() {
+        let obs = crate::NoObserver;
+        // Grew after its size was recorded: header says 4, the file has 5.
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        h.set_mode(0o644);
+        let mut grew = &b"12345"[..];
+        let err = append_exact(&mut b, &mut h, "f.bin", Path::new("f.bin"), &mut grew, 4, &obs).unwrap_err();
+        assert!(err.contains(GROWN_ERR), "{err}");
+        // Shrank: header says 5, the file has 4.
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(5);
+        h.set_mode(0o644);
+        let mut shrank = &b"1234"[..];
+        let err = append_exact(&mut b, &mut h, "f.bin", Path::new("f.bin"), &mut shrank, 5, &obs).unwrap_err();
+        assert!(err.contains(SHRUNK_ERR), "{err}");
+        // Exact size still produces a readable entry.
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        h.set_mode(0o644);
+        let mut exact = &b"abcd"[..];
+        append_exact(&mut b, &mut h, "f.bin", Path::new("f.bin"), &mut exact, 4, &obs).unwrap();
+        let bytes = b.into_inner().unwrap();
+        let mut ar = tar::Archive::new(io::Cursor::new(bytes));
+        let mut entries = ar.entries().unwrap();
+        let mut e = entries.next().unwrap().unwrap();
+        let mut body = Vec::new();
+        io::Read::read_to_end(&mut e, &mut body).unwrap();
+        assert_eq!(body, b"abcd");
+    }
+
+    #[test]
+    fn multi_frame_zst_streams_are_all_read_and_rewritten() {
+        let dir = std::env::temp_dir().join(format!("folderfox-tar-multizst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tar = write_tar_bytes(&[("a.txt", b"frame-one"), ("b.txt", b"frame-two")]).unwrap();
+        // The first entry (header + data block) is 1024 bytes; put each entry
+        // in its own concatenated zstd frame.
+        let cut = 1024;
+        assert!(cut < tar.len());
+        let mut framed = crate::streams::compress_bytes(&tar[..cut], Comp::Zst, 1).unwrap();
+        framed.extend(crate::streams::compress_bytes(&tar[cut..], Comp::Zst, 1).unwrap());
+        let arc = dir.join("multi.tar.zst");
+        std::fs::write(&arc, framed).unwrap();
+        let listed = list(&arc, Comp::Zst).unwrap();
+        assert_eq!(listed.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["a.txt", "b.txt"]);
+        let out = dir.join("out.tar.zst");
+        rewrite_observed(&arc, &out, &dir.join("plain.tar"), Comp::Zst, 1, &|_| crate::Edit::Keep, &crate::NoObserver)
+            .unwrap();
+        let listed = list(&out, Comp::Zst).unwrap();
+        assert_eq!(listed.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(), ["a.txt", "b.txt"]);
+        let mut got = Vec::new();
+        for_each_entry(&out, Comp::Zst, |path, _, r| {
+            let mut body = Vec::new();
+            r.read_to_end(&mut body).map_err(|e| e.to_string())?;
+            got.push((path.to_string(), body));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, vec![("a.txt".into(), b"frame-one".to_vec()), ("b.txt".into(), b"frame-two".to_vec())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renaming_hardlink_target_updates_the_link() {
+        let dir = std::env::temp_dir().join(format!("folderfox-tar-link-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("in.tar"), dir.join("out.tar"));
+        {
+            let mut b = tar::Builder::new(std::fs::File::create(&src).unwrap());
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(4);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "orig.txt", &b"data"[..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Link);
+            h.set_size(0);
+            h.set_mode(0o644);
+            b.append_link(&mut h, "link.txt", "orig.txt").unwrap();
+            b.into_inner().unwrap();
+        }
+        let edit = |p: &str| if p == "orig.txt" { crate::Edit::Rename("renamed.txt".into()) } else { crate::Edit::Keep };
+        rewrite_observed(&src, &out, &dir.join("p.tar"), Comp::Plain, 1, &edit, &crate::NoObserver).unwrap();
+        let mut ar = tar::Archive::new(std::fs::File::open(&out).unwrap());
+        let mut got = Vec::new();
+        for e in ar.entries().unwrap() {
+            let e = e.unwrap();
+            let path = e.path().unwrap().to_string_lossy().into_owned();
+            let et = e.header().entry_type();
+            let link = e.link_name().unwrap().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            got.push((path, et, link));
+        }
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].0, "renamed.txt");
+        assert!(got[0].1.is_file(), "{:?}", got[0]);
+        assert_eq!(got[1].0, "link.txt");
+        assert!(got[1].1.is_hard_link(), "{:?}", got[1]);
+        assert_eq!(got[1].2, "renamed.txt");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -62,6 +62,7 @@ fn write_entry<R: io::Read + ?Sized>(
     used: &std::sync::atomic::AtomicU64,
     limit: u64,
     limit_err: &str,
+    motw: Option<&[u8]>,
     obs: &dyn Observer,
 ) -> Result<(PathBuf, u64), String> {
     if obs.cancelled() {
@@ -90,6 +91,9 @@ fn write_entry<R: io::Read + ?Sized>(
             }
         }
         file.flush().map_err(|e| e.to_string())?;
+        if let Some(data) = motw {
+            crate::write_motw(&actual, data);
+        }
         Ok(n)
     })();
     match res {
@@ -137,6 +141,7 @@ pub fn unpack(
     limit_err: &str,
     pw_needed_err: &str,
     bad_pw_err: &str,
+    motw: Option<&[u8]>,
     obs: &dyn Observer,
 ) -> Result<(), String> {
     let file = crate::volume::open_source(arc).map_err(|e| e.to_string())?;
@@ -250,7 +255,7 @@ pub fn unpack(
                                 break;
                             }
                         };
-                        let res = write_entry(&mut entry, out_path, &written_total, limit, limit_err, obs).map(|_| ());
+                        let res = write_entry(&mut entry, out_path, &written_total, limit, limit_err, motw, obs).map(|_| ());
                         if let Err(err) = res {
                             let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if g.is_none() {
@@ -279,7 +284,7 @@ pub fn unpack(
             if let Some(dir) = out.parent() {
                 crate::create_dir_all_no_symlink(root, dir).map_err(|e| e.to_string())?;
             }
-            let _ = write_entry(&mut e, &out, &written_total, limit, limit_err, obs)?;
+            let _ = write_entry(&mut e, &out, &written_total, limit, limit_err, motw, obs)?;
         }
     }
     Ok(())
@@ -547,6 +552,7 @@ mod tests {
             "limit",
             "pw",
             "badpw",
+            None,
             &crate::NoObserver,
         )
     }
@@ -604,7 +610,7 @@ mod tests {
         write_memory_entries(&arc, &[("big.txt", &[b'x'; 1000])]).unwrap();
         let out = d.join("out");
         std::fs::create_dir_all(&out).unwrap();
-        let r = unpack(&arc, &out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), 10, None, "limit", "pw", "bad", &crate::NoObserver);
+        let r = unpack(&arc, &out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), 10, None, "limit", "pw", "bad", None, &crate::NoObserver);
         assert_eq!(r.unwrap_err(), "limit");
         assert!(!out.join("big.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -636,7 +642,7 @@ mod tests {
     }
 
     fn unpack_obs(arc: &Path, dest: &Path, obs: &dyn Observer) -> Result<(), String> {
-        unpack(arc, dest, &|p| Some(p.to_string()), &|p| Some(dest.join(p)), u64::MAX, None, "limit", "pw", "badpw", obs)
+        unpack(arc, dest, &|p| Some(p.to_string()), &|p| Some(dest.join(p)), u64::MAX, None, "limit", "pw", "badpw", None, obs)
     }
 
     #[test]
@@ -746,7 +752,7 @@ mod tests {
         let items = list(&arc).unwrap();
         assert!(items.iter().filter(|i| !i.is_dir).all(|i| i.encrypted));
         let run = |pw: Option<&str>, out: &Path| {
-            unpack(&arc, out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), u64::MAX, pw, "limit", "needed", "wrong", &crate::NoObserver)
+            unpack(&arc, out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), u64::MAX, pw, "limit", "needed", "wrong", None, &crate::NoObserver)
         };
         let o1 = d.join("o1");
         assert!(run(None, &o1).unwrap_err().contains(PASSWORD_REQUIRED_PREFIX));
@@ -840,6 +846,7 @@ mod tests {
             "limit",
             "pw",
             "badpw",
+            None,
             &crate::NoObserver,
         )
         .unwrap_err();
@@ -887,6 +894,7 @@ mod tests {
             "LIMIT_EXCEEDED",
             "pw",
             "badpw",
+            None,
             &obs,
         );
         assert_eq!(res.unwrap_err(), "LIMIT_EXCEEDED");
@@ -908,5 +916,41 @@ mod tests {
         assert!(new_bytes <= 400, "budget exceeded: {new_bytes}");
         assert_eq!(obs.0.load(Ordering::Relaxed), new_files, "file_done must count only accepted files");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracted_entries_carry_archive_motw() {
+        let sample = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        for count in [1usize, 10] {
+            let d = tmp(&format!("motw-{count}"));
+            let arc = d.join("t.zip");
+            let owned: Vec<(String, Vec<u8>)> = (0..count)
+                .map(|i| (format!("f{i}.txt"), format!("v{i}").into_bytes()))
+                .collect();
+            let refs: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+            write_memory_entries(&arc, &refs).unwrap();
+            let out = d.join("out");
+            unpack(
+                &arc,
+                &out,
+                &|p| Some(p.to_string()),
+                &|p| Some(out.join(p)),
+                u64::MAX,
+                None,
+                "limit",
+                "pw",
+                "badpw",
+                Some(sample),
+                &crate::NoObserver,
+            )
+            .unwrap();
+            for (name, body) in &owned {
+                let extracted = out.join(name);
+                assert_eq!(&std::fs::read(&extracted).unwrap(), body);
+                #[cfg(windows)]
+                assert_eq!(crate::read_motw(&extracted).as_deref(), Some(&sample[..]), "{name}");
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }

@@ -162,6 +162,8 @@ struct SplitLayout {
     tree: folderfox_core::split_tree::SplitNode,
     panes: std::collections::HashMap<u64, Entity<FilePane>>,
     active_id: u64,
+    /// Panes that were active before `active_id`, the latest one last.
+    recent: Vec<u64>,
     next_id: u64,
 }
 
@@ -180,12 +182,71 @@ impl SplitLayout {
             }
             None => (folderfox_core::split_tree::SplitNode::single(1), 1, 2),
         };
-        Self { tree, panes, active_id, next_id }
+        Self { tree, panes, active_id, recent: Vec::new(), next_id }
     }
 
     fn active_pane(&self) -> Option<&Entity<FilePane>> {
-        self.panes.get(&self.active_id).or_else(|| self.panes.values().next())
+        self.panes.get(&self.active_id).or_else(|| self.ids().iter().find_map(|id| self.panes.get(id)))
     }
+
+    /// Pane ids in tree order (left to right, top to bottom).
+    fn ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        self.tree.pane_ids(&mut ids);
+        ids
+    }
+
+    /// The id of a pane of this layout.
+    fn id_of(&self, pane: EntityId) -> Option<u64> {
+        self.panes.iter().find(|(_, p)| p.entity_id() == pane).map(|(&id, _)| id)
+    }
+
+    /// Makes `id` the active pane. False when it is already or is not here.
+    fn set_active(&mut self, id: u64) -> bool {
+        if self.active_id == id || !self.panes.contains_key(&id) {
+            return false;
+        }
+        self.recent = split_recent(&self.recent, self.active_id, id);
+        self.active_id = id;
+        true
+    }
+
+    /// The "other" pane (target of F5/F6): see `split_other`.
+    fn other_pane(&self) -> Option<&Entity<FilePane>> {
+        self.panes.get(&split_other(&self.ids(), &self.recent, self.active_id)?)
+    }
+
+    /// Removes a pane; when it was the active one, the "other" one takes over.
+    fn close(&mut self, id: u64) -> bool {
+        let next = split_other(&self.ids(), &self.recent, id);
+        if !self.tree.close_pane(id) {
+            return false;
+        }
+        self.panes.remove(&id);
+        if self.active_id == id
+            && let Some(next) = next
+        {
+            self.active_id = next;
+        }
+        let active = self.active_id;
+        self.recent.retain(|&r| r != id && r != active);
+        true
+    }
+}
+
+/// History of active panes after going from `from` to `to`.
+fn split_recent(recent: &[u64], from: u64, to: u64) -> Vec<u64> {
+    recent.iter().copied().filter(|&id| id != from && id != to).chain([from]).collect()
+}
+
+/// The pane next to work with `active`: the one that was active last, else
+/// the next one in tree order (the one before for the last pane).
+fn split_other(ids: &[u64], recent: &[u64], active: u64) -> Option<u64> {
+    if let Some(&id) = recent.iter().rev().find(|&&id| id != active && ids.contains(&id)) {
+        return Some(id);
+    }
+    let Some(pos) = ids.iter().position(|&id| id == active) else { return ids.first().copied() };
+    ids.get(pos + 1).or_else(|| ids.get(pos.checked_sub(1)?)).copied()
 }
 
 /// One tab: a pane, plus a second one in dual mode or an arbitrary nested split tree.
@@ -213,11 +274,7 @@ impl TabPanes {
 
     fn inactive(&self) -> Option<&Entity<FilePane>> {
         if let Some(split) = &self.split {
-            return split
-                .panes
-                .iter()
-                .find(|&(&id, _)| id != split.active_id)
-                .map(|(_, p)| p);
+            return split.other_pane();
         }
         let right = self.right.as_ref()?;
         Some(if self.right_active { &self.left } else { right })
@@ -2534,14 +2591,17 @@ impl Workspace {
         pane
     }
 
+    /// The user went into the pane `id` of the open tab (a click or the focus).
     fn mark_active(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let split_changed = tab.split.as_mut().is_some_and(|s| s.id_of(id).is_some_and(|leaf| s.set_active(leaf)));
         let right_active = tab.right.as_ref().is_some_and(|r| r.entity_id() == id);
-        if right_active != tab.right_active {
+        if split_changed || right_active != tab.right_active {
             tab.right_active = right_active;
             self.update_preview(cx);
             self.schedule_save(cx);
-            self.sync_address(window, cx);
+            // Forced: on a click the address bar may still hold the focus.
+            self.force_sync_address(window, cx);
             cx.notify();
         }
     }
@@ -3180,7 +3240,7 @@ impl Workspace {
                     swap_split_children(&mut split.tree, target_id, new_id);
                 }
                 split.panes.insert(new_id, new_pane.clone());
-                split.active_id = new_id;
+                split.set_active(new_id);
             }
         }
         new_pane.update(cx, |p, cx| p.focus(window, cx));
@@ -3196,7 +3256,7 @@ impl Workspace {
             if !split.panes.contains_key(&id) {
                 return;
             }
-            split.active_id = id;
+            split.set_active(id);
             split.panes.get(&id).cloned()
         };
         if let Some(pane) = pane {
@@ -3214,11 +3274,7 @@ impl Workspace {
             if split.panes.len() <= 1 {
                 return;
             }
-            if split.tree.close_pane(id) {
-                split.panes.remove(&id);
-                if split.active_id == id {
-                    split.active_id = *split.panes.keys().next().unwrap_or(&1);
-                }
+            if split.close(id) {
                 if split.panes.len() == 1 {
                     let sole = split.panes.values().next().cloned();
                     tab.split = None;
@@ -5622,6 +5678,7 @@ impl Workspace {
                     crate::glass::title(theme.title_bar, cx),
                 );
                 let view = self.pane_view(pane, cx);
+                let pane_id = pane.entity_id();
                 v_flex()
                     .id(("split-leaf", id as usize))
                     .flex_1()
@@ -5631,6 +5688,11 @@ impl Workspace {
                     .overflow_hidden()
                     .border_1()
                     .border_color(if active { primary.opacity(0.65) } else { border.opacity(0.5) })
+                    // On the way down: rows and other parts of the pane stop
+                    // the press from bubbling up to the handler below.
+                    .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                        this.mark_active(pane_id, window, cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -9039,5 +9101,107 @@ mod tab_strip_tests {
         assert!(is_full_path_paste(r"\\server\share"));
         assert!(is_full_path_paste("file:///tmp/x"));
         assert!(is_full_path_paste("  \"/tmp/x\"  "));
+    }
+}
+
+#[cfg(test)]
+mod split_active_tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use folderfox_core::split_tree::SplitAxis;
+
+    #[test]
+    fn the_other_pane_is_the_last_active_one_else_a_neighbour() {
+        let ids = [1, 3, 2, 4];
+        assert_eq!(split_other(&ids, &[], 1), Some(3), "the next one in tree order");
+        assert_eq!(split_other(&ids, &[], 4), Some(2), "the last pane has the one before");
+        assert_eq!(split_other(&ids, &[1, 2], 4), Some(2), "the latest one in the history");
+        assert_eq!(split_other(&ids, &[1, 9], 4), Some(1), "closed panes do not count");
+        assert_eq!(split_other(&[1], &[], 1), None);
+        // 1 → 2 → 3 → 2: every pane is there once and never the active one.
+        let recent = split_recent(&split_recent(&split_recent(&[], 1, 2), 2, 3), 3, 2);
+        assert_eq!(recent, [1, 3]);
+    }
+
+    #[::gpui::test]
+    fn clicking_a_row_in_a_nested_split_makes_its_pane_active(cx: &mut ::gpui::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| root.path().join(name);
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir(dir(name)).unwrap();
+            std::fs::write(dir(name).join(format!("{name}.txt")), name).unwrap();
+        }
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let (ws_slot, first) = (slot.clone(), dir("a"));
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::build(Some(vec![TabSpec::folder(first)]), window, cx));
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1600.), px(900.)));
+        // Focus events are only sent in an active window.
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        for (name, axis) in [("b", SplitAxis::Horizontal), ("c", SplitAxis::Vertical)] {
+            vcx.update(|window, cx| ws.update(cx, |ws, cx| ws.split_active_pane(axis, dir(name), false, window, cx)));
+            vcx.run_until_parked();
+        }
+        let panes: Vec<Entity<FilePane>> = ws.read_with(vcx, |ws, _| {
+            let split = ws.tabs[ws.active].split.as_ref().unwrap();
+            split.ids().iter().map(|id| split.panes[id].clone()).collect()
+        });
+        let [a, b, c] = panes.as_slice() else { panic!("three panes") };
+        for p in &panes {
+            p.update(vcx, |p, cx| p.show_table(cx));
+        }
+        vcx.run_until_parked();
+
+        // (the active pane, the one F5 and F6 work with, the address bar)
+        let state = |vcx: &mut ::gpui::VisualTestContext| {
+            ws.read_with(vcx, |ws, cx| {
+                let tab = &ws.tabs[ws.active];
+                (tab.active().clone(), tab.inactive().cloned().unwrap(), PathBuf::from(ws.address.read(cx).value().to_string()))
+            })
+        };
+        assert_eq!(state(vcx), (c.clone(), b.clone(), dir("c")), "the pane just opened, then the one it was split from");
+
+        let click = |pane: &Entity<FilePane>, button: MouseButton, vcx: &mut ::gpui::VisualTestContext| {
+            let at = pane.read_with(vcx, |p, _| p.row_point(0));
+            vcx.simulate_mouse_down(at, button, Modifiers::default());
+        };
+        click(a, MouseButton::Left, vcx);
+        assert_eq!(state(vcx), (a.clone(), c.clone(), dir("a")), "active from the press on");
+        vcx.simulate_mouse_up(a.read_with(vcx, |p, _| p.row_point(0)), MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (a.clone(), c.clone(), dir("a")));
+        a.read_with(vcx, |p, _| assert_eq!(p.selected_paths(), [dir("a").join("a.txt")]));
+
+        // F5 copies from the pane clicked into the one active before it.
+        vcx.simulate_keystrokes("f5");
+        for _ in 0..500 {
+            vcx.run_until_parked();
+            if dir("c").join("a.txt").is_file() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(dir("c").join("a.txt").is_file(), "copied into the pane active before");
+        assert!(!dir("b").join("a.txt").exists() && !dir("a").join("c.txt").exists());
+
+        // The right button and the focus alone (Tab, a dialog closing) count too.
+        click(b, MouseButton::Right, vcx);
+        assert_eq!(state(vcx), (b.clone(), a.clone(), dir("b")));
+        vcx.update(|window, cx| c.update(cx, |p, cx| p.focus(window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (c.clone(), b.clone(), dir("c")));
+
+        // Closing the active pane goes back to the one active before it.
+        let id = ws.read_with(vcx, |ws, _| ws.tabs[ws.active].split.as_ref().unwrap().active_id);
+        vcx.update(|window, cx| ws.update(cx, |ws, cx| ws.close_split_pane(id, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (b.clone(), a.clone(), dir("b")));
     }
 }

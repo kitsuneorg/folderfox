@@ -58,6 +58,9 @@ pub enum CheckOutcome {
     /// A newer release exists but this install cannot update itself (read-only
     /// folder, AppImage, Linux package): the user installs it from `url`.
     Manual { version: String, url: String },
+    /// This version failed to start after a previous update and was rolled
+    /// back; it is skipped so the updater never loops on a crashing build.
+    FailedBefore { version: String, url: String },
     SkippedBusy,
     SkippedMetered,
     Error(String),
@@ -83,6 +86,14 @@ struct UpdateState {
     /// A newer release this install cannot put in place by itself.
     #[serde(default)]
     seen_version: String,
+    /// A boot attempt under `pending_verify` was recorded; finding it set
+    /// again on the next start means the previous launch crashed before
+    /// `confirm_startup_ok()`.
+    #[serde(default)]
+    verify_attempted: bool,
+    /// A version rolled back after failing to start; skipped when checking.
+    #[serde(default)]
+    failed_version: String,
 }
 
 fn state_file() -> Option<PathBuf> {
@@ -116,6 +127,28 @@ fn install_key(kind: PackageKind, target: &Path) -> String {
 /// installation that reads it may claim it.
 fn state_belongs_to(state: &UpdateState, key: &str) -> bool {
     state.install.is_empty() || state.install == key
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingVerifyAction {
+    Ignore,
+    RecordAttempt,
+    RollBack,
+}
+
+fn pending_verify_action(state: &UpdateState, owned: bool) -> PendingVerifyAction {
+    if !owned {
+        return PendingVerifyAction::Ignore;
+    }
+    if state.verify_attempted {
+        PendingVerifyAction::RollBack
+    } else {
+        PendingVerifyAction::RecordAttempt
+    }
+}
+
+fn version_failed_before(state: &UpdateState, version: &str) -> bool {
+    !state.failed_version.is_empty() && state.failed_version == version
 }
 
 fn current_install_key() -> Option<String> {
@@ -174,6 +207,22 @@ pub fn startup_guard() {
         // The updated binary has started, but deleting the `.bak` files waits for
         // `confirm_startup_ok()` after GPUI initializes: if this start fails
         // before that, the backups must stay for a rollback.
+        match pending_verify_action(&state, owned) {
+            PendingVerifyAction::RecordAttempt => {
+                state.verify_attempted = true;
+                save_state(&state);
+            }
+            PendingVerifyAction::RollBack => {
+                // The previous launch under pending_verify never reached
+                // confirm_startup_ok(): restore the old binaries and remember
+                // that this version cannot start.
+                let reason = rollback_failed_start(kind, &target, &mut state);
+                state.install = mine.clone();
+                save_state(&state);
+                set_status_banner(Some(reason));
+            }
+            PendingVerifyAction::Ignore => {}
+        }
         return;
     }
 
@@ -191,6 +240,7 @@ pub fn startup_guard() {
         match result {
             Ok(()) => {
                 state.stage = "pending_verify".into();
+                state.verify_attempted = false;
                 state.install = mine.clone();
                 save_state(&state);
                 // Hand off execution to the new binary with the original arguments.
@@ -250,33 +300,74 @@ fn another_instance_running() -> bool {
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
+/// Restores one swapped file from `<name>.bak`. When replacing the running
+/// executable in place is refused (Windows), renames it aside and retries.
+fn restore_one_backup(dst: &Path, bak: &Path) -> Result<(), String> {
+    if !bak.exists() {
+        return Ok(());
+    }
+    if let Err(first) = std::fs::rename(bak, dst) {
+        let aside = sidecar_path(dst, &format!("failed-{}", std::process::id()));
+        if std::fs::rename(dst, &aside).is_err() {
+            return Err(format!("{} -> {}: {first}", bak.display(), dst.display()));
+        }
+        match std::fs::rename(bak, dst) {
+            Ok(()) => {
+                // The old process may still hold the renamed binary.
+                let _ = std::fs::remove_file(&aside);
+            }
+            Err(e) => {
+                let _ = std::fs::rename(&aside, dst);
+                return Err(format!("{} -> {}: {e}", bak.display(), dst.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Restores only FolderFox's own swapped files from `<name>.bak`. Any other
 /// `.bak` file in the folder belongs to the user and is never touched.
 fn restore_known_backups(kind: PackageKind, target: &Path) -> Vec<String> {
     let mut errs = Vec::new();
     match kind {
         PackageKind::AppImage => {
-            let bak = sidecar_path(target, "bak");
-            if bak.exists()
-                && let Err(e) = std::fs::rename(&bak, target)
-            {
-                errs.push(format!("{}: {e}", bak.display()));
+            if let Err(e) = restore_one_backup(target, &sidecar_path(target, "bak")) {
+                errs.push(e);
             }
         }
         PackageKind::WindowsZip | PackageKind::LinuxTar => {
             let Some(dir) = target.parent() else { return errs };
             for name in kind.files() {
                 let dst = dir.join(name);
-                let bak = sidecar_path(&dst, "bak");
-                if bak.exists()
-                    && let Err(e) = std::fs::rename(&bak, &dst)
-                {
-                    errs.push(format!("{}: {e}", bak.display()));
+                if let Err(e) = restore_one_backup(&dst, &sidecar_path(&dst, "bak")) {
+                    errs.push(e);
                 }
             }
         }
     }
     errs
+}
+
+/// Rolls back an update whose new binary crashed before `confirm_startup_ok`
+/// and marks its version as failed so it is not staged again.
+fn rollback_failed_start(kind: PackageKind, target: &Path, state: &mut UpdateState) -> String {
+    let restore_errs = restore_known_backups(kind, target);
+    if let Some(dir) = target.parent() {
+        let _ = std::fs::remove_dir_all(dir.join(STAGE_DIR));
+    }
+    let reason = if restore_errs.is_empty() {
+        state.stage = "rolled_back".into();
+        trf("Обновление не установлено, выполнен откат: {}", &[&tr("новая версия не запустилась")])
+    } else {
+        state.stage = "rollback_failed".into();
+        trf("Обновление не установлено, откат выполнен не полностью: {}", &[&restore_errs.join("; ")])
+    };
+    if !state.to_version.is_empty() {
+        state.failed_version = state.to_version.clone();
+    }
+    state.verify_attempted = false;
+    state.rollback_reason = Some(reason.clone());
+    reason
 }
 
 /// Called after GPUI finished initializing: the updated binary really runs, so
@@ -300,6 +391,8 @@ pub fn confirm_startup_ok() {
     }
     let ver = state.to_version.clone();
     state.stage = "idle".into();
+    state.verify_attempted = false;
+    state.failed_version.clear();
     state.install = mine;
     state.rollback_reason = None;
     save_state(&state);
@@ -896,11 +989,19 @@ pub fn check(force: bool, cx: &mut App) {
             CheckOutcome::AvailableUnsigned { version, .. } | CheckOutcome::Manual { version, .. } => {
                 set_offer(Some(Offer::Page(version.clone())));
             }
-            CheckOutcome::UpToDate => set_offer(None),
+            CheckOutcome::UpToDate | CheckOutcome::FailedBefore { .. } => set_offer(None),
             _ => {}
         }
         // A failed check nobody asked for is not worth a message.
-        if force || !matches!(outcome, CheckOutcome::Error(_) | CheckOutcome::SkippedBusy | CheckOutcome::SkippedMetered) {
+        if force
+            || !matches!(
+                outcome,
+                CheckOutcome::Error(_)
+                    | CheckOutcome::FailedBefore { .. }
+                    | CheckOutcome::SkippedBusy
+                    | CheckOutcome::SkippedMetered
+            )
+        {
             set_status_banner(Some(outcome.text()));
         }
         cx.update(|cx| cx.refresh_windows());
@@ -908,11 +1009,16 @@ pub fn check(force: bool, cx: &mut App) {
     .detach();
 }
 
-/// Ends the program and starts the new version.
-pub fn restart(cx: &mut App) -> Result<(), String> {
-    if crate::ops::has_active_jobs() {
+fn restart_guard(active_jobs: bool) -> Result<(), String> {
+    if active_jobs {
         return Err(tr("Сначала дождитесь конца файловых операций").into());
     }
+    Ok(())
+}
+
+/// Ends the program and starts the new version.
+pub fn restart(cx: &mut App) -> Result<(), String> {
+    restart_guard(crate::has_active_jobs())?;
     crate::settings_file::restart(cx)
 }
 
@@ -928,6 +1034,10 @@ impl CheckOutcome {
             }
             CheckOutcome::Manual { version, url } => trf(
                 "Доступна v{}. Эта установка не может обновиться сама (папка только для чтения или установка из пакета) — скачайте: {}",
+                &[version, url],
+            ),
+            CheckOutcome::FailedBefore { version, url } => trf(
+                "Версия v{} откачена после сбоя запуска и пропущена; скачайте вручную: {}",
                 &[version, url],
             ),
             CheckOutcome::SkippedBusy => tr("Отложено: выполняется копирование файлов.").into(),
@@ -952,7 +1062,7 @@ fn check_and_stage(mirror: &str, force: bool) -> CheckOutcome {
             state.last_check_unix = unix_now();
             state.seen_version = match &outcome {
                 CheckOutcome::AvailableUnsigned { version, .. } | CheckOutcome::Manual { version, .. } => version.clone(),
-                CheckOutcome::Error(_) => state.seen_version,
+                CheckOutcome::FailedBefore { .. } | CheckOutcome::Error(_) => state.seen_version,
                 _ => String::new(),
             };
             save_state(&state);
@@ -1031,6 +1141,9 @@ fn look_and_stage(mirror: &str, force: bool) -> CheckOutcome {
         }
         // Another installation's idle state: start fresh without touching its files.
         state = UpdateState::default();
+    }
+    if version_failed_before(&state, remote_ver) {
+        return CheckOutcome::FailedBefore { version: remote_ver.to_string(), url: html_url };
     }
     // Loaded before and waiting for the restart (checked again then).
     if state.stage == "staged" && state.to_version == remote_ver && stage.join(&package).is_file() {
@@ -1661,6 +1774,48 @@ mod tests {
         assert_eq!(std::fs::read(&img).unwrap(), b"OLD_IMAGE");
         assert!(!sidecar_path(&img, "new").exists() && !sidecar_path(&img, "bak").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crashed_startup_restores_backups_and_marks_version_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("folderfox");
+        let look = dir.path().join("folderfox-look");
+        std::fs::write(&exe, b"NEW_CRASHING").unwrap();
+        std::fs::write(&look, b"NEW_LOOK").unwrap();
+        std::fs::write(sidecar_path(&exe, "bak"), b"OLD_WORKING").unwrap();
+        std::fs::write(sidecar_path(&look, "bak"), b"OLD_LOOK").unwrap();
+        std::fs::create_dir_all(dir.path().join(STAGE_DIR)).unwrap();
+
+        let first = UpdateState {
+            stage: "pending_verify".into(),
+            to_version: "0.13.0".into(),
+            install: "linux-tar|/tmp/folderfox".into(),
+            ..Default::default()
+        };
+        assert_eq!(pending_verify_action(&first, true), PendingVerifyAction::RecordAttempt);
+        let crashed = UpdateState { verify_attempted: true, ..first };
+        assert_eq!(pending_verify_action(&crashed, true), PendingVerifyAction::RollBack);
+        assert_eq!(pending_verify_action(&crashed, false), PendingVerifyAction::Ignore);
+
+        let mut state = crashed;
+        let reason = rollback_failed_start(PackageKind::LinuxTar, &exe, &mut state);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"OLD_WORKING");
+        assert_eq!(std::fs::read(&look).unwrap(), b"OLD_LOOK");
+        assert!(!sidecar_path(&exe, "bak").exists());
+        assert!(!dir.path().join(STAGE_DIR).exists());
+        assert_eq!(state.stage, "rolled_back");
+        assert_eq!(state.failed_version, "0.13.0");
+        assert!(!state.verify_attempted);
+        assert!(reason.contains("новая версия не запустилась"));
+        assert!(version_failed_before(&state, "0.13.0"));
+        assert!(!version_failed_before(&state, "0.13.1"));
+    }
+
+    #[test]
+    fn restart_waits_for_all_active_jobs() {
+        assert!(restart_guard(false).is_ok());
+        assert!(restart_guard(true).unwrap_err().contains("Сначала дождитесь"));
     }
 
     #[test]

@@ -743,6 +743,11 @@ impl<'a> ExtractResolver<'a> {
             Ok(m) => m,
             Err(_) => return Ok(Some(actual)),
         };
+        // An extracted folder meeting an existing real folder is a merge, not
+        // a conflict; only files (or a folder colliding with a non-folder) ask.
+        if is_dir && meta.is_dir() && !meta.file_type().is_symlink() {
+            return Ok(Some(actual));
+        }
         let choice = (self.on_conflict)(&crate::fs::display_name(&actual), &actual);
         match choice {
             ExtractConflict::Cancel => {
@@ -1204,6 +1209,7 @@ fn unpack_with_password(
             tr("распакованный файл больше допустимого"),
             tr("архив защищён паролем"),
             tr("неверный пароль"),
+            motw,
             obs,
         );
         if conflicts.is_some_and(ExtractResolver::is_cancelled) {
@@ -2905,7 +2911,7 @@ mod tests {
     }
 
     #[test]
-    fn extraction_conflict_subfolder_dir_is_renamed_or_skipped() {
+    fn extraction_conflict_subfolder_dir_merges_with_existing_folder() {
         let dir = scratch("conflict-subfolder");
         let src = dir.join("src");
         std::fs::create_dir_all(&src).unwrap();
@@ -2915,14 +2921,71 @@ mod tests {
         let out = dir.join("out");
         std::fs::create_dir_all(out.join("pack")).unwrap();
         std::fs::write(out.join("pack/old.txt"), "old").unwrap();
-        let cb = |_name: &str, _target: &Path| ExtractConflict::Skip;
+        let asked = std::sync::Mutex::new(0usize);
+        let cb = |_name: &str, _target: &Path| {
+            *asked.lock().unwrap() += 1;
+            ExtractConflict::Skip
+        };
         extract_all_interactive(&arc, &out, true, None, &NoObserver, Some(&cb)).unwrap();
+        assert_eq!(*asked.lock().unwrap(), 0, "existing folder must not ask");
         assert_eq!(std::fs::read_to_string(out.join("pack/old.txt")).unwrap(), "old");
-        assert!(!out.join("pack/x.txt").exists() && !out.join("pack (1)").exists());
-        let cb = |_name: &str, _target: &Path| ExtractConflict::Replace;
-        extract_all_interactive(&arc, &out, true, None, &NoObserver, Some(&cb)).unwrap();
-        assert_eq!(std::fs::read_to_string(out.join("pack/old.txt")).unwrap(), "old");
-        assert_eq!(std::fs::read_to_string(out.join("pack (1)/x.txt")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(out.join("pack/x.txt")).unwrap(), "new");
+        assert!(!out.join("pack (1)").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_to_folder_merges_existing_dirs_without_conflict() {
+        for ext in ["zip", "tar.gz"] {
+            let dir = scratch(&format!("extract-folder-merge-{ext}"));
+            let src = dir.join("foo");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("a.txt"), "payload").unwrap();
+            let arc = dir.join(format!("foo.{ext}"));
+            create(&arc, &[src], Level::Store).unwrap();
+            let out = dir.join("out");
+            std::fs::create_dir_all(out.join("foo")).unwrap();
+            std::fs::write(out.join("foo/keep.txt"), "keep").unwrap();
+            let asked = std::sync::Mutex::new(Vec::new());
+            let cb = |name: &str, target: &Path| {
+                asked.lock().unwrap().push((name.to_string(), target.to_path_buf()));
+                ExtractConflict::Skip
+            };
+            extract_all_interactive(&arc, &out, true, None, &NoObserver, Some(&cb)).unwrap();
+            assert!(
+                asked.lock().unwrap().is_empty(),
+                "{ext}: conflicts asked for existing directories: {:?}",
+                asked.lock().unwrap()
+            );
+            assert_eq!(std::fs::read_to_string(out.join("foo/a.txt")).unwrap(), "payload", "{ext}");
+            assert_eq!(std::fs::read_to_string(out.join("foo/keep.txt")).unwrap(), "keep", "{ext}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_here_into_symlinked_destination_root() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("symlink-dest-root");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        symlink(&real, &link).unwrap();
+
+        let zip = dir.join("pack.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("sub/a.txt", b"ok")]).unwrap();
+        extract_all(&zip, &link, false).unwrap();
+        assert_eq!(std::fs::read_to_string(real.join("sub/a.txt")).unwrap(), "ok");
+
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/b.txt"), "tar-ok").unwrap();
+        let tar = dir.join("pack.tar");
+        create(&tar, &[src], Level::Store).unwrap();
+        extract_all(&tar, &link, false).unwrap();
+        assert_eq!(std::fs::read_to_string(real.join("src/sub/b.txt")).unwrap(), "tar-ok");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
