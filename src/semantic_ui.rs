@@ -294,7 +294,7 @@ impl Render for SemanticSearchView {
             .size_full()
             .min_h_0()
             .gap_2()
-            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| {
                 match ev.keystroke.key.as_str() {
                     "down" => {
                         this.select_index(this.selected + 1, cx);
@@ -302,14 +302,6 @@ impl Render for SemanticSearchView {
                     }
                     "up" => {
                         this.select_index(this.selected.saturating_sub(1), cx);
-                        cx.stop_propagation();
-                    }
-                    "enter" if ev.keystroke.modifiers.control => {
-                        this.reveal_selected(true, window, cx);
-                        cx.stop_propagation();
-                    }
-                    "enter" if ev.keystroke.modifiers.alt => {
-                        this.reveal_selected(false, window, cx);
                         cx.stop_propagation();
                     }
                     _ => {}

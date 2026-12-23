@@ -62,6 +62,10 @@ gpui_kit::actions!(
         SyncOtherPane,
         OpenInOtherPane,
         SwitchSide,
+        SwitchSidePrev,
+        AddressComplete,
+        AddressCompletePrev,
+        QuickJumpToggleMode,
         CopyOrRefresh,
         MoveToOther,
         TogglePreview,
@@ -449,8 +453,6 @@ pub struct Workspace {
     ui_scale: f32,
     /// The disk search field brought up by Ctrl+E while it is hidden.
     search_open: bool,
-    /// An Enter already handled by the address completions.
-    skip_enter: Option<std::time::Instant>,
     /// View size of the active pane, bottom right.
     /// Pinned folders in the sidebar.
     pins: Vec<PathBuf>,
@@ -489,6 +491,9 @@ pub struct Workspace {
     _suggest_task: Option<Task<()>>,
     /// Focus handle for keyboard region cycling (`Ctrl+F6` / `Ctrl+Shift+F6`).
     sidebar_focus: FocusHandle,
+    /// Focus handle held while Hop mode (`Alt+J`) is active so `FilePane`
+    /// keybindings (`Escape`, `Backspace`) do not hijack Hop keys.
+    hop_focus: FocusHandle,
     /// The sidebar shows the folder tree instead of quick access.
     sidebar_tree: bool,
     tree: FolderTree,
@@ -939,6 +944,7 @@ impl Workspace {
             address_editing: false,
             addr_submit_gen: 0,
             sidebar_focus: cx.focus_handle(),
+            hop_focus: cx.focus_handle().tab_stop(false),
             search,
             places: places(),
             drives: fs::drives()
@@ -957,7 +963,6 @@ impl Workspace {
             _peek_task: None,
             ui_scale: 1.0,
             search_open: false,
-            skip_enter: None,
             pins: Vec::new(),
             recent: Vec::new(),
             recent_net: Vec::new(),
@@ -1699,6 +1704,7 @@ impl Workspace {
     fn on_toggle_hop_mode(&mut self, _: &ToggleHopMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.hop.is_some() {
             self.hop = None;
+            self.focus_active(window, cx);
             cx.notify();
             return;
         }
@@ -1707,6 +1713,9 @@ impl Workspace {
             self.clear_suggestions();
         }
         self.hop = self.build_hop_state(window, cx);
+        if self.hop.is_some() {
+            self.hop_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1735,6 +1744,7 @@ impl Workspace {
         if key == "escape" {
             cx.stop_propagation();
             self.hop = None;
+            self.focus_active(window, cx);
             cx.notify();
             return;
         }
@@ -1746,6 +1756,7 @@ impl Workspace {
             };
             if cancel {
                 self.hop = None;
+                self.focus_active(window, cx);
             }
             cx.notify();
             return;
@@ -3288,6 +3299,20 @@ impl Workspace {
             self.focus_active(window, cx);
             self.force_sync_address(window, cx);
             cx.notify();
+        } else {
+            self.focus_active(window, cx);
+        }
+    }
+
+    fn on_switch_side_prev(&mut self, _: &SwitchSidePrev, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs[self.active].layout.next(false) {
+            self.update_preview(cx);
+            self.schedule_save(cx);
+            self.focus_active(window, cx);
+            self.force_sync_address(window, cx);
+            cx.notify();
+        } else {
+            self.focus_active(window, cx);
         }
     }
 
@@ -3391,9 +3416,12 @@ impl Workspace {
     ) {
         match ev {
             InputEvent::PressEnter { .. } => {
-                // Only the same key press: had the input not reported it, a
-                // later Enter must still work.
-                if self.skip_enter.take().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) {
+                // Enter on a highlighted completion puts it into the path; the
+                // next Enter opens the path. Handled here because Input::enter
+                // emits PressEnter before capture_key_down runs.
+                if self.suggest_ix.is_some() && self.accept_suggestion(window, cx) {
+                    self.suggest_ix = None;
+                    cx.notify();
                     return;
                 }
                 let first = self.suggest.first().cloned();
@@ -3700,8 +3728,24 @@ impl Workspace {
         true
     }
 
+    fn on_address_complete(&mut self, _: &AddressComplete, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.suggest.is_empty() && self.accept_suggestion(window, cx) {
+            self.suggest_ix = None;
+            cx.notify();
+        }
+    }
+
+    fn on_address_complete_prev(&mut self, _: &AddressCompletePrev, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.suggest.is_empty() {
+            let n = self.suggest.len();
+            self.suggest_ix = Some(self.suggest_ix.map_or(n - 1, |i| (i + n - 1) % n));
+            cx.notify();
+        }
+    }
+
     /// Keys in the address bar before the input sees them: Esc leaves,
-    /// Tab completes, arrows move through the completions.
+    /// arrows move through the completions. Tab is handled via the `AddressBar`
+    /// action binding (actions run before `capture_key_down` in GPUI).
     fn on_address_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         if ks.modifiers.modified() {
@@ -3711,10 +3755,6 @@ impl Workspace {
             "escape" => {
                 cx.stop_propagation();
                 self.leave_input(window, cx);
-            }
-            "tab" if !self.suggest.is_empty() => {
-                cx.stop_propagation();
-                self.accept_suggestion(window, cx);
             }
             "down" if !self.suggest.is_empty() => {
                 cx.stop_propagation();
@@ -3727,18 +3767,6 @@ impl Workspace {
                 let n = self.suggest.len();
                 self.suggest_ix = Some(self.suggest_ix.map_or(n - 1, |i| (i + n - 1) % n));
                 cx.notify();
-            }
-            // Enter on a highlighted completion puts it into the path; the
-            // next Enter opens the path.
-            "enter" if self.suggest_ix.is_some() => {
-                cx.stop_propagation();
-                // The input still reports this Enter with the text typed so
-                // far ("~/Projects/Clo"): that one is not a path to open.
-                self.skip_enter = Some(std::time::Instant::now());
-                if self.accept_suggestion(window, cx) {
-                    self.suggest_ix = None;
-                    cx.notify();
-                }
             }
             _ => {}
         }
@@ -4609,7 +4637,10 @@ impl Workspace {
                     .min_w_0()
                     .relative()
                     .when(self.address_editing, |d| {
-                        d.capture_key_down(cx.listener(Self::on_address_key))
+                        d.key_context("AddressBar")
+                            .on_action(cx.listener(Self::on_address_complete))
+                            .on_action(cx.listener(Self::on_address_complete_prev))
+                            .capture_key_down(cx.listener(Self::on_address_key))
                             .child({
                                 let ws = ws_handle.clone();
                                 let address = address_for_paste.clone();
@@ -6039,6 +6070,7 @@ impl Render for Workspace {
             .relative()
             .children(crate::glass::layer(window, cx))
             .key_context(CONTEXT)
+            .track_focus(&self.hop_focus)
             .capture_key_down(cx.listener(Self::on_fullscreen_key))
             .capture_key_down(cx.listener(Self::on_hop_key))
             .on_action(cx.listener(Self::on_open_workspaces))
@@ -6086,6 +6118,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_focus_filter))
             .on_action(cx.listener(Self::on_toggle_dual))
             .on_action(cx.listener(Self::on_switch_side))
+            .on_action(cx.listener(Self::on_switch_side_prev))
             .on_action(cx.listener(Self::on_copy_or_refresh))
             .on_action(cx.listener(Self::on_move_to_other))
             .on_action(cx.listener(Self::on_toggle_preview))
@@ -7533,7 +7566,13 @@ impl Render for QuickJump {
         let has_semantic = self.has_semantic;
         v_flex()
             .gap_2()
-            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+            .key_context("QuickJump")
+            .on_action(cx.listener(|this, _: &QuickJumpToggleMode, window, cx| {
+                if this.has_semantic {
+                    this.set_semantic_mode(!this.semantic_mode, window, cx);
+                }
+            }))
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| match ev.keystroke.key.as_str() {
                 "down" => {
                     this.selected = (this.selected + 1).min(count.saturating_sub(1));
                     this.scroll.scroll_to_item(this.selected);
@@ -7543,14 +7582,6 @@ impl Render for QuickJump {
                     this.selected = this.selected.saturating_sub(1);
                     this.scroll.scroll_to_item(this.selected);
                     cx.notify();
-                }
-                "tab" if this.has_semantic => {
-                    this.set_semantic_mode(!this.semantic_mode, window, cx);
-                    cx.stop_propagation();
-                }
-                "enter" if ev.keystroke.modifiers.control => {
-                    this.accept(true, window, cx);
-                    cx.stop_propagation();
                 }
                 _ => {}
             }))

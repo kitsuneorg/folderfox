@@ -67,7 +67,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("CopyFiles", "Копировать", "Файлы", PANE, ["ctrl-c"], CopyFiles),
         def!("DuplicateFiles", "Дублировать", "Файлы", PANE, [], DuplicateFiles),
         def!("OpenInNewWindow", "Открыть в новом окне", "Файлы", PANE, ["ctrl-shift-enter"], OpenInNewWindow),
-        def!("OpenInNewTab", "Открыть в новой вкладке", "Файлы", WS, ["ctrl-enter"], OpenInNewTab),
+        def!("OpenInNewTab", "Открыть в новой вкладке", "Файлы", PANE, ["ctrl-enter"], OpenInNewTab),
         def!("CopyPath", "Копировать путь", "Файлы", PANE, ["ctrl-shift-c"], CopyPath),
         def!("CopyNames", "Копировать имена", "Файлы", PANE, [], CopyNames),
         def!("CutFiles", "Вырезать", "Файлы", PANE, ["ctrl-x"], CutFiles),
@@ -134,7 +134,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("SwapPanes", "Поменять панели местами", "Вкладки и панели", WS, ["ctrl-u"], SwapPanes),
         def!("SyncOtherPane", "Открыть эту папку в другой панели", "Вкладки и панели", WS, ["alt-o"], SyncOtherPane),
         def!("OpenInOtherPane", "Открыть в другой панели", "Вкладки и панели", WS, ["ctrl-alt-enter"], OpenInOtherPane),
-        def!("SwitchSide", "Другая панель", "Вкладки и панели", PANE, ["tab"], SwitchSide),
+        def!("SwitchSide", "Другая панель", "Вкладки и панели", WS, ["tab"], SwitchSide),
         def!("FocusFilter", "Фильтр", "Вид и поиск", WS, ["ctrl-f"], FocusFilter),
         def!("FocusSearch", "Поиск по диску", "Вид и поиск", WS, ["ctrl-e"], FocusSearch),
         def!("TogglePreview", "Предпросмотр", "Вид и поиск", WS, ["alt-p"], TogglePreview),
@@ -249,6 +249,16 @@ pub fn init(cx: &mut App) {
 fn apply(cx: &mut App) {
     let km = cx.global::<Keymap>();
     let mut bindings = km.base.clone();
+    // Internal Tab overrides deeper than `Root` so GPUI's `Root::Tab`/`TabPrev`
+    // (which run before `capture_key_down`) do not steal focus to toolbar buttons
+    // or blur the address bar / QuickJump input.
+    bindings.extend([
+        KeyBinding::new("shift-tab", crate::workspace::SwitchSidePrev, Some(WS)),
+        KeyBinding::new("tab", crate::workspace::AddressComplete, Some("AddressBar")),
+        KeyBinding::new("shift-tab", crate::workspace::AddressCompletePrev, Some("AddressBar")),
+        KeyBinding::new("tab", crate::workspace::QuickJumpToggleMode, Some("QuickJump")),
+        KeyBinding::new("shift-tab", crate::workspace::QuickJumpToggleMode, Some("QuickJump")),
+    ]);
     for def in &km.defs {
         let context = KeyBindingContextPredicate::parse(def.context).ok().map(Rc::new);
         let layouts = layout_keys();
