@@ -5389,7 +5389,7 @@ mod thumb_cache_tests {
     use core::prelude::v1::test;
 
     #[gpui_kit::test]
-    fn clear_all_generation_discards_inflight_results_and_queue_is_deduped(cx: &mut ::gpui::TestAppContext) {
+    fn clear_all_generation_discards_inflight_results_and_queue_is_deduped(cx: &mut gpui_kit::TestAppContext) {
         let img1 = to_image((2, 2, vec![255; 16])).expect("valid 2x2 image");
         let img2 = to_image((2, 2, vec![128; 16])).expect("valid 2x2 image");
         let cache = cx.new(|_| ThumbCache::new_empty());
@@ -5437,7 +5437,7 @@ mod thumb_cache_tests {
     }
 
     #[gpui_kit::test]
-    fn closing_one_of_two_windows_with_active_thumbnails_keeps_other_healthy(cx: &mut ::gpui::TestAppContext) {
+    fn closing_one_of_two_windows_with_active_thumbnails_keeps_other_healthy(cx: &mut gpui_kit::TestAppContext) {
         let image = to_image((2, 2, vec![255; 16])).expect("valid 2x2 image");
         let cache = cx.new(|_| ThumbCache::new_empty());
         let k = (PathBuf::from("/tmp/multi-win.png"), None);
@@ -5469,7 +5469,7 @@ mod thumb_cache_tests {
     }
 
     #[gpui_kit::test]
-    fn sheet_preview_has_horizontal_scroll_and_accepts_offset(cx: &mut ::gpui::TestAppContext) {
+    fn sheet_preview_has_horizontal_scroll_and_accepts_offset(cx: &mut gpui_kit::TestAppContext) {
         use crate::viewers::office::{Doc, Sheet};
 
         crate::test_support::init_app(cx);
@@ -5499,7 +5499,7 @@ mod thumb_cache_tests {
             gpui_kit::component::Root::new(preview, window, cx)
         });
         let preview = preview_slot.borrow().clone().unwrap();
-        let vcx = &mut ::gpui::VisualTestContext::from_window(win.into(), cx);
+        let vcx = &mut gpui_kit::VisualTestContext::from_window(win.into(), cx);
         vcx.run_until_parked();
 
         let (max_x, off_after) = preview.update(vcx, |p, _cx| {
@@ -5513,7 +5513,7 @@ mod thumb_cache_tests {
     }
 
     #[gpui_kit::test]
-    fn stream_preview_has_nonzero_list_viewport(cx: &mut ::gpui::TestAppContext) {
+    fn stream_preview_has_nonzero_list_viewport(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         let dir = std::env::temp_dir().join(format!("folderfox-stream-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -5560,7 +5560,7 @@ mod thumb_cache_tests {
             gpui_kit::component::Root::new(wrap, window, cx)
         });
         let preview = preview_slot.borrow().clone().unwrap();
-        let vcx = &mut ::gpui::VisualTestContext::from_window(win.into(), cx);
+        let vcx = &mut gpui_kit::VisualTestContext::from_window(win.into(), cx);
         vcx.run_until_parked();
         preview.update(vcx, |_, cx| cx.notify());
         vcx.run_until_parked();

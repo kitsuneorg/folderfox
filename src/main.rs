@@ -821,6 +821,7 @@ fn install_sigterm_handler() {
 pub(crate) fn run_app(f: impl FnOnce(&mut App) + 'static) {
     gpui_kit::application().with_assets(FolderFoxAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        gpui_kit::base::set_popups_beyond_window(false, cx);
         settings::init_appearance(cx);
         settings::init_preview_settings(cx);
         settings::init_general(cx);

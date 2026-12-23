@@ -3630,7 +3630,7 @@ impl FilePane {
                     let (w, h, gap) = (crate::ui::sf(4.), crate::ui::sf(3.5), crate::ui::sf(5.));
                     let base = c.y + px(sign * gap);
                     let tip = c.y + px(sign * (gap + h));
-                    let mut path = gpui::PathBuilder::fill();
+                    let mut path = gpui_kit::PathBuilder::fill();
                     path.move_to(point(c.x - px(w), base));
                     path.line_to(point(c.x + px(w), base));
                     path.line_to(point(c.x, tip));

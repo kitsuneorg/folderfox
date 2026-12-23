@@ -405,7 +405,7 @@ mod grid_cache_tests {
         let pane = slot.borrow().clone().unwrap();
         vcx.run_until_parked();
         // The jobs run on threads of their own.
-        let wait = |vcx: &mut ::gpui::VisualTestContext, done: &dyn Fn(&mut ::gpui::VisualTestContext) -> bool| {
+        let wait = |vcx: &mut gpui_kit::VisualTestContext, done: &dyn Fn(&mut gpui_kit::VisualTestContext) -> bool| {
             for _ in 0..500 {
                 vcx.run_until_parked();
                 if done(vcx) {
@@ -415,7 +415,7 @@ mod grid_cache_tests {
             }
             false
         };
-        let asked = |vcx: &mut ::gpui::VisualTestContext| vcx.update(|window, cx| window.has_active_dialog(cx));
+        let asked = |vcx: &mut gpui_kit::VisualTestContext| vcx.update(|window, cx| window.has_active_dialog(cx));
 
         // The pane has gone elsewhere by the time the password is asked for.
         vcx.update(|window, cx| {
@@ -543,7 +543,7 @@ mod grid_cache_tests {
         let (list, row_h) = pane.read_with(vcx, |p, _| (p.list_geometry().0, p.row_height()));
         let at = |x: f32, line: f32| point(list.origin.x + px(x), list.origin.y + px(row_h * line));
         let none = Modifiers::default();
-        let target = |vcx: &mut ::gpui::VisualTestContext| {
+        let target = |vcx: &mut gpui_kit::VisualTestContext| {
             vcx.update(|_, cx| cx.try_global::<DragActionHint>().and_then(|h| h.target.clone()))
         };
         vcx.simulate_mouse_move(at(50., 1.5), None, none);

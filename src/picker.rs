@@ -1039,7 +1039,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn enter_neither_answers_nor_closes_the_overwrite_question(cx: &mut ::gpui::TestAppContext) {
+    fn enter_neither_answers_nor_closes_the_overwrite_question(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         cx.update(|cx| cx.set_reduce_motion(true));
         let (_, cx) = cx.add_window_view(|window, cx| {

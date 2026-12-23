@@ -223,7 +223,7 @@ pub fn build_filtered(
                         .child(
                             div()
                                 .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(cx.theme().foreground)
                                 .child(q_disp.clone()),
                         )
@@ -963,7 +963,7 @@ mod tests {
     use super::{Lucide, PopupMenu, action_strip, strip};
     use crate::pane::{CopyFiles, DeleteToTrash, Rename};
     use core::prelude::v1::test;
-    use gpui::{
+    use gpui_kit::{
         Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, Modifiers,
         ParentElement as _, Render, Styled as _, TestAppContext, Window, div,
     };

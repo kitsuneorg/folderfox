@@ -57,7 +57,7 @@ folderfox-localsend = { path = "crates/folderfox-localsend" }
 folderfox-preview-protocol = { path = "crates/folderfox-preview-protocol" }
 folderfox-plugin = { path = "crates/folderfox-plugin" }
 libloading = "0.9"
-gpui-kit = "1.1.0"
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
 notify = "9"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -120,7 +120,7 @@ tempfile = "3"
 base64 = "0.22"
 blake2 = "0.11"
 ed25519-dalek = "3"
-gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "test-support"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

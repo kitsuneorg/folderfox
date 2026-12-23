@@ -413,7 +413,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn enter_does_not_reject_an_incoming_transfer(cx: &mut ::gpui::TestAppContext) {
+    fn enter_does_not_reject_an_incoming_transfer(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         cx.update(|cx| cx.set_reduce_motion(true));
         let (_, cx) = cx.add_window_view(|window, cx| {

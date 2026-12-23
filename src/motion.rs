@@ -236,7 +236,7 @@ mod tests {
 
     mod wheel {
         use core::prelude::v1::test;
-        use gpui::{
+        use gpui_kit::{
             Context, InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, Render, ScrollDelta, ScrollHandle,
             StatefulInteractiveElement as _, Styled as _, TestAppContext, Window, div, point, px,
         };
@@ -269,7 +269,7 @@ mod tests {
                 let host_scroll = scroll.clone();
                 let (_, cx) = cx.add_window_view(|_, _| Host { scroll: host_scroll, smooth: Default::default() });
                 cx.run_until_parked();
-                cx.simulate_event(gpui::ScrollEvent {
+                cx.simulate_event(gpui_kit::ScrollEvent {
                     position: point(px(50.), px(50.)),
                     delta: ScrollDelta::Lines(point(0., -3.)),
                     modifiers: Modifiers::default(),

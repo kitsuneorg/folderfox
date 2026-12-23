@@ -663,7 +663,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn backspace_in_focused_input_does_not_trigger_go_up(cx: &mut ::gpui::TestAppContext) {
+    fn backspace_in_focused_input_does_not_trigger_go_up(cx: &mut gpui_kit::TestAppContext) {
         use gpui_kit::component::input::{Input, InputState};
         use gpui_kit::*;
         use std::cell::Cell;
