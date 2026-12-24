@@ -2110,7 +2110,22 @@ impl Workspace {
     }
 
     /// Points the preview at the active pane's cursor entry.
+    /// Keeps every pane's `side_active` flag in sync with the active tab's
+    /// split layout outside `render`.
+    fn sync_side_active(&self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let active_id = tab.layout.active_id();
+        let split = tab.layout.is_split();
+        for id in tab.layout.ids() {
+            if let Some(pane) = tab.layout.get(id) {
+                let is_active = !split || id == active_id;
+                pane.update(cx, |p, cx| p.set_side_active(is_active, cx));
+            }
+        }
+    }
+
     fn update_preview(&mut self, cx: &mut Context<Self>) {
+        self.sync_side_active(cx);
         let Some(preview) = self.preview.clone() else { return };
         let (item, multi) = {
             let p = self.pane().read(cx);
@@ -3222,6 +3237,7 @@ impl Workspace {
             layout.split(layout.active_id(), folderfox_core::split_tree::SplitAxis::Horizontal, pane, false);
             layout.set_dual_ratio(self.split);
         }
+        self.sync_side_active(cx);
         self.schedule_save(cx);
         self.focus_active(window, cx);
         self.force_sync_address(window, cx);
@@ -4988,7 +5004,6 @@ impl Workspace {
                     return div().flex_1().into_any_element();
                 };
                 let active = split.active_id() == id;
-                pane.update(cx, |p, cx| p.set_side_active(active, cx));
                 let title = pane.read(cx).title();
                 let theme = cx.theme();
                 let (border, primary, muted, fg, bar_bg) = (
@@ -5129,8 +5144,6 @@ impl Workspace {
         let _part = crate::perf::part("ws:center");
         let tab = &self.tabs[self.active];
         if !tab.layout.is_split() {
-            // One pane is always the side copied from.
-            tab.active().update(cx, |pane, cx| pane.set_side_active(true, cx));
             let view = self.pane_view(tab.active(), cx);
             let single = div().flex_1().min_w_0().h_full().overflow_hidden().bg(crate::glass::files(cx)).child(view).into_any_element();
             return self.wrap_tab_split_drop_zones(single, cx);
@@ -5454,7 +5467,6 @@ impl Workspace {
             }
         };
         let target = pane.clone();
-        pane.update(cx, |pane, cx| pane.set_side_active(active, cx));
         let view = self.pane_view(pane, cx);
         v_flex()
             .size_full()

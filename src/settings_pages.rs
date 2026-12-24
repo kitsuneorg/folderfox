@@ -987,35 +987,84 @@ impl SettingsView {
             self.settings_card("Какое меню показывать", body, cx)
         });
 
-        let mut rows = v_flex();
+        let col_w = crate::ui::s(68.);
+        let border = cx.theme().border;
+        let primary = cx.theme().primary;
+        let table_head = h_flex()
+            .pb_1()
+            .mb_1()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(border)
+            .text_xs()
+            .text_color(muted)
+            .child(div().flex_1().min_w_0())
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .child(div().w(col_w).text_center().child(tr("В меню")))
+                    .child(div().w(col_w).text_center().child(tr("В «Ещё»")))
+                    .child(div().w(col_w).text_center().child(tr("Скрыть"))),
+            );
+        let mut rows = v_flex().child(table_head);
         let own = menu::ROWS.iter().filter(|r| !r.3 || cfg!(windows)).map(|r| (SharedString::from(r.0), r.1, None));
         let plugins = crate::plugins_ui::menu_actions(&general);
         let plugins = plugins.into_iter().map(|a| (SharedString::from(a.row()), "Плагины", Some(a.label)));
         for (id, label, shown) in own.chain(plugins) {
             let now = menu::place(&general, &id);
-            let mut buttons = h_flex().gap_1().flex_shrink_0();
+            let mut radios = h_flex().flex_shrink_0().items_center();
             for (i, to) in Place::ALL.into_iter().enumerate() {
-                let text = match to {
-                    Place::Menu => "В меню",
-                    Place::More => "В «Ещё»",
-                    Place::Hidden => "Скрыть",
-                };
+                let checked = now == to;
                 let id = id.clone();
-                buttons = buttons.child(Button::new((id.clone(), i)).xsmall().label(tr(text)).selected(now == to).on_click(
-                    cx.listener(move |_, _, _, cx| {
-                        let mut g = General::get(cx);
-                        menu::set_place(&mut g, &id, to);
-                        set_general(g, cx);
-                    }),
-                ));
+                let tip = match to {
+                    Place::Menu => tr("В меню"),
+                    Place::More => tr("В «Ещё»"),
+                    Place::Hidden => tr("Скрыть"),
+                };
+                radios = radios.child(
+                    div()
+                        .id((id.clone(), i))
+                        .w(col_w)
+                        .h(crate::ui::s(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .rounded_sm()
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                        .child(
+                            div()
+                                .size(crate::ui::s(14.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if checked { primary } else { border })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(checked, |d| {
+                                    d.child(div().size(crate::ui::s(6.)).rounded_full().bg(primary))
+                                }),
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let mut g = General::get(cx);
+                            menu::set_place(&mut g, &id, to);
+                            set_general(g, cx);
+                        })),
+                );
             }
             let name = div().flex_1().min_w_0().text_sm().when(now == Place::Hidden, |d| d.text_color(muted));
-            let row =
-                h_flex().py_1().gap_3().items_center().child(name.child(shown.unwrap_or_else(|| tr(label).into()))).child(buttons).into_any_element();
+            let row = h_flex()
+                .py_0p5()
+                .gap_3()
+                .items_center()
+                .child(name.child(shown.unwrap_or_else(|| tr(label).into())))
+                .child(radios)
+                .into_any_element();
             rows = rows.child(self.found_or_here(label, None, row));
         }
-        let changed =
-            !general.menu_rows.is_empty() || menu::ROWS.iter().any(|r| menu::place(&general, r.0) != Place::Menu);
+        let changed = !general.menu_rows.is_empty()
+            || menu::ROWS.iter().any(|r| menu::place(&general, r.0) != menu::default_place(r.0));
         let rows_body = v_flex()
             .gap_2()
             .child(div().text_xs().text_color(muted).child(tr(
@@ -1027,7 +1076,7 @@ impl SettingsView {
                     cx.listener(|_, _, _, cx| {
                         let mut g = General::get(cx);
                         for row in menu::ROWS {
-                            menu::set_place(&mut g, row.0, Place::Menu);
+                            menu::set_place(&mut g, row.0, menu::default_place(row.0));
                         }
                         g.menu_rows.clear();
                         set_general(g, cx);

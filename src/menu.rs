@@ -337,7 +337,7 @@ pub const ROWS: [(&str, &str, Option<Flag>, bool); 31] = [
 
 /// Rows tucked into "More" by default so the main context menu stays compact
 /// without scrolling; users can still pin any of them back to the top level.
-fn default_place(id: &str) -> Place {
+pub fn default_place(id: &str) -> Place {
     match id {
         "copy-names"
         | "duplicate"
