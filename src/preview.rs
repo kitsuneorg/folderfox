@@ -3693,19 +3693,21 @@ impl Render for Preview {
         // Pictures, pages and the handler's window take the free height;
         // nothing scrolls. Text-like content scrolls inside a tracked body so
         // the find bar stays put and an external reload can keep the offset.
-        let content = if fills {
-            v_flex().flex_1().min_h_0().w_full().child(body).into_any_element()
-        } else {
-            div()
-                .id("preview-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.text_scroll)
-                .child(v_flex().gap_3().w_full().child(body).children(info).children(details))
-                .into_any_element()
-        };
+        if fills {
+            let has = info.is_some() || details.is_some();
+            let below = v_flex().gap_2().flex_shrink_0().children(info).children(details);
+            let content = v_flex().flex_1().min_h_0().w_full().child(body);
+            return crate::motion::fade("preview-in", root.overflow_hidden().child(content).when(has, |d| d.child(below)));
+        }
+        let content = div()
+            .id("preview-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.text_scroll)
+            .child(v_flex().gap_3().w_full().child(body).children(info).children(details))
+            .into_any_element();
         crate::motion::fade("preview-in", root.overflow_hidden().child(content))
     }
 }
