@@ -3,6 +3,28 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.7.1] - 2026-12-24
+
+### Performance & Engine
+
+- **GPUI Fast (`gpui-fast 0.1.24`):** switched `gpui-kit` to the `gpui-fast` rendering/layout backend across both the main app and Windows setup wizard (with single-engine build and zero `aws-lc`/`cmake` dependencies).
+- **Smoother navigation & pure `render()`:** split `PaneEvent::SelectionChanged` so cursor movement no longer triggers address-bar sync or session saves; moved conflict dialogs and window-bounds persistence out of `Workspace::render`; moved preview cache clearing off the UI thread; per-account cloud dirty revisions (`dirty_revision_for`).
+
+### New Features & UX
+
+- **Text comparison upgraded to `component::diff` + syntax highlighting:** side-by-side and unified diff views with text selection/copy, hunk folding, atomic `copy_hunk` under `ActivityGuard`, bounded Myers fallback, and worker-isolated syntax highlighting in both file compare and Git diff.
+- **Animated GIF & WebP previews:** renders multi-frame GIF/WebP animations with a strict 64 MiB / 200-frame memory budget checked before frame allocation.
+- **Drag-out from open archives:** drag files directly out of ZIP/7z/TAR/ISO archives into external apps on Linux (Wayland) and Windows (OLE) via private `0700` staging directories with a shared 256 MiB budget and automatic cleanup.
+- **Address bar & search upgrades:** `↑`/`↓` input history with draft restore in both the address bar and search box, plus direct wildcard mask search (`*.jpg`, `*invoice*`) from the address bar.
+- **Sidebar upgrades:** one-click saved workspaces icon strip at the bottom of the sidebar, non-empty Recycle Bin indicator with right-click "Empty Recycle Bin" confirmation dialog, collapsible Favorite pin groups, and hiding individual drives from the sidebar (restorable in Settings).
+- **Quality of life:** nested path creation (`a/b/c.txt` and `a/b/c/`) in New Folder/New File dialogs, elapsed duration on finished operation cards, and Quick Look PDF navigation (`←`/`→` for files, `PgUp`/`PgDn` for PDF pages).
+
+### Fixes & Reliability
+
+- **Keyboard & `Tab` dispatch:** fixed `Root::Tab` stealing focus from the address bar (collapsing autocomplete), `QuickJump` (`Ctrl+P`), and `Workspace` (walking toolbar buttons); fixed `Enter` on highlighted address completions and `Escape`/`Backspace` in Hop mode (`Alt+J`); moved `hop_focus` onto a zero-size child so clicking empty chrome never steals `FilePane` focus.
+- **Background worker & shutdown safety:** spawn `preview-worker` from a single persistent thread (fixing Linux `PR_SET_PDEATHSIG` worker exits during PDF content search), record errors on panicking jobs in `FinishGuard`, reopen a window if closing the last window leaves a paused/conflict job waiting, guard Undo/Redo and Git write operations with `ActivityGuard`, flush settings on `SIGTERM`, version session writes at snapshot time, key preview poison cache by `(path, mtime, size)`, and apply Win32 `long_path` (`\\?\`) in `folderfox-win`.
+- **Accessibility & CI:** added `Role::List`/`ListItem` to `FilePane` and Command Palette, migrated all 34 GPUI tests to `#[gpui_kit::test]`, and added Windows ARM64 `cargo check` to test CI.
+
 ## [0.7.0] - 2026-12-23
 
 ### Major Framework & Dependency Upgrades
