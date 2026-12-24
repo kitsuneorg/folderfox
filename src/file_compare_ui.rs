@@ -5,9 +5,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(not(windows))]
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
@@ -345,7 +343,7 @@ fn split_text_lines(text: &str) -> Vec<TextLine> {
 /// linear-time block diff instead of risking a quadratic hang.
 const MYERS_MAX_LINES: usize = 20_000;
 /// Largest edit distance the Myers diff may explore before falling back.
-const MYERS_MAX_D: usize = 4_000;
+const MYERS_MAX_D: usize = 32_000;
 
 /// Fast fallback diff: equal prefix/suffix, one delete/insert block in between.
 fn block_edits(old: &[TextLine], new: &[TextLine]) -> Vec<EditOp> {
@@ -823,7 +821,6 @@ fn apply_hunk_right_to_left(left_text: &str, right_text: &str, hunk: &Hunk) -> O
     apply_hunk_to_target(left_text, hunk.left_start, hunk.left_count, block)
 }
 
-#[cfg(not(windows))]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn read_text_for_hunk(path: &Path) -> Result<String, String> {
@@ -840,15 +837,72 @@ fn read_text_for_hunk(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| trf("{}: файл больше не является текстом", &[&path.display()]))
 }
 
+/// Creates a sibling backup of `target` (preferring a hard link, falling back
+/// to an exclusive `create_new` copy on filesystems without hard links) so the
+/// previous version can be sent to Trash after an atomic replace without ever
+/// leaving `target` absent on disk. Fails before overwriting `target` if the
+/// backup cannot be created.
+fn backup_existing(target: &Path, dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    for _ in 0..1000 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup = dir.join(format!(".folderfox-old-{}-{seq}.tmp", std::process::id()));
+        match std::fs::hard_link(target, &backup) {
+            Ok(()) => return Ok(Some(backup)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                use std::io::Write as _;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut dst = match opts.open(&backup) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                };
+                let copy_res = std::fs::File::open(target)
+                    .and_then(|mut src| std::io::copy(&mut src, &mut dst))
+                    .and_then(|_| dst.flush())
+                    .and_then(|()| dst.sync_all());
+                drop(dst);
+                if let Err(e) = copy_res {
+                    let _ = std::fs::remove_file(&backup);
+                    return Err(e);
+                }
+                return Ok(Some(backup));
+            }
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free backup file"))
+}
+
 fn write_text_atomic(target: &Path, text: &str) -> std::io::Result<()> {
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     #[cfg(windows)]
     {
-        crate::util::write_bytes_atomic(target, text.as_bytes(), false)
+        let backup = backup_existing(target, dir)?;
+        if let Err(e) = crate::util::write_bytes_atomic(target, text.as_bytes(), false) {
+            if let Some(backup) = backup {
+                let _ = std::fs::remove_file(&backup);
+            }
+            return Err(e);
+        }
+        if let Some(backup) = backup {
+            let _ = crate::ops::trash_paths(std::slice::from_ref(&backup));
+        }
+        Ok(())
     }
     #[cfg(not(windows))]
     {
         use std::io::Write as _;
-        let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         let mut created = None;
         for _ in 0..1000 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -883,25 +937,21 @@ fn write_text_atomic(target: &Path, text: &str) -> std::io::Result<()> {
         if let Ok(meta) = std::fs::metadata(target) {
             let _ = std::fs::set_permissions(&tmp, meta.permissions());
         }
-        // Keep the previous version as a safe backup in Trash without ever
-        // leaving `target` absent: hard-link the old file, then atomically
-        // rename the complete temp file over the target.
-        let backup = (0..1000)
-            .map(|_| {
-                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                dir.join(format!(".folderfox-old-{}-{seq}.tmp", std::process::id()))
-            })
-            .find(|p| std::fs::symlink_metadata(p).is_err())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free backup file"))?;
-        let backed_up = std::fs::hard_link(target, &backup).is_ok();
+        let backup = match backup_existing(target, dir) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
         if let Err(e) = std::fs::rename(&tmp, target) {
             let _ = std::fs::remove_file(&tmp);
-            if backed_up {
+            if let Some(backup) = backup {
                 let _ = std::fs::remove_file(&backup);
             }
             return Err(e);
         }
-        if backed_up {
+        if let Some(backup) = backup {
             let _ = crate::ops::trash_paths(std::slice::from_ref(&backup));
         }
         Ok(())

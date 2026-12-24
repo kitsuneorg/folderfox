@@ -679,7 +679,10 @@ type Spawner = Box<dyn Fn() -> Result<PreviewWorkerClient, String> + Send + Sync
 struct Slot {
     client: Mutex<Option<PreviewWorkerClient>>,
     health: Mutex<Health>,
-    latest_gen: AtomicU64,
+    /// Latest interactive render generation per preview scope (`scope_id -> gen`).
+    /// Keeping generations per-preview ensures one window or Quick Look never
+    /// invalidates an active preview in another window.
+    latest_by_scope: Mutex<HashMap<u64, u64>>,
     spawner: Spawner,
 }
 
@@ -688,7 +691,7 @@ impl Slot {
         Self {
             client: Mutex::new(None),
             health: Mutex::new(Health::default()),
-            latest_gen: AtomicU64::new(0),
+            latest_by_scope: Mutex::new(HashMap::new()),
             spawner,
         }
     }
@@ -697,21 +700,74 @@ impl Slot {
         self.health.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn register_scope(&self, scope: u64) {
+        if scope == 0 {
+            return;
+        }
+        self.latest_by_scope.lock().unwrap_or_else(|e| e.into_inner()).insert(scope, 0);
+    }
+
+    fn set_scope_generation(&self, scope: u64, generation: u64) {
+        if scope == 0 || generation == 0 {
+            return;
+        }
+        let mut map = self.latest_by_scope.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&scope)
+            && generation > *entry
+        {
+            *entry = generation;
+        }
+    }
+
+    fn drop_scope(&self, scope: u64) {
+        if scope == 0 {
+            return;
+        }
+        self.latest_by_scope.lock().unwrap_or_else(|e| e.into_inner()).remove(&scope);
+    }
+
+    fn check_and_advance(&self, scope: u64, generation: u64) -> bool {
+        if scope == 0 || generation == 0 {
+            return true;
+        }
+        let mut map = self.latest_by_scope.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(&scope) else {
+            return false;
+        };
+        if generation < *entry {
+            return false;
+        }
+        if generation > *entry {
+            *entry = generation;
+        }
+        true
+    }
+
+    fn is_stale(&self, scope: u64, generation: u64) -> bool {
+        if scope == 0 || generation == 0 {
+            return false;
+        }
+        let map = self.latest_by_scope.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&scope).is_none_or(|&latest| generation < latest)
+    }
+
     /// Runs `f` against the slot's worker under `timeout`.
     ///
-    /// `generation == 0` means "never stale". Otherwise the call fails with
-    /// `Stale` if a newer generation was requested on this slot before the
-    /// call got the worker. Calls on one slot are serialized; a waiting call
-    /// is bounded by the deadline of the one in flight.
+    /// `scope == 0 || generation == 0` means "never stale". Otherwise the call
+    /// fails with `Stale` if a newer generation was requested for the same
+    /// `scope` (or `scope` was dropped) before this call got the worker. Calls
+    /// on one slot are serialized; a waiting call is bounded by the deadline of
+    /// the one in flight.
     fn call<T>(
         &self,
+        scope: u64,
         generation: u64,
         path: Option<&Path>,
         timeout: Duration,
         f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
     ) -> Result<T, PreviewError> {
-        if generation != 0 {
-            self.latest_gen.fetch_max(generation, Ordering::SeqCst);
+        if !self.check_and_advance(scope, generation) {
+            return Err(PreviewError::Stale);
         }
         if let Some(p) = path {
             let mut health = self.health();
@@ -720,7 +776,7 @@ impl Slot {
             }
         }
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if generation != 0 && generation < self.latest_gen.load(Ordering::SeqCst) {
+        if self.is_stale(scope, generation) {
             return Err(PreviewError::Stale);
         }
         if guard.is_none() {
@@ -829,10 +885,43 @@ static RENDER: LazyLock<Slot> = LazyLock::new(|| Slot::new(trusted_spawner()));
 /// Lightweight metadata (details columns, properties).
 static META: LazyLock<Slot> = LazyLock::new(|| Slot::new(trusted_spawner()));
 
-/// Advances the interactive render generation so any queued preview render
-/// waiting on `RENDER` for a previous file is discarded as `Stale` before IPC.
-pub fn bump_render_generation() -> u64 {
-    RENDER.latest_gen.fetch_add(1, Ordering::SeqCst) + 1
+static NEXT_RENDER_SCOPE: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static ACTIVE_RENDER_SCOPE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Allocates and registers a unique render scope ID for one `Preview` instance.
+pub fn next_render_scope() -> u64 {
+    let scope = NEXT_RENDER_SCOPE.fetch_add(1, Ordering::Relaxed);
+    RENDER.register_scope(scope);
+    scope
+}
+
+/// Advances the interactive render generation for `scope` so queued renders
+/// waiting on `RENDER` for an earlier file in the same preview are discarded
+/// as `Stale` before IPC, without affecting other windows or Quick Look.
+pub fn set_render_generation(scope: u64, generation: u64) {
+    RENDER.set_scope_generation(scope, generation);
+}
+
+/// Removes `scope` from the render generation table when a `Preview` drops.
+pub fn drop_render_scope(scope: u64) {
+    RENDER.drop_scope(scope);
+}
+
+/// Runs `f` with `(scope, generation)` bound to the current worker thread so
+/// all `RENDER` calls made inside `f` carry that preview's generation.
+pub fn with_render_scope<R>(scope: u64, generation: u64, f: impl FnOnce() -> R) -> R {
+    struct Reset((u64, u64));
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_RENDER_SCOPE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ACTIVE_RENDER_SCOPE.with(|c| c.replace((scope, generation)));
+    let _reset = Reset(prev);
+    f()
 }
 
 fn run<T>(
@@ -841,19 +930,20 @@ fn run<T>(
     timeout: Duration,
     f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
 ) -> Result<T, String> {
-    let generation = slot.latest_gen.load(Ordering::SeqCst);
-    run_with_generation(slot, generation, path, timeout, f)
+    let (scope, generation) = ACTIVE_RENDER_SCOPE.with(std::cell::Cell::get);
+    run_with_scope(slot, scope, generation, path, timeout, f)
 }
 
-/// Like [`run`], with an explicit generation (`0` = never stale).
-fn run_with_generation<T>(
+/// Like [`run`], with an explicit `(scope, generation)` (`0` = never stale).
+fn run_with_scope<T>(
     slot: &Slot,
+    scope: u64,
     generation: u64,
     path: Option<&Path>,
     timeout: Duration,
     f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
 ) -> Result<T, String> {
-    slot.call(generation, path, timeout, f).map_err(|e| e.to_string())
+    slot.call(scope, generation, path, timeout, f).map_err(|e| e.to_string())
 }
 
 #[allow(dead_code)]
@@ -867,13 +957,13 @@ pub fn pdf_info(path: &Path) -> Result<(usize, Vec<(String, String)>), String> {
 
 /// Page count only, on the metadata slot (never blocked by a heavy render).
 pub fn pdf_page_count_light(path: &Path) -> Result<usize, String> {
-    run_with_generation(&META, 0, Some(path), LIGHT_TIMEOUT, |c| c.pdf_info_inner(path)).map(|(pages, _)| pages)
+    run_with_scope(&META, 0, 0, Some(path), LIGHT_TIMEOUT, |c| c.pdf_info_inner(path)).map(|(pages, _)| pages)
 }
 
 /// Extracts bounded text from a PDF for content search. Uses the metadata
 /// slot with a short deadline so preview rendering is never blocked.
 pub fn extract_pdf_text(path: &Path, max_bytes: usize) -> Result<String, String> {
-    run_with_generation(&META, 0, Some(path), LIGHT_TIMEOUT, |c| c.pdf_text_inner(path, max_bytes))
+    run_with_scope(&META, 0, 0, Some(path), LIGHT_TIMEOUT, |c| c.pdf_text_inner(path, max_bytes))
 }
 
 pub fn pdf_render_page_rgba(path: &Path, page_index: usize, side: u32) -> Result<(u32, u32, Vec<u8>), String> {
@@ -1010,7 +1100,7 @@ pub fn step_tessellate(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
 pub fn code_highlight(text: &str, name: &str, ext: &str, dark: bool) -> Option<Vec<CodeSpan>> {
     // Highlighting is used by the preview pane and by diff views; it must not
     // be cancelled by `RENDER.latest_gen` from an unrelated preview change.
-    run_with_generation(&RENDER, 0, None, HEAVY_TIMEOUT, |c| c.code_highlight_inner(1, text, name, ext, dark))
+    run_with_scope(&RENDER, 0, 0, None, HEAVY_TIMEOUT, |c| c.code_highlight_inner(1, text, name, ext, dark))
         .ok()
         .flatten()
 }
@@ -1082,7 +1172,7 @@ mod tests {
     }
 
     fn info(slot: &Slot, path: &Path, timeout: Duration) -> Result<usize, PreviewError> {
-        slot.call(0, Some(path), timeout, |c| c.pdf_info_inner(path).map(|(n, _)| n))
+        slot.call(0, 0, Some(path), timeout, |c| c.pdf_info_inner(path).map(|(n, _)| n))
     }
 
     #[test]
@@ -1188,12 +1278,21 @@ mod tests {
     }
 
     #[test]
-    fn stale_generation_is_dropped() {
+    fn stale_generation_is_dropped_within_same_scope_only() {
         let slot = slot_with_env(&[]);
-        assert_eq!(slot.call(5, None, Duration::from_secs(5), |_| Ok(())), Ok(()));
-        assert_eq!(slot.call(3, None, Duration::from_secs(5), |_| Ok(())), Err(PreviewError::Stale));
-        assert_eq!(slot.call(5, None, Duration::from_secs(5), |_| Ok(())), Ok(()));
-        assert_eq!(slot.call(0, None, Duration::from_secs(5), |_| Ok(())), Ok(()));
+        slot.register_scope(1);
+        slot.register_scope(2);
+        assert_eq!(slot.call(1, 5, None, Duration::from_secs(5), |_| Ok(())), Ok(()));
+        assert_eq!(slot.call(1, 3, None, Duration::from_secs(5), |_| Ok(())), Err(PreviewError::Stale));
+        assert_eq!(slot.call(1, 5, None, Duration::from_secs(5), |_| Ok(())), Ok(()));
+        // Another preview scope is unaffected by scope 1's higher generation.
+        assert_eq!(slot.call(2, 1, None, Duration::from_secs(5), |_| Ok(())), Ok(()));
+        assert_eq!(slot.call(0, 0, None, Duration::from_secs(5), |_| Ok(())), Ok(()));
+        slot.drop_scope(1);
+        // Late calls for a dropped scope fail as Stale and never recreate the entry.
+        assert_eq!(slot.call(1, 6, None, Duration::from_secs(5), |_| Ok(())), Err(PreviewError::Stale));
+        assert!(!slot.latest_by_scope.lock().unwrap().contains_key(&1));
+        slot.drop_scope(2);
     }
 
     #[test]

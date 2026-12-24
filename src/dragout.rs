@@ -61,16 +61,42 @@ pub(crate) fn stage_archive_entries_in(base: &Path, paths: &[PathBuf], limit: u6
     let mut staged = Vec::with_capacity(jobs.len());
     let mut remaining = limit;
     for (arc, inner, bytes) in jobs {
-        match crate::fs::archive::extract_limited(&arc, &inner, &dir, remaining.min(bytes)) {
-            Ok(target) => staged.push(target),
+        // Single-file compressed streams like `.bz2` cannot report their
+        // uncompressed size ahead of time (`bytes == 0`), so let the remaining
+        // shared budget cap extraction instead of passing a zero byte limit.
+        let entry_limit = if bytes == 0 { remaining } else { remaining.min(bytes) };
+        match crate::fs::archive::extract_limited(&arc, &inner, &dir, entry_limit) {
+            Ok(target) => {
+                let actual = if bytes == 0 { staged_size(&target) } else { bytes };
+                remaining = remaining.saturating_sub(actual);
+                staged.push(target);
+            }
             Err(_) => {
                 let _ = std::fs::remove_dir_all(&dir);
                 return None;
             }
         }
-        remaining = remaining.saturating_sub(bytes);
     }
     Some(staged)
+}
+
+fn staged_size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if meta.is_dir() {
+        let mut total = 0u64;
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                total = total.saturating_add(staged_size(&entry.path()));
+            }
+        }
+        return total;
+    }
+    0
 }
 
 /// Creates the staging base if needed, refusing symlinks and non-directories.
@@ -437,6 +463,26 @@ mod tests {
             assert_eq!(std::fs::metadata(stage_dir).unwrap().permissions().mode() & 0o777, 0o700);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stages_single_file_bz2_with_unknown_size() {
+        // bzip2 stream for b"hello bz2 dragout" (17 bytes); single-file bz2
+        // archives report `inner_totals == (0, 1)` because size isn't stored.
+        const BZ2: &[u8] = &[
+            66, 90, 104, 57, 49, 65, 89, 38, 83, 89, 181, 203, 237, 146, 0, 0, 4, 25, 128, 64,
+            0, 16, 0, 54, 196, 150, 16, 32, 0, 34, 32, 52, 196, 253, 33, 0, 0, 39, 75, 252, 106,
+            114, 134, 4, 43, 23, 114, 69, 56, 80, 144, 181, 203, 237, 146,
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let arc = tmp.path().join("note.txt.bz2");
+        std::fs::write(&arc, BZ2).unwrap();
+        let base = tmp.path().join("drag");
+        let staged = stage_archive_entries_in(&base, &[arc.join("note.txt")], 64).unwrap();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(std::fs::read(&staged[0]).unwrap(), b"hello bz2 dragout");
+        // Budget smaller than the real uncompressed size still blocks extraction.
+        assert!(stage_archive_entries_in(&base, &[arc.join("note.txt")], 10).is_none());
     }
 
     #[test]

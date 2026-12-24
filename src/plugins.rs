@@ -620,10 +620,9 @@ pub fn apply(g: &crate::settings::General) {
         let Some(Setup { prefs, .. }) = lock(&SETUP).clone() else { return };
         for p in list().iter() {
             let id = p.manifest.id.as_str();
-            if !prefs.active(id) {
+            if !prefs.active(id) || p.revoked() {
                 stop(id);
-            } else if !p.revoked()
-                && !tell(id, ToPlugin::Settings { settings: filled(&p.manifest.settings, prefs.values.get(id)) })
+            } else if !tell(id, ToPlugin::Settings { settings: filled(&p.manifest.settings, prefs.values.get(id)) })
                 && data_dir(id).is_some_and(|d| d.join(RESUME_FILE).is_file())
             {
                 let _ = start(p);
@@ -871,9 +870,24 @@ fn start(plugin: &Installed) -> Result<(), String> {
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     drop(held);
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        leave(&mut child);
         return Err("no pipes".into());
     };
-    let Some(Setup { language, prefs, convert }) = lock(&SETUP).clone() else { return Err("not set up yet".into()) };
+    let Some(Setup { language, prefs, convert }) = lock(&SETUP).clone() else {
+        drop(stdin);
+        drop(stdout);
+        leave(&mut child);
+        return Err("not set up yet".into());
+    };
+    // Re-check under `SESSIONS` after `spawn()` in case `apply()` disabled the
+    // plugin while `cmd.spawn()` was running; any later `apply()` will block on
+    // `SESSIONS` in `stop()` and tear down the inserted `Slot::Live`.
+    if plugin.revoked() || !prefs.active(&m.id) {
+        drop(stdin);
+        drop(stdout);
+        leave(&mut child);
+        return Err(tr("Плагин выключен").into());
+    }
     let (tx, rx) = mpsc::channel();
     let _ = tx.send(ToPlugin::Hello {
         lang: language,

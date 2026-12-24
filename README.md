@@ -92,22 +92,22 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 
 ### Navigation & Workspace
 - **Tabs & dual panes** (`Ctrl+\`), draggable splitters, shared or **per-pane tabs**, drag tabs out into new windows, **Open in new tab** (`Ctrl+Enter`), **Swap panes** (`Ctrl+U`), **Sync / Open in other pane** (`Alt+O` / `Ctrl+Alt+Enter`).
-- **Quick Jump (`Ctrl+P`)** to recent, pinned, or known folders; **`/`** jumps to the address bar with Tab completion; **Command Palette (`Ctrl+Shift+P` / `Ctrl+K`)** for every action.
-- **Sidebar**: quick access or folder tree, pinned folders (`Ctrl+D`), drives with free space, removable USB mount/eject, MTP devices, network shares, and a compact tool dock.
+- **Quick Jump (`Ctrl+P`)** to recent, pinned, or known folders; **`/`** / **`Ctrl+L`** jumps to the address bar with Tab completion, **`↑`/`↓` input history**, and **wildcard search** (`*.jpg`, `*invoice*`); **Command Palette (`Ctrl+Shift+P` / `Ctrl+K`)** for every action.
+- **Sidebar**: quick access or folder tree, **workspace icons strip**, **collapsible pin groups** (`Ctrl+D`), drives with free space & **hide-drive** menu, live **non-empty Recycle Bin indicator** with *Empty Trash*, removable USB mount/eject, MTP devices, network shares, and a compact tool dock.
 - **Single instance & session restore**: tabs, panes, views, and window layout persist across restarts; folders opened externally route to the running instance.
 - **Languages**: Russian and English out of the box (switched live in Settings), plus custom JSON translations.
 
 ### Files & Operations
-- **Own copy queue**: speed, ETA, pause/resume, cancel, conflict dialog (*Replace / Skip / Keep both* + *for all*), atomic `.part` publishing, and verified cross-device moves.
+- **Own copy queue**: speed, elapsed time & ETA, pause/resume, cancel, conflict dialog (*Replace / Skip / Keep both* + *for all*), atomic `.part` publishing, and verified cross-device moves.
 - **Undo / Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)**: FIFO-serialized across windows; copy undo verifies file identity before moving to Trash so user edits are never lost.
-- **Power selection**: multi-select, type-ahead, **Invert selection (`Ctrl+Shift+I`)**, **Select same extension (`Ctrl+Shift+E`)**, **Copy path (`Ctrl+Shift+C`)**, **Copy names**, **The Shelf** (collect files from multiple folders and copy/move together).
-- **Archives as folders**: browse `zip`, `7z`, `rar`, `iso/udf`, `tar` (`.gz/.zst/.xz/.bz2`), and split `.001` volumes; create & modify `zip`, `7z`, and `tar` archives (`Alt+F5`), extract (`Alt+F9`).
+- **Power selection & fast creation**: multi-select, type-ahead, **Invert selection (`Ctrl+Shift+I`)**, **Select same extension (`Ctrl+Shift+E`)**, **Copy path (`Ctrl+Shift+C`)**, **Copy names**, **nested path creation** (`a/b/c.txt` in one step), and **The Shelf** (collect files from multiple folders and copy/move together).
+- **Archives as folders**: browse `zip`, `7z`, `rar`, `iso/udf`, `tar` (`.gz/.zst/.xz/.bz2`), and split `.001` volumes; **drag files directly out of archives into external apps**; create & modify `zip`, `7z`, and `tar` archives (`Alt+F5`), extract (`Alt+F9`).
 - **Batch rename (`Ctrl+Shift+R`)**: templates (`{name}`, `{ext}`, `{n:3}`, `{date}`, `{parent}`), regex find/replace, case transforms, and live preview.
-- **Compare panes (`Ctrl+Shift+D`)** & **Quick Compare** (size/date + on-demand SHA-256 verification), **File converter** (documents, images, audio/video via Craft & ffmpeg), **Auto-organizer**, and **LocalSend** LAN transfer.
+- **Compare panes (`Ctrl+Shift+D`) & File compare**: side-by-side / unified diff with syntax highlighting and safe hunk copy, **Quick Compare** (size/date + on-demand SHA-256), **File converter** (documents, images, audio/video via Craft & ffmpeg), **Auto-organizer**, and **LocalSend** LAN transfer.
 
 ### Preview (`Alt+P`) & DirectLook (`Space`)
-- **Images**: PNG, JPEG, WebP, GIF, **JPEG XL, AVIF, HEIC, JPEG 2000**, EXR, HDR, DDS, TGA, **SVG**, **PSD/PSB**, camera **RAW**, and **Figma / FigCraft** — with zoomable magnifier.
-- **Documents & code**: **PDF** (page navigation, `.ai`), **Word / PowerPoint / Excel / OpenDocument**, **Markdown**, **213+ syntax-highlighted languages**, and streamed viewing for huge logs.
+- **Images**: PNG, JPEG, **animated GIF & WebP**, **JPEG XL, AVIF, HEIC, JPEG 2000**, EXR, HDR, DDS, TGA, **SVG**, **PSD/PSB**, camera **RAW**, and **Figma / FigCraft** — with zoomable magnifier.
+- **Documents & code**: **PDF** (`←`/`→` or `PgUp`/`PgDn` page navigation, `.ai`), **Word / PowerPoint / Excel / OpenDocument**, **Markdown**, **213+ syntax-highlighted languages** (worker-isolated), and streamed viewing for huge logs.
 - **Video, audio & 3D**: built-in **mpv** player (seek, volume, audio covers/tags), **STL, OBJ, PLY, 3MF, glTF/GLB, STEP** interactive 3D viewer, font specimens, EXE/DLL metadata, and live folder totals.
 
 ### Search, Clouds & Plugins

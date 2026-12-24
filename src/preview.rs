@@ -586,6 +586,9 @@ pub struct Preview {
     /// Bumped whenever the content changes, so late background renders of a
     /// previous file (PDF page, model view) are dropped.
     generation: u64,
+    /// Per-preview scope ID in `preview_client::RENDER` so one window never
+    /// marks another window's preview requests as stale.
+    render_scope: u64,
     /// Magnifier state of the picture shown, and the box it was last drawn in.
     loupe: Loupe,
     loupe_box: Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -838,6 +841,12 @@ fn rgb_of(color: Hsla) -> u32 {
     (byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b)
 }
 
+impl Drop for Preview {
+    fn drop(&mut self) {
+        crate::preview_client::drop_render_scope(self.render_scope);
+    }
+}
+
 impl Preview {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let settings = cx.observe_global::<PreviewSettings>(|this, cx| {
@@ -905,6 +914,7 @@ impl Preview {
             info: Vec::new(),
             retired: Vec::new(),
             generation: 0,
+            render_scope: crate::preview_client::next_render_scope(),
             loupe: Loupe::default(),
             loupe_box: Default::default(),
             sharp: None,
@@ -926,7 +936,9 @@ impl Preview {
 
     /// The preview of the quick look window (Space).
     pub fn new_quick(cx: &mut Context<Self>) -> Self {
-        Self { quick: true, ..Self::new(cx) }
+        let mut this = Self::new(cx);
+        this.quick = true;
+        this
     }
 
     /// The size the window should take; None while loading.
@@ -997,7 +1009,7 @@ impl Preview {
 
     fn set_content(&mut self, content: Content) {
         self.generation += 1;
-        crate::preview_client::bump_render_generation();
+        crate::preview_client::set_render_generation(self.render_scope, self.generation);
         self.loupe = Loupe::default();
         self.sharp = None;
         self.drop_detail();
@@ -1095,14 +1107,16 @@ impl Preview {
             return;
         }
         self.detail_want = Some(want);
-        let generation = self.generation;
+        let (scope, generation) = (self.render_scope, self.generation);
         self._detail_task = Some(cx.spawn(async move |this, cx| {
             // Only once the wheel or the drag stops.
             cx.background_executor().timer(Duration::from_millis(140)).await;
             let rendered = cx
                 .background_spawn(async move {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_sharp(&src, r, out)))
-                        .unwrap_or_else(|_| Err(tr("Страница не отрисовалась").into()))
+                    crate::preview_client::with_render_scope(scope, generation, || {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_sharp(&src, r, out)))
+                            .unwrap_or_else(|_| Err(tr("Страница не отрисовалась").into()))
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1138,13 +1152,18 @@ impl Preview {
             load()
         };
         self.set_content(Content::Loading);
+        let (scope, generation) = (self.render_scope, self.generation);
         self._task = Some(cx.spawn(async move |this, cx| {
             if delay {
                 // Arrow keys move fast; only load where the cursor settles.
                 cx.background_executor().timer(Duration::from_millis(90)).await;
             }
             let loaded = cx
-                .background_spawn(async move { std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)) })
+                .background_spawn(async move {
+                    crate::preview_client::with_render_scope(scope, generation, || {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+                    })
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match loaded {
@@ -1215,18 +1234,20 @@ impl Preview {
             return;
         }
         p.rendering = true;
-        let (path, page, doc, generation) = (p.path.clone(), p.page, p.doc, self.generation);
+        let (path, page, doc, scope, generation) = (p.path.clone(), p.page, p.doc, self.render_scope, self.generation);
         cx.spawn(async move |this, cx| {
             let page_image = cx
                 .background_spawn(async move {
-                    std::panic::catch_unwind(|| {
-                        if doc {
-                            viewers::docrender::render_page(&path, page, PAGE_PX)
-                        } else {
-                            viewers::pdf::render_page(&path, page, PAGE_PX)
-                        }
+                    crate::preview_client::with_render_scope(scope, generation, || {
+                        std::panic::catch_unwind(|| {
+                            if doc {
+                                viewers::docrender::render_page(&path, page, PAGE_PX)
+                            } else {
+                                viewers::pdf::render_page(&path, page, PAGE_PX)
+                            }
+                        })
+                        .unwrap_or_else(|_| Err(tr("Страница не отрисовалась").into()))
                     })
-                    .unwrap_or_else(|_| Err(tr("Страница не отрисовалась").into()))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
