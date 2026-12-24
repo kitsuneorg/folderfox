@@ -1144,7 +1144,7 @@ impl Render for GitModal {
             });
         }
         let taken = if self.embedded {
-            if self.more.lists.pending.is_some() { 340. } else { 230. }
+            if self.more.lists.pending.is_some() { 405. } else { 295. }
         } else if self.more.lists.pending.is_some() {
             440.
         } else {
@@ -1254,6 +1254,7 @@ impl Render for GitModal {
         };
 
         let mut header_bar = h_flex()
+            .flex_wrap()
             .gap_2()
             .items_center()
             .justify_between()
@@ -1264,6 +1265,7 @@ impl Render for GitModal {
                     .min_w_0()
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .gap_1()
                             .items_center()
                             .px_2()
@@ -1287,8 +1289,8 @@ impl Render for GitModal {
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_1()
-                    .flex_shrink_0()
                     .items_center()
                     .child(
                         Button::new("git-fetch")
@@ -1481,7 +1483,11 @@ impl Render for GitModal {
                 let unstaged = &repo.unstaged;
                 let (staged_visible, staged_more) = capped_window(staged.len(), self.shown_staged);
                 let (unstaged_visible, unstaged_more) = capped_window(unstaged.len(), self.shown_unstaged);
-                let list_h = px(if diff.is_some() { room * 0.36 } else { room - crate::ui::sf(40.) });
+                let list_h = px(if diff.is_some() {
+                    (room * 0.36).max(crate::ui::sf(110.))
+                } else {
+                    (room - crate::ui::sf(56.)).max(crate::ui::sf(120.))
+                });
                 let has_staged = !staged.is_empty();
                 let no_conflicts = self.more.lists.conflicts.is_empty();
                 let has_unstaged = !unstaged.is_empty();

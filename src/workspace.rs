@@ -5734,6 +5734,12 @@ impl Render for Workspace {
             .capture_key_down(cx.listener(Self::on_fullscreen_key))
             .capture_key_down(cx.listener(Self::on_hop_key))
             .on_action(cx.listener(Self::on_open_workspaces))
+            .on_action(cx.listener(|this, _: &pane::GoBack, window, cx| {
+                this.pane().update(cx, |p, cx| p.go_back(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &pane::GoForward, window, cx| {
+                this.pane().update(cx, |p, cx| p.go_forward(window, cx));
+            }))
             .on_action(cx.listener(Self::on_toggle_hop_mode))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_new_window))

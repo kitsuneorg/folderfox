@@ -54,8 +54,8 @@ pub fn actions() -> Vec<ActionDef> {
     vec![
         def!("Open", "Открыть", "Навигация", PANE, ["enter"], Open),
         def!("GoUp", "Вверх", "Навигация", PANE, ["backspace", "alt-up"], GoUp),
-        def!("GoBack", "Назад", "Навигация", PANE, ["alt-left"], GoBack),
-        def!("GoForward", "Вперёд", "Навигация", PANE, ["alt-right"], GoForward),
+        def!("GoBack", "Назад", "Навигация", WS_NO_INPUT, ["alt-left"], GoBack),
+        def!("GoForward", "Вперёд", "Навигация", WS_NO_INPUT, ["alt-right"], GoForward),
         def!("Refresh", "Обновить", "Навигация", PANE, ["ctrl-r"], Refresh),
         def!("FocusAddress", "Адресная строка", "Навигация", WS, ["ctrl-l", "alt-d"], FocusAddress),
         def!("GoToClipboardPath", "Перейти по пути из буфера обмена", "Навигация", WS, ["ctrl-shift-l"], GoToClipboardPath),
