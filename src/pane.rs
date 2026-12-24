@@ -1969,6 +1969,11 @@ impl FilePane {
         self.listing.rows.iter().filter_map(|&i| self.listing.view.get(i)).collect()
     }
 
+    /// Number of selected items and their combined byte size.
+    pub fn selection_totals(&self) -> (usize, u64) {
+        (self.sel_stats.0, self.sel_stats.1)
+    }
+
     /// Shows compare marks and selects what the other pane lacks or has older.
     pub fn set_marks(&mut self, marks: HashMap<String, Mark>, cx: &mut Context<Self>) {
         self.selected = marks

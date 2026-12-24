@@ -2112,8 +2112,15 @@ impl Workspace {
     /// Points the preview at the active pane's cursor entry.
     fn update_preview(&mut self, cx: &mut Context<Self>) {
         let Some(preview) = self.preview.clone() else { return };
-        let item = self.pane().read(cx).cursor_item();
-        preview.update(cx, |preview, cx| preview.show(item, cx));
+        let (item, multi) = {
+            let p = self.pane().read(cx);
+            let (count, bytes) = p.selection_totals();
+            (p.cursor_item(), (count > 1).then_some((count, bytes)))
+        };
+        preview.update(cx, |preview, cx| {
+            preview.set_multi_selection(multi, cx);
+            preview.show(item, cx);
+        });
     }
 
     fn session(&self, cx: &App) -> Session {
@@ -6113,7 +6120,12 @@ impl Render for Workspace {
                                         .child(self.render_splitter(Splitter::Sidebar, cx))
                                 }
                             })
-                            .map(|row| match self.preview.clone().filter(|_| !focus) {
+                            .map(|row| {
+                                let special_page = {
+                                    let p = self.pane().read(cx);
+                                    crate::disk_usage::is_page(&p.path) || crate::downloads_ui::is_page(&p.path)
+                                };
+                                match self.preview.clone().filter(|_| !focus && !special_page) {
                                 Some(preview) if preview_down => {
                                     // The saved height, but never so much that the lists
                                     // lose their header and three rows; too little room
@@ -6152,6 +6164,7 @@ impl Render for Workspace {
                                             .child(cached_view(preview)),
                                     ),
                                 None => row.child(self.render_center(cx)),
+                            }
                             })
                             // Last child, so it paints over the files.
                             .when(ui.show_sidebar && !focus && effective_rail && ui.sidebar_hover && self.sidebar_peek, |row| {

@@ -877,6 +877,9 @@ fn backup_existing(target: &Path, dir: &Path) -> std::io::Result<Option<PathBuf>
                     let _ = std::fs::remove_file(&backup);
                     return Err(e);
                 }
+                if let Ok(meta) = std::fs::metadata(target) {
+                    let _ = std::fs::set_permissions(&backup, meta.permissions());
+                }
                 return Ok(Some(backup));
             }
         }

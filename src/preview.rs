@@ -581,6 +581,9 @@ pub struct Preview {
     _copy_flash_task: Option<Task<()>>,
     /// Format details (size, pages, tags...) under the content.
     info: Info,
+    /// Multi-selection summary `(count, total_bytes)` shown in the inspector
+    /// header when more than one item is selected in the active pane.
+    multi_sel: Option<(usize, u64)>,
     /// Thumbnails replaced since the last render, to free from the GPU atlas.
     retired: Vec<Arc<RenderImage>>,
     /// Bumped whenever the content changes, so late background renders of a
@@ -912,6 +915,7 @@ impl Preview {
             copy_flash: None,
             _copy_flash_task: None,
             info: Vec::new(),
+            multi_sel: None,
             retired: Vec::new(),
             generation: 0,
             render_scope: crate::preview_client::next_render_scope(),
@@ -939,6 +943,14 @@ impl Preview {
         let mut this = Self::new(cx);
         this.quick = true;
         this
+    }
+
+    /// Updates the multi-selection summary badge shown in the preview pane.
+    pub fn set_multi_selection(&mut self, sel: Option<(usize, u64)>, cx: &mut Context<Self>) {
+        if self.multi_sel != sel {
+            self.multi_sel = sel;
+            cx.notify();
+        }
     }
 
     /// The size the window should take; None while loading.
@@ -3514,17 +3526,29 @@ impl Render for Preview {
         let searchable = self.find_supported();
         let hex_toggle = !quick && self.hex_path.is_some();
         let header_title = (!quick && back.is_none()).then(|| {
-            self.entry.as_ref().map(|e| {
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .child(fs::archive::single_line_name(&e.name))
-            })
+            if let Some((count, bytes)) = self.multi_sel {
+                Some(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(trf("Выбрано: {} · {}", &[&count, &fs::format_size(bytes)])),
+                )
+            } else {
+                self.entry.as_ref().map(|e| {
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(fs::archive::single_line_name(&e.name))
+                })
+            }
         }).flatten();
-        let header: Option<AnyElement> = if back.is_some() || hex_toggle || (!quick && searchable) {
+        let header: Option<AnyElement> = if back.is_some() || hex_toggle || (!quick && (searchable || self.multi_sel.is_some())) {
             Some(
                 h_flex()
                     .gap_2()

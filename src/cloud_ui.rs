@@ -538,24 +538,55 @@ impl Render for CloudModal {
             );
         }
 
+        let field_label = |text: &'static str| div().text_xs().text_color(muted).child(tr(text));
         let form = v_flex()
             .w_full()
             .min_w_0()
             .gap_2()
             .child(kind_row)
             // Name + address on one line, login + secret + Add on the next:
-            // every field stays wide enough to read its hint.
+            // every field has a persistent label and stays wide enough for its hint.
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().w(crate::ui::s(220.)).flex_shrink_0().child(Input::new(&self.name_in)))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.url_in))),
+                    .items_end()
+                    .child(
+                        v_flex()
+                            .w(crate::ui::s(220.))
+                            .flex_shrink_0()
+                            .gap_0p5()
+                            .child(field_label("Название"))
+                            .child(Input::new(&self.name_in)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(field_label("Адрес"))
+                            .child(Input::new(&self.url_in)),
+                    ),
             )
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.user_in)))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.secret_in).mask_toggle()))
+                    .items_end()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(field_label("Логин"))
+                            .child(Input::new(&self.user_in)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(field_label("Пароль"))
+                            .child(Input::new(&self.secret_in).mask_toggle()),
+                    )
                     .child(
                         Button::new("cadd")
                             .primary()
@@ -717,7 +748,6 @@ impl Render for CloudModal {
                 h_flex().justify_end().child(
                     Button::new("cclose")
                         .small()
-                        .primary()
                         .label(tr("Закрыть"))
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),

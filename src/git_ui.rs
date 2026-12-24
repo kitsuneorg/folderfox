@@ -989,6 +989,11 @@ impl GitModal {
     }
 
     fn render_diff_panel(&self, view: &DiffView, cx: &mut Context<Self>) -> AnyElement {
+        let h = self.more.room * if view.conflict.is_some() { 0.95 } else { 0.52 };
+        self.render_diff_panel_sized(view, h, cx)
+    }
+
+    fn render_diff_panel_sized(&self, view: &DiffView, diff_h: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (border, muted, bg) = (theme.border, theme.muted_foreground, theme.secondary);
         let split = self.diff_state.read(cx).mode() == DiffMode::Split;
@@ -1065,7 +1070,7 @@ impl GitModal {
                     ),
             )
             .when_some(view.note.clone(), |d, note| d.child(div().p_2().text_xs().text_color(muted).child(note)))
-            .when(!view.files.is_empty(), |d| d.child(div().h(px(self.more.room * if view.conflict.is_some() { 0.95 } else { 0.52 })).text_xs().child(body)))
+            .when(!view.files.is_empty(), |d| d.child(div().h(px(diff_h)).text_xs().child(body)))
             .into_any_element()
     }
 }

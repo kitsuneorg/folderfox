@@ -616,14 +616,46 @@ impl GitModal {
             None if log.loading => tr("Загрузка…").to_string(),
             None => tr("Ничего не найдено").to_string(),
         };
-        let height = px(if diff.is_some() { self.more.room * 0.4 } else { self.more.room });
-        let list = div().h(height).border_1().border_color(border).rounded_md().overflow_hidden().map(|d| {
-            if count == 0 {
-                d.child(div().p_3().text_xs().text_color(muted).child(empty))
-            } else {
-                d.child(uniform_list("git-log", count, cx.processor(Self::log_rows)).size_full())
-            }
-        });
+        let height = px(self.more.room);
+        let list = div()
+            .h(height)
+            .when(diff.is_some(), |d| d.w(relative(0.44)).flex_shrink_0())
+            .when(diff.is_none(), |d| d.w_full())
+            .border_1()
+            .border_color(border)
+            .rounded_md()
+            .overflow_hidden()
+            .map(|d| {
+                if count == 0 {
+                    d.child(div().p_3().text_xs().text_color(muted).child(empty))
+                } else {
+                    d.child(uniform_list("git-log", count, cx.processor(Self::log_rows)).size_full())
+                }
+            });
+        let main_area: AnyElement = if let Some(view) = diff {
+            let right_diff_h = (self.more.room - 84.).max(180.);
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_start()
+                .child(list)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1p5()
+                        .children(self.render_picked(cx))
+                        .child(self.render_diff_panel_sized(view, right_diff_h, cx)),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(list)
+                .children(self.render_picked(cx))
+                .into_any_element()
+        };
         v_flex()
             .gap_2()
             .when_some(file, |d, file| {
@@ -638,9 +670,7 @@ impl GitModal {
                 )
             })
             .child(bar)
-            .child(list)
-            .children(self.render_picked(cx))
-            .when_some(diff, |d, view| d.child(self.render_diff_panel(view, cx)))
+            .child(main_area)
             .into_any_element()
     }
 

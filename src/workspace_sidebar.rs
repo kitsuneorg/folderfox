@@ -2472,7 +2472,9 @@ impl Workspace {
             .child(switch)
             .when_some(vertical_tabs_section, |d, tabs| d.child(tabs))
             .child(div().id("sidebar").flex_1().min_h_0().overflow_y_scroll().child(list.pb_2()))
-            .children(shelf_card)
+            .when_some(shelf_card, |d, card| {
+                d.child(div().w_full().flex_shrink_0().border_t_1().border_color(border).pt_1().child(card))
+            })
             .children(tools_dock)
             .when_some((!compact).then(|| self.render_workspaces_strip(cx)).flatten(), |d, strip| {
                 d.child(strip)

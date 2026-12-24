@@ -772,9 +772,10 @@ impl Render for DownloadsView {
         let more = fitting.len().saturating_sub(self.most);
         let drawn: Vec<AnyElement> = fitting.iter().take(self.most).map(|r| self.render_row(r, &copied, cx)).collect();
         let body = if drawn.is_empty() {
+            let no_plugin = rows.is_empty() && link_action(cx).is_none();
             let text = if !rows.is_empty() {
                 tr("Здесь пусто")
-            } else if link_action(cx).is_some() {
+            } else if !no_plugin {
                 tr("Загрузок пока нет. Скачайте что-нибудь по ссылке или из браузера.")
             } else {
                 tr("Загрузок пока нет. Установите загрузчик: Настройки → Плагины.")
@@ -787,6 +788,17 @@ impl Render for DownloadsView {
                 .text_color(muted)
                 .child(Icon::new(Lucide::Download).size_8())
                 .child(div().text_sm().child(text))
+                .when(no_plugin, |d| {
+                    d.child(
+                        Button::new("dl-open-plugins")
+                            .small()
+                            .icon(Lucide::Puzzle)
+                            .label(tr("Плагины"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::workspace::OpenSettings), cx);
+                            }),
+                    )
+                })
                 .into_any_element()
         } else {
             v_flex()
