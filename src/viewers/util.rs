@@ -193,6 +193,7 @@ pub fn rgba_over_white_to_bgra(w: u32, h: u32, mut px: Vec<u8>) -> Result<Bgra, 
 }
 
 /// Un-premultiplies RGBA pixels in-place and swaps R/B to straight BGRA.
+#[allow(dead_code)]
 pub fn premul_rgba_to_bgra(w: u32, h: u32, mut px: Vec<u8>) -> Bgra {
     for p in px.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;

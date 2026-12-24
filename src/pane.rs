@@ -278,15 +278,11 @@ pub fn zoom_to_old(z: f32) -> u8 {
     best as u8
 }
 
-/// Bumped each time date grouping is switched off in the settings: open
-/// panes drop their date groups once (a later manual choice stays).
-static DATE_GROUPS_OFF_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
 /// Updates `auto_group_downloads` in `layouts.json` off the UI thread under
 /// `LAYOUT_FILE_LOCK`, keeps the in-memory cache in sync, and notifies open panes.
 pub fn set_date_grouping_async(enabled: bool, cx: &mut App) {
     if !enabled {
-        DATE_GROUPS_OFF_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::signals::bump_date_groups_epoch(cx);
     }
     {
         let mut g = LAYOUTS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -295,7 +291,6 @@ pub fn set_date_grouping_async(enabled: bool, cx: &mut App) {
             c.checked_at = Instant::now();
         }
     }
-    cx.refresh_windows();
     let Some(file) = crate::util::config_dir().map(|d| d.join("layouts.json")) else {
         return;
     };
@@ -1552,6 +1547,7 @@ pub struct FilePane {
     shown: usize,
     /// Last date-grouping switch-off this pane applied.
     date_groups_epoch: u32,
+    ops_rev: u64,
     /// Git status letter per entry name, when inside a repository.
     git: HashMap<String, char>,
     /// Short branch summary for the status bar (`dev ↑1`), if inside a repo.
@@ -1707,6 +1703,9 @@ impl EventEmitter<PaneEvent> for FilePane {}
 impl FilePane {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Фильтр этой папки  Ctrl+F")));
+        let signals = crate::signals::entity(cx);
+        let init_date_groups_epoch = signals.read(cx).date_groups_epoch;
+        let init_ops_rev = signals.read(cx).ops_rev;
         let subs = vec![
             cx.subscribe_in(&filter, window, |this, input, ev: &InputEvent, window, cx| {
                 match ev {
@@ -1735,6 +1734,29 @@ impl FilePane {
             // Redraw when icons and thumbnails finish loading.
             cx.observe(&icons::IconCache::global(cx), |_, _, cx| cx.notify()),
             cx.observe(&crate::preview::ThumbCache::global(cx), |_, _, cx| cx.notify()),
+            cx.observe(&signals, |this, signals, cx| {
+                let (epoch, ops_rev) = {
+                    let sig = signals.read(cx);
+                    (sig.date_groups_epoch, sig.ops_rev)
+                };
+                let mut changed = false;
+                if epoch != this.date_groups_epoch {
+                    this.date_groups_epoch = epoch;
+                    if this.listing.group == Group::Date {
+                        this.listing.group = Group::None;
+                        let keep = this.cursor_entry().map(|e| e.key());
+                        this.after_rebuild(keep, None, false, false, false, cx);
+                    }
+                    changed = true;
+                }
+                if ops_rev != this.ops_rev {
+                    this.ops_rev = ops_rev;
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            }),
         ];
 
         let mut this = Self {
@@ -1795,7 +1817,8 @@ impl FilePane {
             _autoscroll_task: None,
             smooth: Default::default(),
             shown: 0,
-            date_groups_epoch: DATE_GROUPS_OFF_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+            date_groups_epoch: init_date_groups_epoch,
+            ops_rev: init_ops_rev,
             git: HashMap::new(),
             git_branch: None,
             _git_task: None,
@@ -1967,9 +1990,15 @@ impl FilePane {
         &self.listing.view
     }
 
-    /// Entries currently visible in the pane (respecting hidden/system/filter).
+    /// Entries currently visible in the pane (respecting hidden/system/filter,
+    /// excluding the synthetic `".."` parent row).
     pub fn visible_entries(&self) -> Vec<&Entry> {
-        self.listing.rows.iter().filter_map(|&i| self.listing.view.get(i)).collect()
+        self.listing
+            .rows
+            .iter()
+            .filter_map(|&i| self.listing.view.get(i))
+            .filter(|e| !is_parent_entry(e))
+            .collect()
     }
 
     /// Number of selected items and their combined byte size.
@@ -2533,6 +2562,7 @@ impl FilePane {
             self.forward.push(cur.clone());
             self.clear_filter(window, cx);
             self.load(prev.clone(), true, cx);
+            self.ensure_git_view(window, cx);
             if cur.parent() == Some(prev.as_path()) {
                 self.pending_select = Some(fs::display_name(&cur));
             }
@@ -2545,6 +2575,7 @@ impl FilePane {
             self.back.push(self.path.clone());
             self.clear_filter(window, cx);
             self.load(next, true, cx);
+            self.ensure_git_view(window, cx);
         }
         self.focus(window, cx);
     }
@@ -2636,7 +2667,7 @@ impl FilePane {
         self.git_view.as_ref()
     }
 
-    fn ensure_git_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_git_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !crate::git_ui::is_page(&self.path) {
             self.git_view = None;
             return;
@@ -6866,15 +6897,6 @@ impl Render for FilePane {
             window.request_animation_frame();
         }
         // Evicted thumbnails are freed directly across all windows via `App::drop_image`.
-        let epoch = DATE_GROUPS_OFF_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
-        if epoch != self.date_groups_epoch {
-            self.date_groups_epoch = epoch;
-            if self.listing.group == Group::Date {
-                self.listing.group = Group::None;
-                let keep = self.cursor_entry().map(|e| e.key());
-                self.after_rebuild(keep, None, false, false, false, cx);
-            }
-        }
         let level = self.level();
         let grid = level.kind != ViewKind::Details;
         if grid && !self.in_timeline() {

@@ -1054,7 +1054,8 @@ impl Workspace {
             || pane.in_trash()
             || fs::is_home(dir)
             || crate::disk_usage::is_page(dir)
-            || crate::downloads_ui::is_page(dir);
+            || crate::downloads_ui::is_page(dir)
+            || crate::git_ui::is_page(dir);
         let mut card = card.child(stack);
         for (id, label, op) in [
             ("sb-shelf-copy", tr("Копировать сюда"), ops::FileOp::Copy),
@@ -1976,10 +1977,20 @@ impl Workspace {
             div()
                 .id("pins-heading")
                 .drag_over::<DraggedFiles>(move |s, _, _, _| s.bg(drop_bg))
-                .on_drop(cx.listener(|this, d: &DraggedFiles, _, cx| {
-                    for p in d.paths.iter().filter(|p| p.is_dir()) {
-                        this.pin(p.clone(), cx);
-                    }
+                .on_drop(cx.listener(|_this, d: &DraggedFiles, _, cx| {
+                    let paths = d.paths.clone();
+                    cx.spawn(async move |this, cx| {
+                        let dirs: Vec<PathBuf> = cx
+                            .background_executor()
+                            .spawn(async move { paths.iter().filter(|p| p.is_dir()).cloned().collect() })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| {
+                            for p in dirs {
+                                ws.pin(p, cx);
+                            }
+                        });
+                    })
+                    .detach();
                 }))
                 .child(heading(tr("Закреплённые"))),
         );

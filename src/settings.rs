@@ -225,6 +225,7 @@ pub struct SettingsView {
     pack_hover: Option<String>,
     /// Redraws the index status while a build runs.
     _index_poll: Option<Task<()>>,
+    save_error_rev: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -257,7 +258,16 @@ impl SettingsView {
         let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск настроек…")));
         let theme_filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск темы…")));
         let view = cx.entity().downgrade();
+        let signals = crate::signals::entity(cx);
+        let init_save_error_rev = signals.read(cx).save_error_rev;
         let subs = vec![
+            cx.observe(&signals, |this, signals, cx| {
+                let rev = signals.read(cx).save_error_rev;
+                if rev != this.save_error_rev {
+                    this.save_error_rev = rev;
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&query_input, |this, _, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     this.search_scroll.set_offset(Default::default());
@@ -457,6 +467,7 @@ impl SettingsView {
             pack_hover: None,
             fonts: None,
             _index_poll: None,
+            save_error_rev: init_save_error_rev,
             _subs: subs,
         }
     }

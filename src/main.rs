@@ -14,6 +14,7 @@ mod about;
 mod parent_columns;
 mod recent_files;
 mod semantic_ui;
+mod signals;
 #[cfg(test)]
 mod test_support;
 mod trash;

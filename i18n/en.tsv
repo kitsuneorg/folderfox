@@ -1935,6 +1935,7 @@ LOCALAPPDATA не задан	LOCALAPPDATA is not set
 модуль предпросмотра не ответил: {}	handshake read failed: {}
 модуль предпросмотра не принял запрос: {}	handshake write failed: {}
 модуль предпросмотра другой версии ({})	incompatible worker protocol major {}
+версия модуля предпросмотра не совпадает ({} и {})	preview worker version mismatch: worker={}, host={}
 модуль предпросмотра закрылся при запуске	preview worker closed before HelloAck
 модуль предпросмотра не ответил вовремя	preview worker handshake timed out
 модуль предпросмотра недоступен	preview worker stdio unavailable

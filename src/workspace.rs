@@ -36,6 +36,9 @@ use crate::tree::FolderTree;
 mod split;
 use split::{PaneId, SplitLayout, TabPanes};
 
+#[path = "workspace_statusbar.rs"]
+mod statusbar;
+
 gpui_kit::actions!(
     folderfox,
     [
@@ -427,6 +430,7 @@ pub struct Workspace {
     /// WSL distribution names (Windows).
     wsl: Vec<String>,
     preview: Option<Entity<Preview>>,
+    status_bar: Entity<statusbar::StatusBarView>,
     /// Ultrawide window, and the two settings about it, as last applied.
     wide: (bool, bool, bool),
     /// The preview was opened by `sync_wide`.
@@ -799,6 +803,8 @@ impl Workspace {
             }),
         ];
 
+        let ws_entity = cx.entity();
+        let status_bar = cx.new(|cx| statusbar::StatusBarView::new(ws_entity, cx));
         let mut this = Self {
             owner,
             tab_drag: None,
@@ -843,6 +849,7 @@ impl Workspace {
             recent_net: Vec::new(),
             sidebar_w: SIDEBAR_W,
             preview_w: PREVIEW_W,
+            status_bar,
             split: 0.5,
             dragging: None,
             search_scope: (PathBuf::new(), crate::everything::Engine::Auto),
@@ -1262,6 +1269,7 @@ impl Workspace {
                 || crate::trash::is_trash(&p)
                 || crate::disk_usage::is_page(&p)
                 || crate::downloads_ui::is_page(&p)
+                || crate::git_ui::is_page(&p)
                 || crate::cloud_vfs::is_cloud(&p)
                 || crate::gvfs::is_uri(&p)
             {
@@ -1400,6 +1408,7 @@ impl Workspace {
         if fs::is_home(&p.path)
             || crate::disk_usage::is_page(&p.path)
             || crate::downloads_ui::is_page(&p.path)
+            || crate::git_ui::is_page(&p.path)
             || p.is_search()
         {
             return Vec::new();
@@ -1848,23 +1857,34 @@ impl Workspace {
     fn on_open_terminal(&mut self, _: &OpenTerminal, window: &mut Window, cx: &mut Context<Self>) {
         let dir = {
             let pane = self.pane().read(cx);
-            let selected = pane.selected_paths();
+            let selected = pane.selected_entries();
             match selected.as_slice() {
-                [one] if one.is_dir() => one.clone(),
+                [one] if one.is_dir => pane.entry_path(one),
                 _ => match pane.cursor_item() {
                     Some((p, e)) if e.is_dir && selected.is_empty() => p,
                     _ => pane.path.clone(),
                 },
             }
         };
-        let Some(dir) = fs::local_folder(&dir) else {
-            window.push_notification(tr("Терминал открывается только в папках на этом компьютере"), cx);
-            return;
-        };
         let custom = crate::settings::General::get(cx).terminal;
-        if let Err(e) = ops::open_terminal(&dir, Some(&custom)) {
-            window.push_notification(trf("Терминал: {}", &[&crate::i18n::say(&e)]), cx);
-        }
+        cx.spawn_in(window, async move |_, cx| {
+            let res: Result<(), Option<String>> = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(local) = fs::local_folder(&dir) else {
+                        return Err(None);
+                    };
+                    ops::open_terminal(&local, Some(&custom)).map_err(Some)
+                })
+                .await;
+            if let Err(err) = res {
+                let _ = cx.update(|window, cx| match err {
+                    None => window.push_notification(tr("Терминал открывается только в папках на этом компьютере"), cx),
+                    Some(e) => window.push_notification(trf("Терминал: {}", &[&crate::i18n::say(&e)]), cx),
+                });
+            }
+        })
+        .detach();
     }
 
     fn record_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -2012,35 +2032,53 @@ impl Workspace {
         if fs::is_home(&dir)
             || fs::is_shell_path(&dir)
             || crate::gvfs::is_uri(&dir)
-            || fs::archive::split(&dir).is_some()
-            || !dir.is_dir()
+            || crate::cloud_vfs::is_cloud(&dir)
+            || crate::trash::is_trash(&dir)
+            || crate::recent_files::is_recent(&dir)
+            || crate::disk_usage::is_page(&dir)
+            || crate::downloads_ui::is_page(&dir)
+            || crate::git_ui::is_page(&dir)
         {
             window.push_notification(tr("Поиск дубликатов работает только в обычных папках"), cx);
             return;
         }
         let ws_rev = cx.entity().downgrade();
         let ws_chg = cx.entity().downgrade();
-        type RevealFn = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
-        type ChangedFn = Rc<dyn Fn(&mut Window, &mut App)>;
-        let reveal: RevealFn = Rc::new(move |file, window, cx| {
-            let parent = fs::parent_of(&file);
-            let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
-            if let Some(parent) = parent {
-                let _ = ws_rev.update(cx, |ws, cx| {
-                    let pane = ws.pane().clone();
-                    pane.update(cx, |p, cx| {
-                        p.navigate(parent, window, cx);
-                        if let Some(name) = name {
-                            p.select_name(name);
-                        }
-                    });
+        cx.spawn_in(window, async move |_, cx| {
+            let dir_check = dir.clone();
+            let ok = cx
+                .background_executor()
+                .spawn(async move { fs::archive::split(&dir_check).is_none() && dir_check.is_dir() })
+                .await;
+            let _ = cx.update(|window, cx| {
+                if !ok {
+                    window.push_notification(tr("Поиск дубликатов работает только в обычных папках"), cx);
+                    return;
+                }
+                type RevealFn = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+                type ChangedFn = Rc<dyn Fn(&mut Window, &mut App)>;
+                let reveal: RevealFn = Rc::new(move |file, window, cx| {
+                    let parent = fs::parent_of(&file);
+                    let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+                    if let Some(parent) = parent {
+                        let _ = ws_rev.update(cx, |ws, cx| {
+                            let pane = ws.pane().clone();
+                            pane.update(cx, |p, cx| {
+                                p.navigate(parent, window, cx);
+                                if let Some(name) = name {
+                                    p.select_name(name);
+                                }
+                            });
+                        });
+                    }
                 });
-            }
-        });
-        let on_changed: ChangedFn = Rc::new(move |_, cx| {
-            let _ = ws_chg.update(cx, |ws, cx| ws.reload_affected_panes(&[], cx));
-        });
-        crate::dupes::open(dir, reveal, on_changed, window, cx);
+                let on_changed: ChangedFn = Rc::new(move |_, cx| {
+                    let _ = ws_chg.update(cx, |ws, cx| ws.reload_affected_panes(&[], cx));
+                });
+                crate::dupes::open(dir, reveal, on_changed, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Marks entries that differ between the active and the other pane and
@@ -2362,12 +2400,16 @@ impl Workspace {
                         return;
                     }
                     PaneEvent::SelectionChanged => {
-                        // Cursor/selection move: only refresh preview & status summary,
-                        // never re-sync address bar, recent list, or session save.
+                        // Cursor/selection move: only refresh preview & status bar,
+                        // never re-render Workspace (title bar, tabs, toolbar, sidebar,
+                        // split tree) unless the command bar is visible.
                         if this.pane() == pane {
                             this.update_preview(cx);
+                            this.status_bar.update(cx, |_, cx| cx.notify());
                         }
-                        cx.notify();
+                        if crate::settings::General::get(cx).ui.command_bar {
+                            cx.notify();
+                        }
                         return;
                     }
                     PaneEvent::Changed => {}
@@ -2636,6 +2678,7 @@ impl Workspace {
                     let _ = pane.update(cx, |p, cx| {
                         p.clear_filter_now(window, cx);
                         if forward { p.jump_forward(steps, cx); } else { p.jump_back(steps, cx); }
+                        p.ensure_git_view(window, cx);
                         p.focus(window, cx);
                     });
                 });
@@ -3355,8 +3398,33 @@ impl Workspace {
 
     fn on_open_disk_usage(&mut self, _: &OpenDiskUsage, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.pane().read(cx).path.clone();
-        let page = if dir.is_dir() { crate::disk_usage::page_of_root(&dir) } else { PathBuf::from(crate::disk_usage::URI) };
-        self.add_tab(page, window, cx);
+        if fs::is_home(&dir)
+            || fs::is_shell_path(&dir)
+            || crate::gvfs::is_uri(&dir)
+            || crate::cloud_vfs::is_cloud(&dir)
+            || crate::trash::is_trash(&dir)
+            || crate::recent_files::is_recent(&dir)
+            || crate::disk_usage::is_page(&dir)
+            || crate::downloads_ui::is_page(&dir)
+            || crate::git_ui::is_page(&dir)
+        {
+            self.add_tab(PathBuf::from(crate::disk_usage::URI), window, cx);
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let page = cx
+                .background_executor()
+                .spawn(async move {
+                    if fs::archive::split(&dir).is_none() && dir.is_dir() {
+                        crate::disk_usage::page_of_root(&dir)
+                    } else {
+                        PathBuf::from(crate::disk_usage::URI)
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |ws, window, cx| ws.add_tab(page, window, cx));
+        })
+        .detach();
     }
 
     /// The tab with the downloads; the one that is open already, if any.
@@ -4872,6 +4940,7 @@ impl Workspace {
             let mut seen = u64::MAX;
             ops::touched_since(&mut seen);
             let mut jobs_before = (false, 0, 0u64);
+            let mut save_err_before = crate::settings::save_error();
             let mut cloud_rev = crate::cloud_vfs::dirty_revision();
             let mut cloud_accounts: HashMap<String, u64> = HashMap::new();
             let mut sizes = (crate::folder_sizes::revision(), std::time::Instant::now());
@@ -4883,11 +4952,21 @@ impl Workspace {
                 if this.update_in(cx, |_, window, cx| commands::downloads_on_taskbar(&mut on_taskbar, window, cx)).is_err() {
                     break;
                 }
+                let save_err_now = crate::settings::save_error();
+                if save_err_now != save_err_before {
+                    save_err_before = save_err_now;
+                    if this.update(cx, |_, cx| crate::signals::bump_save_error(cx)).is_err() {
+                        break;
+                    }
+                }
                 let Ok(center) = this.read_with(cx, |_, cx| crate::settings::General::get(cx).ui.ops_button) else { break };
                 let jobs = commands::tidy_jobs(center);
                 // Redraw while an operation is running or whenever the job list/state changed.
                 let busy = jobs.0 || jobs != jobs_before;
                 jobs_before = jobs;
+                if busy && this.update(cx, |_, cx| crate::signals::bump_ops(cx)).is_err() {
+                    break;
+                }
                 // Something on a cloud changed (a transfer ended, a delete...):
                 // clouds have no folder watcher, so reload their panes.
                 if this.update_in(cx, |ws, window, cx| ws.check_pending_conflict(window, cx)).is_err() {
@@ -5588,25 +5667,9 @@ impl Render for Workspace {
             let _p = crate::perf::part("ws:jobs");
             self.render_jobs(window, cx)
         };
-        let summary = {
-            let _p = crate::perf::part("ws:summary");
-            let mut text = self.pane().read(cx).summary(cx);
-            // With two panes F5 copies, not refreshes: say where to.
-            let tab = &self.tabs[self.active];
-            if let Some(other) = tab.inactive()
-                && tab.active().read(cx).selection_count() > 0
-            {
-                let key = keymap::shortcut("CopyOrRefresh", cx);
-                let dest = other.read(cx).path.clone();
-                if !key.is_empty() && !fs::is_home(&dest) && !crate::gvfs::is_uri(&dest) {
-                    text = format!("{text} · {}", trf("{} — копировать в «{}»", &[&key, &fs::display_name(&dest)]));
-                }
-            }
-            text
-        };
         let theme = cx.theme();
-        let (bg, fg, border, muted, hover) =
-            (crate::glass::canvas(cx), theme.foreground, theme.border, theme.muted_foreground, theme.list_hover);
+        let (bg, fg, border, muted) =
+            (crate::glass::canvas(cx), theme.foreground, theme.border, theme.muted_foreground);
         let status_bg = crate::glass::status(cx);
 
         let tab_menu = self.tab_menu.as_ref().map(|m| {
@@ -6196,136 +6259,7 @@ impl Render for Workspace {
                     )
                     .children(jobs)
                     .when(ui.show_status_bar && !focus, |root| {
-                        let shelf_n = crate::shelf::count(cx);
-                        root.child(
-                            h_flex()
-                                .px_2()
-                                .py_1()
-                                .bg(status_bg)
-                                .border_t_1()
-                                .border_color(border)
-                                .text_xs()
-                                .text_color(muted)
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    Button::new("settings")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Settings)
-                                        .named_tooltip(trf("Настройки  {}", &[&keymap::shortcut("OpenSettings", cx)]))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.on_open_settings(&OpenSettings, window, cx)
-                                        })),
-                                )
-                                .child(div().flex_1().min_w_0().truncate().child(summary))
-                                .when(ui.feat_shelf && shelf_n > 0, |d| {
-                                    d.child(
-                                        Button::new("status-shelf-chip")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Lucide::Layers)
-                                            .label(trf("Полка: {}", &[&shelf_n]))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.on_open_shelf(&OpenShelf, window, cx);
-                                            })),
-                                    )
-                                })
-                                .children(self.render_downloads(cx))
-                                .children(crate::updater_ui::badge())
-                                .when_some(
-                                    (ui.show_status_git && ui.feat_git)
-                                        .then(|| self.pane().read(cx).git_branch())
-                                        .flatten(),
-                                    |d, branch| {
-                                        d.child(
-                                            h_flex()
-                                                .id("status-git-branch")
-                                                .flex_shrink_0()
-                                                .gap_1()
-                                                .items_center()
-                                                .px_2()
-                                                .py(px(1.))
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(border)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(hover))
-                                                .child(Icon::new(Lucide::GitBranch).size_3().text_color(cx.theme().warning))
-                                                .child(branch)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.on_open_git(&OpenGitPanel, window, cx);
-                                                })),
-                                        )
-                                    },
-                                )
-                                .when(show_perf, |d| d.child(div().flex_shrink_0().child(crate::perf::badge())))
-                                .when(!ui.command_bar, |d| d
-                                // Quick view-mode icons: Table vs Tiles
-                                .child({
-                                    let grid = self.pane().read(cx).is_grid();
-                                    h_flex()
-                                        .gap_0p5()
-                                        .child(
-                                            Button::new("st-view-list")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Lucide::List)
-                                                .selected(!grid)
-                                                .named_tooltip(tr("Таблица"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.pane().clone().update(cx, |p, cx| p.show_table(cx));
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("st-view-grid")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Lucide::LayoutGrid)
-                                                .selected(grid)
-                                                .named_tooltip(tr("Плитка"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.pane().clone().update(cx, |p, cx| p.show_grid(cx));
-                                                    cx.notify();
-                                                })),
-                                        )
-                                })
-                                // View size (Ctrl+wheel) and the UI scale (click resets).
-                                .child({
-                                    let max = crate::pane::ZOOM_MAX;
-                                    let zoom = self.pane().read(cx).zoom();
-                                    let ws = cx.entity().downgrade();
-                                    crate::ui::slider(
-                                        "zoom-slider",
-                                        zoom / max,
-                                        crate::ui::s(140.),
-                                        Rc::new(move |frac, _, cx| {
-                                            // Continuous; only the anchors attract a little.
-                                            let level = crate::pane::snap_zoom(frac * max);
-                                            let _ = ws.update(cx, |this, cx| {
-                                                this.pane().clone().update(cx, |p, cx| p.set_zoom(level, cx));
-                                                cx.notify();
-                                            });
-                                        }),
-                                        None,
-                                        cx,
-                                    )
-                                })
-                                // The files' size, not the interface scale (that one is in
-                                // the settings and on Ctrl+= / Ctrl+-).
-                                .child(
-                                    Button::new("files-zoom")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(trf("{} пикс.", &[&crate::pane::zoom_px(self.pane().read(cx).zoom())]))
-                                        .tooltip(tr("Размер значков: Ctrl+колесо мыши, клик — обычный. Масштаб интерфейса — Ctrl+= / Ctrl+-"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pane().clone().update(cx, |p, cx| p.set_zoom(crate::pane::DEFAULT_ZOOM, cx));
-                                            cx.notify();
-                                        })),
-                                )),
-                        )
+                        root.child(self.status_bar.clone())
                     })
             })
             .children(tab_menu)

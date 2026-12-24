@@ -796,7 +796,7 @@ impl Workspace {
     }
 
     /// The downloads of the plugins in the status bar; a click lists them.
-    pub(super) fn render_downloads(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_downloads_chip(ws: WeakEntity<Workspace>, cx: &App) -> Option<AnyElement> {
         if !General::get(cx).ui.show_downloads {
             return None;
         }
@@ -821,10 +821,11 @@ impl Workspace {
                 )
             });
         Some(if tab {
-            chip.on_click(cx.listener(|this, _, window, cx| this.on_open_downloads(&OpenDownloads, window, cx)))
-                .into_any_element()
+            chip.on_click(move |_, window, cx| {
+                let _ = ws.update(cx, |this, cx| this.on_open_downloads(&OpenDownloads, window, cx));
+            })
+            .into_any_element()
         } else {
-            let ws = cx.entity().downgrade();
             Popover::new("downloads-popover")
                 .anchor(Anchor::BottomRight)
                 .trigger(chip)

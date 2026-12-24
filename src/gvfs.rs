@@ -66,6 +66,7 @@ pub fn is_uri(path: &Path) -> bool {
     crate::trash::is_trash(path)
         || crate::disk_usage::is_page(path)
         || crate::downloads_ui::is_page(path)
+        || crate::git_ui::is_page(path)
         || !cfg!(windows)
         && split(path).is_some_and(|(s, _)| MOUNTED.contains(&s.as_str()) || BROWSED.contains(&s.as_str()))
 }
@@ -73,7 +74,10 @@ pub fn is_uri(path: &Path) -> bool {
 /// Listed with `gio list` rather than mounted: browse-only schemes and an
 /// SMB server without a share (its list of shares).
 pub fn is_browsed(path: &Path) -> bool {
-    if crate::disk_usage::is_page(path) || crate::downloads_ui::is_page(path) {
+    if crate::disk_usage::is_page(path)
+        || crate::downloads_ui::is_page(path)
+        || crate::git_ui::is_page(path)
+    {
         return true;
     }
     match split(path) {
@@ -391,6 +395,15 @@ mod tests {
         assert!(!is_browsed(Path::new("smb://nas/media")));
         assert!(is_browsed(Path::new("network:///")));
         assert!(!is_browsed(Path::new("sftp://host/")));
+    }
+
+    #[test]
+    fn virtual_git_page_is_uri_and_browsed_everywhere() {
+        let p = crate::git_ui::page(Path::new("/tmp/demo/repo"));
+        assert!(is_uri(&p));
+        assert!(is_browsed(&p));
+        assert!(is_uri(Path::new(crate::git_ui::URI)));
+        assert!(is_browsed(Path::new(crate::git_ui::URI)));
     }
 
     #[test]

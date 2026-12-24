@@ -399,6 +399,7 @@ fn clear_worker_caches_in_background() {
                 while rx.recv().is_ok() {
                     viewers::pdf::clear_cache();
                     viewers::docrender::clear_cache();
+                    viewers::svg::clear_cache();
                 }
             });
         tx
@@ -411,7 +412,6 @@ fn clear_worker_caches_in_background() {
 /// Drops cached parsed PDF/SVG/DOCX documents and whole-page sharp bitmaps.
 pub fn clear_all_caches() {
     *WHOLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    viewers::svg::clear_cache();
     clear_worker_caches_in_background();
 }
 

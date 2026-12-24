@@ -1208,12 +1208,14 @@ impl Render for GitModal {
                                     .label(tr("Обновить состояние"))
                                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                             )
-                            .child(
-                                Button::new("git-close-error")
-                                    .small()
-                                    .label(tr("Закрыть"))
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            ),
+                            .when(!self.embedded, |d| {
+                                d.child(
+                                    Button::new("git-close-error")
+                                        .small()
+                                        .label(tr("Закрыть"))
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                            }),
                     )
                     .into_any_element();
             }
@@ -1239,12 +1241,14 @@ impl Render for GitModal {
                                     this.run_git(&["init"], false, cx);
                                 })),
                         )
-                        .child(
-                            Button::new("git-close-empty")
-                                .small()
-                                .label(tr("Закрыть"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        ),
+                        .when(!self.embedded, |d| {
+                            d.child(
+                                Button::new("git-close-empty")
+                                    .small()
+                                    .label(tr("Закрыть"))
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                        }),
                 )
                 .into_any_element();
         };

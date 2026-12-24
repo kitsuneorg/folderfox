@@ -1,28 +1,19 @@
-//! SVG drawn with resvg (the same renderer GPUI uses) at the preview's size,
-//! with system fonts for text.
+//! SVG preview rendering delegated out-of-process to `folderfox-preview-worker` (`FEN-011`).
+//!
+//! `parse()` stays in-process for trusted system/theme icon rasterization
+//! (`icon_theme.rs`, `icon_fd.rs`).
 
-use crate::i18n::{tr, trf};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
+use std::path::Path;
+use std::sync::LazyLock;
+
+use crate::i18n::tr;
 
 use super::{Bgra, Info};
 
 pub const EXTS: &[&str] = &["svg", "svgz"];
 
-/// Largest SVG source read (svgz is unpacked by usvg itself).
-const MAX_BYTES: u64 = 64 << 20;
-
-struct CachedSvg {
-    path: PathBuf,
-    stamp: (u64, Option<SystemTime>),
-    tree: Arc<resvg::usvg::Tree>,
-}
-
-static CACHE: Mutex<Option<CachedSvg>> = Mutex::new(None);
-
 pub fn clear_cache() {
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::preview_client::svg_clear_cache();
 }
 
 /// The system fonts. Linux seldom has Times New Roman or Arial, the defaults
@@ -59,9 +50,7 @@ fn fonts() -> resvg::usvg::fontdb::Database {
     db
 }
 
-/// Reads a drawing. Only images embedded as `data:` URLs are taken: linked
-/// files would be read from disk or, for \\server paths, make Windows
-/// authenticate to that server.
+/// Reads a trusted icon SVG. External `image` hrefs are disabled.
 pub fn parse(data: &[u8]) -> Result<resvg::usvg::Tree, String> {
     static FONTS: LazyLock<resvg::usvg::FontdbResolver> = LazyLock::new(|| resvg::usvg::FontdbResolver::new(fonts));
     let mut resolvers = resvg::usvg::Resolvers { font: &*FONTS, ..Default::default() };
@@ -69,23 +58,16 @@ pub fn parse(data: &[u8]) -> Result<resvg::usvg::Tree, String> {
     resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default(), &resolvers).map_err(|e| e.to_string())
 }
 
-/// Renders the drawing so its longer side is `side` px.
+/// Renders an untrusted user SVG/SVGZ in `folderfox-preview-worker` so its longer side is `side` px
+/// (or its own natural size when `side == 0`).
 pub fn render(path: &Path, side: u32) -> Result<(Bgra, Info), String> {
-    let tree = load(path)?;
-    let size = tree.size();
-    let (w, h) = (size.width(), size.height());
-    let scale = side as f32 / w.max(h);
-    let (pw, ph) = (((w * scale).ceil() as u32).max(1), ((h * scale).ceil() as u32).max(1));
-    let px = draw(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), pw, ph)?;
-    let info = vec![(tr("Размер").to_string(), format!("{} × {}", w.round(), h.round()))];
-    Ok(((pw, ph, px), info))
+    let side = side.min(folderfox_preview_protocol::MAX_RASTER_DIM);
+    crate::preview_client::svg_render(path, side)
 }
 
-/// The drawing as a picture: in its own size, or `side` px long.
+/// The drawing as a picture: in its own size when `side == 0`, or `side` px long.
 pub fn picture(path: &Path, side: u32) -> Result<image::RgbaImage, String> {
-    let size = load(path)?.size();
-    let own = size.width().max(size.height()).ceil() as u32;
-    let ((w, h, mut px), _) = render(path, if side == 0 { own } else { side }.clamp(1, 16_384))?;
+    let ((w, h, mut px), _) = render(path, side)?;
     super::util::swap_rb_in_place(&mut px);
     image::RgbaImage::from_raw(w, h, px).ok_or_else(|| tr("Пустой рисунок").to_string())
 }
@@ -93,54 +75,7 @@ pub fn picture(path: &Path, side: u32) -> Result<image::RgbaImage, String> {
 /// Renders the part `r` of the drawing (left, top, right, bottom as
 /// fractions) into `out_w` × `out_h` pixels, for the loupe.
 pub fn render_region(path: &Path, r: [f32; 4], out_w: u32, out_h: u32) -> Result<Bgra, String> {
-    let tree = load(path)?;
-    let size = tree.size();
-    let (rw, rh) = ((r[2] - r[0]) * size.width(), (r[3] - r[1]) * size.height());
-    if !(rw > 0. && rh > 0.) || out_w == 0 || out_h == 0 {
-        return Err(tr("Пустой рисунок").into());
-    }
-    let (sx, sy) = (out_w as f32 / rw, out_h as f32 / rh);
-    let transform =
-        resvg::tiny_skia::Transform::from_row(sx, 0., 0., sy, -r[0] * size.width() * sx, -r[1] * size.height() * sy);
-    Ok((out_w, out_h, draw(&tree, transform, out_w, out_h)?))
-}
-
-fn load(path: &Path) -> Result<Arc<resvg::usvg::Tree>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    let stamp = (meta.len(), meta.modified().ok());
-    if let Some(c) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && c.path == path
-        && c.stamp == stamp
-    {
-        return Ok(c.tree.clone());
-    }
-    let mut data = crate::util::read_limited(path, MAX_BYTES)?;
-    if data.starts_with(&[0x1f, 0x8b]) {
-        // svgz: unpack here, bounded (usvg would unpack without a limit).
-        data = folderfox_archive::streams::gunzip_limited(&data, MAX_BYTES).map_err(|e| {
-            if e == "LIMIT_EXCEEDED" {
-                tr("Файл слишком большой для предпросмотра").into()
-            } else {
-                trf("SVGZ не распаковался: {}", &[&crate::i18n::say(&e)])
-            }
-        })?;
-    }
-    let tree = parse(&data).map_err(|e| trf("SVG не прочитан: {}", &[&crate::i18n::say(&e)]))?;
-    let size = tree.size();
-    if size.width() <= 0. || size.height() <= 0. {
-        return Err(tr("Пустой рисунок").into());
-    }
-    let tree = Arc::new(tree);
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedSvg { path: path.to_path_buf(), stamp, tree: tree.clone() });
-    Ok(tree)
-}
-
-/// Straight-alpha BGRA of the tree drawn with `transform` on `pw` × `ph`.
-fn draw(tree: &resvg::usvg::Tree, transform: resvg::tiny_skia::Transform, pw: u32, ph: u32) -> Result<Vec<u8>, String> {
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph).ok_or(tr("Пустой рисунок"))?;
-    resvg::render(tree, transform, &mut pixmap.as_mut());
-    // tiny-skia is premultiplied RGBA; GPUI wants straight BGRA.
-    Ok(super::util::premul_rgba_to_bgra(pw, ph, pixmap.take()).2)
+    crate::preview_client::svg_render_region(path, r, out_w, out_h)
 }
 
 #[cfg(test)]
@@ -148,24 +83,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_at_requested_size() {
-        let dir = std::env::temp_dir().join(format!("folderfox-svg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.svg");
-        std::fs::write(
-            &path,
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##,
+    fn parses_valid_svg_and_rejects_corrupt() {
+        let tree = parse(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##,
         )
         .unwrap();
-        let ((w, h, px), info) = render(&path, 200).unwrap();
-        assert_eq!((w, h), (200, 100));
-        assert_eq!(&px[..4], &[0, 0, 255, 255]);
-        // The right half is transparent.
-        let right = ((50 * w + 150) * 4) as usize;
-        assert_eq!(px[right + 3], 0);
-        assert_eq!(info[0].1, "20 × 10");
-        std::fs::write(&path, "not svg").unwrap();
-        assert!(render(&path, 200).is_err());
-        std::fs::remove_dir_all(dir).ok();
+        assert_eq!((tree.size().width(), tree.size().height()), (20.0, 10.0));
+        assert!(parse(b"not svg").is_err());
     }
 }

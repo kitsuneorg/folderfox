@@ -48,18 +48,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-#[derive(Debug)]
-#[allow(dead_code)]
-pub struct WorkerRaster {
-    pub request_id: u64,
-    pub generation: u64,
-    pub width: u32,
-    pub height: u32,
-    pub source_width: u32,
-    pub source_height: u32,
-    pub rgba: Vec<u8>,
-}
-
 enum CallError {
     /// Worker replied with a clean domain error (still alive and synced).
     Domain(String),
@@ -369,7 +357,15 @@ impl PreviewWorkerClient {
             .map_err(|e| format!("handshake read failed: {e}"))?
             .ok_or_else(|| "preview worker closed before HelloAck".to_string())?;
         match resp {
-            Response::HelloAck { major, capabilities, .. } if major == PROTOCOL_MAJOR => Ok(capabilities),
+            Response::HelloAck { major, build_id, capabilities, .. } if major == PROTOCOL_MAJOR => {
+                if build_id != env!("CARGO_PKG_VERSION") {
+                    return Err(format!(
+                        "preview worker version mismatch: worker={build_id}, host={}",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                }
+                Ok(capabilities)
+            }
             Response::HelloAck { major, .. } => Err(format!("incompatible worker protocol major {major}")),
             Response::Error { message, .. } => Err(message),
             other => Err(format!("unexpected handshake response: {other:?}")),
@@ -390,55 +386,6 @@ impl PreviewWorkerClient {
         read_frame(&mut self.stdout)
             .map_err(|e| CallError::Transport(format!("worker read failed: {e}")))?
             .ok_or_else(|| CallError::Transport("preview worker exited unexpectedly".into()))
-    }
-
-    fn render_raster_inner(
-        &mut self,
-        generation: u64,
-        path: &Path,
-        max_width: u32,
-        max_height: u32,
-    ) -> Result<WorkerRaster, CallError> {
-        let request_id = self.next_request_id();
-        let (resp, payload) = self.exchange(&Request::RenderRaster {
-            request_id,
-            generation,
-            path: NativePath::from_path(path),
-            max_width,
-            max_height,
-        })?;
-        match resp {
-            Response::RasterReady {
-                request_id: rid,
-                generation: rgen,
-                width,
-                height,
-                source_width,
-                source_height,
-            } => {
-                if rid != request_id || rgen != generation {
-                    return Err(CallError::Transport("stale or mismatched worker response".into()));
-                }
-                let expected = checked_rgba_len(width, height).map_err(CallError::Transport)?;
-                if payload.len() != expected {
-                    return Err(CallError::Transport(format!(
-                        "worker payload length {} != expected {expected}",
-                        payload.len()
-                    )));
-                }
-                Ok(WorkerRaster {
-                    request_id: rid,
-                    generation: rgen,
-                    width,
-                    height,
-                    source_width,
-                    source_height,
-                    rgba: payload,
-                })
-            }
-            Response::Error { message, .. } => Err(CallError::Domain(message)),
-            other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
-        }
     }
 
     fn render_pdf_page_inner(
@@ -946,11 +893,6 @@ fn run_with_scope<T>(
     slot.call(scope, generation, path, timeout, f).map_err(|e| e.to_string())
 }
 
-#[allow(dead_code)]
-pub fn try_render_raster(path: &Path, max_w: u32, max_h: u32) -> Option<WorkerRaster> {
-    run(&RENDER, Some(path), HEAVY_TIMEOUT, |c| c.render_raster_inner(1, path, max_w, max_h)).ok()
-}
-
 pub fn pdf_info(path: &Path) -> Result<(usize, Vec<(String, String)>), String> {
     run(&RENDER, Some(path), HEAVY_TIMEOUT, |c| c.pdf_info_inner(path))
 }
@@ -1047,6 +989,45 @@ pub fn psd_load(path: &Path) -> Result<BgraWithInfo, String> {
         let rid = c.next_request_id();
         c.bgra_call(rid, 1, Request::PsdLoad { request_id: rid, generation: 1, path: NativePath::from_path(path) })
     })
+}
+
+pub fn svg_render(path: &Path, side: u32) -> Result<BgraWithInfo, String> {
+    run(&RENDER, Some(path), HEAVY_TIMEOUT, |c| {
+        let rid = c.next_request_id();
+        c.bgra_call(
+            rid,
+            1,
+            Request::SvgRender { request_id: rid, generation: 1, path: NativePath::from_path(path), side },
+        )
+    })
+}
+
+pub fn svg_render_region(
+    path: &Path,
+    region: [f32; 4],
+    out_w: u32,
+    out_h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    run(&RENDER, Some(path), HEAVY_TIMEOUT, |c| {
+        let rid = c.next_request_id();
+        c.bgra_call(
+            rid,
+            1,
+            Request::SvgRenderRegion {
+                request_id: rid,
+                generation: 1,
+                path: NativePath::from_path(path),
+                region,
+                out_w,
+                out_h,
+            },
+        )
+        .map(|(bgra, _)| bgra)
+    })
+}
+
+pub fn svg_clear_cache() {
+    RENDER.try_clear(Request::SvgClearCache);
 }
 
 /// The AV1 picture in `obu`, as `av1.rs` of the worker describes it. A

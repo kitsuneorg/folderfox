@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 1;
+pub const PROTOCOL_MAJOR: u32 = 2;
+pub const PROTOCOL_MINOR: u32 = 0;
 
 /// Maximum JSON header size (1 MiB, accommodates code syntax span responses).
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
@@ -123,13 +123,6 @@ pub enum Request {
         minor: u32,
         build_id: String,
     },
-    RenderRaster {
-        request_id: u64,
-        generation: u64,
-        path: NativePath,
-        max_width: u32,
-        max_height: u32,
-    },
     RenderPdfPage {
         request_id: u64,
         generation: u64,
@@ -193,14 +186,21 @@ pub enum Request {
         ext: String,
         dark: bool,
     },
-    InspectModel3d {
+    SvgRender {
         request_id: u64,
         generation: u64,
         path: NativePath,
+        side: u32,
     },
-    Cancel {
+    SvgRenderRegion {
         request_id: u64,
+        generation: u64,
+        path: NativePath,
+        region: [f32; 4],
+        out_w: u32,
+        out_h: u32,
     },
+    SvgClearCache,
     Shutdown,
 }
 
@@ -216,15 +216,6 @@ pub enum Response {
         capabilities: Vec<String>,
     },
     OkAck,
-    /// Binary frame payload holds tightly packed RGBA8 (`width * height * 4` bytes).
-    RasterReady {
-        request_id: u64,
-        generation: u64,
-        width: u32,
-        height: u32,
-        source_width: u32,
-        source_height: u32,
-    },
     /// Binary frame payload holds tightly packed RGBA8 (`width * height * 4` bytes).
     PdfPageReady {
         request_id: u64,
@@ -261,14 +252,6 @@ pub enum Response {
         request_id: u64,
         generation: u64,
         spans: Option<Vec<CodeSpan>>,
-    },
-    Model3dReady {
-        request_id: u64,
-        generation: u64,
-        vertices: u64,
-        triangles: u64,
-        bounds_min: [i32; 3],
-        bounds_max: [i32; 3],
     },
     Error {
         request_id: u64,
@@ -339,12 +322,11 @@ mod tests {
 
     #[test]
     fn frame_roundtrip_and_bounds() {
-        let req = Request::RenderRaster {
+        let req = Request::SvgRender {
             request_id: 7,
             generation: 3,
-            path: NativePath::from_path(Path::new("sample.png")),
-            max_width: 512,
-            max_height: 512,
+            path: NativePath::from_path(Path::new("sample.svg")),
+            side: 512,
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &req, &[1, 2, 3, 4]).unwrap();
