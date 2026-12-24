@@ -103,7 +103,7 @@ impl fmt::Display for PreviewError {
             Self::Timeout | Self::Poisoned | Self::Backoff(_) => {
                 f.write_str(crate::i18n::tr("Предпросмотр недоступен для этого файла"))
             }
-            Self::Stale => f.write_str("stale preview request"),
+            Self::Stale => f.write_str(STALE_PREVIEW_MESSAGE),
             Self::Spawn(m) | Self::Worker(m) => f.write_str(&crate::i18n::say(m)),
         }
     }
@@ -113,6 +113,18 @@ impl From<PreviewError> for String {
     fn from(e: PreviewError) -> Self {
         e.to_string()
     }
+}
+
+/// Message produced for [`PreviewError::Stale`].
+pub const STALE_PREVIEW_MESSAGE: &str = "stale preview request";
+
+/// True when `message` is a stale-preview error, including when it is the
+/// suffix of a wrapped error (`"…: stale preview request"`).
+pub fn is_stale_error(message: &str) -> bool {
+    message == STALE_PREVIEW_MESSAGE
+        || message
+            .strip_suffix(STALE_PREVIEW_MESSAGE)
+            .is_some_and(|prefix| prefix.ends_with(": "))
 }
 
 /// Resolves the trusted sibling `folderfox-preview-worker` binary next to `folderfox`.
@@ -830,6 +842,17 @@ fn run<T>(
     f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
 ) -> Result<T, String> {
     let generation = slot.latest_gen.load(Ordering::SeqCst);
+    run_with_generation(slot, generation, path, timeout, f)
+}
+
+/// Like [`run`], with an explicit generation (`0` = never stale).
+fn run_with_generation<T>(
+    slot: &Slot,
+    generation: u64,
+    path: Option<&Path>,
+    timeout: Duration,
+    f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
+) -> Result<T, String> {
     slot.call(generation, path, timeout, f).map_err(|e| e.to_string())
 }
 
@@ -844,13 +867,13 @@ pub fn pdf_info(path: &Path) -> Result<(usize, Vec<(String, String)>), String> {
 
 /// Page count only, on the metadata slot (never blocked by a heavy render).
 pub fn pdf_page_count_light(path: &Path) -> Result<usize, String> {
-    run(&META, Some(path), LIGHT_TIMEOUT, |c| c.pdf_info_inner(path)).map(|(pages, _)| pages)
+    run_with_generation(&META, 0, Some(path), LIGHT_TIMEOUT, |c| c.pdf_info_inner(path)).map(|(pages, _)| pages)
 }
 
 /// Extracts bounded text from a PDF for content search. Uses the metadata
 /// slot with a short deadline so preview rendering is never blocked.
 pub fn extract_pdf_text(path: &Path, max_bytes: usize) -> Result<String, String> {
-    run(&META, Some(path), LIGHT_TIMEOUT, |c| c.pdf_text_inner(path, max_bytes))
+    run_with_generation(&META, 0, Some(path), LIGHT_TIMEOUT, |c| c.pdf_text_inner(path, max_bytes))
 }
 
 pub fn pdf_render_page_rgba(path: &Path, page_index: usize, side: u32) -> Result<(u32, u32, Vec<u8>), String> {
@@ -985,7 +1008,9 @@ pub fn step_tessellate(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
 }
 
 pub fn code_highlight(text: &str, name: &str, ext: &str, dark: bool) -> Option<Vec<CodeSpan>> {
-    run(&RENDER, None, HEAVY_TIMEOUT, |c| c.code_highlight_inner(1, text, name, ext, dark))
+    // Highlighting is used by the preview pane and by diff views; it must not
+    // be cancelled by `RENDER.latest_gen` from an unrelated preview change.
+    run_with_generation(&RENDER, 0, None, HEAVY_TIMEOUT, |c| c.code_highlight_inner(1, text, name, ext, dark))
         .ok()
         .flatten()
 }

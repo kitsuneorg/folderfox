@@ -6,3 +6,4 @@
 CLAUDE.md
 graphify-out/
 .claude/
+crates/folderfox-preview-worker/target/

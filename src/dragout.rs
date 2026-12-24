@@ -14,14 +14,25 @@ use std::time::{Duration, SystemTime};
 pub const DRAG_STAGE_LIMIT: u64 = 256 * 1024 * 1024;
 /// Staging folders older than this are removed on the next drag.
 const DRAG_STAGE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+/// Prefix of folders created under the staging base.
+const DRAG_STAGE_PREFIX: &str = "ff-drag-";
+
+/// Private per-user folder for archive drag staging.
+fn stage_base() -> PathBuf {
+    if let Some(dir) = dirs::cache_dir() {
+        dir.join("FolderFox").join("drag")
+    } else {
+        std::env::temp_dir().join(format!("folderfox-drag-{}", std::process::id()))
+    }
+}
 
 /// Extracts entries selected inside archives (ZIP/7z/tar/iso/...) into a
-/// fresh folder under the system temp dir, so they can be dragged out as
+/// fresh folder under the user's cache dir, so they can be dragged out as
 /// ordinary files. Returns `None` when anything is unsupported, encrypted
 /// without a password, or larger than [`DRAG_STAGE_LIMIT`]. Blocking: call
 /// from a background task.
 pub fn stage_archive_entries(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    let base = std::env::temp_dir().join("folderfox-drag");
+    let base = stage_base();
     stage_archive_entries_in(&base, paths, DRAG_STAGE_LIMIT)
 }
 
@@ -30,6 +41,7 @@ pub(crate) fn stage_archive_entries_in(base: &Path, paths: &[PathBuf], limit: u6
     if paths.is_empty() {
         return None;
     }
+    ensure_base(base)?;
     prune_old_staging(base, SystemTime::now());
     let mut total = 0u64;
     let mut jobs = Vec::with_capacity(paths.len());
@@ -43,21 +55,47 @@ pub(crate) fn stage_archive_entries_in(base: &Path, paths: &[PathBuf], limit: u6
         if total > limit {
             return None;
         }
-        jobs.push((arc, inner));
+        jobs.push((arc, inner, bytes));
     }
-    std::fs::create_dir_all(base).ok()?;
     let dir = unique_stage_dir(base)?;
     let mut staged = Vec::with_capacity(jobs.len());
-    for (arc, inner) in jobs {
-        match crate::fs::archive::extract_limited(&arc, &inner, &dir, limit) {
+    let mut remaining = limit;
+    for (arc, inner, bytes) in jobs {
+        match crate::fs::archive::extract_limited(&arc, &inner, &dir, remaining.min(bytes)) {
             Ok(target) => staged.push(target),
             Err(_) => {
                 let _ = std::fs::remove_dir_all(&dir);
                 return None;
             }
         }
+        remaining = remaining.saturating_sub(bytes);
     }
     Some(staged)
+}
+
+/// Creates the staging base if needed, refusing symlinks and non-directories.
+fn ensure_base(base: &Path) -> Option<()> {
+    match std::fs::symlink_metadata(base) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return None;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(base).ok()?;
+            let meta = std::fs::symlink_metadata(base).ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).ok()?;
+    }
+    Some(())
 }
 
 fn unique_stage_dir(base: &Path) -> Option<PathBuf> {
@@ -65,8 +103,16 @@ fn unique_stage_dir(base: &Path) -> Option<PathBuf> {
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
     for _ in 0..64 {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("{}-{}-{}", std::process::id(), nanos, seq));
+        let dir = base.join(format!("{}{}-{}-{}", DRAG_STAGE_PREFIX, std::process::id(), nanos, seq));
         if std::fs::create_dir(&dir).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+                    let _ = std::fs::remove_dir(&dir);
+                    continue;
+                }
+            }
             return Some(dir);
         }
     }
@@ -78,19 +124,26 @@ fn prune_old_staging(base: &Path, now: SystemTime) {
     prune_staging_before(base, cutoff);
 }
 
-/// Removes entries under `base` whose mtime is older than `cutoff`.
+/// Removes `ff-drag-*` staging folders under `base` whose mtime is older than
+/// `cutoff`. Never follows symlinks; refuses a symlinked or non-directory base.
 pub(crate) fn prune_staging_before(base: &Path, cutoff: SystemTime) {
+    let Ok(base_meta) = std::fs::symlink_metadata(base) else { return };
+    if !base_meta.is_dir() {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(base) else { return };
     for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
+        if !entry.file_name().to_string_lossy().starts_with(DRAG_STAGE_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
         let Ok(modified) = meta.modified() else { continue };
         if modified < cutoff {
-            let path = entry.path();
-            if meta.is_dir() {
-                let _ = std::fs::remove_dir_all(&path);
-            } else {
-                let _ = std::fs::remove_file(&path);
-            }
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
@@ -356,4 +409,90 @@ mod imp {
     }
 
     pub fn release_capture() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zip_with(name: &str, entries: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let arc = tmp.path().join(name);
+        folderfox_archive::zip_arc::write_memory_entries(&arc, entries).unwrap();
+        (tmp, arc)
+    }
+
+    #[test]
+    fn stages_into_private_prefixed_folder() {
+        let (_tmp, arc) = zip_with("pack.zip", &[("a.txt", b"alpha")]);
+        let base = std::env::temp_dir().join(format!("ff-drag-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let staged = stage_archive_entries_in(&base, &[arc.join("a.txt")], DRAG_STAGE_LIMIT).unwrap();
+        let stage_dir = staged[0].parent().unwrap();
+        assert!(stage_dir.file_name().unwrap().to_string_lossy().starts_with(DRAG_STAGE_PREFIX));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(&base).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(std::fs::metadata(stage_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_budget_is_shared_across_all_entries() {
+        let (_tmp, arc) = zip_with(
+            "pack.zip",
+            &[("a.txt", b"12345"), ("b.txt", b"67890")],
+        );
+        let base = std::env::temp_dir().join(format!("ff-drag-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = [arc.join("a.txt"), arc.join("b.txt")];
+        assert!(stage_archive_entries_in(&base, &paths, 8).is_none());
+        let staged = stage_archive_entries_in(&base, &paths, 10).unwrap();
+        assert_eq!(staged.len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_base_and_does_not_follow_or_remove_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (_tmp, arc) = zip_with("pack.zip", &[("a.txt", b"alpha")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let linked_base = tmp.path().join("drag-link");
+        symlink(&real, &linked_base).unwrap();
+
+        assert!(stage_archive_entries_in(&linked_base, &[arc.join("a.txt")], DRAG_STAGE_LIMIT).is_none());
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        prune_staging_before(&linked_base, SystemTime::now() + Duration::from_secs(3600));
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+
+        let base = tmp.path().join("drag");
+        std::fs::create_dir_all(&base).unwrap();
+        let precious = tmp.path().join("precious");
+        std::fs::create_dir_all(&precious).unwrap();
+        std::fs::write(precious.join("keep.txt"), "keep").unwrap();
+        let link = base.join("ff-drag-link");
+        symlink(&precious, &link).unwrap();
+        let stale = base.join("ff-drag-stale");
+        std::fs::create_dir_all(&stale).unwrap();
+        let unrelated = base.join("other");
+        std::fs::create_dir_all(&unrelated).unwrap();
+
+        prune_staging_before(&base, SystemTime::now() + Duration::from_secs(3600));
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(precious.join("keep.txt").exists());
+        assert!(!stale.exists());
+        assert!(unrelated.exists(), "folders without our prefix must be left alone");
+
+        let file_base = tmp.path().join("not-a-dir");
+        std::fs::write(&file_base, "x").unwrap();
+        assert!(stage_archive_entries_in(&file_base, &[arc.join("a.txt")], DRAG_STAGE_LIMIT).is_none());
+        prune_staging_before(&file_base, SystemTime::now() + Duration::from_secs(3600));
+        assert!(file_base.exists());
+    }
 }

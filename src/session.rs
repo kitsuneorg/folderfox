@@ -282,8 +282,13 @@ fn write_session_generation(path: &Path, session: &Session, generation: u64) -> 
     write_session_generation_locked(path, session, generation, &guard)
 }
 
-/// Writes atomically (temp file + rename) so a crash never leaves half a file.
-pub fn save(session: &Session) -> std::io::Result<()> {
+/// Advances the session save generation and returns the new value.
+pub fn next_save_generation() -> u64 {
+    SESSION_SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+/// Writes `session` only if no newer save was requested since `generation`.
+pub fn save_with_generation(session: &Session, generation: u64) -> std::io::Result<()> {
     // The file-chooser window must not overwrite the main window's tabs.
     if crate::picker::active() {
         return Ok(());
@@ -295,8 +300,12 @@ pub fn save(session: &Session) -> std::io::Result<()> {
         return Ok(());
     }
     let path = file().ok_or_else(|| std::io::Error::other("no config dir"))?;
-    let generation = SESSION_SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     write_session_generation(&path, session, generation)
+}
+
+/// Writes atomically (temp file + rename) so a crash never leaves half a file.
+pub fn save(session: &Session) -> std::io::Result<()> {
+    save_with_generation(session, next_save_generation())
 }
 
 #[cfg(test)]

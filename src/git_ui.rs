@@ -822,6 +822,7 @@ impl GitModal {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let _activity = crate::ops::acquire_activity();
                     if stage_all
                         && let Err(e) = git_run(&dir, &["add", "-A"], false)
                     {
@@ -961,7 +962,13 @@ impl GitModal {
         let (root, asked) = (self.work_dir(), self.shown.get());
         cx.spawn(async move |this, cx| {
             let staged = view.staged;
-            let done = cx.background_executor().spawn(async move { git_data::apply_hunk(&root, &hunk, staged) }).await;
+            let done = cx
+                .background_executor()
+                .spawn(async move {
+                    let _activity = crate::ops::acquire_activity();
+                    git_data::apply_hunk(&root, &hunk, staged)
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy.store(false, Ordering::SeqCst);
                 let line = match done {
@@ -1340,7 +1347,10 @@ impl Render for GitModal {
                             let dir = this.dir.clone();
                             cx.spawn(async move |this, cx| {
                                 let done = cx
-                                    .background_spawn(async move { crate::gitcmd::trust(&dir).is_ok() })
+                                    .background_spawn(async move {
+                                        let _activity = crate::ops::acquire_activity();
+                                        crate::gitcmd::trust(&dir).is_ok()
+                                    })
                                     .await;
                                 if done {
                                     let _ = this.update(cx, |this, cx| {

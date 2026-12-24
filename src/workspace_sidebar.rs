@@ -66,6 +66,49 @@ fn ink_on(accent: Hsla) -> Hsla {
     }
 }
 
+/// Asks before permanently emptying the Recycle Bin from the sidebar dock.
+fn open_empty_trash_dialog(window: &mut Window, cx: &mut App) {
+    let count = crate::trash::items().map(|items| items.len()).unwrap_or(0);
+    if count == 0 {
+        window.push_notification(tr("Корзина пуста."), cx);
+        return;
+    }
+    let _ = window.open_centered(cx, move |dialog, _, _| {
+        dialog
+            .title(tr("Очистить корзину?"))
+            .child(trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count]))
+            // Permanent destruction: require an explicit button click, not bare Enter.
+            .on_ok(|_, _, _| false)
+            .on_cancel(|_, _, _| true)
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("sidebar-empty-trash-cancel")
+                            .label(tr("Отмена"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("sidebar-empty-trash-ok").danger().label(tr("Очистить")).on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let done = crate::ops::empty_trash_job();
+                                crate::trash::reset_non_empty_cache();
+                                cx.spawn(async move |cx| {
+                                    let _ = done.await;
+                                    crate::trash::reset_non_empty_cache();
+                                    cx.update(|cx| cx.refresh_windows());
+                                })
+                                .detach();
+                            },
+                        ),
+                    ),
+            )
+    });
+}
+
 /// Dialog to put a pinned folder into an existing or a new group.
 fn open_pin_group_dialog(path: PathBuf, window: &mut Window, cx: &mut App) {
     let groups = session::pin_groups();
@@ -1451,7 +1494,6 @@ impl Workspace {
     pub(super) fn render_sidebar_as(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         prof_scope!("sidebar render");
         let _part = crate::perf::part("sidebar");
-        crate::trash::refresh_non_empty_async();
         let current = self.pane().read(cx).path.clone();
         let hover_mode = crate::settings::General::get(cx).ui.sidebar_hover;
         let theme = cx.theme();
@@ -1536,6 +1578,9 @@ impl Workspace {
         let icon_switch = compact
             || self.sidebar_w < 120. + label_width(tr("Места").into()) + label_width(tr("Дерево").into());
         let ui_dock = crate::settings::General::get(cx).ui;
+        if ui_dock.feat_recycle {
+            crate::trash::refresh_non_empty_async();
+        }
         let fg = theme.foreground;
         let switch: AnyElement = {
             h_flex()
@@ -1844,15 +1889,8 @@ impl Workspace {
                             menu.item(
                                 PopupMenuItem::new(tr("Очистить корзину"))
                                     .icon(Lucide::Trash)
-                                    .on_click(move |_, _, cx| {
-                                        let done = crate::ops::empty_trash_job();
-                                        crate::trash::reset_non_empty_cache();
-                                        cx.spawn(async move |cx| {
-                                            let _ = done.await;
-                                            crate::trash::reset_non_empty_cache();
-                                            cx.update(|cx| cx.refresh_windows());
-                                        })
-                                        .detach();
+                                    .on_click(move |_, window, cx| {
+                                        open_empty_trash_dialog(window, cx);
                                     }),
                             )
                         });

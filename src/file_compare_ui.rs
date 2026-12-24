@@ -5,7 +5,9 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(windows))]
+use std::sync::atomic::AtomicU64;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
@@ -339,16 +341,67 @@ fn split_text_lines(text: &str) -> Vec<TextLine> {
     out
 }
 
+/// Largest input the Myers diff is attempted on; bigger comparisons use the
+/// linear-time block diff instead of risking a quadratic hang.
+const MYERS_MAX_LINES: usize = 20_000;
+/// Largest edit distance the Myers diff may explore before falling back.
+const MYERS_MAX_D: usize = 4_000;
+
+/// Fast fallback diff: equal prefix/suffix, one delete/insert block in between.
+fn block_edits(old: &[TextLine], new: &[TextLine]) -> Vec<EditOp> {
+    let limit = old.len().min(new.len());
+    let mut prefix = 0;
+    while prefix < limit && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < limit - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut out = Vec::with_capacity(old.len() + new.len());
+    for i in 0..prefix {
+        out.push(EditOp::Equal(i, i));
+    }
+    for i in prefix..old.len() - suffix {
+        out.push(EditOp::Delete(i));
+    }
+    for j in prefix..new.len() - suffix {
+        out.push(EditOp::Insert(j));
+    }
+    for k in 0..suffix {
+        out.push(EditOp::Equal(old.len() - suffix + k, new.len() - suffix + k));
+    }
+    out
+}
+
 /// Maps a line range of an edit script through Myers' linear-space
 /// divide-and-conquer algorithm. Indices are absolute line numbers in `old`
 /// and `new`.
 fn line_edits(old: &[TextLine], new: &[TextLine]) -> Vec<EditOp> {
+    if old.len().max(new.len()) > MYERS_MAX_LINES {
+        return block_edits(old, new);
+    }
     let max = old.len() + new.len() + 2;
     let mut vf = vec![0usize; 2 * max + 1];
     let mut vb = vec![0usize; 2 * max + 1];
     let mut out = Vec::with_capacity(old.len() + new.len());
     let off = max as isize;
-    conquer(&mut out, old, 0..old.len(), new, 0..new.len(), &mut vf, &mut vb, off);
+    let mut budget = MYERS_MAX_D;
+    if !conquer(
+        &mut out,
+        old,
+        0..old.len(),
+        new,
+        0..new.len(),
+        &mut vf,
+        &mut vb,
+        off,
+        &mut budget,
+    ) {
+        return block_edits(old, new);
+    }
     out
 }
 
@@ -378,14 +431,16 @@ fn find_middle_snake(
     vf: &mut [usize],
     vb: &mut [usize],
     off: isize,
-) -> (usize, usize) {
+    budget: &mut usize,
+) -> Option<(usize, usize)> {
     let n = or.len();
     let m = nr.len();
     let delta = n as isize - m as isize;
     let odd = delta % 2 != 0;
     vf[(off + 1) as usize] = 0;
     vb[(off + 1) as usize] = 0;
-    let d_max = (n + m + 1) / 2 + 1;
+    let full_d_max = (n + m + 1) / 2 + 1;
+    let d_max = full_d_max.min(*budget);
     for d in 0..=d_max as isize {
         for k in (-d..=d).rev().step_by(2) {
             let kidx = (off + k) as usize;
@@ -403,7 +458,8 @@ fn find_middle_snake(
             }
             vf[kidx] = x;
             if odd && (k - delta).abs() <= d - 1 && vf[kidx] + vb[(off + (delta - k)) as usize] >= n {
-                return (x0 + or.start, y0 + nr.start);
+                *budget = budget.saturating_sub(d as usize);
+                return Some((x0 + or.start, y0 + nr.start));
             }
         }
         for k in (-d..=d).rev().step_by(2) {
@@ -422,11 +478,15 @@ fn find_middle_snake(
             }
             vb[kidx] = x;
             if !odd && (k - delta).abs() <= d && vb[kidx] + vf[(off + (delta - k)) as usize] >= n {
-                return (or.end - x, nr.end - y);
+                *budget = budget.saturating_sub(d as usize);
+                return Some((or.end - x, nr.end - y));
             }
         }
     }
-    (or.start, nr.start)
+    if d_max < full_d_max {
+        return None;
+    }
+    Some((or.start, nr.start))
 }
 
 fn conquer(
@@ -438,7 +498,8 @@ fn conquer(
     vf: &mut [usize],
     vb: &mut [usize],
     off: isize,
-) {
+    budget: &mut usize,
+) -> bool {
     let prefix = common_prefix_len(old, or.clone(), new, nr.clone());
     for k in 0..prefix {
         out.push(EditOp::Equal(or.start + k, nr.start + k));
@@ -461,7 +522,9 @@ fn conquer(
             out.push(EditOp::Insert(j));
         }
     } else {
-        let (x, y) = find_middle_snake(old, &or, new, &nr, vf, vb, off);
+        let Some((x, y)) = find_middle_snake(old, &or, new, &nr, vf, vb, off, budget) else {
+            return false;
+        };
         if (x == or.start && y == nr.start) || (x == or.end && y == nr.end) {
             for i in or.clone() {
                 out.push(EditOp::Delete(i));
@@ -470,14 +533,19 @@ fn conquer(
                 out.push(EditOp::Insert(j));
             }
         } else {
-            conquer(out, old, or.start..x, new, nr.start..y, vf, vb, off);
-            conquer(out, old, x..or.end, new, y..nr.end, vf, vb, off);
+            if !conquer(out, old, or.start..x, new, nr.start..y, vf, vb, off, budget) {
+                return false;
+            }
+            if !conquer(out, old, x..or.end, new, y..nr.end, vf, vb, off, budget) {
+                return false;
+            }
         }
     }
 
     for k in 0..suffix {
         out.push(EditOp::Equal(or.end + k, nr.end + k));
     }
+    true
 }
 
 fn patch_lines_from_edits(old: &[TextLine], new: &[TextLine], edits: &[EditOp]) -> (Vec<PatchLine>, Vec<RawHunk>) {
@@ -755,6 +823,7 @@ fn apply_hunk_right_to_left(left_text: &str, right_text: &str, hunk: &Hunk) -> O
     apply_hunk_to_target(left_text, hunk.left_start, hunk.left_count, block)
 }
 
+#[cfg(not(windows))]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn read_text_for_hunk(path: &Path) -> Result<String, String> {
@@ -772,63 +841,71 @@ fn read_text_for_hunk(path: &Path) -> Result<String, String> {
 }
 
 fn write_text_atomic(target: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let mut created = None;
-    for _ in 0..1000 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".folderfox-hunk-{}-{seq}.tmp", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        match opts.open(&tmp) {
-            Ok(f) => {
-                created = Some((f, tmp));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
+    #[cfg(windows)]
+    {
+        crate::util::write_bytes_atomic(target, text.as_bytes(), false)
     }
-    let (mut file, tmp) = created
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free temp file"))?;
-    let write_res = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.flush())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Ok(meta) = std::fs::metadata(target) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
-    }
-    // Keep the previous version as a safe backup while the new file is renamed
-    // into place, then move that backup to Trash. If Trash is unavailable the
-    // hidden backup stays next to the file instead of being lost.
-    let backup = (0..1000)
-        .map(|_| {
+    #[cfg(not(windows))]
+    {
+        use std::io::Write as _;
+        let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let mut created = None;
+        for _ in 0..1000 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            dir.join(format!(".folderfox-old-{}-{seq}.tmp", std::process::id()))
-        })
-        .find(|p| std::fs::symlink_metadata(p).is_err())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free backup file"))?;
-    if let Err(e) = std::fs::rename(target, &backup) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+            let tmp = dir.join(format!(".folderfox-hunk-{}-{seq}.tmp", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            match opts.open(&tmp) {
+                Ok(f) => {
+                    created = Some((f, tmp));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let (mut file, tmp) = created
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free temp file"))?;
+        let write_res = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Ok(meta) = std::fs::metadata(target) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        // Keep the previous version as a safe backup in Trash without ever
+        // leaving `target` absent: hard-link the old file, then atomically
+        // rename the complete temp file over the target.
+        let backup = (0..1000)
+            .map(|_| {
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                dir.join(format!(".folderfox-old-{}-{seq}.tmp", std::process::id()))
+            })
+            .find(|p| std::fs::symlink_metadata(p).is_err())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free backup file"))?;
+        let backed_up = std::fs::hard_link(target, &backup).is_ok();
+        if let Err(e) = std::fs::rename(&tmp, target) {
+            let _ = std::fs::remove_file(&tmp);
+            if backed_up {
+                let _ = std::fs::remove_file(&backup);
+            }
+            return Err(e);
+        }
+        if backed_up {
+            let _ = crate::ops::trash_paths(std::slice::from_ref(&backup));
+        }
+        Ok(())
     }
-    if let Err(e) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::rename(&backup, target);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    let _ = crate::ops::trash_paths(std::slice::from_ref(&backup));
-    Ok(())
 }
 
 /// Expected lines and content hashes of the diff snapshot a hunk was computed
@@ -857,6 +934,7 @@ fn copy_hunk_to_file(
     direction: HunkDirection,
     expect: &HunkExpect,
 ) -> Result<(), String> {
+    let _activity = crate::ops::acquire_activity();
     let stale = || tr("Файл изменился во время сравнения").to_string();
     let (source_path, target_path) = match direction {
         HunkDirection::LeftToRight => (left_path, right_path),
@@ -1821,6 +1899,22 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("изменился"), "{err}");
         assert_eq!(std::fs::read_to_string(&right_path).unwrap(), "alpha\nCHANGED\ngamma\n");
+    }
+
+    #[test]
+    fn huge_diff_falls_back_to_one_block_instead_of_myers() {
+        let left: String = (0..5_000).map(|i| format!("a{i}\n")).collect();
+        let right: String = (0..5_000).map(|i| format!("b{i}\n")).collect();
+        let (files, hunks, added, removed) = parse_text_diff(&left, &right, "left.txt", "right.txt").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!((added, removed), (5_000, 5_000));
+        assert_eq!(hunks.len(), 1, "unmatched middle becomes one delete/insert block");
+        assert_eq!((hunks[0].left_count, hunks[0].right_count), (5_000, 5_000));
+
+        let big_left: String = (0..20_001).map(|i| format!("{i}\n")).collect();
+        let big_right: String = (1..20_002).map(|i| format!("{i}\n")).collect();
+        let (_, hunks, _, _) = parse_text_diff(&big_left, &big_right, "l.txt", "r.txt").unwrap();
+        assert_eq!(hunks.len(), 1);
     }
 
     #[test]

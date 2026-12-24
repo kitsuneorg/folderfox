@@ -410,7 +410,11 @@ fn main() {
                 if SIGTERM_RECEIVED.load(Ordering::Acquire) {
                     let _ = cx.update(|cx| {
                         settings::flush_general_save();
-                        cx.quit();
+                        if has_active_jobs() {
+                            wait_for_jobs_then_quit(cx, true);
+                        } else {
+                            cx.quit();
+                        }
                     });
                     break;
                 }

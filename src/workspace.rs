@@ -1891,21 +1891,24 @@ impl Workspace {
         }
     }
 
-    /// Reloads only cloud panes whose specific account revision advanced.
+    /// Reloads all cloud panes whose specific account revision advanced,
+    /// updating `seen_accounts` only after every pane of that account is reloaded.
     fn reload_cloud_panes(&self, seen_accounts: &mut HashMap<String, u64>, cx: &mut Context<Self>) {
+        let mut updated: HashMap<String, u64> = HashMap::new();
         for p in self.all_panes() {
             let path = p.read(cx).path.clone();
             if let Some((account, _)) = crate::cloud_vfs::parse(&path) {
                 let rev = crate::cloud_vfs::dirty_revision_for(&account);
                 let prev = seen_accounts.get(&account).copied().unwrap_or(0);
                 if rev != prev {
-                    seen_accounts.insert(account, rev);
+                    updated.insert(account, rev);
                     p.update(cx, |pane, cx| pane.reload(cx));
                 }
             } else if crate::cloud_vfs::is_cloud(&path) {
                 p.update(cx, |pane, cx| pane.reload(cx));
             }
         }
+        seen_accounts.extend(updated);
     }
 
     fn reload_affected_panes(&self, dirs: &[PathBuf], cx: &mut Context<Self>) {
@@ -2173,8 +2176,9 @@ impl Workspace {
         self._save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
             let Ok(state) = this.update(cx, |this, cx| this.session(cx)) else { return };
+            let generation = session::next_save_generation();
             cx.background_spawn(async move {
-                if let Err(e) = session::save(&state) {
+                if let Err(e) = session::save_with_generation(&state, generation) {
                     eprintln!("saving session failed: {e}");
                 }
             })
@@ -5604,7 +5608,7 @@ impl Render for Workspace {
             .relative()
             .children(crate::glass::layer(window, cx))
             .key_context(CONTEXT)
-            .track_focus(&self.hop_focus)
+            .child(div().size_0().track_focus(&self.hop_focus))
             .capture_key_down(cx.listener(Self::on_fullscreen_key))
             .capture_key_down(cx.listener(Self::on_hop_key))
             .on_action(cx.listener(Self::on_open_workspaces))

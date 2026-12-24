@@ -3,7 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,8 +18,20 @@ pub const URI: &str = "trash:///";
 /// UI thread every few seconds.
 static NON_EMPTY: AtomicBool = AtomicBool::new(false);
 static CHECKING: AtomicBool = AtomicBool::new(false);
+/// Bumped by [`reset_non_empty_cache`]; an in-flight probe only commits its
+/// result when the generation it started with is still current.
+static CACHE_GEN: AtomicU64 = AtomicU64::new(0);
 static LAST_CHECK: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 const NON_EMPTY_RECHECK: Duration = Duration::from_secs(3);
+
+/// Resets `CHECKING` even if the probe panics.
+struct CheckingGuard;
+
+impl Drop for CheckingGuard {
+    fn drop(&mut self) {
+        CHECKING.store(false, Ordering::Release);
+    }
+}
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn dir_has_entry(dir: &Path) -> bool {
@@ -49,6 +61,7 @@ pub fn cached_non_empty() -> bool {
 
 /// Forgets the cached indicator (e.g. after emptying the bin).
 pub fn reset_non_empty_cache() {
+    CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     NON_EMPTY.store(false, Ordering::Relaxed);
     if let Some(last) = LAST_CHECK.get() {
         *last.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -71,12 +84,15 @@ pub fn refresh_non_empty_async() {
         CHECKING.store(true, Ordering::Release);
         *guard = Some(now);
     }
+    let generation = CACHE_GEN.load(Ordering::Acquire);
     let spawned = std::thread::Builder::new()
         .name("folderfox-trash-check".into())
-        .spawn(|| {
+        .spawn(move || {
+            let _checking = CheckingGuard;
             let non_empty = probe_non_empty();
-            NON_EMPTY.store(non_empty, Ordering::Release);
-            CHECKING.store(false, Ordering::Release);
+            if CACHE_GEN.load(Ordering::Acquire) == generation {
+                NON_EMPTY.store(non_empty, Ordering::Release);
+            }
         });
     if spawned.is_err() {
         CHECKING.store(false, Ordering::Release);

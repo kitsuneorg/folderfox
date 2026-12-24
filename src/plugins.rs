@@ -858,6 +858,11 @@ fn start(plugin: &Installed) -> Result<(), String> {
             None => break,
         }
     }
+    // The plugin may have been disabled or revoked while the files were checked
+    // or while we waited for the previous process to stop.
+    if plugin.revoked() || !lock(&SETUP).as_ref().is_some_and(|s| s.prefs.active(&m.id)) {
+        return Err(tr("Плагин выключен").into());
+    }
     let data = data_dir(&m.id).ok_or("no data folder")?;
     std::fs::create_dir_all(&data).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(plugin.dir.join(m.program_file()));

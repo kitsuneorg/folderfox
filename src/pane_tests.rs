@@ -1317,20 +1317,23 @@ mod grid_cache_tests {
         use std::time::{Duration, SystemTime};
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("folderfox-drag");
-        let old = base.join("old");
-        let fresh = base.join("fresh");
+        let old = base.join("ff-drag-old");
+        let fresh = base.join("ff-drag-fresh");
+        let foreign = base.join("unrelated");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
         std::fs::write(old.join("a.txt"), "old").unwrap();
         std::fs::write(fresh.join("b.txt"), "fresh").unwrap();
 
         // Cutoff in the past: nothing is older than it yet.
         crate::dragout::prune_staging_before(&base, SystemTime::now() - Duration::from_secs(3600));
-        assert!(old.exists() && fresh.exists());
+        assert!(old.exists() && fresh.exists() && foreign.exists());
 
-        // Cutoff in the future: every existing staging folder is stale.
+        // Cutoff in the future: every existing staging folder is stale, foreign untouched.
         crate::dragout::prune_staging_before(&base, SystemTime::now() + Duration::from_secs(3600));
         assert!(!old.exists());
         assert!(!fresh.exists());
+        assert!(foreign.exists());
     }
 

@@ -624,17 +624,124 @@ fn to_image((w, h, bgra): Bgra) -> Option<Arc<RenderImage>> {
 const MAX_ANIM_BYTES: u64 = 64 << 20;
 const MAX_ANIM_FRAMES: usize = 200;
 
+/// Counts the frames in a GIF or animated WebP from its container without
+/// decoding pixels. The reader is left at its starting position.
+fn count_animation_frames<R: std::io::BufRead + std::io::Seek>(
+    reader: &mut R,
+    format: image::ImageFormat,
+) -> Option<usize> {
+    let start = reader.stream_position().ok()?;
+    let count = match format {
+        image::ImageFormat::Gif => count_gif_frames(reader),
+        image::ImageFormat::WebP => count_webp_frames(reader),
+        _ => None,
+    };
+    reader.seek(std::io::SeekFrom::Start(start)).ok()?;
+    count
+}
+
+fn skip_gif_sub_blocks<R: std::io::Read>(r: &mut R) -> Option<()> {
+    let mut n = [0u8; 1];
+    loop {
+        r.read_exact(&mut n).ok()?;
+        if n[0] == 0 {
+            return Some(());
+        }
+        let mut skip = [0u8; 255];
+        r.read_exact(&mut skip[..usize::from(n[0])]).ok()?;
+    }
+}
+
+fn count_gif_frames<R: std::io::Read>(r: &mut R) -> Option<usize> {
+    let mut header = [0u8; 13];
+    r.read_exact(&mut header).ok()?;
+    if &header[..6] != b"GIF87a" && &header[..6] != b"GIF89a" {
+        return None;
+    }
+    if header[10] & 0x80 != 0 {
+        let len = 3usize * (1usize << (usize::from(header[10] & 7) + 1));
+        let mut skip = vec![0u8; len];
+        r.read_exact(&mut skip).ok()?;
+    }
+    let mut count = 0usize;
+    loop {
+        let mut marker = [0u8; 1];
+        if r.read_exact(&mut marker).is_err() {
+            break;
+        }
+        match marker[0] {
+            0x3B => break,
+            0x21 => {
+                let mut label = [0u8; 1];
+                r.read_exact(&mut label).ok()?;
+                skip_gif_sub_blocks(r)?;
+            }
+            0x2C => {
+                let mut desc = [0u8; 9];
+                r.read_exact(&mut desc).ok()?;
+                if desc[8] & 0x80 != 0 {
+                    let len = 3usize * (1usize << (usize::from(desc[8] & 7) + 1));
+                    let mut skip = vec![0u8; len];
+                    r.read_exact(&mut skip).ok()?;
+                }
+                let mut lzw = [0u8; 1];
+                r.read_exact(&mut lzw).ok()?;
+                skip_gif_sub_blocks(r)?;
+                count += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(count)
+}
+
+fn count_webp_frames<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<usize> {
+    use std::io::SeekFrom;
+    let mut header = [0u8; 12];
+    r.read_exact(&mut header).ok()?;
+    if &header[..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut count = 0usize;
+    loop {
+        let mut chunk = [0u8; 8];
+        if r.read_exact(&mut chunk).is_err() {
+            break;
+        }
+        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        if &chunk[..4] == b"ANMF" {
+            count += 1;
+        }
+        let skip = i64::try_from(size + (size & 1)).ok()?;
+        r.seek(SeekFrom::Current(skip)).ok()?;
+    }
+    Some(count)
+}
+
+fn animation_fits(frames: usize, (w, h): (u32, u32), max_bytes: u64, max_frames: usize) -> Option<()> {
+    let frame_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+    if frame_bytes == 0 || frames > max_frames {
+        return None;
+    }
+    (frame_bytes.checked_mul(frames as u64)? <= max_bytes).then_some(())
+}
+
 /// Decodes every frame of an animated GIF or WebP into BGRA frames with
 /// delays, within `max_bytes` and `max_frames`. Returns `None` when the file is
 /// not animated, damaged, or exceeds the budget, so the caller shows the first
 /// frame instead.
 fn decode_animation_with_limits<R: std::io::BufRead + std::io::Seek>(
-    reader: R,
+    mut reader: R,
     format: image::ImageFormat,
     max_bytes: u64,
     max_frames: usize,
 ) -> Option<Vec<image::Frame>> {
     use image::{AnimationDecoder as _, ImageDecoder as _};
+
+    let frame_count = count_animation_frames(&mut reader, format)?;
+    if frame_count < 2 {
+        return None;
+    }
 
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
@@ -647,7 +754,8 @@ fn decode_animation_with_limits<R: std::io::BufRead + std::io::Seek>(
             decoder.set_limits(limits).ok()?;
             let (w, h) = decoder.dimensions();
             ensure_frame_fits(w, h, max_bytes)?;
-            collect_animation_frames(decoder.into_frames(), max_bytes, max_frames)?
+            animation_fits(frame_count, (w, h), max_bytes, max_frames)?;
+            collect_animation_frames(decoder.into_frames(), frame_count, (w, h), max_bytes, max_frames)?
         }
         image::ImageFormat::WebP => {
             let mut decoder = image::codecs::webp::WebPDecoder::new(reader).ok()?;
@@ -658,7 +766,8 @@ fn decode_animation_with_limits<R: std::io::BufRead + std::io::Seek>(
             let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
             let (w, h) = decoder.dimensions();
             ensure_frame_fits(w, h, max_bytes)?;
-            collect_animation_frames(decoder.into_frames(), max_bytes, max_frames)?
+            animation_fits(frame_count, (w, h), max_bytes, max_frames)?;
+            collect_animation_frames(decoder.into_frames(), frame_count, (w, h), max_bytes, max_frames)?
         }
         _ => return None,
     };
@@ -672,16 +781,24 @@ fn ensure_frame_fits(w: u32, h: u32, max_bytes: u64) -> Option<()> {
 }
 
 fn collect_animation_frames(
-    frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
+    mut frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
+    frame_count: usize,
+    (w, h): (u32, u32),
     max_bytes: u64,
     max_frames: usize,
 ) -> Option<Vec<image::Frame>> {
-    let mut out = Vec::new();
+    let frame_bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
+    let mut out = Vec::with_capacity(frame_count.min(max_frames));
     let mut total = 0u64;
-    for frame in frames {
-        let mut frame = frame.ok()?;
+    for _ in 0..frame_count {
+        // Check the header-derived frame size before decoding/allocating the
+        // next frame so the peak does not exceed the byte budget.
+        if out.len() >= max_frames || total.saturating_add(frame_bytes) > max_bytes {
+            return None;
+        }
+        let mut frame = frames.next()?.ok()?;
         let bytes = frame.buffer().as_raw().len() as u64;
-        if out.len() >= max_frames || bytes == 0 || total.saturating_add(bytes) > max_bytes {
+        if bytes == 0 || total.saturating_add(bytes) > max_bytes {
             return None;
         }
         total += bytes;
@@ -992,6 +1109,12 @@ impl Preview {
                 if this.generation != generation || this.detail_want != Some(want) {
                     return;
                 }
+                if rendered.as_ref().err().is_some_and(|e| crate::preview_client::is_stale_error(e)) {
+                    // Superseded by a newer preview request: keep the picture
+                    // already shown and let a later pass retry this region.
+                    this.detail_want = None;
+                    return;
+                }
                 let new = rendered.ok().and_then(|(bgra, region)| Some(Detail { region, image: to_image(bgra)? }));
                 // On failure the old part goes too: it may no longer fit.
                 if let Some(old) = std::mem::replace(&mut this.detail, new) {
@@ -1108,6 +1231,18 @@ impl Preview {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
+                    return;
+                }
+                if page_image.as_ref().err().is_some_and(|e| crate::preview_client::is_stale_error(e)) {
+                    // Stale page request: keep the image already shown.
+                    let retry = {
+                        let Content::Pdf(p) = &mut this.content else { return };
+                        p.rendering = false;
+                        std::mem::take(&mut p.dirty)
+                    };
+                    if retry {
+                        this.render_pdf(cx);
+                    }
                     return;
                 }
                 this.drop_detail();
@@ -1416,6 +1551,7 @@ impl Preview {
                     this.info = info;
                     match mesh {
                         Ok(mesh) => this.show_model(mesh, cx),
+                        Err(e) if crate::preview_client::is_stale_error(&e) => {}
                         Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
                     }
                 },
@@ -1442,6 +1578,7 @@ impl Preview {
                         this.info = info;
                         this.set_content(Content::Note(tr("Пустой документ PDF").into()));
                     }
+                    Err(e) if crate::preview_client::is_stale_error(&e) => {}
                     Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
                 },
                 cx,
@@ -1710,6 +1847,7 @@ impl Preview {
                     this.set_content(to_image(bgra).map(Content::Picture).unwrap_or(Content::None));
                     this.sharp = sharp.or(own);
                 }
+                Err(e) if crate::preview_client::is_stale_error(&e) => {}
                 Err(e) => this.set_content(Content::Note(crate::i18n::say(&e).into())),
             },
             cx,
@@ -1737,6 +1875,7 @@ impl Preview {
                     this.set_content(to_image(bgra).map(Content::Picture).unwrap_or(Content::None));
                     this.sharp = sharp;
                 }
+                Err(e) if crate::preview_client::is_stale_error(&e) => {}
                 Err(e) => this.load_thumb(path, vec![(tr("Предпросмотр").into(), crate::i18n::say(&e))], cx),
             },
             cx,
@@ -2024,6 +2163,7 @@ impl Preview {
                     }));
                     this.render_pdf(cx);
                 }
+                Err(e) if crate::preview_client::is_stale_error(&e) => {}
                 _ => this.load_document(fallback, ext, cx),
             },
             cx,
@@ -2064,6 +2204,7 @@ impl Preview {
                     this.refresh_find(cx, false);
                 }
                 // Legacy formats without a handler: at least the thumbnail.
+                Err(e) if crate::preview_client::is_stale_error(&e) => {}
                 Err(e) => this.load_thumb(thumb_path, vec![(tr("Документ").into(), crate::i18n::say(&e))], cx),
             },
             cx,

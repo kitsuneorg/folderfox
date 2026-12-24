@@ -7303,13 +7303,23 @@ fn archive_drag_stage() -> &'static std::sync::Mutex<Option<crate::dragout::Drag
 /// Makes `el` a source of a file drag (inside FolderFox and out to other apps).
 fn drag_source(el: Stateful<Div>, dragged: DraggedFiles) -> Stateful<Div> {
     // Filled by a worker once the drag starts. A drag that leaves the window
-    // before that (a share that no longer answers) stays inside FolderFox.
-    let payload: Arc<std::sync::OnceLock<Option<ExternalDragPayload>>> = Arc::default();
+    // before that (a share that no longer answers) stays inside FolderFox;
+    // archive drags wait briefly on a condvar so fast drags out of an archive
+    // do not race ahead of extraction.
+    let is_archive_drag = !dragged.paths.is_empty() && dragged.paths.iter().all(|p| fs::archive::is_inside(p));
+    let payload: Arc<(std::sync::Mutex<Option<Option<ExternalDragPayload>>>, std::sync::Condvar)> =
+        Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
     let ready = payload.clone();
     el.on_drag(dragged, move |dragged, _, _, cx| {
         if !cfg!(windows) {
             let (dragged, payload) = (dragged.clone(), payload.clone());
-            cx.background_spawn(async move { drop(payload.set(dragged.external_payload())) }).detach();
+            cx.background_spawn(async move {
+                let res = dragged.external_payload();
+                let (lock, cv) = &*payload;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                cv.notify_all();
+            })
+            .detach();
         }
         if cfg!(windows) {
             if !dragged.paths.is_empty() && dragged.paths.iter().all(|p| fs::archive::is_inside(p)) {
@@ -7333,7 +7343,22 @@ fn drag_source(el: Stateful<Div>, dragged: DraggedFiles) -> Stateful<Div> {
         };
         cx.new(|_| DragPreview { label: label.into(), show_hint: true })
     })
-    .external_drag_payload(move |_: &DraggedFiles, _, _| ready.get().cloned().flatten())
+    .external_drag_payload(move |_: &DraggedFiles, _, _| {
+        let (lock, cv) = &*ready;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() && is_archive_drag {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+            while guard.is_none() {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+                let (g, timeout) = cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                guard = g;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+        }
+        guard.clone().flatten()
+    })
 }
 
 /// Width reserved at the right of the list for the scrollbar (design px).
