@@ -2132,7 +2132,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "folderfox-preview-protocol"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "folderfox-preview-worker"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "craft-psd",
  "deckcraft-model",

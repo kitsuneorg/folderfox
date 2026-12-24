@@ -3,6 +3,23 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.7.2] - 2026-12-24
+
+### Built-in Git & UI Polish
+
+- **Embedded Git tab (`git:///`):** opening Git (`Ctrl+Alt+G` or clicking the status-bar branch) now opens an integrated workspace tab instead of a modal dialog, with a two-column History view, responsive wrapping for commit/header bars, auto-hidden empty preview/command bar, and full `Alt+←` / `Alt+→` keyboard history navigation.
+- **Refined UI & preview inspector:** fixed missing Lucide icons in release builds, refined selection fill vs. thin cursor border and muted inactive-pane tint, aligned Properties/Details under images/PDF/3D/video into a single two-column grid, added multi-selection summary (`Selected: N · size`) in the preview header, auto-hid empty preview on `disk:///` and `downloads:///`, tucked 11 rare context-menu items into "More" by default (preserving custom overrides), and replaced Settings → Context Menu buttons with a compact 3-column radio table.
+- **Cloud & Downloads polish:** added persistent field labels and protocol-aware URL placeholders in Cloud settings, and added a quick "Plugins" button in the empty Downloads tab.
+
+### Architecture, Performance & Isolation
+
+- **Isolated SVG/SVGZ preview & protocol v2.0:** moved user SVG/SVGZ rendering (`resvg`) into `folderfox-preview-worker` with `O_NONBLOCK` regular-file checks, 64 MiB cap, and automatic downscaling under `MAX_RASTER_PIXELS`; removed unused protocol commands (`RenderRaster`, `InspectModel3d`, `Cancel`) and `stl_io`/`tobj` from the worker; added strict `build_id` version verification on handshake; moved SVG cache clearing off the UI thread.
+- **Pure `render()`, `AppSignals` & `StatusBarView`:** extracted `StatusBarView` into its own GPUI `Entity` so cursor movement no longer re-renders the entire `Workspace` when the command bar is hidden; added `AppSignals` for `save_error`, `date_groups_epoch`, and `ops_rev`; moved `set_side_active` and remaining `is_dir()` / `archive::split()` checks off the UI thread.
+
+### Fixes
+
+- **Columns, Compare & ZIP:** adapted Columns view to actual pane width so the active folder stays visible; excluded hidden entries and synthetic `".."` rows from `ComparePanes` (`Ctrl+Shift+D`); fixed ZIP compression ratio display when packed size exceeds raw size; blocked file operations (F5/F6/drop) from targeting `git:///` URIs; preserved source permissions on fallback backup in `copy_hunk`.
+
 ## [0.7.1] - 2026-12-24
 
 ### Performance & Engine
