@@ -5023,14 +5023,15 @@ impl Workspace {
             let parents = p.parent_columns();
             (home, disk, downloads, git, parents)
         };
+        let focus = pane.read(cx).focus_handle();
         let base: AnyElement = if home {
             self.render_home(pane, cx).into_any_element()
         } else if let Some(view) = disk {
-            cached_view(view)
+            div().size_full().track_focus(&focus).child(cached_view(view)).into_any_element()
         } else if let Some(view) = downloads {
-            cached_view(view)
+            div().size_full().track_focus(&focus).child(cached_view(view)).into_any_element()
         } else if let Some(view) = git {
-            cached_view(view)
+            div().size_full().track_focus(&focus).child(cached_view(view)).into_any_element()
         } else {
             // Cached: a frame caused by another view (hovering rows of the other
             // pane, the preview, the sidebar) reuses this pane's last layout and

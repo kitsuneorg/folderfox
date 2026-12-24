@@ -1718,9 +1718,10 @@ impl Render for GitModal {
                 // Its replacement would differ from what others already have.
                 let sent = amend && repo.ahead == 0 && repo.branches.iter().any(|b| b.current && !b.upstream.is_empty());
                 let commit_bar = h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().child(Input::new(&self.commit_input)))
+                    .child(div().flex_1().min_w(crate::ui::s(180.)).child(Input::new(&self.commit_input)))
                     .child(
                         Button::new("git-amend")
                             .small()
