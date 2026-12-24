@@ -1620,7 +1620,7 @@ impl DiskView {
                         Tint::Kind => kind_look(n.kind()).1,
                         Tint::Age => AGES[age_of(n.newest, now)].2,
                     };
-                    let label_fg = if crate::design::tokens::relative_luminance(block_rgb) > 0.22 {
+                    let label_fg = if crate::design::tokens::relative_luminance(block_rgb) > 0.30 {
                         Hsla::from(rgb(0x141211))
                     } else {
                         white().opacity(0.95)

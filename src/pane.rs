@@ -6208,11 +6208,11 @@ impl FilePane {
         let (muted, primary) = (theme.muted_foreground, theme.primary);
         let (active, active_border, hover) =
             (theme.list_active, theme.list_active_border, theme.list_hover);
-        // The other side of two panes keeps its selection, dimmed and without
-        // the accent edge: only one side reads as the one F5/F6 copy from.
+        // The other side of two panes keeps its selection in a neutral surface
+        // without the accent edge: only one side reads as the F5/F6 source.
         let side_active = self.side_active;
         let (active, active_border) =
-            if side_active { (active, active_border) } else { (active.opacity(0.45), theme.border) };
+            if side_active { (active, active_border) } else { (theme.secondary.opacity(0.75), theme.border) };
         let (active_fg, active_muted) = crate::glass::selection_ink(theme.background, active, theme.foreground, muted);
         let drop_bg = theme.drag_border;
         let k = crate::ui::scale();
@@ -6496,9 +6496,7 @@ impl FilePane {
                     .px_1()
                     .rounded_sm()
                     .border_1()
-                    .border_color(if is_cursor && side_active { active_border.opacity(0.65) } else { transparent_black() })
-                    .border_l_2()
-                    .when(selected && side_active, |d| d.border_color(active_border))
+                    .border_color(if is_cursor && side_active { active_border.opacity(0.85) } else { transparent_black() })
                     .when(!selected && zebra_here, |d| d.bg(zebra_bg))
                     .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
                     .when(selected, |d| d.bg(active).text_color(active_fg))

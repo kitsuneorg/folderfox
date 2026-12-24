@@ -733,6 +733,7 @@ gpui_kit::assets::icon_assets!(
         FolderTree,
         Gauge,
         GitBranch,
+        GitCommitHorizontal,
         HardDrive,
         House,
         Image,
@@ -777,7 +778,9 @@ gpui_kit::assets::icon_assets!(
         Trash,
         TriangleAlert,
         Undo2,
+        Upload,
         User,
+        UserPen,
         Video,
         WandSparkles,
         Wrench,
@@ -799,6 +802,35 @@ impl gpui_kit::AssetSource for FolderFoxAssets {
         let mut out = gpui_kit::assets::Assets.list(path)?;
         out.extend(ExtraIcons.list(path)?);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::FolderFoxAssets;
+    use gpui_kit::AssetSource as _;
+    use gpui_kit::assets::IconName as Lucide;
+
+    #[test]
+    fn key_and_extra_lucide_icons_load() {
+        let icons = [
+            Lucide::GitCommitHorizontal,
+            Lucide::UserPen,
+            Lucide::Upload,
+            Lucide::GitBranch,
+            Lucide::FolderOpen,
+            Lucide::Ellipsis,
+            Lucide::Settings2,
+            Lucide::ChevronDown,
+            Lucide::ChevronLeft,
+            Lucide::ChevronRight,
+            Lucide::Check,
+        ];
+        for icon in icons {
+            let path = icon.path();
+            let loaded = FolderFoxAssets.load(path.as_ref()).expect("asset load");
+            assert!(loaded.is_some(), "missing icon asset: {path}");
+        }
     }
 }
 

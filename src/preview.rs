@@ -3465,7 +3465,14 @@ impl Render for Preview {
         let details = self.entry.as_ref().map(|e| {
             let open = settings.details;
             let next = PreviewSettings { details: !open, ..settings.clone() };
-            let line = |label: &'static str, value: String| div().text_xs().text_color(muted).child(format!("{label}: {value}"));
+            let line = |label: &'static str, value: String| {
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .text_xs()
+                    .child(div().w(crate::ui::s(110.)).flex_shrink_0().text_color(muted).child(label))
+                    .child(div().flex_1().min_w_0().text_color(fg).child(value))
+            };
             v_flex()
                 .gap_0p5()
                 .pt_2()
@@ -3506,13 +3513,25 @@ impl Render for Preview {
         });
         let searchable = self.find_supported();
         let hex_toggle = !quick && self.hex_path.is_some();
+        let header_title = (!quick && back.is_none()).then(|| {
+            self.entry.as_ref().map(|e| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .child(fs::archive::single_line_name(&e.name))
+            })
+        }).flatten();
         let header: Option<AnyElement> = if back.is_some() || hex_toggle || (!quick && searchable) {
             Some(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .items_center()
                     .w_full()
                     .children(back)
+                    .children(header_title)
                     .child(div().flex_1())
                     .when(!quick && searchable, |d| {
                         d.child(

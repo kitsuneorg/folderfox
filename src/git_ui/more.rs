@@ -530,8 +530,8 @@ impl GitModal {
             self.load_log(false, cx);
         }
         let theme = cx.theme();
-        let (muted, hover, secondary, primary, selected) =
-            (theme.muted_foreground, theme.list_hover, theme.secondary, theme.primary, theme.list_active);
+        let (muted, hover, secondary, selected) =
+            (theme.muted_foreground, theme.list_hover, theme.secondary, theme.list_active);
         let log = &self.more.log;
         let (lanes, partial) = (log.graph.width, log.query.partial());
         let picked = self.more.picked.as_ref().map(|(c, _)| c.hash.as_str());
@@ -554,7 +554,7 @@ impl GitModal {
                         .when(picked == Some(commit.hash.as_str()), |d| d.bg(selected))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(chosen.clone(), cx)))
                         .when(!partial, |d| d.child(graph_cell(row.clone(), lanes, height)))
-                        .child(div().flex_shrink_0().text_color(primary).child(commit.short().to_string()))
+                        .child(div().flex_shrink_0().text_color(muted).child(commit.short().to_string()))
                         .children(commit.refs.iter().take(4).map(|name| {
                             div()
                                 .flex_shrink_0()

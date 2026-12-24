@@ -335,6 +335,25 @@ pub const ROWS: [(&str, &str, Option<Flag>, bool); 31] = [
     ("system", "Показать дополнительные параметры", None, true),
 ];
 
+/// Rows tucked into "More" by default so the main context menu stays compact
+/// without scrolling; users can still pin any of them back to the top level.
+fn default_place(id: &str) -> Place {
+    match id {
+        "copy-names"
+        | "duplicate"
+        | "move-to-new-folder"
+        | "convert"
+        | "rotate"
+        | "shelf"
+        | "localsend"
+        | "git-log"
+        | "git-blame"
+        | "pin-start"
+        | "dupes" => Place::More,
+        _ => Place::Menu,
+    }
+}
+
 /// Where row `id` goes.
 pub fn place(g: &General, id: &str) -> Place {
     if let Some((_, _, Some(flag), _)) = ROWS.iter().find(|r| r.0 == id)
@@ -345,16 +364,19 @@ pub fn place(g: &General, id: &str) -> Place {
     let key = g.menu_rows.get(id).map(String::as_str);
     // Hidden here and its switch turned on elsewhere since: the switch wins.
     if key == Some("hidden") && ROWS.iter().any(|r| r.0 == id && r.2.is_some()) {
-        return Place::Menu;
+        return default_place(id);
     }
-    Place::ALL.into_iter().find(|p| Some(p.key()) == key).unwrap_or(Place::Menu)
+    Place::ALL
+        .into_iter()
+        .find(|p| Some(p.key()) == key)
+        .unwrap_or_else(|| default_place(id))
 }
 
 pub fn set_place(g: &mut General, id: &str, to: Place) {
     if let Some((_, _, Some(flag), _)) = ROWS.iter().find(|r| r.0 == id) {
         *flag(&mut g.ui) = to != Place::Hidden;
     }
-    if to == Place::Menu {
+    if to == default_place(id) {
         g.menu_rows.remove(id);
     } else {
         g.menu_rows.insert(id.into(), to.key().into());
@@ -988,11 +1010,12 @@ mod tests {
 
     #[test]
     fn rows_go_where_the_settings_say() {
-        use super::{Place, ROWS, place, set_place};
+        use super::{Place, ROWS, default_place, place, set_place};
         let mut g = crate::settings::General::default();
         for (id, ..) in ROWS {
-            assert_eq!(place(&g, id), Place::Menu, "{id}");
-            for to in [Place::More, Place::Hidden, Place::Menu] {
+            let def = default_place(id);
+            assert_eq!(place(&g, id), def, "{id}");
+            for to in [Place::More, Place::Hidden, Place::Menu, def] {
                 set_place(&mut g, id, to);
                 assert_eq!(place(&g, id), to, "{id}");
             }
