@@ -698,6 +698,7 @@ impl GitModal {
                 })
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap_1()
                         .items_center()
                         .child(Button::new("git-copy").xsmall().label(tr("Копировать хеш")).on_click(move |_, _, cx| {
@@ -717,7 +718,7 @@ impl GitModal {
                                 .tooltip("git cherry-pick")
                                 .on_click(cx.listener(run(&["cherry-pick"]))),
                         )
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.more.name).small()))
+                        .child(div().flex_1().min_w(crate::ui::s(140.)).child(Input::new(&self.more.name).small()))
                         .child(Button::new("git-branch-at").xsmall().label(tr("Создать ветку")).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 if let Some(name) = this.new_name(cx) {
