@@ -1687,6 +1687,7 @@ pub struct FilePane {
     disk_view: Option<Entity<crate::disk_usage::DiskView>>,
     _disk_sub: Option<Subscription>,
     downloads_view: Option<Entity<crate::downloads_ui::DownloadsView>>,
+    git_view: Option<Entity<crate::git_ui::GitModal>>,
     _rebuild_task: Option<RebuildJob>,
     /// Entries were added after the rebuild in flight had started.
     rows_lag: bool,
@@ -1869,6 +1870,7 @@ impl FilePane {
             disk_view: None,
             _disk_sub: None,
             downloads_view: None,
+            git_view: None,
             _rebuild_task: None,
             rows_lag: false,
             sel_rev: 0,
@@ -1877,6 +1879,7 @@ impl FilePane {
             _subs: subs,
         };
         this.load(path, true, cx);
+        this.ensure_git_view(window, cx);
         this
     }
 
@@ -2100,7 +2103,10 @@ impl FilePane {
         if let Some(dv) = &self.disk_view {
             return dv.read(cx).status_text();
         }
-        if self.downloads_view.is_some() || (fs::is_home(&self.path) && self.search.is_none()) {
+        if self.downloads_view.is_some()
+            || self.git_view.is_some()
+            || (fs::is_home(&self.path) && self.search.is_none())
+        {
             return String::new();
         }
         if let Some(err) = &self.error {
@@ -2156,6 +2162,7 @@ impl FilePane {
             }
             self.clear_filter(window, cx);
             self.load(path, true, cx);
+            self.ensure_git_view(window, cx);
         }
         self.focus(window, cx);
     }
@@ -2625,6 +2632,19 @@ impl FilePane {
         self.downloads_view.as_ref()
     }
 
+    pub fn git_view(&self) -> Option<&Entity<crate::git_ui::GitModal>> {
+        self.git_view.as_ref()
+    }
+
+    fn ensure_git_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::git_ui::is_page(&self.path) {
+            self.git_view = None;
+            return;
+        }
+        let dir = crate::git_ui::target(&self.path).unwrap_or_default();
+        self.git_view = Some(cx.new(|cx| crate::git_ui::GitModal::new_page(dir, window, cx)));
+    }
+
     pub fn disk_view(&self) -> Option<&Entity<crate::disk_usage::DiskView>> {
         self.disk_view.as_ref()
     }
@@ -2693,7 +2713,11 @@ impl FilePane {
             self.read_ahead_target = None;
             self._read_ahead_task = None;
         }
-        let cached = if fresh && !crate::downloads_ui::is_page(&path) && !crate::disk_usage::is_page(&path) {
+        let cached = if fresh
+            && !crate::downloads_ui::is_page(&path)
+            && !crate::disk_usage::is_page(&path)
+            && !crate::git_ui::is_page(&path)
+        {
             read_ahead_take(&path)
         } else {
             None
@@ -2716,6 +2740,9 @@ impl FilePane {
         } else if self.downloads_view.is_none() {
             let (pane, focus) = (cx.entity().downgrade(), self.focus_handle.clone());
             self.downloads_view = Some(cx.new(|cx| crate::downloads_ui::DownloadsView::new(pane, focus, cx)));
+        }
+        if !crate::git_ui::is_page(&path) {
+            self.git_view = None;
         }
         if !crate::disk_usage::is_page(&path) {
             self.disk_view = None;

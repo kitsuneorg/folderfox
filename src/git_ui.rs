@@ -521,6 +521,44 @@ fn load_file_diff(root: &Path, path: &str, staged: bool, untracked: bool) -> Dif
     }
 }
 
+/// Virtual tab URI prefix for the embedded Git view (`git:///<folder>`).
+pub const URI: &str = "git:///";
+
+pub fn is_page(path: &Path) -> bool {
+    path.to_str().is_some_and(|p| p.starts_with(URI) || p == "git:" || p == "git:/" || p == "git://")
+}
+
+/// The virtual tab path for the Git view of `dir`.
+pub fn page(dir: &Path) -> PathBuf {
+    let dir = dir.to_string_lossy();
+    PathBuf::from(format!("{URI}{}", if cfg!(windows) { &dir } else { dir.trim_start_matches('/') }))
+}
+
+/// The folder a `git:///` tab inspects.
+pub fn target(page: &Path) -> Option<PathBuf> {
+    let rest = page.to_str()?.strip_prefix(URI)?;
+    match rest {
+        "" => None,
+        _ if cfg!(windows) => Some(PathBuf::from(rest)),
+        "." => Some(PathBuf::from("/")),
+        _ => Some(PathBuf::from(format!("/{rest}"))),
+    }
+}
+
+pub fn title(page: &Path) -> String {
+    match target(page) {
+        Some(dir) => {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            format!("Git: {name}")
+        }
+        None => "Git".into(),
+    }
+}
+
+#[allow(dead_code)]
 pub fn open(dir: PathBuf, window: &mut Window, cx: &mut App) {
     open_at(dir, None, window, cx);
 }
@@ -629,8 +667,9 @@ impl DiffHighlighter {
     }
 }
 
-struct GitModal {
+pub struct GitModal {
     dir: PathBuf,
+    embedded: bool,
     tab: Tab,
     summary: Arc<Mutex<Option<Arc<RepoSummary>>>>,
     load_error: Arc<Mutex<Option<String>>>,
@@ -656,6 +695,13 @@ struct GitModal {
 }
 
 impl GitModal {
+    /// Opens Git embedded inside a workspace tab (`git:///<folder>`).
+    pub fn new_page(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new(dir, window, cx);
+        this.embedded = true;
+        this
+    }
+
     fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let summary = Arc::new(Mutex::new(None));
         let load_error = Arc::new(Mutex::new(None));
@@ -674,6 +720,7 @@ impl GitModal {
         let _diff_sub = cx.observe(&diff_state, |_, _, cx| cx.notify());
         let m = Self {
             dir,
+            embedded: false,
             tab: Tab::Changes,
             summary,
             load_error,
@@ -1096,7 +1143,13 @@ impl Render for GitModal {
                 state.update(cx, |state, cx| state.set_syntax_highlighter(hl, cx));
             });
         }
-        let taken = if self.more.lists.pending.is_some() { 440. } else { 330. };
+        let taken = if self.embedded {
+            if self.more.lists.pending.is_some() { 340. } else { 230. }
+        } else if self.more.lists.pending.is_some() {
+            440.
+        } else {
+            330.
+        };
         self.more.room = f32::from(window.viewport_size().height - crate::ui::s(taken)).max(crate::ui::sf(240.));
         let room = self.more.room;
         let theme = cx.theme();
@@ -1895,7 +1948,7 @@ impl Render for GitModal {
                 .into_any_element(),
         };
 
-        v_flex()
+        let root = v_flex()
             .w_full()
             .min_w_0()
             .gap_3()
@@ -1916,13 +1969,21 @@ impl Render for GitModal {
                         })
                         .into_any_element(),
                 ),
-                [Button::new("git-close")
-                    .small()
-                    .label(tr("Закрыть"))
-                    .on_click(|_, window, cx| window.close_dialog(cx))
-                    .into_any_element()],
-            ))
-            .into_any_element()
+                if self.embedded {
+                    Vec::new()
+                } else {
+                    vec![Button::new("git-close")
+                        .small()
+                        .label(tr("Закрыть"))
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element()]
+                },
+            ));
+        if self.embedded {
+            div().id("git-page-scroll").size_full().p_3().overflow_y_scroll().child(root).into_any_element()
+        } else {
+            root.into_any_element()
+        }
     }
 }
 
@@ -1932,6 +1993,20 @@ mod tests {
         DiffSide, FileChange, hunk_end, inspect_repo, load_file_diff, normalize_remote_url, parse_porcelain_z,
         run_git_output,
     };
+
+    #[test]
+    fn git_page_uri_roundtrip() {
+        let dir = if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\work\folderfox")
+        } else {
+            std::path::PathBuf::from("/tmp/repo")
+        };
+        let uri = super::page(&dir);
+        assert!(super::is_page(&uri));
+        assert_eq!(super::target(&uri), Some(dir));
+        assert!(super::title(&uri).starts_with("Git: "));
+        assert!(!super::is_page(std::path::Path::new("/tmp/repo")));
+    }
 
     #[test]
     fn the_git_window_runs_nothing_from_a_submodule() {

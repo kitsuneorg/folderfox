@@ -3382,8 +3382,14 @@ impl Workspace {
     }
 
     fn on_open_git(&mut self, _: &OpenGitPanel, window: &mut Window, cx: &mut Context<Self>) {
-        let dir = self.pane().read(cx).path.clone();
-        crate::git_ui::open(dir, window, cx);
+        let cur = self.pane().read(cx).path.clone();
+        let dir = crate::git_ui::target(&cur).unwrap_or(cur);
+        let page = crate::git_ui::page(&dir);
+        let open = |t: &TabPanes| t.active().read(cx).path == page;
+        match self.tabs.iter().position(open) {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.add_tab(page, window, cx),
+        }
     }
 
     fn on_open_clouds(&mut self, _: &OpenCloudManager, window: &mut Window, cx: &mut Context<Self>) {
@@ -4924,19 +4930,22 @@ impl Workspace {
 
     /// A pane, or the start page when the pane is on it.
     fn pane_view(&self, pane: &Entity<FilePane>, cx: &mut Context<Self>) -> AnyElement {
-        let (home, disk, downloads, parents) = {
+        let (home, disk, downloads, git, parents) = {
             let p = pane.read(cx);
             let home = fs::is_home(&p.path) && !p.is_search();
             let disk = p.disk_view().cloned();
             let downloads = p.downloads_view().cloned();
+            let git = p.git_view().cloned();
             let parents = p.parent_columns();
-            (home, disk, downloads, parents)
+            (home, disk, downloads, git, parents)
         };
         let base: AnyElement = if home {
             self.render_home(pane, cx).into_any_element()
         } else if let Some(view) = disk {
             cached_view(view)
         } else if let Some(view) = downloads {
+            cached_view(view)
+        } else if let Some(view) = git {
             cached_view(view)
         } else {
             // Cached: a frame caused by another view (hovering rows of the other
@@ -5935,7 +5944,7 @@ impl Render for Workspace {
                     self._peek_task = None;
                 }
                 root.child(self.render_toolbar(width, cx))
-                    .when(ui.command_bar && !focus && !crate::disk_usage::is_page(&self.pane().read(cx).path) && !crate::downloads_ui::is_page(&self.pane().read(cx).path), |d| d.child(self.render_command_bar(window, cx)))
+                    .when(ui.command_bar && !focus && !crate::disk_usage::is_page(&self.pane().read(cx).path) && !crate::downloads_ui::is_page(&self.pane().read(cx).path) && !crate::git_ui::is_page(&self.pane().read(cx).path), |d| d.child(self.render_command_bar(window, cx)))
                     .when(self.show_filters && !focus, |d| d.child(self.render_filter_bar(cx)))
                     .child(
                         h_flex()
@@ -6135,7 +6144,9 @@ impl Render for Workspace {
                             .map(|row| {
                                 let special_page = {
                                     let p = self.pane().read(cx);
-                                    crate::disk_usage::is_page(&p.path) || crate::downloads_ui::is_page(&p.path)
+                                    crate::disk_usage::is_page(&p.path)
+                                        || crate::downloads_ui::is_page(&p.path)
+                                        || crate::git_ui::is_page(&p.path)
                                 };
                                 match self.preview.clone().filter(|_| !focus && !special_page) {
                                 Some(preview) if preview_down => {
@@ -6243,8 +6254,7 @@ impl Render for Workspace {
                                                 .child(Icon::new(Lucide::GitBranch).size_3().text_color(cx.theme().warning))
                                                 .child(branch)
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    let dir = this.pane().read(cx).path.clone();
-                                                    crate::git_ui::open(dir, window, cx);
+                                                    this.on_open_git(&OpenGitPanel, window, cx);
                                                 })),
                                         )
                                     },
