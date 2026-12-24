@@ -3455,7 +3455,12 @@ impl Workspace {
         let page = crate::git_ui::page(&dir);
         let open = |t: &TabPanes| t.active().read(cx).path == page;
         match self.tabs.iter().position(open) {
-            Some(ix) => self.activate(ix, window, cx),
+            Some(ix) => {
+                self.activate(ix, window, cx);
+                if let Some(git) = self.pane().read(cx).git_view().cloned() {
+                    git.update(cx, |g, cx| g.refresh(cx));
+                }
+            }
             None => self.add_tab(page, window, cx),
         }
     }

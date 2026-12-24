@@ -753,7 +753,7 @@ impl GitModal {
             .unwrap_or_else(|| self.dir.clone())
     }
 
-    fn refresh(&self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&self, cx: &mut Context<Self>) {
         let dir = self.dir.clone();
         let asked = self.refreshed.get() + 1;
         self.refreshed.set(asked);

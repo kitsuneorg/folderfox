@@ -1125,6 +1125,7 @@ fn drag_hint_text(sources: &[PathBuf], dest: &Path, shift: bool, ctrl: bool) -> 
         || crate::trash::is_trash(dest)
         || crate::disk_usage::is_page(dest)
         || crate::downloads_ui::is_page(dest)
+        || crate::git_ui::is_page(dest)
         || sources.iter().any(|s| crate::util::path_starts_with(dest, s))
     {
         return (tr("Сюда переместить нельзя").into(), true);
