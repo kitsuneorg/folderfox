@@ -1958,10 +1958,15 @@ impl FilePane {
     }
 
 
-    /// Entries of the folder as listed (for comparing panes).
+    /// Entries of the folder as listed (unfiltered).
     #[allow(clippy::misnamed_getters)]
     pub fn entries(&self) -> &[Entry] {
         &self.listing.view
+    }
+
+    /// Entries currently visible in the pane (respecting hidden/system/filter).
+    pub fn visible_entries(&self) -> Vec<&Entry> {
+        self.listing.rows.iter().filter_map(|&i| self.listing.view.get(i)).collect()
     }
 
     /// Shows compare marks and selects what the other pane lacks or has older.

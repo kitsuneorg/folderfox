@@ -370,10 +370,22 @@ struct CloudModal {
     ssh_hosts: Vec<crate::sshconfig::SshHost>,
 }
 
+fn url_placeholder(kind: CloudKind) -> &'static str {
+    match kind {
+        CloudKind::Nextcloud => "https://cloud.example.com/remote.php/dav/files/user",
+        CloudKind::WebDav => "https://dav.example.com/files",
+        CloudKind::Immich => "https://immich.example.com",
+        CloudKind::Cloudreve => "https://drive.example.com",
+        CloudKind::Sftp => "host:22 / ssh-alias",
+        CloudKind::S3 => "https://s3.example.com/bucket",
+        CloudKind::Ftp => "ftps://host:21",
+    }
+}
+
 impl CloudModal {
     fn new(on_open: OpenAccount, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Название (напр. Мой Immich)")));
-        let url_in = cx.new(|cx| InputState::new(window, cx).placeholder("https://... / ftps://host:21"));
+        let url_in = cx.new(|cx| InputState::new(window, cx).placeholder(url_placeholder(CloudKind::Nextcloud)));
         let user_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Логин или email")));
         let secret_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Пароль / API-ключ")).masked(true));
         let key_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("SFTP: файл приватного ключа (необязательно)")));
@@ -469,8 +481,9 @@ impl Render for CloudModal {
                     .small()
                     .label(kind.label())
                     .selected(self.new_kind == kind)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.new_kind = kind;
+                        this.url_in.update(cx, |i, cx| i.set_placeholder(url_placeholder(kind), window, cx));
                         cx.notify();
                     })),
             );

@@ -2059,8 +2059,8 @@ impl Workspace {
         }
         let snap = |p: &Entity<FilePane>, cx: &App| -> Vec<CompareEntry> {
             p.read(cx)
-                .entries()
-                .iter()
+                .visible_entries()
+                .into_iter()
                 .map(|e| CompareEntry {
                     entry_key: e.key(),
                     name: e.name.clone(),
@@ -4925,11 +4925,37 @@ impl Workspace {
                 pane.clone().cached(StyleRefinement::default().size_full()).into_any_element()
             };
             match parents {
-                Some(parents) => h_flex()
-                    .size_full()
-                    .child(parents)
-                    .child(div().flex_1().min_w_0().h_full().child(list))
-                    .into_any_element(),
+                Some(parents) => {
+                    let width_cell = parents.read(cx).slot_width();
+                    let parents_weak = parents.downgrade();
+                    div()
+                        .relative()
+                        .size_full()
+                        .child(
+                            canvas(
+                                move |b, window, cx| {
+                                    let w = f32::from(b.size.width);
+                                    if (width_cell.get() - w).abs() >= 1.0 {
+                                        width_cell.set(w);
+                                        let weak = parents_weak.clone();
+                                        window.defer(cx, move |_, cx| {
+                                            let _ = weak.update(cx, |_, cx| cx.notify());
+                                        });
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        )
+                        .child(
+                            h_flex()
+                                .size_full()
+                                .child(parents)
+                                .child(div().flex_1().min_w_0().h_full().child(list)),
+                        )
+                        .into_any_element()
+                }
                 None => list,
             }
         };

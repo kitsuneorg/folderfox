@@ -2936,8 +2936,8 @@ impl Render for Preview {
                 v_flex()
                     .gap_2()
                     .child(div().text_sm().text_color(fg).child(trf("Файлов: {} · папок: {}", &[&o.files, &o.dirs])))
-                    .child(div().text_sm().text_color(fg).child(trf("Распаковано: {}{}", &[&fs::format_size(o.bytes), &(if o.bytes > 0 && packed > 0 {
-                            trf(" · сжато до {}%", &[&((packed as f64 * 100. / o.bytes as f64).round().min(999.))])
+                    .child(div().text_sm().text_color(fg).child(trf("Распаковано: {}{}", &[&fs::format_size(o.bytes), &(if o.bytes > 0 && packed > 0 && packed < o.bytes {
+                            trf(" · сжато до {}%", &[&((packed as f64 * 100. / o.bytes as f64).round().clamp(1., 99.))])
                         } else {
                             String::new()
                         })])))

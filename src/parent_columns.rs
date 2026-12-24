@@ -1,7 +1,9 @@
 //! The "Columns" view: the parent folders of a pane as columns left of its
 //! list. The list itself stays an ordinary pane with all its features.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex};
@@ -14,8 +16,18 @@ use crate::pane::FilePane;
 use crate::settings::General;
 
 const COL_W: f32 = 200.;
+const MIN_LIST_W: f32 = 240.;
 const ROW_H: f32 = 26.;
 const MAX_COLS: usize = 4;
+
+/// Maximum number of parent columns that fit in a pane slot of logical width
+/// `pane_width` while keeping at least [`MIN_LIST_W`] for the active folder.
+pub(crate) fn visible_parent_cols(pane_width: f32) -> usize {
+    if !pane_width.is_finite() || pane_width < MIN_LIST_W + COL_W {
+        return 0;
+    }
+    (((pane_width - MIN_LIST_W) / COL_W).floor() as usize).min(MAX_COLS)
+}
 
 struct Column {
     dir: PathBuf,
@@ -30,6 +42,7 @@ pub struct ParentColumns {
     path: PathBuf,
     cols: Vec<Column>,
     show_hidden: (bool, bool),
+    slot_width: Rc<Cell<f32>>,
     _load: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -63,10 +76,22 @@ impl ParentColumns {
                 }
             }),
         ];
-        let mut this =
-            Self { pane: pane.downgrade(), path, cols: Vec::new(), show_hidden: (false, false), _load: None, _subs: subs };
+        let mut this = Self {
+            pane: pane.downgrade(),
+            path,
+            cols: Vec::new(),
+            show_hidden: (false, false),
+            slot_width: Rc::new(Cell::new(0.)),
+            _load: None,
+            _subs: subs,
+        };
         this.load(cx);
         this
+    }
+
+    /// Shared cell populated by the workspace pane slot with its painted width.
+    pub fn slot_width(&self) -> Rc<Cell<f32>> {
+        self.slot_width.clone()
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -175,13 +200,12 @@ fn path_of(dir: &Path, e: &Entry) -> PathBuf {
 impl Render for ParentColumns {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
-        // The list keeps most of the window.
-        let fit = match f32::from(window.viewport_size().width) / crate::ui::scale() {
-            w if w >= 2200. => MAX_COLS,
-            w if w >= 1500. => 3,
-            w if w >= 1100. => 2,
-            _ => 1,
-        };
+        // Fit parent columns to the actual pane slot width (not the whole
+        // window) so the active folder list is never pushed off-screen in
+        // dual-pane or preview layouts.
+        let measured = self.slot_width.get();
+        let avail = if measured > 0. { measured } else { f32::from(window.viewport_size().width) };
+        let fit = visible_parent_cols(avail / crate::ui::scale());
         let from = self.cols.len().saturating_sub(fit);
         h_flex().h_full().flex_shrink_0().items_start().children((from..self.cols.len()).map(|ix| {
             let col = &self.cols[ix];
@@ -208,7 +232,7 @@ impl Render for ParentColumns {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_COLS, chain};
+    use super::{MAX_COLS, chain, visible_parent_cols};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -218,5 +242,15 @@ mod tests {
         assert_eq!(c, want.map(|(d, o)| (PathBuf::from(d), PathBuf::from(o))).to_vec());
         assert_eq!(chain(Path::new("/1/2/3/4/5/6")).len(), MAX_COLS);
         assert!(chain(Path::new(crate::trash::URI)).is_empty());
+    }
+
+    #[test]
+    fn visible_parent_cols_keeps_room_for_active_list() {
+        assert_eq!(visible_parent_cols(330.), 0);
+        assert_eq!(visible_parent_cols(439.), 0);
+        assert_eq!(visible_parent_cols(440.), 1);
+        assert_eq!(visible_parent_cols(490.), 1);
+        assert_eq!(visible_parent_cols(700.), 2);
+        assert_eq!(visible_parent_cols(1200.), MAX_COLS);
     }
 }
