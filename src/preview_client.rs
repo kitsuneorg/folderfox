@@ -157,8 +157,6 @@ pub enum PreviewError {
     Poisoned,
     /// The worker restarted too recently; retry after the given delay.
     Backoff(Duration),
-    /// The worker could not be started.
-    Spawn(String),
     /// The worker answered with an error or died during the call.
     Worker(String),
 }
@@ -170,7 +168,7 @@ impl fmt::Display for PreviewError {
                 f.write_str(crate::i18n::tr("Предпросмотр недоступен для этого файла"))
             }
             Self::Stale => f.write_str(STALE_PREVIEW_MESSAGE),
-            Self::Spawn(m) | Self::Worker(m) => f.write_str(&crate::i18n::say(m)),
+            Self::Worker(m) => f.write_str(&crate::i18n::say(m)),
         }
     }
 }
@@ -1417,15 +1415,9 @@ pub fn pdf_page_count_light(path: &Path) -> Result<usize, String> {
 }
 
 /// Extracts bounded text from a PDF for content search. Uses the metadata
-/// slot with a short deadline so preview rendering is never blocked.
-#[allow(dead_code)]
-pub fn extract_pdf_text(path: &Path, max_bytes: usize) -> Result<String, String> {
-    run_with_scope(&META, 0, 0, Some(path), LIGHT_TIMEOUT, |c| c.pdf_text_inner(path, max_bytes))
-}
-
-/// Like [`extract_pdf_text`], but returns a stale error without spawning or
-/// invoking the worker once `cancel` is set, checked before and after waiting
-/// for the metadata slot.
+/// slot with a short deadline so preview rendering is never blocked, and
+/// returns a stale error without spawning or invoking the worker once
+/// `cancel` is set (checked before and after waiting for the metadata slot).
 pub fn extract_pdf_text_cancellable(
     path: &Path,
     max_bytes: usize,

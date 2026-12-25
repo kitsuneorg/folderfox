@@ -821,18 +821,6 @@ impl General {
         cx.try_global::<General>().cloned().unwrap_or_default()
     }
 
-    /// Borrows the current general settings without cloning every field.
-    #[allow(dead_code)]
-    pub fn read<R>(cx: &App, f: impl FnOnce(&Self) -> R) -> R {
-        match cx.try_global::<General>() {
-            Some(g) => f(g),
-            None => {
-                let fallback = General::default();
-                f(&fallback)
-            }
-        }
-    }
-
     pub fn search_engine(&self) -> crate::everything::Engine {
         use crate::everything::Engine;
         match self.search.as_str() {

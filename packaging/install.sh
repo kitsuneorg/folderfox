@@ -21,7 +21,25 @@ if [ -f "$dir/folderfox-preview-worker" ]; then
     install -m 755 "$dir/folderfox-preview-worker" "$HOME/.local/bin/folderfox-preview-worker"
 fi
 install -m 644 "$dir/folderfox.png" "$HOME/.local/share/icons/hicolor/256x256/apps/folderfox.png"
-sed -e "s|^Exec=folderfox|Exec=$exec_sed|" -e "s|^Icon=.*|Icon=folderfox|" "$dir/folderfox.desktop" > "$HOME/.local/share/applications/folderfox.desktop"
+desktop="$HOME/.local/share/applications/io.github.kitsuneorg.FolderFox.desktop"
+sed -e "s|^Exec=folderfox|Exec=$exec_sed|" -e "s|^Icon=.*|Icon=folderfox|" "$dir/folderfox.desktop" > "$desktop"
+# Migrate the legacy desktop id installed by older FolderFox versions only if
+# it actually belongs to FolderFox and we can safely verify/migrate its default
+# file-manager association.
+legacy_desktop="$HOME/.local/share/applications/folderfox.desktop"
+if [ -f "$legacy_desktop" ] \
+    && grep -qE '^Name=FolderFox$' "$legacy_desktop" \
+    && grep -qE '^Exec=("([^"]*/)?folderfox"|([^"[:space:]]*/)?folderfox)([[:space:]]|$)' "$legacy_desktop"; then
+    if command -v xdg-mime >/dev/null && cur_default=$(xdg-mime query default inode/directory 2>/dev/null); then
+        if [ "$cur_default" = "folderfox.desktop" ]; then
+            if xdg-mime default io.github.kitsuneorg.FolderFox.desktop inode/directory 2>/dev/null; then
+                rm -f "$legacy_desktop"
+            fi
+        else
+            rm -f "$legacy_desktop"
+        fi
+    fi
+fi
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 command -v update-desktop-database >/dev/null && update-desktop-database "$HOME/.local/share/applications" || true
 echo "FolderFox установлен: ~/.local/bin/folderfox и пункт в меню приложений"

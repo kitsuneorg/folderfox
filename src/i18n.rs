@@ -642,6 +642,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn builtin_tsv_files_have_no_duplicate_keys_and_match_en_coverage() {
+        use std::collections::HashSet;
+
+        fn tsv_keys(name: &str, text: &'static str) -> HashSet<&'static str> {
+            let mut keys = HashSet::new();
+            for (i, line) in text.lines().enumerate() {
+                if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                    continue;
+                }
+                let (key, value) =
+                    line.split_once('\t').unwrap_or_else(|| panic!("{name}:{}: missing tab", i + 1));
+                assert!(!key.is_empty() && !value.is_empty(), "{name}:{}: empty key or value", i + 1);
+                assert!(!value.contains('\t'), "{name}:{}: extra tab", i + 1);
+                assert!(keys.insert(key), "{name}:{}: duplicate key {key:?}", i + 1);
+            }
+            keys
+        }
+
+        let en = tsv_keys("en.tsv", include_str!("../i18n/en.tsv"));
+        let de = tsv_keys("de.tsv", include_str!("../i18n/de.tsv"));
+        let zh = tsv_keys("zh.tsv", include_str!("../i18n/zh.tsv"));
+        assert!(!en.is_empty());
+        for (name, keys) in [("de.tsv", &de), ("zh.tsv", &zh)] {
+            let mut missing: Vec<&str> = en.difference(keys).copied().collect();
+            missing.sort_unstable();
+            assert!(missing.is_empty(), "{name} is missing keys from en.tsv: {missing:?}");
+        }
+    }
+
     /// Every `tr("…")` / `trf("…")` in the sources has an English line, and
     /// both sides use the same placeholders.
     #[test]

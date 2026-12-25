@@ -748,7 +748,12 @@ fn publish_copy(fresh: &Path, dest: &Path, keep_edits: bool) -> Result<Option<Pa
     // A thumbnail and an open may finish the same file at the same time.
     static PUBLISH: Mutex<()> = Mutex::new(());
     let _one = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
+    // Inspect `fresh` before touching `dest` so an early error never leaves
+    // `dest` writable or moved aside.
+    let made = std::fs::metadata(fresh).map_err(|e| e.to_string())?;
     let mut kept = None;
+    #[cfg(windows)]
+    let mut dest_was_read_only = false;
     if std::fs::symlink_metadata(dest).is_ok() {
         if copy_edited(dest) {
             if !keep_edits {
@@ -758,17 +763,25 @@ fn publish_copy(fresh: &Path, dest: &Path, keep_edits: bool) -> Result<Option<Pa
         } else {
             // Windows does not replace read-only files.
             #[cfg(windows)]
-            let _ = set_read_only(dest, false);
+            {
+                dest_was_read_only = std::fs::metadata(dest).is_ok_and(|m| m.permissions().readonly());
+                let _ = set_read_only(dest, false);
+            }
         }
     }
-    let made = std::fs::metadata(fresh).map_err(|e| e.to_string())?;
-    // Sealed before it gets its name, so it is never there without.
-    let _ = std::fs::write(stamp_path(dest), stamp_of(&made));
+    // Sealed read-only before it gets its name; the stamp is written right
+    // after the rename succeeds, so a failed rename leaves the old copy and
+    // its existing stamp untouched.
     let _ = set_read_only(fresh, true);
     if let Err(e) = std::fs::rename(fresh, dest) {
         let _ = set_read_only(fresh, false);
+        #[cfg(windows)]
+        if dest_was_read_only {
+            let _ = set_read_only(dest, true);
+        }
         return Err(e.to_string());
     }
+    let _ = std::fs::write(stamp_path(dest), stamp_of(&made));
     crate::history::invalidate_replaced(std::slice::from_ref(&dest.to_path_buf()));
     Ok(kept)
 }
@@ -2298,6 +2311,25 @@ mod tests {
         std::fs::rename(downloaded(d.path(), "old", 1000), &old).unwrap();
         assert!(usable_copy(&old, &server_file(3, 1000)));
         assert!(std::fs::metadata(&old).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn failed_publish_keeps_old_copy_and_stamp() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("a~1.txt");
+        publish_copy(&downloaded(d.path(), "one", 1000), &dest, true).unwrap();
+        let old_stamp = std::fs::read_to_string(stamp_path(&dest)).unwrap();
+        assert!(!copy_edited(&dest));
+
+        // A directory cannot replace the file, so `rename(fresh, dest)` fails
+        // after the old copy was prepared for replacement.
+        let fresh = d.path().join("fresh-dir");
+        std::fs::create_dir(&fresh).unwrap();
+        assert!(publish_copy(&fresh, &dest, true).is_err());
+
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(stamp_path(&dest)).unwrap(), old_stamp);
+        assert!(!copy_edited(&dest), "failed publish must leave the old copy valid");
     }
 
     #[test]

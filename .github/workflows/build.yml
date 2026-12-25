@@ -447,7 +447,7 @@ jobs:
             { printf '\n<details>\n<summary><b>Что нового на русском</b></summary>\n\n'; cat notes.ru.md; printf '\n</details>\n'; } >> notes.md
           fi
           # Which of the files below is for whom.
-          sed "s/@TAG@/$GITHUB_REF_NAME/g" packaging/release-files.md >> notes.md
+          sed -e "s/@TAG@/$GITHUB_REF_NAME/g" -e "s/@VERSION@/${GITHUB_REF_NAME#v}/g" packaging/release-files.md >> notes.md
       # Signs every package with the trusted comment `folderfox <version> <file>`;
       # the updater checks it, so a signature cannot be reused for another
       # version or file. The secret key (unencrypted, minisign -W) lives in the
@@ -508,7 +508,7 @@ jobs:
             artifacts/folderfox-linux-arm64/*.rpm.minisig
           fail_on_unmatched_files: false
 
-  # Opens a pull request to microsoft/winget-pkgs with the new installer:
+  # Opens a pull request to microsoft/winget-pkgs with the new installers:
   # dev pre-releases go to kitsuneorg.FolderFox.Preview, releases to kitsuneorg.FolderFox.
   # Needs the WINGET_TOKEN secret (classic token, public_repo) and a fork of
   # winget-pkgs under the owner's account; the first version of each package
@@ -525,6 +525,6 @@ jobs:
         if: env.WINGET_TOKEN != ''
         with:
           identifier: ${{ contains(github.ref_name, '-') && 'kitsuneorg.FolderFox.Preview' || 'kitsuneorg.FolderFox' }}
-          installers-regex: '-windows-x64-setup\.exe$'
+          installers-regex: 'windows-(x64|arm64)-setup\.exe$'
           release-tag: ${{ github.ref_name }}
           token: ${{ secrets.WINGET_TOKEN }}

@@ -61,6 +61,7 @@ jobs:
           rustup target add aarch64-pc-windows-msvc
           cargo check --locked --target aarch64-pc-windows-msvc --bin folderfox
           cargo check --locked --target aarch64-pc-windows-msvc -p folderfox-setup
+          cargo check --locked --target aarch64-pc-windows-msvc -p folderfox-dialog
       # Separate steps, so the step that fails or hangs shows in the run.
       - name: Build tests
         run: cargo nextest run --workspace --locked --no-run

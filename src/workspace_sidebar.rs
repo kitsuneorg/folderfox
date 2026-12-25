@@ -1652,9 +1652,7 @@ impl Workspace {
         let shelf_card = (ui_dock.show_sidebar_tools && ui_dock.feat_shelf)
             .then(|| self.render_shelf_card(compact, cx));
         let dl_offered = crate::downloads_ui::offered(cx);
-        let any_overflow_tool = true;
-        let any_dock_tool = true;
-        let tools_dock = (ui_dock.show_sidebar_tools && any_dock_tool && !compact).then(|| {
+        let tools_dock = (ui_dock.show_sidebar_tools && !compact).then(|| {
             let ws_menu = cx.entity().downgrade();
             let ui_m = ui_dock.clone();
             let tools = h_flex()
@@ -1698,9 +1696,8 @@ impl Workspace {
                             })),
                     )
                 })
-                .when(any_overflow_tool, |d| {
-                    d.child(
-                        Button::new("sb-dock-tools")
+                .child(
+                    Button::new("sb-dock-tools")
                             .ghost()
                             .xsmall()
                             .icon(Lucide::Wrench)
@@ -1786,8 +1783,7 @@ impl Workspace {
                                 }
                                 menu
                             }),
-                    )
-                });
+                );
             h_flex()
                 .id("sidebar-tools-dock")
                 .h(crate::ui::s(32.))

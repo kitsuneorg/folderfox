@@ -245,11 +245,12 @@ gdbus call --session --dest org.freedesktop.portal.Desktop \
 
 ```sh
 cargo build --release --locked
+cargo build --release --locked --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target
 ```
 
 - **Windows:** Rust с MSVC (`x86_64-pc-windows-msvc`) → `target/release/folderfox.exe`.
-- **Linux:** пакеты `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev`.
-- **Тесты:** `cargo test --workspace --locked` (запускаются в CI на Windows и Linux перед каждым релизом).
+- **Linux:** пакеты `pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev`.
+- **Тесты:** `cargo test --workspace --locked` и `cargo test --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target --locked` (запускаются в CI на Windows и Linux перед каждым релизом).
 - **Инструменты разработчика** (тестовые данные, Tracy, dhat, valgrind): [docs/DEVELOPING.md](docs/DEVELOPING.md).
 
 <details>
@@ -257,7 +258,7 @@ cargo build --release --locked
 
 - **Крейты workspace (`crates/`):** `folderfox-core` (доменная логика), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` и `folderfox-preview-protocol` (изолированный воркер декодеров), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
 - **Основной крейт (`src/`):** `workspace.rs`, `pane.rs`, `fs.rs`, `ops.rs`, `ops_queue.rs`, `history.rs`, `preview.rs`, `viewers/`, `git_ui.rs`, `disk_usage.rs`, `cloud_vfs.rs`, `index.rs`, `settings.rs`, `updater.rs`.
-- **Релизы:** поднять `version` в корневом `Cargo.toml` и всех крейтах workspace, добавить раздел `## [X.Y.Z]` в `CHANGELOG.md` / `CHANGELOG.ru.md`, закоммитить и выполнить `git tag vX.Y.Z && git push origin vX.Y.Z`. CI проверит совпадение тега с версией и опубликует сборки Windows и Linux с контрольными суммами SHA-256 и аттестациями сборки GitHub.
+- **Релизы:** поднять `version` в корневом `Cargo.toml`, всех крейтах workspace и отдельном `crates/folderfox-preview-worker/Cargo.toml`, обновить манифесты в `packaging/` (Flatpak, Nix, Winget, AppStream), добавить раздел `## [X.Y.Z]` в `CHANGELOG.md` / `CHANGELOG.ru.md`, закоммитить и выполнить `git tag vX.Y.Z && git push origin vX.Y.Z`. CI проверит совпадение тега с версией и опубликует сборки Windows и Linux с контрольными суммами SHA-256 и аттестациями сборки GitHub.
 
 </details>
 
@@ -287,7 +288,7 @@ SHA-256 и аттестациями происхождения сборки GitH
 - проверка обновлений: релизы этого репозитория на GitHub (или указанное вами зеркало), отключается в *Настройки → Система и интеграция*;
 - серверы, добавленные вами вручную: облачные аккаунты, SFTP/FTP/WebDAV, сетевые папки, LocalSend (выключен по умолчанию);
 - программы, скачиваемые вами в *Настройки → Программы*: `libmpv`, `ffmpeg` и `fzf` из их релизов на GitHub;
-- установленные вами плагины: пакет и подписанный список версий загружаются из релизов этого репозитория на GitHub; при включённом автообновлении список проверяется раз в сутки. Плагин «Загрузчик» обращается только по указанным вами ссылкам и скачивает `yt-dlp`, Deno и `aria2` с GitHub и `gallery-dl` с Codeberg. Плагин «Умный поиск» скачивает веса EmbeddingGemma 2 с Hugging Face и бинарники `llama.cpp` с GitHub только по вашему действию (загрузка модели или индексация); вся индексация и поиск работают локально;
+- установленные вами плагины: пакет и подписанный список версий загружаются из релизов этого репозитория на GitHub; при включённом автообновлении список проверяется раз в сутки. Плагин «Загрузчик» обращается только по указанным вами ссылкам и скачивает `yt-dlp` и Deno с GitHub, а `gallery-dl` с Codeberg; в Windows он также скачивает `aria2` с GitHub, а в Linux использует системный `aria2c`. Плагин «Умный поиск» скачивает веса EmbeddingGemma 2 с Hugging Face и бинарники `llama.cpp` с GitHub только по вашему действию (загрузка модели или индексация); вся индексация и поиск работают локально;
 - опциональный каталог сообщества (`kitsuneorg/folderfox-community`):
   только при открытии каталога тем, иконок или языков в *Настройках*
   приложение загружает индекс и выбранный вами файл с

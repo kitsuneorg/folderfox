@@ -29,7 +29,7 @@ the plain release build is stripped, and Tracy then shows every sampled
 function and call stack as "unknown". Zones are placed with
 `prof_scope!("name")` (a no-op without the feature) in `fs::list_dir`,
 preview loading and pane rendering. Start a Tracy profiler (the version
-matching the `tracy-client` crate that `profiling` pulls in, now 0.14) and
+matching the `tracy-client` crate that `profiling` pulls in, currently 0.18) and
 connect to the running app.
 
 Sampling (the "Statistics" view with every function, not just zones) needs

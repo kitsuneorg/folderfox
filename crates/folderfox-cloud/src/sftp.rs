@@ -572,6 +572,35 @@ fn bad_name(name: &str) -> bool {
     name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0'])
 }
 
+const SFTP_ROLLBACK_INCOMPLETE: &str = "SFTP: замена не завершена";
+
+/// Error returned when the new file could not be moved into place and the old
+/// one could not be restored either: the old file is still under `backup`.
+fn rollback_incomplete_error(rename_error: &str, backup: &str, rollback_error: &str) -> String {
+    format!(
+        "{SFTP_ROLLBACK_INCOMPLETE}: {rename_error}; вернуть прежний файл из {backup} не удалось ({rollback_error}); старая версия осталась в {backup}"
+    )
+}
+
+fn is_rollback_incomplete_error(e: &str) -> bool {
+    e.starts_with(SFTP_ROLLBACK_INCOMPLETE)
+}
+
+fn backup_move_uncertain_error(target: &str, temp: &str, backup: &str, move_err: &str) -> String {
+    format!(
+        "{SFTP_ROLLBACK_INCOMPLETE}: состояние прежнего файла {target} неизвестно после сбоя переноса в {backup} ({move_err}); проверьте {backup} и {temp}"
+    )
+}
+
+fn unique_sftp_sibling(p: &CloudProfile, remote_dir: &str, target: &str, ext: &str) -> String {
+    loop {
+        let cand = remote_path(p, &join_rel(remote_dir, &format!(".folderfox-{}.{ext}", crate::unique_temp_token())));
+        if cand != target {
+            return cand;
+        }
+    }
+}
+
 /// Uploads under a temporary name and renames it into place, so a failed or
 /// cancelled upload never damages an existing file.
 pub fn put(p: &CloudProfile, src: &Path, remote_dir: &str, name: &str, overwrite: bool, progress: &dyn Progress) -> Result<(), String> {
@@ -579,11 +608,12 @@ pub fn put(p: &CloudProfile, src: &Path, remote_dir: &str, name: &str, overwrite
         return Err(format!("SFTP: недопустимое имя: {}", name.escape_debug()));
     }
     let target = remote_path(p, &join_rel(remote_dir, name));
-    let temp = remote_path(p, &join_rel(remote_dir, &format!(".folderfox-{}-{}.part", std::process::id(), crate::next_seq())));
+    let temp = unique_sftp_sibling(p, remote_dir, &target, "part");
+    let backup = unique_sftp_sibling(p, remote_dir, &target, "bak");
     let mut file = std::fs::File::open(src).map_err(|e| e.to_string())?;
     let res = run(p, |s| async move {
         let mut out = s
-            .open_with_flags(temp.as_str(), OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE)
+            .open_with_flags(temp.as_str(), OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE)
             .await
             .map_err(|e| err("STOR", e))?;
         let mut buf = vec![0u8; CHUNK];
@@ -608,23 +638,41 @@ pub fn put(p: &CloudProfile, src: &Path, remote_dir: &str, name: &str, overwrite
         }
         let moved: Result<(), String> = async {
             if overwrite {
-                // Atomic replace where the server can, else delete + rename.
+                // Atomic replace where the server can, else park the old file
+                // and rename in its place.
                 if s.posix_rename(temp.as_str(), target.as_str()).await.map_err(|e| err("rename", e))? {
                     return Ok(());
                 }
                 // No atomic replace: park the old file under a backup name, so
                 // a failure can put it back (the data is never deleted first).
                 if s.try_exists(target.as_str()).await.unwrap_or(false) {
-                    let backup = format!("{temp}.bak");
-                    s.rename(target.as_str(), backup.as_str()).await.map_err(|e| err("rename", e))?;
+                    if let Err(e) = s.rename(target.as_str(), backup.as_str()).await {
+                        let move_err = err("rename", &e);
+                        return match e {
+                            russh_sftp::client::error::Error::Status(_) => Err(move_err),
+                            _ => Err(backup_move_uncertain_error(
+                                target.as_str(),
+                                temp.as_str(),
+                                backup.as_str(),
+                                &move_err,
+                            )),
+                        };
+                    }
                     return match s.rename(temp.as_str(), target.as_str()).await {
                         Ok(()) => {
                             let _ = s.remove_file(backup.as_str()).await;
                             Ok(())
                         }
                         Err(e) => {
-                            let _ = s.rename(backup.as_str(), target.as_str()).await;
-                            Err(err("rename", e))
+                            let rename_err = err("rename", e);
+                            match s.rename(backup.as_str(), target.as_str()).await {
+                                Ok(()) => Err(rename_err),
+                                Err(rollback_err) => Err(rollback_incomplete_error(
+                                    &rename_err,
+                                    backup.as_str(),
+                                    &err("rename", rollback_err),
+                                )),
+                            }
                         }
                     };
                 }
@@ -637,7 +685,7 @@ pub fn put(p: &CloudProfile, src: &Path, remote_dir: &str, name: &str, overwrite
         }
         moved
     });
-    if res.is_err() && progress.cancelled() {
+    if res.is_err() && progress.cancelled() && !matches!(&res, Err(e) if is_rollback_incomplete_error(e)) {
         return Err(CANCELLED.into());
     }
     res
@@ -786,6 +834,16 @@ mod tests {
         assert!(bad_name("a/b") && bad_name("..") && bad_name(""));
         assert!(bad_name("a\\b") && bad_name("a\0b") && bad_name("."));
         assert!(!bad_name("a b.txt") && !bad_name("файл.txt"));
+    }
+
+    #[test]
+    fn rollback_incomplete_error_names_backup_and_both_errors() {
+        let msg = rollback_incomplete_error("SFTP rename: denied", "/srv/a/.part.bak", "SFTP rename: busy");
+        assert!(is_rollback_incomplete_error(&msg));
+        assert!(msg.contains("SFTP rename: denied"), "{msg}");
+        assert!(msg.contains("/srv/a/.part.bak"), "{msg}");
+        assert!(msg.contains("SFTP rename: busy"), "{msg}");
+        assert!(!is_rollback_incomplete_error("SFTP rename: denied"));
     }
 
     #[test]

@@ -245,11 +245,12 @@ Settings live in `%APPDATA%\FolderFox\` on Windows and `~/.config/FolderFox/` on
 
 ```sh
 cargo build --release --locked
+cargo build --release --locked --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target
 ```
 
 - **Windows:** Rust MSVC (`x86_64-pc-windows-msvc`) → `target/release/folderfox.exe`.
-- **Linux:** install `libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev`.
-- **Tests:** `cargo test --workspace --locked` (runs on both Windows and Linux in CI before every release).
+- **Linux:** install `pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libx11-xcb-dev libxcb1-dev`.
+- **Tests:** `cargo test --workspace --locked` and `cargo test --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target --locked` (run on both Windows and Linux in CI before every release).
 - **Developer tools** (test sandbox, Tracy profiling, dhat, valgrind): see [docs/DEVELOPING.md](docs/DEVELOPING.md).
 
 <details>
@@ -257,7 +258,7 @@ cargo build --release --locked
 
 - **Workspace crates (`crates/`):** `folderfox-core` (platform-independent domain logic), `folderfox-archive` (zip/tar/7z/rar/iso), `folderfox-cloud` (S3, SFTP, FTP, WebDAV, Immich, Cloudreve), `folderfox-preview-worker` & `folderfox-preview-protocol` (out-of-process decoders), `folderfox-localsend`, `folderfox-plugin`, `folderfox-win`, `folderfox-dialog`, `folderfox-setup`.
 - **Root crate (`src/`):** `workspace.rs`, `pane.rs`, `fs.rs`, `ops.rs`, `ops_queue.rs`, `history.rs`, `preview.rs`, `viewers/`, `git_ui.rs`, `disk_usage.rs`, `cloud_vfs.rs`, `index.rs`, `settings.rs`, `updater.rs`.
-- **Releases:** bump `version` in root `Cargo.toml` and all workspace crates, add a `## [X.Y.Z]` section to `CHANGELOG.md` / `CHANGELOG.ru.md`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI verifies `tag == version` and publishes Windows & Linux artifacts with SHA-256 checksums and GitHub build attestations.
+- **Releases:** bump `version` in root `Cargo.toml`, all workspace crates, and the standalone `crates/folderfox-preview-worker/Cargo.toml`, update the `packaging/` manifests (Flatpak, Nix, Winget, AppStream), add a `## [X.Y.Z]` section to `CHANGELOG.md` / `CHANGELOG.ru.md`, commit, then `git tag vX.Y.Z && git push origin vX.Y.Z`. CI verifies `tag == version` and publishes Windows & Linux artifacts with SHA-256 checksums and GitHub build attestations.
 
 </details>
 
@@ -292,7 +293,7 @@ It connects to the network only for:
 - plugins you install: the package and the signed list of plugin versions
   come from the GitHub releases of this repository; with plugins installed
   and their updates on, the list is fetched once a day. The downloader connects to the links you give it and fetches
-  yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg. The Semantic Search plugin downloads the EmbeddingGemma 2 GGUF model from Hugging Face and `llama.cpp` binaries from GitHub only when you trigger a download or index; all indexing and search runs locally.
+  yt-dlp and Deno from GitHub and gallery-dl from Codeberg; on Windows it downloads aria2 from GitHub, while on Linux it uses the system `aria2c`. The Semantic Search plugin downloads the EmbeddingGemma 2 GGUF model from Hugging Face and `llama.cpp` binaries from GitHub only when you trigger a download or index; all indexing and search runs locally.
 - the opt-in community catalog (`kitsuneorg/folderfox-community`): only
   when you open the Themes, Icon Packs, or Languages catalog in Settings,
   FolderFox fetches its index and the file you choose from

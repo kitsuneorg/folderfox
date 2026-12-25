@@ -8,7 +8,7 @@ use ureq::http::{Response, Uri};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::{CANCELLED, CloudKind, CloudProfile, Progress, ProgressReader, RemoteEntry, copy_with};
+use crate::{CANCELLED, CloudKind, CloudProfile, Progress, ProgressReader, RemoteEntry, copy_with, pct_encode};
 
 fn auth_header(p: &CloudProfile) -> Option<String> {
     if p.username.is_empty() && p.secret.is_empty() {
@@ -138,7 +138,7 @@ fn base_url(p: &CloudProfile) -> String {
     let ep = p.endpoint.trim_end_matches('/');
     // Nextcloud convenience: if user only entered `https://nc.example.com`, expand to WebDAV root.
     if p.kind == CloudKind::Nextcloud && !ep.contains("/remote.php/dav") && !p.username.is_empty() {
-        format!("{ep}/remote.php/dav/files/{}", encode_segment(&p.username))
+        format!("{ep}/remote.php/dav/files/{}", pct_encode(&p.username))
     } else {
         ep.to_string()
     }
@@ -151,22 +151,9 @@ fn full_url(p: &CloudProfile, rel_path: &str) -> String {
     let mut url = base;
     for part in root.split('/').chain(rel.split('/')).filter(|s| !s.is_empty()) {
         url.push('/');
-        url.push_str(&encode_segment(part));
+        url.push_str(&pct_encode(part));
     }
     url
-}
-
-fn encode_segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
 }
 
 fn hex_val(b: u8) -> Option<u8> {

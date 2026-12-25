@@ -4,13 +4,14 @@
 //! (never triggered automatically at startup or when Settings opens).
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 
+use crate::catalog_http::{
+    custom_catalog_file_url_allowed, download_bytes, is_allowed_custom_url, sha256_hex, valid_sha256,
+};
 use crate::i18n::{tr, trf};
 
 pub const DEFAULT_CATALOG_URL: &str =
@@ -49,115 +50,15 @@ struct RawEntry {
     coverage: Option<u8>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scheme {
-    Http,
-    Https,
-}
-
-fn parse_port(s: &str) -> Option<u16> {
-    if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let port: u32 = s.parse().ok()?;
-    (1..=65535).contains(&port).then_some(port as u16)
-}
-
-fn valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
-        return false;
-    }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
-}
-
-/// Parses `scheme://host[:port]<path>` structurally. HTTP is accepted only for
-/// exact loopback hosts (`127.0.0.1` or `[::1]`); HTTPS requires a valid host.
-fn parse_origin(url: &str) -> Option<(Scheme, String, Option<u16>, &str)> {
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    let (scheme, after) = if let Some(rest) = url.strip_prefix("https://") {
-        (Scheme::Https, rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        (Scheme::Http, rest)
-    } else {
-        return None;
-    };
-    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-    let authority = &after[..end];
-    let path_and_rest = &after[end..];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let (host, port) = if let Some(bracket) = authority.strip_prefix('[') {
-        let close = bracket.find(']')?;
-        let inner = &bracket[..close];
-        if inner.is_empty()
-            || !inner.contains(':')
-            || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            return None;
-        }
-        let after_bracket = &bracket[close + 1..];
-        let port = if after_bracket.is_empty() {
-            None
-        } else {
-            let digits = after_bracket.strip_prefix(':')?;
-            Some(parse_port(digits)?)
-        };
-        (format!("[{}]", inner.to_ascii_lowercase()), port)
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return None;
-        }
-        let (host, port) = match authority.split_once(':') {
-            Some((host, digits)) => {
-                if digits.contains(':') {
-                    return None;
-                }
-                (host, Some(parse_port(digits)?))
-            }
-            None => (authority, None),
-        };
-        if !valid_hostname(host) {
-            return None;
-        }
-        (host.to_ascii_lowercase(), port)
-    };
-    if scheme == Scheme::Http && host != "127.0.0.1" && host != "[::1]" {
-        return None;
-    }
-    Some((scheme, host, port, path_and_rest))
-}
-
 fn custom_catalog_url() -> Option<String> {
     std::env::var("FOLDERFOX_LANGUAGE_CATALOG_URL")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| parse_origin(s).is_some())
+        .filter(|s| is_allowed_custom_url(s))
 }
 
 fn catalog_url() -> String {
     custom_catalog_url().unwrap_or_else(|| DEFAULT_CATALOG_URL.to_string())
-}
-
-fn valid_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 fn valid_code(code: &str) -> bool {
@@ -185,39 +86,11 @@ fn item_url_allowed(url: &str, custom_catalog: Option<&str>) -> bool {
     let Some(custom) = custom_catalog else {
         return is_allowed_lang_url(url);
     };
-    let Some((custom_scheme, custom_host, custom_port, _)) = parse_origin(custom) else {
-        return false;
-    };
-    let Some((scheme, host, port, rest)) = parse_origin(url) else {
-        return false;
-    };
-    if scheme != custom_scheme || host != custom_host || port != custom_port {
-        return false;
-    }
-    if !rest.starts_with('/')
-        || !rest.ends_with(".json")
-        || rest.contains("..")
-        || rest.contains('\\')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return false;
-    }
-    rest.rsplit('/').next().is_some_and(|name| name.len() > ".json".len())
+    custom_catalog_file_url_allowed(url, custom, ".json")
 }
 
 fn cache_path() -> Option<PathBuf> {
     crate::util::config_dir().map(|d| d.join("lang-catalog-cache.json"))
-}
-
-fn agent() -> ureq::Agent {
-    crate::util::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .max_redirects(0)
-        .build()
-        .into()
 }
 
 /// Parses `index.json` into validated catalog entries, skipping malformed or duplicate items.
@@ -233,12 +106,12 @@ fn parse_catalog_with(json: &str, custom_catalog: Option<&str>) -> Result<Vec<Ca
     let mut seen_codes = std::collections::HashSet::new();
     for val in raw.languages {
         let Ok(e) = serde_json::from_value::<RawEntry>(val) else { continue };
-        let code = e.code.trim();
+        let code = e.code.trim().to_ascii_lowercase();
         let name = e.name.trim();
         let url = e.url.trim();
         let url_ok = item_url_allowed(url, custom_catalog);
-        if !valid_code(code)
-            || !seen_codes.insert(code.to_ascii_lowercase())
+        if !valid_code(&code)
+            || !seen_codes.insert(code.clone())
             || name.is_empty()
             || name.chars().count() > 40
             || !valid_sha256(&e.sha256)
@@ -253,7 +126,7 @@ fn parse_catalog_with(json: &str, custom_catalog: Option<&str>) -> Result<Vec<Ca
             e.author.trim().chars().take(48).collect()
         };
         out.push(CatalogLanguage {
-            code: code.to_string(),
+            code,
             name: name.to_string(),
             author,
             url: url.to_string(),
@@ -271,28 +144,10 @@ pub fn load_cached() -> Option<Vec<CatalogLanguage>> {
     parse_catalog(&text).ok()
 }
 
-fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut resp = agent()
-        .get(url)
-        .header("User-Agent", &format!("FolderFox/{}", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(max_bytes + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
-    if out.len() as u64 > max_bytes {
-        return Err(tr("ответ превышает допустимый размер").into());
-    }
-    Ok(out)
-}
-
 /// Fetches the latest community language catalog and updates the local cache.
 pub fn fetch_catalog() -> Result<Vec<CatalogLanguage>, String> {
     let url = catalog_url();
-    let bytes = download_bytes(&url, MAX_INDEX_BYTES)?;
+    let bytes = download_bytes(&url, MAX_INDEX_BYTES, TIMEOUT)?;
     let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
     let langs = parse_catalog(&text)?;
     if let Some(path) = cache_path() {
@@ -346,7 +201,7 @@ fn write_catalog_language(
     }
     std::fs::create_dir_all(dir).map_err(|e| trf("Не удалось сохранить: {}", &[&e]))?;
     let key = code.to_ascii_lowercase();
-    let path = dir.join(format!("{code}.json"));
+    let path = dir.join(format!("{key}.json"));
     let mut manifest = load_manifest(dir);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
@@ -356,9 +211,12 @@ fn write_catalog_language(
             let existing =
                 std::fs::read(&path).map_err(|e| trf("Не удалось сохранить: {}", &[&e]))?;
             let existing_sha = sha256_hex(&existing);
-            let catalog_owned = manifest
-                .get(&key)
-                .is_some_and(|recorded| recorded.eq_ignore_ascii_case(&existing_sha));
+            // A previous install whose manifest write failed leaves the exact
+            // catalog bytes on disk with no manifest entry: still catalog-owned.
+            let catalog_owned = existing_sha.eq_ignore_ascii_case(sha256)
+                || manifest
+                    .get(&key)
+                    .is_some_and(|recorded| recorded.eq_ignore_ascii_case(&existing_sha));
             if !catalog_owned {
                 return Err(tr("локальный файл языка изменён пользователем и не перезаписан").into());
             }
@@ -375,24 +233,26 @@ fn write_catalog_language(
 /// Downloads a catalog language, verifies SHA-256, parses it with `i18n::parse_lang`
 /// and writes it atomically to `<config>/i18n/<code>.json`.
 pub fn install_language(entry: &CatalogLanguage) -> Result<(String, String), String> {
-    if !valid_code(&entry.code) {
+    let code = entry.code.trim().to_ascii_lowercase();
+    if !valid_code(&code) {
         return Err(tr("недопустимый код языка").into());
     }
     let custom = custom_catalog_url();
     if !item_url_allowed(&entry.url, custom.as_deref()) {
         return Err(tr("ссылка языка вне официального каталога").into());
     }
-    let bytes = download_bytes(&entry.url, MAX_LANG_BYTES)?;
+    let bytes = download_bytes(&entry.url, MAX_LANG_BYTES, TIMEOUT)?;
     let lang = parse_verified_lang(&bytes, &entry.sha256)?;
     let dir = crate::i18n::dir().ok_or_else(|| tr("нет папки настроек").to_string())?;
     let actual_sha = sha256_hex(&bytes);
-    write_catalog_language(&dir, &entry.code, &bytes, &actual_sha)?;
-    Ok((entry.code.clone(), lang.name))
+    write_catalog_language(&dir, &code, &bytes, &actual_sha)?;
+    Ok((code, lang.name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog_http::{Scheme, parse_origin, sha256_hex};
 
     #[test]
     fn parses_language_catalog_and_skips_invalid_entries() {
@@ -503,7 +363,7 @@ mod tests {
         );
         let list = parse_catalog(&raw).unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].code, "FR");
+        assert_eq!(list[0].code, "fr");
         assert_eq!(list[0].name, "Français");
     }
 
@@ -659,6 +519,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(manifest.get("fr").map(String::as_str), Some(sha2.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uppercase_code_normalizes_filename_and_manifest_key() {
+        let dir = temp_dir("upper");
+        let body = r#"{"name":"Français","strings":{"Открыть":"Ouvrir"}}"#.as_bytes();
+        let sha = sha256_hex(body);
+        write_catalog_language(&dir, "FR", body, &sha).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "fr.json"), "expected fr.json in {names:?}");
+        assert!(!names.iter().any(|n| n == "FR.json"), "unexpected FR.json in {names:?}");
+        let manifest: BTreeMap<String, String> = serde_json::from_slice(
+            &std::fs::read(dir.join(MANIFEST_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.get("fr").map(String::as_str), Some(sha.as_str()));
+        assert!(!manifest.contains_key("FR"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_catalog_file_when_manifest_save_was_lost() {
+        let dir = temp_dir("manifest-recovery");
+        let body = r#"{"name":"Français","strings":{"Открыть":"Ouvrir"}}"#.as_bytes();
+        let sha = sha256_hex(body);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Simulates a previous install that wrote `fr.json` but failed to save
+        // `.catalog-manifest.json`; the exact catalog bytes must be recoverable.
+        std::fs::write(dir.join("fr.json"), body).unwrap();
+        assert!(!dir.join(MANIFEST_FILE).exists());
+        write_catalog_language(&dir, "fr", body, &sha).unwrap();
+        assert_eq!(std::fs::read(dir.join("fr.json")).unwrap(), body.to_vec());
+        let manifest: BTreeMap<String, String> = serde_json::from_slice(
+            &std::fs::read(dir.join(MANIFEST_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.get("fr").map(String::as_str), Some(sha.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

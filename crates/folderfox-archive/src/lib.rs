@@ -1,11 +1,9 @@
 //! `folderfox-archive`: extended archive engines for FolderFox.
 //!
 //! Adds pure-Rust RAR 1.5–5 (`rarchive`), ISO 9660 / UDF (`hadris-iso` /
-//! `hadris-udf`), split-volume chaining (`.001`), and a parallel small-file
-//! extraction writer (`parwrite`).
+//! `hadris-udf`), and split-volume chaining (`.001`).
 
 pub mod iso;
-pub mod parwrite;
 pub mod rar;
 pub mod sevenz;
 pub mod streams;

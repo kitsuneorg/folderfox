@@ -545,7 +545,7 @@ impl DriveInfo {
 pub fn all_drives() -> Vec<DriveInfo> {
     #[cfg(windows)]
     {
-        drives().into_iter().map(drive_info).collect()
+        drives().into_iter().map(imp::drive_info).collect()
     }
     #[cfg(not(windows))]
     {
@@ -579,13 +579,6 @@ pub fn eject_device(dev: &str, disk: Option<&str>) -> Result<bool, String> {
     {
         imp::eject_device(dev, disk)
     }
-}
-
-/// Label and free space of a drive root. May block on slow or offline
-/// drives, so call it off the UI thread.
-#[allow(dead_code)]
-pub fn drive_info(path: PathBuf) -> DriveInfo {
-    imp::drive_info(path)
 }
 
 /// Free and total bytes of the volume that holds `path`.
@@ -845,7 +838,10 @@ mod imp {
                 let name = name_of(&folder, child, 0x1).unwrap_or_default(); // SHGDN_INFOLDER
                 let full = name_of(&folder, child, 0x8000).map(PathBuf::from); // SHGDN_FORPARSING
                 let mut attrs = SFGAO_FOLDER | SFGAO_STREAM;
-                let _ = folder.GetAttributesOf(&[child], &mut attrs as *mut u32 as *mut _);
+                if let Err(e) = folder.GetAttributesOf(&[child], &mut attrs as *mut u32 as *mut _) {
+                    crate::debug_log!("shell listing: GetAttributesOf failed for {name:?}: {e}");
+                    continue;
+                }
                 // Zip files are folders and streams: list them as files.
                 let is_dir = attrs & SFGAO_FOLDER != 0 && attrs & SFGAO_STREAM == 0;
                 let (mut size, mut modified) = (0u64, None);

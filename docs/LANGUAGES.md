@@ -1,7 +1,7 @@
 # Languages & Translations
 
 FolderFox has two translation layers: compiled-in languages in `i18n/*.tsv`
-and user language packs in `<config>/FolderFox/i18n/<code>.json`. All UI
+and user language packs in `<config>/i18n/<code>.json`. All UI
 strings are keyed by their Russian source text.
 
 ## Config paths
@@ -48,7 +48,7 @@ TSV format:
 
 ## Layer 2: user language packs
 
-User packs live in `<config>/FolderFox/i18n/<code>.json`:
+User packs live in `<config>/i18n/<code>.json`:
 
 ```json
 {
@@ -100,7 +100,7 @@ Rules enforced by `i18n.rs` when scanning/loading:
 
 Open **Settings → General → Язык / Language** and press **Export translation
 template** (`Экспорт шаблона перевода`). This writes
-`<config>/FolderFox/i18n/template.json` containing every key from `en.tsv`
+`<config>/i18n/template.json` containing every key from `en.tsv`
 with English pre-filled:
 
 ```json
@@ -135,7 +135,7 @@ values. The template export overwrites an existing `template.json`.
 
 ### 3. Test locally
 
-1. Save the file as `<config>/FolderFox/i18n/<code>.json` (use a new stock
+1. Save the file as `<config>/i18n/<code>.json` (use a new stock
    code like `fr` or a two-letter code of your choice; avoid `template`).
 2. Open **Settings → General → Язык / Language**. Language files are re-read
    whenever Settings opens; the new language appears at the bottom of the

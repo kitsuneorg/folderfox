@@ -1,8 +1,9 @@
 //! FolderFox as the default file manager, and back.
 //!
-//! Linux: the handler of `inode/directory` (`xdg-mime default`), with a
-//! `folderfox.desktop` written to ~/.local/share/applications when none is
-//! installed (AppImage, unpacked tarball).
+//! Linux: the handler of `inode/directory` (`xdg-mime default`), using
+//! `io.github.kitsuneorg.FolderFox.desktop` (also recognizing the legacy
+//! `folderfox.desktop`) and writing a local entry when none is installed
+//! (AppImage, unpacked tarball).
 //! Windows: the default verb of folders and drives in
 //! `HKCU\Software\Classes\{Directory,Drive}\shell`, per user, no admin.
 //! The previous values are kept in `<config>/FolderFox/default-fm.txt` and
@@ -68,13 +69,42 @@ fn own_appimage_from(exe: &Path, image: Option<PathBuf>, mount: Option<PathBuf>)
 }
 
 #[cfg(not(windows))]
+const DESKTOP_PREFERRED: &str = "io.github.kitsuneorg.FolderFox.desktop";
+#[cfg(not(windows))]
+const DESKTOP_LEGACY: &str = "folderfox.desktop";
+#[cfg(not(windows))]
+const DESKTOP_IDS: [&str; 2] = [DESKTOP_PREFERRED, DESKTOP_LEGACY];
+
+#[cfg(not(windows))]
+fn is_default_desktop_id(id: &str) -> bool {
+    DESKTOP_IDS.contains(&id)
+}
+
+/// On NixOS a packaged binary lives in `<prefix>/libexec/folderfox/folderfox`;
+/// its desktop entry must exec the user-facing wrapper `<prefix>/bin/folderfox`.
+#[cfg(not(windows))]
+fn nix_wrapper_exe(exe: &Path) -> Option<PathBuf> {
+    if !exe.ends_with(Path::new("libexec/folderfox/folderfox")) {
+        return None;
+    }
+    let prefix = exe.parent()?.parent()?.parent()?;
+    let wrapper = prefix.join("bin").join("folderfox");
+    wrapper.is_file().then_some(wrapper)
+}
+
+#[cfg(not(windows))]
+fn desktop_installed_in(dirs: &[PathBuf], id: &str) -> bool {
+    dirs.iter().any(|d| d.join(id).is_file())
+}
+
+#[cfg(not(windows))]
 mod imp {
     use super::*;
 
     const MIME: &str = "inode/directory";
-    const DESKTOP: &str = "folderfox.desktop";
 
-    /// The program to put in Exec: the AppImage itself when run from one.
+    /// The program to put in Exec: the AppImage itself when run from one, or
+    /// the NixOS bin wrapper when launched from `<prefix>/libexec/folderfox`.
     fn exe() -> Option<PathBuf> {
         let env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
         let current = std::env::current_exe().ok();
@@ -83,6 +113,11 @@ mod imp {
         {
             return Some(image);
         }
+        if let Some(current) = &current
+            && let Some(wrapper) = nix_wrapper_exe(current)
+        {
+            return Some(wrapper);
+        }
         current
     }
 
@@ -90,12 +125,24 @@ mod imp {
         dirs::data_dir().map(|d| d.join("applications"))
     }
 
-    /// An installed folderfox.desktop in any XDG data dir.
-    fn installed() -> bool {
-        let mut dirs_: Vec<PathBuf> = local_apps().into_iter().collect();
+    /// Standard XDG application dirs: user data dir, system dirs, and `XDG_DATA_DIRS`.
+    fn app_dirs() -> Vec<PathBuf> {
+        let mut dirs_: Vec<PathBuf> = Vec::new();
+        let mut push = |p: PathBuf| {
+            if !dirs_.contains(&p) {
+                dirs_.push(p);
+            }
+        };
+        if let Some(local) = local_apps() {
+            push(local);
+        }
+        push(PathBuf::from("/usr/local/share/applications"));
+        push(PathBuf::from("/usr/share/applications"));
         let sys = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-        dirs_.extend(sys.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("applications")));
-        dirs_.iter().any(|d| d.join(DESKTOP).is_file())
+        for d in sys.split(':').filter(|d| !d.is_empty()) {
+            push(PathBuf::from(d).join("applications"));
+        }
+        dirs_
     }
 
     /// Desktop Entry Exec quoting for executable paths.
@@ -109,29 +156,57 @@ mod imp {
     }
 
     pub fn is_default() -> bool {
-        output(Command::new("xdg-mime").args(["query", "default", MIME])).as_deref() == Some(DESKTOP)
+        output(Command::new("xdg-mime").args(["query", "default", MIME]))
+            .as_deref()
+            .is_some_and(is_default_desktop_id)
+    }
+
+    fn write_entry(path: &Path) -> Result<(), String> {
+        let exe = exe().ok_or("no exe path")?;
+        let exec = quote_exec(&exe.to_string_lossy());
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=FolderFox\nGenericName=File Manager\nExec={exec} %F\nIcon=folderfox\nStartupWMClass=folderfox\nTerminal=false\nCategories=System;FileTools;FileManager;\nMimeType=inode/directory;\n"
+        );
+        let existing = std::fs::read_to_string(path).ok();
+        if existing.as_deref() != Some(&entry) {
+            crate::util::write_bytes_atomic(path, entry.as_bytes(), false).map_err(|e| e.to_string())?;
+            if let Some(dir) = path.parent() {
+                let _ = Command::new("update-desktop-database").arg(dir).output();
+            }
+        }
+        Ok(())
     }
 
     pub fn set() -> Result<(), String> {
-        let local = local_apps().ok_or("no data dir")?.join(DESKTOP);
-        if !installed() || local.is_file() {
-            let dir = local_apps().ok_or("no data dir")?;
-            let exe = exe().ok_or("no exe path")?;
-            let exec = quote_exec(&exe.to_string_lossy());
-            let entry = format!(
-                "[Desktop Entry]\nType=Application\nName=FolderFox\nGenericName=File Manager\nExec={exec} %F\nIcon=folderfox\nStartupWMClass=folderfox\nTerminal=false\nCategories=System;FileTools;FileManager;\nMimeType=inode/directory;\n"
-            );
-            let existing = std::fs::read_to_string(&local).ok();
-            if existing.as_deref() != Some(&entry) {
-                crate::util::write_bytes_atomic(&local, entry.as_bytes(), false).map_err(|e| e.to_string())?;
-                let _ = Command::new("update-desktop-database").arg(&dir).output();
+        let dirs_ = app_dirs();
+        let preferred_present = desktop_installed_in(&dirs_, DESKTOP_PREFERRED);
+        let legacy_present = desktop_installed_in(&dirs_, DESKTOP_LEGACY);
+        let local = local_apps().ok_or("no data dir")?;
+        let register = if preferred_present {
+            // Already installed system-wide/package-wide: refresh only our own local copy.
+            let local_file = local.join(DESKTOP_PREFERRED);
+            if local_file.is_file() {
+                write_entry(&local_file)?;
             }
-        }
+            DESKTOP_PREFERRED
+        } else if legacy_present {
+            // An older package shipped only `folderfox.desktop`; register it
+            // without creating a duplicate preferred local entry.
+            let local_file = local.join(DESKTOP_LEGACY);
+            if local_file.is_file() {
+                write_entry(&local_file)?;
+            }
+            DESKTOP_LEGACY
+        } else {
+            let local_file = local.join(DESKTOP_PREFERRED);
+            write_entry(&local_file)?;
+            DESKTOP_PREFERRED
+        };
         let previous = output(Command::new("xdg-mime").args(["query", "default", MIME])).unwrap_or_default();
-        if previous != DESKTOP {
+        if !is_default_desktop_id(&previous) {
             save(&[(MIME.to_string(), previous)])?;
         }
-        run(Command::new("xdg-mime").args(["default", DESKTOP, MIME]))
+        run(Command::new("xdg-mime").args(["default", register, MIME]))
             .map_err(|e| if e.is_empty() { "xdg-mime (xdg-utils)".to_string() } else { e })
     }
 
@@ -143,12 +218,16 @@ mod imp {
             // There was no default: drop ours from mimeapps.list.
             let list = dirs::config_dir().ok_or("no config dir")?.join("mimeapps.list");
             if let Ok(text) = std::fs::read_to_string(&list) {
-                let ours = [format!("{MIME}={DESKTOP};"), format!("{MIME}={DESKTOP}")];
+                let ours: Vec<String> = DESKTOP_IDS
+                    .iter()
+                    .flat_map(|id| [format!("{MIME}={id};"), format!("{MIME}={id}")])
+                    .collect();
                 let kept: Vec<&str> = text
                     .lines()
                     .filter(|l| {
                         let t = l.trim();
-                        !ours.iter().any(|o| t == o) && !t.starts_with(&format!("{MIME}={DESKTOP};"))
+                        !ours.iter().any(|o| t == o)
+                            && !DESKTOP_IDS.iter().any(|id| t.starts_with(&format!("{MIME}={id};")))
                     })
                     .collect();
                 let out = if kept.is_empty() { String::new() } else { kept.join("\n") + "\n" };
@@ -285,7 +364,7 @@ pub fn set_open_in_menu(enable: bool) -> Result<(), String> {
 
 #[cfg(all(test, not(windows)))]
 mod tests {
-    use super::own_appimage_from;
+    use super::{desktop_installed_in, is_default_desktop_id, nix_wrapper_exe, own_appimage_from};
     use std::path::PathBuf;
 
     #[test]
@@ -307,5 +386,46 @@ mod tests {
         assert_eq!(from(Some(image.clone()), Some(PathBuf::from("/"))), None);
         assert_eq!(from(Some(image.clone()), None), None);
         assert_eq!(from(None, Some(mount)), None);
+    }
+
+    #[test]
+    fn recognizes_preferred_and_legacy_desktop_ids() {
+        assert!(is_default_desktop_id("io.github.kitsuneorg.FolderFox.desktop"));
+        assert!(is_default_desktop_id("folderfox.desktop"));
+        assert!(!is_default_desktop_id("io.github.kitsuneorg.FolderFox"));
+        assert!(!is_default_desktop_id("org.gnome.Nautilus.desktop"));
+        assert!(!is_default_desktop_id(""));
+    }
+
+    #[test]
+    fn detects_installed_desktop_files_in_xdg_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let dirs_ = vec![apps.clone()];
+        assert!(!desktop_installed_in(&dirs_, "io.github.kitsuneorg.FolderFox.desktop"));
+        assert!(!desktop_installed_in(&dirs_, "folderfox.desktop"));
+        std::fs::write(apps.join("folderfox.desktop"), b"[Desktop Entry]").unwrap();
+        assert!(desktop_installed_in(&dirs_, "folderfox.desktop"));
+        assert!(!desktop_installed_in(&dirs_, "io.github.kitsuneorg.FolderFox.desktop"));
+        std::fs::write(apps.join("io.github.kitsuneorg.FolderFox.desktop"), b"[Desktop Entry]").unwrap();
+        assert!(desktop_installed_in(&dirs_, "io.github.kitsuneorg.FolderFox.desktop"));
+    }
+
+    #[test]
+    fn nix_libexec_binary_resolves_to_bin_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = std::fs::canonicalize(dir.path()).unwrap();
+        let real_exe = prefix.join("libexec/folderfox/folderfox");
+        std::fs::create_dir_all(real_exe.parent().unwrap()).unwrap();
+        std::fs::write(&real_exe, b"EXE").unwrap();
+        assert_eq!(nix_wrapper_exe(&real_exe), None);
+        let wrapper = prefix.join("bin/folderfox");
+        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        std::fs::write(&wrapper, b"WRAPPER").unwrap();
+        assert_eq!(nix_wrapper_exe(&real_exe), Some(wrapper.clone()));
+        assert_eq!(nix_wrapper_exe(&wrapper), None);
+        let unrelated = prefix.join("libexec/folderfox/other");
+        assert_eq!(nix_wrapper_exe(&unrelated), None);
     }
 }

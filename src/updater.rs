@@ -1125,16 +1125,6 @@ fn install_target(exe: &Path) -> (PackageKind, PathBuf) {
 
 /// The `APPIMAGE` path when this process really runs from that image's mount
 /// (`APPDIR`), by the same rules as `install_target`.
-#[allow(dead_code)]
-pub(crate) fn validated_appimage_path() -> Option<PathBuf> {
-    if cfg!(windows) {
-        return None;
-    }
-    let exe = std::env::current_exe().ok()?;
-    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    validated_appimage_path_for(&exe, var("APPIMAGE"), var("APPDIR"))
-}
-
 fn validated_appimage_path_for(exe: &Path, image: Option<PathBuf>, mount: Option<PathBuf>) -> Option<PathBuf> {
     let (kind, target) = linux_install_target(exe, image, mount);
     (kind == PackageKind::AppImage).then_some(target)

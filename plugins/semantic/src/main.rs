@@ -52,8 +52,20 @@ struct State {
     seen: Arc<AtomicU64>,
 }
 
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_or_recover<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_or_recover<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn touch(st: &State) {
-    *st.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    *lock_or_recover(&st.last_activity) = Instant::now();
 }
 
 fn main() {
@@ -98,19 +110,19 @@ fn main() {
             }
             ToPlugin::Settings { settings } => {
                 if let Some(st) = &state {
-                    st.cfg.write().unwrap().apply(&settings);
+                    write_or_recover(&st.cfg).apply(&settings);
                 }
             }
             ToPlugin::Pause { job, on } => {
                 if let Some(st) = &state {
-                    if let Some(ctl) = st.jobs.lock().unwrap().get(&job) {
+                    if let Some(ctl) = lock_or_recover(&st.jobs).get(&job) {
                         ctl.paused.store(on, Ordering::Relaxed);
                     }
                 }
             }
             ToPlugin::Cancel { job } => {
                 if let Some(st) = &state {
-                    if let Some(ctl) = st.jobs.lock().unwrap().get(&job) {
+                    if let Some(ctl) = lock_or_recover(&st.jobs).get(&job) {
                         ctl.cancelled.store(true, Ordering::Relaxed);
                     }
                 }
@@ -122,14 +134,14 @@ fn main() {
                     "index-folder" => {
                         let targets = collect_targets(dir, paths);
                         if !targets.is_empty() {
-                            save_extra_folders(&st.cfg.read().unwrap(), &targets);
+                            save_extra_folders(&read_or_recover(&st.cfg), &targets);
                             spawn_index(st, targets);
                         }
                     }
                     "reindex-all" => {
-                        let targets = all_configured_folders(&st.cfg.read().unwrap());
+                        let targets = all_configured_folders(&read_or_recover(&st.cfg));
                         if targets.is_empty() {
-                            let cfg = st.cfg.read().unwrap();
+                            let cfg = read_or_recover(&st.cfg);
                             send(&FromPlugin::Say {
                                 text: cfg
                                     .t(
@@ -143,9 +155,9 @@ fn main() {
                         }
                     }
                     "clear-index" => {
-                        let cfg = st.cfg.read().unwrap().clone();
+                        let cfg = read_or_recover(&st.cfg).clone();
                         let index_path = cfg.index_path();
-                        let mut store = st.store.write().unwrap();
+                        let mut store = write_or_recover(&st.store);
                         let _ = store.clear_disk(&index_path);
                         send(&FromPlugin::Say {
                             text: cfg.t("Semantic index cleared.", "Индекс умного поиска очищен.").into(),
@@ -161,7 +173,7 @@ fn main() {
                 };
                 touch(&st);
                 {
-                    let mut pending = st.search_pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut pending = lock_or_recover(&st.search_pending);
                     *pending = Some(SearchRequest { id, query, root, limit });
                 }
                 st.search_wake.notify_one();
@@ -171,12 +183,12 @@ fn main() {
     });
 
     if let Some(st) = state {
-        for ctl in st.jobs.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for ctl in lock_or_recover(&st.jobs).values() {
             ctl.cancelled.store(true, Ordering::Relaxed);
         }
-        st.runtime.lock().unwrap_or_else(|e| e.into_inner()).stop();
-        let index_path = st.cfg.read().unwrap_or_else(|e| e.into_inner()).index_path();
-        let mut store = st.store.write().unwrap_or_else(|e| e.into_inner());
+        lock_or_recover(&st.runtime).stop();
+        let index_path = read_or_recover(&st.cfg).index_path();
+        let mut store = write_or_recover(&st.store);
         if store.has_wal() {
             let _ = store.compact(&index_path);
         }
@@ -188,7 +200,7 @@ fn search_worker(st: Weak<State>) {
     loop {
         let Some(st) = st.upgrade() else { return };
         let req = {
-            let mut pending = st.search_pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = lock_or_recover(&st.search_pending);
             loop {
                 if let Some(req) = pending.take() {
                     break req;
@@ -210,13 +222,13 @@ fn idle_notify(st: Weak<State>) {
     loop {
         std::thread::sleep(Duration::from_secs(15));
         let Some(st) = st.upgrade() else { return };
-        let quiet = st.last_activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+        let quiet = lock_or_recover(&st.last_activity).elapsed();
         if quiet < runtime::IDLE_TIMEOUT {
             continue;
         }
-        let busy = !st.jobs.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        let busy = !lock_or_recover(&st.jobs).is_empty()
             || st.search_busy.load(Ordering::SeqCst)
-            || st.search_pending.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            || lock_or_recover(&st.search_pending).is_some();
         if busy {
             continue;
         }
@@ -230,13 +242,13 @@ fn idle_notify(st: Weak<State>) {
 }
 
 fn handle_search(st: Arc<State>, id: u64, query: String, root: Option<PathBuf>, limit: usize) {
-    let cfg = st.cfg.read().unwrap().clone();
+    let cfg = read_or_recover(&st.cfg).clone();
     let trimmed = query.trim();
     if trimmed.is_empty() {
         send(&FromPlugin::SearchResults { id, items: Vec::new(), error: String::new() });
         return;
     }
-    if st.store.read().unwrap().chunk_count() == 0 {
+    if read_or_recover(&st.store).chunk_count() == 0 {
         send(&FromPlugin::SearchResults {
             id,
             items: Vec::new(),
@@ -250,12 +262,12 @@ fn handle_search(st: Arc<State>, id: u64, query: String, root: Option<PathBuf>, 
         return;
     }
     let query_vec = {
-        let mut rt = st.runtime.lock().unwrap();
+        let mut rt = lock_or_recover(&st.runtime);
         rt.embed_query(&cfg, trimmed)
     };
     match query_vec {
         Ok(vec) => {
-            let items = st.store.read().unwrap().search(&vec, root.as_deref(), limit.clamp(1, 200));
+            let items = read_or_recover(&st.store).search(&vec, root.as_deref(), limit.clamp(1, 200));
             send(&FromPlugin::SearchResults { id, items, error: String::new() });
         }
         Err(error) => {
@@ -267,10 +279,10 @@ fn handle_search(st: Arc<State>, id: u64, query: String, root: Option<PathBuf>, 
 fn spawn_download(st: Arc<State>) {
     let job_id = format!("sem-dl-{}", JOB_SEQ.fetch_add(1, Ordering::Relaxed));
     let ctl = Arc::new(JobControl::default());
-    st.jobs.lock().unwrap().insert(job_id.clone(), ctl.clone());
+    lock_or_recover(&st.jobs).insert(job_id.clone(), ctl.clone());
     touch(&st);
     std::thread::spawn(move || {
-        let cfg = st.cfg.read().unwrap().clone();
+        let cfg = read_or_recover(&st.cfg).clone();
         let title = cfg.t("Downloading EmbeddingGemma 2 + llama.cpp", "Загрузка EmbeddingGemma 2 + llama.cpp").to_string();
         let dest = cfg.models_dir();
         report_job(&job_id, &title, &dest, Phase::Running, 0, 0, cfg.t("Preparing…", "Подготовка…"), "");
@@ -286,14 +298,14 @@ fn spawn_download(st: Arc<State>) {
 fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
     let job_id = format!("sem-idx-{}", JOB_SEQ.fetch_add(1, Ordering::Relaxed));
     let ctl = Arc::new(JobControl::default());
-    st.jobs.lock().unwrap().insert(job_id.clone(), ctl.clone());
+    lock_or_recover(&st.jobs).insert(job_id.clone(), ctl.clone());
     touch(&st);
     std::thread::spawn(move || {
-        let cfg = st.cfg.read().unwrap().clone();
+        let cfg = read_or_recover(&st.cfg).clone();
         let dest = targets.first().cloned().unwrap_or_else(|| cfg.data.clone());
         let title = cfg.t("Semantic indexing", "Индексация умного поиска").to_string();
         // Only one indexing job at a time; others wait here.
-        let _index_one = st.index_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _index_one = lock_or_recover(&st.index_lock);
         report_job(&job_id, &title, &dest, Phase::Running, 0, 0, cfg.t("Checking model…", "Проверка модели…"), "");
 
         // 1. Ensure model & runtime exist (downloads automatically if missing).
@@ -352,7 +364,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
         let index_path = cfg.index_path();
         let mut save_res: Result<(), String> = Ok(());
         {
-            let mut store = st.store.write().unwrap();
+            let mut store = write_or_recover(&st.store);
             let mut pruned = false;
             for root in &targets {
                 if store.prune_missing_under(root) {
@@ -384,7 +396,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                 continue;
             }
             let done = (i + 1) as u64;
-            if !st.store.read().unwrap().needs_index(path, *size, *mtime) {
+            if !read_or_recover(&st.store).needs_index(path, *size, *mtime) {
                 continue;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -400,7 +412,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                     .and_then(|e| e.to_str())
                     .and_then(|e| extract::classify_extension(&e.to_ascii_lowercase()))
                     .unwrap_or("text");
-                if let Err(e) = st.store.write().unwrap().upsert_file_wal(
+                if let Err(e) = write_or_recover(&st.store).upsert_file_wal(
                     &index_path,
                     IndexedFile {
                         path: path.clone(),
@@ -422,7 +434,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                     return;
                 }
                 let vec_res = {
-                    let mut rt = st.runtime.lock().unwrap();
+                    let mut rt = lock_or_recover(&st.runtime);
                     match &item {
                         ExtractedItem::Text { title, text, .. } => rt.embed_document(&cfg, title, text),
                         ExtractedItem::Image { jpeg, fallback_text, .. } => rt
@@ -439,7 +451,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                 }
             }
             if !embedded_chunks.is_empty() {
-                if let Err(e) = st.store.write().unwrap().upsert_file_wal(
+                if let Err(e) = write_or_recover(&st.store).upsert_file_wal(
                     &index_path,
                     IndexedFile {
                         path: path.clone(),
@@ -457,7 +469,7 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
         }
 
         if let Ok(()) = &save_res {
-            let total_files = st.store.read().unwrap().file_count();
+            let total_files = read_or_recover(&st.store).file_count();
             send(&FromPlugin::Say {
                 text: if cfg.is_ru() {
                     format!("Индексация завершена: обновлено {indexed}, всего в индексе {total_files}.")
@@ -487,7 +499,7 @@ fn report_job(id: &str, title: &str, dest: &Path, phase: Phase, done: u64, total
 }
 
 fn finish_job(st: &State, id: &str, title: &str, dest: &Path, ctl: &JobControl, res: Result<(), String>) {
-    st.jobs.lock().unwrap().remove(id);
+    lock_or_recover(&st.jobs).remove(id);
     touch(st);
     match res {
         Ok(()) => report_job(id, title, dest, Phase::Done, 1, 1, "", ""),

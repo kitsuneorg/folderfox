@@ -159,6 +159,14 @@ stdenv.mkDerivation {
 
     mkdir -p $out/bin $out/libexec/folderfox $out/share
     cp -r ${folderfox}/share/. $out/share/
+    chmod -R u+w $out/share
+
+    # Point the installed launchers at the final wrapped binary in $out/bin
+    # (with LD_LIBRARY_PATH and sibling folderfox-preview-worker).
+    substituteInPlace $out/share/dbus-1/services/org.freedesktop.impl.portal.desktop.folderfox.service \
+      --replace-fail 'Exec=/usr/bin/folderfox --portal' "Exec=$out/bin/folderfox --portal"
+    substituteInPlace $out/share/applications/io.github.kitsuneorg.FolderFox.desktop \
+      --replace-fail 'Exec=folderfox %F' "Exec=$out/bin/folderfox %F"
 
     # Keep the real unwrapped binaries together so trusted_worker_path() can
     # resolve folderfox-preview-worker as a trusted sibling of folderfox via

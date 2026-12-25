@@ -204,7 +204,6 @@ pub fn availability(id: &str, ctx: &CommandCtx) -> Availability {
                 Availability::Disabled(REASON_MODULE_OFF)
             }
         }
-        "OpenSpeedTest" => Availability::Hidden,
         "FindDuplicates" => {
             if !ctx.ui.feat_dupes {
                 return Availability::Disabled(REASON_MODULE_OFF);
@@ -470,135 +469,8 @@ pub fn availability(id: &str, ctx: &CommandCtx) -> Availability {
         | "CreateTestData"
         | "OpenDesignGallery" => Availability::Enabled,
 
-        _ => Availability::Enabled,
+        _ => Availability::Hidden,
     }
-}
-
-/// Returns true if `id` is explicitly classified in [`availability`] (used by tests to
-/// guarantee newly added keymap actions never bypass the unified availability table).
-#[cfg(test)]
-pub fn is_classified(id: &str) -> bool {
-    matches!(
-        id,
-        "Open"
-            | "GoUp"
-            | "GoBack"
-            | "GoForward"
-            | "Refresh"
-            | "FocusAddress"
-            | "GoToClipboardPath"
-            | "FocusNextRegion"
-            | "FocusPrevRegion"
-            | "TypePath"
-            | "CopyOrRefresh"
-            | "MoveToOther"
-            | "CopyFiles"
-            | "DuplicateFiles"
-            | "OpenInNewWindow"
-            | "OpenInNewTab"
-            | "CopyPath"
-            | "CopyNames"
-            | "CutFiles"
-            | "PasteFiles"
-            | "Undo"
-            | "Redo"
-            | "Rename"
-            | "BatchRenameOpen"
-            | "NewFolder"
-            | "MoveToNewFolder"
-            | "FindDuplicates"
-            | "CreateArchive"
-            | "ExtractHere"
-            | "ExtractToFolder"
-            | "QuickConvert"
-            | "ShowProperties"
-            | "DeleteToTrash"
-            | "DeletePermanently"
-            | "ContextMenu"
-            | "SelectPrev"
-            | "SelectNext"
-            | "SelectFirst"
-            | "SelectLast"
-            | "SelectPageUp"
-            | "SelectPageDown"
-            | "ExtendPrev"
-            | "ExtendNext"
-            | "ExtendFirst"
-            | "ExtendLast"
-            | "ExtendPageUp"
-            | "ExtendPageDown"
-            | "SelectAll"
-            | "InvertSelection"
-            | "SelectSameExt"
-            | "SelectLeft"
-            | "SelectRight"
-            | "ExtendLeft"
-            | "ExtendRight"
-            | "ZoomIn"
-            | "ZoomOut"
-            | "ZoomReset"
-            | "OpenPalette"
-            | "QuickJumpOpen"
-            | "OpenSemanticSearch"
-            | "OpenTerminal"
-            | "ToggleFolderSizes"
-            | "ComparePanes"
-            | "ClearSelection"
-            | "NewTab"
-            | "NewWindow"
-            | "CloseTab"
-            | "ReopenTab"
-            | "SearchTabs"
-            | "PinTab"
-            | "RenameTab"
-            | "CloseDuplicateTabs"
-            | "SplitHorizontal"
-            | "SplitVertical"
-            | "CloseSplitPane"
-            | "NextTab"
-            | "PrevTab"
-            | "MoveTabToNewWindow"
-            | "ToggleDual"
-            | "SwapPanes"
-            | "SyncOtherPane"
-            | "OpenInOtherPane"
-            | "SwitchSide"
-            | "FocusFilter"
-            | "FocusSearch"
-            | "TogglePreview"
-            | "ToggleHidden"
-            | "OpenSettings"
-            | "PinFolder"
-            | "ToggleFilters"
-            | "ToggleFocusMode"
-            | "ToggleRail"
-            | "OpenQuickCompare"
-            | "CompareFiles"
-            | "OpenSmartCollections"
-            | "OpenCustomActions"
-            | "OpenTimeMachine"
-            | "ToggleFreezeOrder"
-            | "QuickLook"
-            | "OpenDiskUsage"
-            | "OpenDownloads"
-            | "OpenShelf"
-            | "OpenWorkspaces"
-            | "ToggleHopMode"
-            | "AddToShelf"
-            | "OpenTagPicker"
-            | "OpenOrganizer"
-            | "OpenPropChooser"
-            | "OpenGitPanel"
-            | "OpenRecycleBin"
-            | "OpenCloudManager"
-            | "OpenLocalSend"
-            | "OpenSpeedTest"
-            | "RotateImageCw"
-            | "RotateImageCcw"
-            | "ResetUiLayout"
-            | "CreateTestData"
-            | "OpenDesignGallery"
-    )
 }
 
 #[cfg(test)]
@@ -608,13 +480,26 @@ mod tests {
 
     #[test]
     fn every_keymap_action_is_explicitly_classified() {
+        let ctx = CommandCtx::for_location(Location::Local(PathBuf::from("/tmp/folderfox-test")));
         for def in crate::keymap::actions() {
-            assert!(
-                is_classified(def.id),
+            // OpenPalette is intentionally hidden from the palette itself.
+            if def.id == "OpenPalette" {
+                assert_eq!(availability(def.id, &ctx), Availability::Hidden);
+                continue;
+            }
+            assert_ne!(
+                availability(def.id, &ctx),
+                Availability::Hidden,
                 "keymap action `{}` is missing from commands::availability()",
                 def.id
             );
         }
+    }
+
+    #[test]
+    fn unknown_actions_fail_closed_as_hidden() {
+        let ctx = CommandCtx::for_location(Location::Local(PathBuf::from("/tmp/folderfox-test")));
+        assert_eq!(availability("UnknownFutureAction", &ctx), Availability::Hidden);
     }
 
     #[test]

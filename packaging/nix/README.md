@@ -37,30 +37,37 @@ icons, AppStream metadata, and portal/D-Bus helper files.
 
 ## Flake usage
 
+This repository does not ship a root `flake.nix`; consume it as a
+non-flake input (`flake = false`):
+
 ```nix
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    folderfox.url = "github:kitsuneorg/folderfox";
+    folderfox = {
+      url = "github:kitsuneorg/folderfox";
+      flake = false;
+    };
   };
 
   outputs = { self, nixpkgs, folderfox, ... }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
+      folderfoxPkg = pkgs.callPackage "${folderfox}/packaging/nix" { };
     in {
-      packages.${system}.default = pkgs.callPackage ./packaging/nix { };
+      packages.${system}.default = folderfoxPkg;
 
       nixosModules.default = { pkgs, ... }: {
         environment.systemPackages = [
-          (pkgs.callPackage ./packaging/nix { })
+          (pkgs.callPackage "${folderfox}/packaging/nix" { })
         ];
       };
     };
 }
 ```
 
-In a NixOS configuration, install it with:
+In a NixOS configuration (flakes or channels), install it with:
 
 ```nix
 { pkgs, ... }:

@@ -348,7 +348,6 @@ fn is_video_file(path: &Path) -> bool {
 const STREAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The largest video file of an active torrent whose own bytes are already on disk.
-#[allow(dead_code)]
 fn stream_video(status: &Value, dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(u64, PathBuf)> = None;
     for f in status["files"].as_array()? {

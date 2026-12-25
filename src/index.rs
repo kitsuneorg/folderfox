@@ -22,6 +22,25 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::i18n::tr;
 
+/// Resets a process-wide flag to `false` on normal return or panic unwind.
+struct FlagReset(&'static AtomicBool);
+
+impl Drop for FlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 const MAGIC: &[u8; 8] = b"FNRIDX01";
 const VERSION: u32 = 1;
 /// Paths per compressed block (plocate uses 32; bigger blocks pack better
@@ -412,13 +431,15 @@ pub fn start_live_watcher() {
     if WATCHER_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = std::thread::Builder::new().name("folderfox-live-index".into()).spawn(move || {
+    let spawn_reset = FlagReset(&WATCHER_RUNNING);
+    let spawned = std::thread::Builder::new().name("folderfox-live-index".into()).spawn(move || {
+        let _running = FlagReset(&WATCHER_RUNNING);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         use notify::EventKind;
         let (tx, rx) = std::sync::mpsc::channel();
         let Ok(mut watcher) = notify::recommended_watcher(move |res| {
             let _ = tx.send(res);
         }) else {
-            WATCHER_RUNNING.store(false, Ordering::SeqCst);
             return;
         };
         add_watches(&mut watcher);
@@ -500,8 +521,12 @@ pub fn start_live_watcher() {
                 catch_up_offline();
             }
         }
-        WATCHER_RUNNING.store(false, Ordering::SeqCst);
+        }));
     });
+    if spawned.is_ok() {
+        std::mem::forget(spawn_reset);
+    }
+    // Otherwise `spawn_reset` drops here and clears `WATCHER_RUNNING`.
 }
 
 /// How often the journal (Windows) / folder mtimes (Linux) are checked
@@ -1386,24 +1411,34 @@ fn spawn_job(job: impl FnOnce(&AtomicBool) -> Result<(), String> + Send + 'stati
     }
     CANCEL.store(false, Ordering::SeqCst);
     PROGRESS.store(0, Ordering::Relaxed);
-    std::thread::Builder::new()
+    let spawn_reset = FlagReset(&BUILDING);
+    let spawned = std::thread::Builder::new()
         .name("folderfox-index".into())
         .spawn(move || {
-            let result = if CANCEL.load(Ordering::Relaxed) {
-                Err(tr("отменено").into())
-            } else {
-                job(&CANCEL)
-            };
+            let _building = FlagReset(&BUILDING);
+            let result: Result<(), String> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if CANCEL.load(Ordering::Relaxed) {
+                    Err(tr("отменено").to_string())
+                } else {
+                    job(&CANCEL)
+                }
+            }))
+            .unwrap_or_else(|payload| {
+                crate::debug_log!("index build worker panicked: {}", panic_message(payload));
+                Err(tr("Операция прервана из-за внутренней ошибки").to_string())
+            });
             if let Ok(mut e) = LAST_ERROR.lock() {
                 *e = result.err();
             }
-            BUILDING.store(false, Ordering::SeqCst);
-        })
-        .map(|_| ())
-        .map_err(|e| {
-            BUILDING.store(false, Ordering::SeqCst);
-            e.to_string()
-        })
+        });
+    match spawned {
+        Ok(_) => {
+            std::mem::forget(spawn_reset);
+            Ok(())
+        }
+        // Dropping the guard resets `BUILDING` when spawn fails.
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Builds the index from scratch, in the background.

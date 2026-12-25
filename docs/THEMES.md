@@ -55,7 +55,7 @@ same file.
 
 ## User theme files
 
-Put theme files directly in `<config>/FolderFox/themes/`:
+Put theme files directly in `<config>/themes/`:
 
 - Linux: `~/.config/FolderFox/themes/`
 - Windows: `%APPDATA%\FolderFox\themes\`
@@ -124,9 +124,9 @@ theme instead of the v0 format:
 
 ### Import formats
 
-**Import…** in Settings copies a file into `<config>/FolderFox/themes/` and
+**Import…** in Settings copies a file into `<config>/themes/` and
 rescans. **Export theme…** writes the current theme as
-`<config>/FolderFox/themes/<name>.json` (filename-safe name: letters, digits,
+`<config>/themes/<name>.json` (filename-safe name: letters, digits,
 `-`, `_`, spaces kept, others replaced with `_`; exported v1 themes preserve
 `states`/`hover`). Import supports:
 
@@ -151,9 +151,9 @@ catalog or refreshing it), never at startup.
 - Catalog index: `https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/index.json`
 - Default submit endpoint:
   `https://folderfox-theme-submit.kitsuneorg.workers.dev/submit`
-- Environment overrides (must start with `https://` or `http://127.0.0.1`):
+- Environment overrides (must be `https://` with a valid host, or plain `http://` only on exact loopback `127.0.0.1` / `[::1]`; custom catalog theme files must share the catalog origin):
   - `FOLDERFOX_THEME_CATALOG_URL` — index URL (also used for local testing)
-  - `FOLDERFOX_THEME_SUBMIT_URL` — submit endpoint
+  - `FOLDERFOX_THEME_SUBMIT_URL` — submit endpoint (an invalid non-empty value fails closed rather than falling back to the public endpoint)
 - Requests use `User-Agent: FolderFox/<version>`, a 15 s timeout, no redirects
   (`max_redirects = 0`), and bounded reads: 1 MiB for `index.json`, 16 KiB
   for a theme file. The last successfully parsed index is cached at
@@ -198,7 +198,7 @@ Parser rules (`parse_catalog`):
 - 1-click install (`install_theme`) downloads the theme file, verifies the
   SHA-256 of the exact bytes, verifies that the parsed theme's `dark` and
   six `colors` match the index card, then saves it as
-  `<config>/FolderFox/themes/catalog-<id>.json` without overwriting an
+  `<config>/themes/catalog-<id>.json` without overwriting an
   unrelated local theme. If a local theme already has the same `(name, dark)`,
   the catalog copy is renamed `<name> (catalog)`. The user themes scan is
   refreshed afterwards.

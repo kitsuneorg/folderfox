@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 
+use crate::catalog_http::{
+    custom_catalog_file_url_allowed, download_bytes, is_allowed_custom_url, sha256_hex, valid_sha256,
+};
 use crate::i18n::{tr, trf};
 
 pub const DEFAULT_CATALOG_URL: &str =
@@ -54,115 +56,15 @@ struct RawEntry {
     preview: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scheme {
-    Http,
-    Https,
-}
-
-fn parse_port(s: &str) -> Option<u16> {
-    if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let port: u32 = s.parse().ok()?;
-    (1..=65535).contains(&port).then_some(port as u16)
-}
-
-fn valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
-        return false;
-    }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
-}
-
-/// Parses `scheme://host[:port]<path>` structurally. HTTP is accepted only for
-/// exact loopback hosts (`127.0.0.1` or `[::1]`); HTTPS requires a valid host.
-fn parse_origin(url: &str) -> Option<(Scheme, String, Option<u16>, &str)> {
-    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    let (scheme, after) = if let Some(rest) = url.strip_prefix("https://") {
-        (Scheme::Https, rest)
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        (Scheme::Http, rest)
-    } else {
-        return None;
-    };
-    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-    let authority = &after[..end];
-    let path_and_rest = &after[end..];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let (host, port) = if let Some(bracket) = authority.strip_prefix('[') {
-        let close = bracket.find(']')?;
-        let inner = &bracket[..close];
-        if inner.is_empty()
-            || !inner.contains(':')
-            || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
-            return None;
-        }
-        let after_bracket = &bracket[close + 1..];
-        let port = if after_bracket.is_empty() {
-            None
-        } else {
-            let digits = after_bracket.strip_prefix(':')?;
-            Some(parse_port(digits)?)
-        };
-        (format!("[{}]", inner.to_ascii_lowercase()), port)
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return None;
-        }
-        let (host, port) = match authority.split_once(':') {
-            Some((host, digits)) => {
-                if digits.contains(':') {
-                    return None;
-                }
-                (host, Some(parse_port(digits)?))
-            }
-            None => (authority, None),
-        };
-        if !valid_hostname(host) {
-            return None;
-        }
-        (host.to_ascii_lowercase(), port)
-    };
-    if scheme == Scheme::Http && host != "127.0.0.1" && host != "[::1]" {
-        return None;
-    }
-    Some((scheme, host, port, path_and_rest))
-}
-
 fn custom_catalog_url() -> Option<String> {
     std::env::var("FOLDERFOX_ICON_CATALOG_URL")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| parse_origin(s).is_some())
+        .filter(|s| is_allowed_custom_url(s))
 }
 
 fn catalog_url() -> String {
     custom_catalog_url().unwrap_or_else(|| DEFAULT_CATALOG_URL.to_string())
-}
-
-fn valid_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 fn valid_id(id: &str) -> bool {
@@ -189,39 +91,11 @@ fn item_url_allowed(url: &str, custom_catalog: Option<&str>) -> bool {
     let Some(custom) = custom_catalog else {
         return is_allowed_pack_url(url);
     };
-    let Some((custom_scheme, custom_host, custom_port, _)) = parse_origin(custom) else {
-        return false;
-    };
-    let Some((scheme, host, port, rest)) = parse_origin(url) else {
-        return false;
-    };
-    if scheme != custom_scheme || host != custom_host || port != custom_port {
-        return false;
-    }
-    if !rest.starts_with('/')
-        || !rest.ends_with(".zip")
-        || rest.contains("..")
-        || rest.contains('\\')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return false;
-    }
-    rest.rsplit('/').next().is_some_and(|name| name.len() > ".zip".len())
+    custom_catalog_file_url_allowed(url, custom, ".zip")
 }
 
 fn cache_path() -> Option<PathBuf> {
     crate::util::config_dir().map(|d| d.join("icon-catalog-cache.json"))
-}
-
-fn agent() -> ureq::Agent {
-    crate::util::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .max_redirects(0)
-        .build()
-        .into()
 }
 
 /// Parses `index.json` into validated catalog entries, skipping malformed or duplicate items.
@@ -276,28 +150,10 @@ pub fn load_cached() -> Option<Vec<CatalogIconPack>> {
     parse_catalog(&text).ok()
 }
 
-fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut resp = agent()
-        .get(url)
-        .header("User-Agent", &format!("FolderFox/{}", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(max_bytes + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
-    if out.len() as u64 > max_bytes {
-        return Err(tr("ответ превышает допустимый размер").into());
-    }
-    Ok(out)
-}
-
 /// Fetches the latest community icon catalog and updates the local cache.
 pub fn fetch_catalog() -> Result<Vec<CatalogIconPack>, String> {
     let url = catalog_url();
-    let bytes = download_bytes(&url, MAX_INDEX_BYTES)?;
+    let bytes = download_bytes(&url, MAX_INDEX_BYTES, TIMEOUT)?;
     let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
     let packs = parse_catalog(&text)?;
     if let Some(path) = cache_path() {
@@ -594,7 +450,7 @@ pub fn install_pack(entry: &CatalogIconPack) -> Result<String, String> {
     if !item_url_allowed(&entry.url, custom.as_deref()) {
         return Err(tr("ссылка набора иконок вне официального каталога").into());
     }
-    let bytes = download_bytes(&entry.url, MAX_PACK_BYTES)?;
+    let bytes = download_bytes(&entry.url, MAX_PACK_BYTES, TIMEOUT)?;
     verify_sha256(&bytes, &entry.sha256)?;
     let files = extract_icon_files(&bytes)?;
     let base = crate::icon_theme::icons_dir().ok_or_else(|| tr("нет папки настроек").to_string())?;
@@ -606,6 +462,7 @@ pub fn install_pack(entry: &CatalogIconPack) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog_http::{Scheme, parse_origin, sha256_hex};
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -106,7 +106,7 @@ impl CopiedFile {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(unix)]
     pub fn from_link(path: PathBuf, target: PathBuf) -> Self {
         Self {
             path,
@@ -251,27 +251,42 @@ static WORKER: OnceLock<mpsc::Sender<HistoryJob>> = OnceLock::new();
 fn worker_tx() -> &'static mpsc::Sender<HistoryJob> {
     WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<HistoryJob>();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("folderfox-history".into())
             .spawn(move || {
                 while let Ok((is_redo, win_id, reply)) = rx.recv() {
                     let _activity = crate::ops::acquire_activity();
-                    let res = if is_redo {
-                        redo_for_window(win_id)
-                    } else {
-                        undo_for_window(win_id)
-                    };
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if is_redo {
+                            redo_for_window(win_id)
+                        } else {
+                            undo_for_window(win_id)
+                        }
+                    }))
+                    .unwrap_or_else(|payload| {
+                        crate::debug_log!("history worker panicked: {}", panic_message(payload));
+                        Err(tr("Операция прервана из-за внутренней ошибки").to_string())
+                    });
                     let _ = reply.send(res);
                 }
             });
+        if let Err(e) = spawned {
+            // The receiver is dropped with the failed closure, so enqueueing
+            // fails cleanly into the unavailable-queue fallback.
+            crate::debug_log!("history worker spawn failed: {e}");
+        }
         tx
     })
 }
 
-/// Enqueues an undo operation for any window (tests/legacy callers).
-#[allow(dead_code)]
-pub fn dispatch_undo() -> mpsc::Receiver<Result<UndoResult, String>> {
-    dispatch_undo_for_window(0)
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 /// Enqueues an undo operation scoped to `window_id` so Ctrl+Z in Window B
@@ -284,12 +299,6 @@ pub fn dispatch_undo_for_window(window_id: u64) -> mpsc::Receiver<Result<UndoRes
         return fb_rx;
     }
     reply_rx
-}
-
-/// Enqueues a redo operation for any window (tests/legacy callers).
-#[allow(dead_code)]
-pub fn dispatch_redo() -> mpsc::Receiver<Result<UndoResult, String>> {
-    dispatch_redo_for_window(0)
 }
 
 /// Enqueues a redo operation scoped to `window_id`.
@@ -644,19 +653,40 @@ pub fn undo_snapshot() -> Vec<UndoEntry> {
         .collect()
 }
 
-#[allow(dead_code)]
-pub fn can_undo() -> bool {
-    !STACKS.lock().unwrap_or_else(|e| e.into_inner()).undo.is_empty()
-}
-
-#[allow(dead_code)]
-pub fn can_redo() -> bool {
-    !STACKS.lock().unwrap_or_else(|e| e.into_inner()).redo.is_empty()
-}
-
 #[cfg(test)]
 pub fn undo() -> Result<UndoResult, String> {
     undo_for_window(0)
+}
+
+/// RAII guard ensuring `Stacks::in_flight` and `in_flight_replaced` are always
+/// cleaned up even if `apply_inverse_entry` panics during unwind.
+struct InFlightGuard {
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn new() -> Self {
+        Self { active: true }
+    }
+
+    fn finish(mut self, s: &mut Stacks) -> Vec<PathBuf> {
+        self.active = false;
+        let replaced = std::mem::take(&mut s.in_flight_replaced);
+        s.in_flight = s.in_flight.saturating_sub(1);
+        replaced
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.in_flight = s.in_flight.saturating_sub(1);
+            if s.in_flight == 0 {
+                s.in_flight_replaced.clear();
+            }
+        }
+    }
 }
 
 pub fn undo_for_window(window_id: u64) -> Result<UndoResult, String> {
@@ -675,23 +705,19 @@ pub fn undo_for_window(window_id: u64) -> Result<UndoResult, String> {
         s.in_flight += 1;
         (e, s.record_gen, win_gen)
     };
+    let in_flight_guard = InFlightGuard::new();
     let entry_id = scoped.id;
     let owner_win = scoped.window_id;
     let entry = scoped.entry;
     let mut fixed = None;
     // Consume this marker exactly once. Retrying cannot restore an overwritten file.
     if let UndoEntry::Partial { reversible: None, replacements } = &entry {
-        let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-        s.in_flight = s.in_flight.saturating_sub(1);
-        if s.in_flight == 0 {
-            s.in_flight_replaced.clear();
-        }
+        drop(in_flight_guard);
         return Err(trf("Замены нельзя отменить ({}). Файлы оставлены в назначении.", &[replacements]));
     }
     let outcome = apply_inverse_entry(entry_id, &entry, false, &mut fixed);
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-    let replaced_during = std::mem::take(&mut s.in_flight_replaced);
-    s.in_flight = s.in_flight.saturating_sub(1);
+    let replaced_during = in_flight_guard.finish(&mut s);
     match outcome {
         Ok((inv, res)) => {
             if let Some(inv) = inv
@@ -740,14 +766,14 @@ pub fn redo_for_window(window_id: u64) -> Result<UndoResult, String> {
         s.in_flight += 1;
         (e, s.record_gen, win_gen)
     };
+    let in_flight_guard = InFlightGuard::new();
     let entry_id = scoped.id;
     let owner_win = scoped.window_id;
     let entry = scoped.entry;
     let mut fixed = None;
     let outcome = apply_inverse_entry(entry_id, &entry, true, &mut fixed);
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-    let replaced_during = std::mem::take(&mut s.in_flight_replaced);
-    s.in_flight = s.in_flight.saturating_sub(1);
+    let replaced_during = in_flight_guard.finish(&mut s);
     match outcome {
         Ok((inv, res)) => {
             if let Some(inv) = inv
@@ -1522,8 +1548,8 @@ mod tests {
         assert_eq!(std::fs::read(&a).unwrap(), b"payload");
 
         // Now verify FIFO dispatch: redo -> redo returns to C deterministically.
-        let r1 = dispatch_redo();
-        let r2 = dispatch_redo();
+        let r1 = dispatch_redo_for_window(0);
+        let r2 = dispatch_redo_for_window(0);
         assert!(r1.recv().unwrap().is_ok());
         assert!(r2.recv().unwrap().is_ok());
         assert!(c.exists() && !a.exists() && !b.exists());

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use suppaftp::list::File as FtpFile;
 use suppaftp::types::FileType;
-use suppaftp::{FtpStream, RustlsConnector, RustlsFtpStream, rustls};
+use suppaftp::{FtpError, FtpStream, RustlsConnector, RustlsFtpStream, Status, rustls};
 
 use crate::{CANCELLED, CloudProfile, Progress, ProgressReader, RemoteEntry, copy_with};
 
@@ -312,9 +312,205 @@ fn join_rel(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameErrKind {
+    /// Server accepted `RNFR <from>` (350) and then cleanly refused `RNTO <to>`
+    /// with a file-action code (550/553/450) — may be an existing target when
+    /// RNTO does not overwrite.
+    RefusedTarget,
+    /// Server cleanly rejected `RNFR <from>` or `RNTO <to>` with a non-target
+    /// error; no rename took place.
+    ServerRejected,
+    /// Transport/timeout/protocol error: the server's state is uncertain.
+    Uncertain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenameErr {
+    kind: RenameErrKind,
+    msg: String,
+}
+
+impl RenameErr {
+    fn from_rnfr(e: FtpError) -> Self {
+        let kind = match &e {
+            FtpError::UnexpectedResponse(_) => RenameErrKind::ServerRejected,
+            _ => RenameErrKind::Uncertain,
+        };
+        Self { kind, msg: e.to_string() }
+    }
+
+    fn from_rnto(e: FtpError) -> Self {
+        let kind = match &e {
+            FtpError::UnexpectedResponse(resp) => match resp.status {
+                Status::FileUnavailable | Status::BadFilename | Status::RequestFileActionIgnored => {
+                    RenameErrKind::RefusedTarget
+                }
+                _ => RenameErrKind::ServerRejected,
+            },
+            _ => RenameErrKind::Uncertain,
+        };
+        Self { kind, msg: e.to_string() }
+    }
+}
+
+impl std::fmt::Display for RenameErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+trait OverwriteOps {
+    fn rename_file(&mut self, from: &str, to: &str) -> Result<(), RenameErr>;
+    fn remove_file(&mut self, path: &str) -> Result<(), String>;
+    /// Confirms that both `temp` and `remote` currently exist on the server
+    /// before moving `remote` aside to `backup`.
+    fn can_swap_existing(&mut self, temp: &str, remote: &str) -> bool;
+}
+
+fn ftp_exists_via_size(res: Result<usize, FtpError>) -> Option<bool> {
+    match res {
+        Ok(_) => Some(true),
+        Err(FtpError::UnexpectedResponse(resp)) if matches!(resp.status.code(), 500 | 502 | 504) => None,
+        Err(_) => Some(false),
+    }
+}
+
+macro_rules! impl_overwrite_ops {
+    ($stream:ty) => {
+        impl OverwriteOps for $stream {
+            fn rename_file(&mut self, from: &str, to: &str) -> Result<(), RenameErr> {
+                // Send RNFR and RNTO separately so a 550 rejection on the source
+                // (`RNFR`) is never mistaken for an existing-target refusal on `RNTO`.
+                self.custom_command(format!("RNFR {from}"), &[Status::RequestFilePending])
+                    .map_err(RenameErr::from_rnfr)?;
+                self.custom_command(
+                    format!("RNTO {to}"),
+                    &[Status::RequestedFileActionOk, Status::CommandOk],
+                )
+                .map_err(RenameErr::from_rnto)?;
+                Ok(())
+            }
+            fn remove_file(&mut self, path: &str) -> Result<(), String> {
+                self.rm(path).map_err(|e| e.to_string())
+            }
+            fn can_swap_existing(&mut self, temp: &str, remote: &str) -> bool {
+                match (ftp_exists_via_size(self.size(temp)), ftp_exists_via_size(self.size(remote))) {
+                    (Some(t), Some(r)) => t && r,
+                    // Server does not implement SIZE: fall back to listing the parent folder.
+                    _ => {
+                        let (dir, remote_name) = match remote.rsplit_once('/') {
+                            Some((d, n)) => (if d.is_empty() { "/" } else { d }, n),
+                            None => ("", remote),
+                        };
+                        let temp_name = temp.rsplit_once('/').map_or(temp, |(_, n)| n);
+                        let Ok(lines) = self.list(if dir.is_empty() { None } else { Some(dir) }) else {
+                            return false;
+                        };
+                        ftp_list_check_taken(&lines, temp_name, None).unwrap_or(false)
+                            && ftp_list_check_taken(&lines, remote_name, None).unwrap_or(false)
+                    }
+                }
+            }
+        }
+    };
+}
+
+impl_overwrite_ops!(FtpStream);
+impl_overwrite_ops!(RustlsFtpStream);
+
+fn rename_failed_message(temp: &str, e: impl std::fmt::Display) -> String {
+    format!("FTP: загружено как {temp}, переименовать не удалось: {e}")
+}
+
+const FTP_ROLLBACK_INCOMPLETE: &str = "FTP: замена не завершена";
+
+fn rollback_incomplete_message(
+    remote: &str,
+    temp: &str,
+    backup: &str,
+    rename_err: impl std::fmt::Display,
+    restore_err: impl std::fmt::Display,
+) -> String {
+    format!(
+        "{FTP_ROLLBACK_INCOMPLETE}: переименовать {temp} в {remote} не удалось ({rename_err}); вернуть прежний файл из {backup} не удалось ({restore_err}); старая версия осталась в {backup}, новая — в {temp}"
+    )
+}
+
+fn backup_move_uncertain_message(
+    remote: &str,
+    temp: &str,
+    backup: &str,
+    move_err: impl std::fmt::Display,
+) -> String {
+    format!(
+        "{FTP_ROLLBACK_INCOMPLETE}: состояние прежнего файла {remote} неизвестно после сбоя переноса в {backup} ({move_err}); проверьте {backup} и {temp}"
+    )
+}
+
+fn is_rollback_incomplete_error(e: &str) -> bool {
+    e.starts_with(FTP_ROLLBACK_INCOMPLETE)
+}
+
+/// Replaces `remote` with `temp` without ever deleting the old file first.
+/// Direct `RNTO` is tried first; only when the server explicitly refuses the
+/// existing target (and both `temp` and `remote` are confirmed present) is the
+/// old file moved to `backup`, swapped, and restored on failure.
+fn overwrite_swap(
+    ops: &mut impl OverwriteOps,
+    remote: &str,
+    temp: &str,
+    backup: &str,
+) -> Result<(), String> {
+    match ops.rename_file(temp, remote) {
+        Ok(()) => return Ok(()),
+        Err(first_err) => {
+            if first_err.kind != RenameErrKind::RefusedTarget || !ops.can_swap_existing(temp, remote) {
+                return Err(rename_failed_message(temp, first_err));
+            }
+            if let Err(move_err) = ops.rename_file(remote, backup) {
+                if move_err.kind == RenameErrKind::Uncertain {
+                    return Err(backup_move_uncertain_message(remote, temp, backup, move_err));
+                }
+                return Err(format!(
+                    "{}; отложить прежний файл {remote} как {backup} не удалось: {move_err}",
+                    rename_failed_message(temp, first_err)
+                ));
+            }
+        }
+    }
+    match ops.rename_file(temp, remote) {
+        Ok(()) => {
+            let _ = ops.remove_file(backup);
+            Ok(())
+        }
+        Err(second_err) => match ops.rename_file(backup, remote) {
+            Ok(()) => Err(rename_failed_message(temp, second_err)),
+            Err(restore_err) => Err(rollback_incomplete_message(remote, temp, backup, second_err, restore_err)),
+        },
+    }
+}
+
+fn finalize_put_result(res: Result<(), String>, cancelled: bool) -> Result<(), String> {
+    match res {
+        Err(e) if cancelled && !is_rollback_incomplete_error(&e) => Err(CANCELLED.into()),
+        other => other,
+    }
+}
+
+fn unique_remote_sibling(p: &CloudProfile, remote_dir: &str, remote: &str, ext: &str) -> String {
+    loop {
+        let cand = remote_full(p, &join_rel(remote_dir, &format!(".folderfox-{}.{ext}", crate::unique_temp_token())));
+        if cand != remote {
+            return cand;
+        }
+    }
+}
+
 /// Uploads under a temporary name and renames it into place, so a failed or
 /// cancelled upload never damages an existing file. With `overwrite` the old
-/// file is removed only after the new one is complete.
+/// file is moved aside only if replacing it in place is refused, and restored
+/// if the replacement fails.
 pub fn put(
     p: &CloudProfile,
     src: &Path,
@@ -328,38 +524,44 @@ pub fn put(
     }
     let mut ftp = acquire(p)?;
     let remote = remote_full(p, &join_rel(remote_dir, name));
-    let temp = remote_full(p, &join_rel(remote_dir, &format!(".folderfox-{}-{}.part", std::process::id(), crate::next_seq())));
+    let temp = unique_remote_sibling(p, remote_dir, &remote, "part");
+    let backup = unique_remote_sibling(p, remote_dir, &remote, "bak");
     let file = std::fs::File::open(src).map_err(|e| e.to_string())?;
     let mut reader = ProgressReader::new(file, progress);
     let res = on_conn!(&mut ftp, c => {
-        let r = (|| {
-            c.put_file(&temp, &mut reader).map_err(|e| format!("FTP STOR error: {e}"))?;
-            if overwrite {
-                let _ = c.rm(&remote);
-            } else {
-                // RNTO replaces on many servers: check the target is free right
-                // before the rename, so the temporary upload never shadows a
-                // file that appeared while it was uploading.
-                let dir = remote_full(p, remote_dir);
-                let lines = c.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}"))?;
-                let taken = ftp_list_check_taken(&lines, name, None)?;
-                if taken {
-                    let _ = c.rm(&temp);
-                    return Err(format!("FTP: «{name}» уже существует"));
+        match c.put_file(&temp, &mut reader).map_err(|e| format!("FTP STOR error: {e}")) {
+            Err(e) => {
+                // The connection may be dead or the upload failed before the
+                // rename: this is best effort.
+                let _ = c.rm(&temp);
+                Err(e)
+            }
+            Ok(_) => {
+                if overwrite {
+                    overwrite_swap(&mut *c, &remote, &temp, &backup)
+                } else {
+                    let checked = (|| {
+                        // RNTO replaces on many servers: check the target is free right
+                        // before the rename, so the temporary upload never shadows a
+                        // file that appeared while it was uploading.
+                        let dir = remote_full(p, remote_dir);
+                        let lines = c.list(Some(&dir)).map_err(|e| format!("FTP LIST error: {e}"))?;
+                        let taken = ftp_list_check_taken(&lines, name, None)?;
+                        if taken {
+                            let _ = c.rm(&temp);
+                            return Err(format!("FTP: «{name}» уже существует"));
+                        }
+                        c.rename(&temp, &remote).map_err(|e| rename_failed_message(&temp, e))
+                    })();
+                    if matches!(&checked, Err(e) if e.starts_with("FTP LIST")) {
+                        let _ = c.rm(&temp);
+                    }
+                    checked
                 }
             }
-            c.rename(&temp, &remote).map_err(|e| format!("FTP: загружено как {temp}, переименовать не удалось: {e}"))
-        })();
-        if matches!(&r, Err(e) if e.starts_with("FTP STOR") || e.starts_with("FTP LIST")) {
-            // The connection may be dead or the upload failed before the rename:
-            // this is best effort.
-            let _ = c.rm(&temp);
         }
-        r
     });
-    if res.is_err() && progress.cancelled() {
-        return Err(CANCELLED.into());
-    }
+    let res = finalize_put_result(res, progress.cancelled());
     if res.is_ok() {
         release(p, ftp);
     }
@@ -562,5 +764,168 @@ mod tests {
         assert!(!ftp_list_check_taken(&["total 3".into()], "x", None).unwrap());
         // A line that cannot be parsed must fail closed, never look empty.
         assert!(ftp_list_check_taken(&["type=bogus; x".into()], "x", None).is_err());
+    }
+
+    struct FakeFtp {
+        calls: Vec<String>,
+        rename_results: std::collections::VecDeque<Result<(), RenameErr>>,
+        rm_results: std::collections::VecDeque<Result<(), String>>,
+        can_swap: bool,
+    }
+
+    impl FakeFtp {
+        fn new(rename_results: impl IntoIterator<Item = Result<(), RenameErr>>) -> Self {
+            Self {
+                calls: Vec::new(),
+                rename_results: rename_results.into_iter().collect(),
+                rm_results: std::collections::VecDeque::new(),
+                can_swap: true,
+            }
+        }
+    }
+
+    impl OverwriteOps for FakeFtp {
+        fn rename_file(&mut self, from: &str, to: &str) -> Result<(), RenameErr> {
+            self.calls.push(format!("rename {from} -> {to}"));
+            self.rename_results.pop_front().unwrap_or(Ok(()))
+        }
+        fn remove_file(&mut self, path: &str) -> Result<(), String> {
+            self.calls.push(format!("rm {path}"));
+            self.rm_results.pop_front().unwrap_or(Ok(()))
+        }
+        fn can_swap_existing(&mut self, _temp: &str, _remote: &str) -> bool {
+            self.calls.push("verify".into());
+            self.can_swap
+        }
+    }
+
+    fn refused(msg: &str) -> Result<(), RenameErr> {
+        Err(RenameErr { kind: RenameErrKind::RefusedTarget, msg: msg.to_string() })
+    }
+
+    fn rejected(msg: &str) -> Result<(), RenameErr> {
+        Err(RenameErr { kind: RenameErrKind::ServerRejected, msg: msg.to_string() })
+    }
+
+    fn uncertain(msg: &str) -> Result<(), RenameErr> {
+        Err(RenameErr { kind: RenameErrKind::Uncertain, msg: msg.to_string() })
+    }
+
+    #[test]
+    fn overwrite_direct_rename_does_not_touch_backup() {
+        let mut ftp = FakeFtp::new([Ok(())]);
+        assert_eq!(overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b"), Ok(()));
+        assert_eq!(ftp.calls, ["rename /r/.t -> /r/f"]);
+    }
+
+    #[test]
+    fn overwrite_transport_or_missing_preconditions_never_move_original() {
+        // RNFR rejection (e.g. 550 on temp source) is classified as ServerRejected
+        // and must never move the original file to backup.
+        let rnfr_550 = RenameErr::from_rnfr(FtpError::UnexpectedResponse(suppaftp::types::Response::new(
+            Status::FileUnavailable,
+            b"550 temp not readable".to_vec(),
+        )));
+        assert_eq!(rnfr_550.kind, RenameErrKind::ServerRejected);
+        let mut ftp = FakeFtp::new([Err(rnfr_550)]);
+        let err = overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b").unwrap_err();
+        assert!(err.contains("550"), "{err}");
+        assert_eq!(ftp.calls, ["rename /r/.t -> /r/f"]);
+
+        // RNTO 550 is classified as RefusedTarget.
+        let rnto_550 = RenameErr::from_rnto(FtpError::UnexpectedResponse(suppaftp::types::Response::new(
+            Status::FileUnavailable,
+            b"550 target exists".to_vec(),
+        )));
+        assert_eq!(rnto_550.kind, RenameErrKind::RefusedTarget);
+
+        let mut ftp = FakeFtp::new([uncertain("connection reset")]);
+        let err = overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b").unwrap_err();
+        assert!(err.contains("connection reset"), "{err}");
+        assert_eq!(ftp.calls, ["rename /r/.t -> /r/f"]);
+
+        let mut ftp = FakeFtp::new([refused("550 temp missing")]);
+        ftp.can_swap = false;
+        let err = overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b").unwrap_err();
+        assert!(err.contains("550 temp missing"), "{err}");
+        assert_eq!(ftp.calls, ["rename /r/.t -> /r/f", "verify"]);
+    }
+
+    #[test]
+    fn overwrite_falls_back_to_backup_then_swaps_and_removes_backup() {
+        let mut ftp = FakeFtp::new([refused("exists"), Ok(()), Ok(())]);
+        ftp.rm_results.push_back(Err("busy".into()));
+        assert_eq!(overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b"), Ok(()));
+        assert_eq!(
+            ftp.calls,
+            [
+                "rename /r/.t -> /r/f",
+                "verify",
+                "rename /r/f -> /r/.b",
+                "rename /r/.t -> /r/f",
+                "rm /r/.b",
+            ]
+        );
+    }
+
+    #[test]
+    fn overwrite_backup_move_failure_keeps_old_file_and_flags_uncertain_transport() {
+        let mut ftp = FakeFtp::new([refused("no replace"), rejected("550 denied")]);
+        let err = overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b").unwrap_err();
+        assert!(err.contains("/r/.t"), "{err}");
+        assert!(err.contains("no replace"), "{err}");
+        assert!(!is_rollback_incomplete_error(&err));
+        assert_eq!(ftp.calls, ["rename /r/.t -> /r/f", "verify", "rename /r/f -> /r/.b"]);
+
+        // An uncertain transport failure while moving original -> backup must
+        // name the backup path and survive cancellation.
+        let mut ftp = FakeFtp::new([refused("exists"), uncertain("eof")]);
+        let err = overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b").unwrap_err();
+        assert!(is_rollback_incomplete_error(&err), "{err}");
+        assert!(err.contains("/r/.b") && err.contains("/r/.t"), "{err}");
+        assert!(is_rollback_incomplete_error(&finalize_put_result(Err(err), true).unwrap_err()));
+    }
+
+    #[test]
+    fn overwrite_swap_failure_restores_old_file() {
+        let mut ftp = FakeFtp::new([refused("exists"), Ok(()), rejected("disk full"), Ok(())]);
+        let err = overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b").unwrap_err();
+        assert!(err.contains("/r/.t"), "{err}");
+        assert!(err.contains("disk full"), "{err}");
+        assert!(!is_rollback_incomplete_error(&err));
+        assert_eq!(
+            ftp.calls,
+            [
+                "rename /r/.t -> /r/f",
+                "verify",
+                "rename /r/f -> /r/.b",
+                "rename /r/.t -> /r/f",
+                "rename /r/.b -> /r/f",
+            ]
+        );
+    }
+
+    #[test]
+    fn overwrite_incomplete_rollback_names_backup_and_survives_cancellation() {
+        let mut ftp = FakeFtp::new([
+            refused("exists"),
+            Ok(()),
+            rejected("disk full"),
+            uncertain("restore failed"),
+        ]);
+        let err = overwrite_swap(&mut ftp, "/r/f", "/r/.t", "/r/.b").unwrap_err();
+        assert!(is_rollback_incomplete_error(&err));
+        assert!(err.contains("/r/.b"), "{err}");
+        assert!(err.contains("/r/.t"), "{err}");
+        assert!(err.contains("disk full") && err.contains("restore failed"), "{err}");
+        // Cancellation must not hide that the old file was left as the backup.
+        let kept = finalize_put_result(Err(err), true).unwrap_err();
+        assert!(is_rollback_incomplete_error(&kept));
+        assert!(kept.contains("/r/.b") && kept.contains("/r/.t"), "{kept}");
+        assert_eq!(
+            finalize_put_result(Err("FTP: сбой".into()), true),
+            Err(CANCELLED.to_string())
+        );
+        assert_eq!(finalize_put_result(Err("FTP: сбой".into()), false), Err("FTP: сбой".to_string()));
     }
 }

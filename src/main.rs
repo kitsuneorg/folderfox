@@ -22,6 +22,7 @@ mod trash;
 mod clipboard_serve;
 mod api;
 mod apps;
+mod catalog_http;
 mod cloud_ui;
 mod cloud_vfs;
 #[cfg(feature = "dev")]

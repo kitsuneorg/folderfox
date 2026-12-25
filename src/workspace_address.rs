@@ -163,6 +163,16 @@ fn parse_file_uri(rest: &str) -> Option<PathBuf> {
 }
 
 fn is_navigable_uri(text: &str) -> bool {
+    // Virtual pages, GVfs/network URIs (`smb://`, `dav://`, `mtp://`,
+    // `onedrive://`, `network:///`, `trash:///`, etc.) and `folderfox:home`
+    // are all classified without filesystem I/O by `Location::parse`.
+    if !matches!(
+        crate::location::Location::parse(Path::new(text)),
+        crate::location::Location::Local(_)
+    ) {
+        return true;
+    }
+    // Cloud-dialog schemes accepted before an account exists.
     const SCHEMES: &[&str] = &[
         "cloud://",
         "sftp://",
@@ -173,16 +183,9 @@ fn is_navigable_uri(text: &str) -> bool {
         "s3://",
         "immich://",
         "cloudreve://",
-        "smb://",
-        "dav://",
-        "davs://",
-        "afp://",
-        "nfs://",
     ];
     let lower = text.to_ascii_lowercase();
-    SCHEMES
-        .iter()
-        .any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
+    SCHEMES.iter().any(|scheme| lower.starts_with(scheme) && lower.len() > scheme.len())
 }
 
 /// True when an address-bar entry is a filename wildcard mask (`*.jpg`,
@@ -326,17 +329,12 @@ impl Workspace {
                 // 3. Environment variables in a path (%USERPROFILE%, %TEMP%),
                 // never inside URIs (cloud://, trash:///, disk:/// and other schemes).
                 let expanded = if is_uri_input(&raw) { raw.clone() } else { expand_env_vars(&raw) };
-                // Virtual URIs resolve immediately without filesystem I/O.
+                // Virtual URIs (`folderfox:home`, `trash:///`, `shell`, cloud,
+                // GVfs, embedded pages) resolve immediately without filesystem I/O.
                 let path = expand_home(&expanded);
-                if matches!(
+                if !matches!(
                     crate::location::Location::parse(&path),
-                    crate::location::Location::Trash
-                        | crate::location::Location::Recent
-                        | crate::location::Location::DiskUsage(_)
-                        | crate::location::Location::Downloads
-                        | crate::location::Location::Git(_)
-                        | crate::location::Location::Gvfs { .. }
-                        | crate::location::Location::Cloud { .. }
+                    crate::location::Location::Local(_)
                 ) {
                     self.address_editing = false;
                     self.navigate(path, window, cx);
@@ -587,17 +585,11 @@ impl Workspace {
             window.push_notification(tr("В буфере обмена нет пути"), cx);
             return;
         };
-        // Virtual folders, cloud locations and GVfs URIs resolve themselves;
-        // opening them works like the address bar's URI branch.
-        if matches!(
+        // Virtual folders, Home, Shell paths, cloud locations and GVfs URIs
+        // resolve themselves; opening them works like the address bar's URI branch.
+        if !matches!(
             crate::location::Location::parse(&path),
-            crate::location::Location::Trash
-                | crate::location::Location::Recent
-                | crate::location::Location::DiskUsage(_)
-                | crate::location::Location::Downloads
-                | crate::location::Location::Git(_)
-                | crate::location::Location::Gvfs { .. }
-                | crate::location::Location::Cloud { .. }
+            crate::location::Location::Local(_)
         ) {
             #[cfg(windows)]
             {
@@ -885,4 +877,41 @@ fn complete_path(text: &str) -> Vec<PathBuf> {
         .take(SUGGEST_MAX)
         .map(|e| dir.join(&e.name))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use std::path::PathBuf;
+
+    #[test]
+    fn clipboard_accepts_virtual_and_network_uris() {
+        for uri in [
+            "trash:///",
+            "recent:///",
+            "disk:///",
+            "disk:///home/me",
+            "downloads:///",
+            "git:///",
+            "network:///",
+            "folderfox:home",
+            "mtp://device",
+            "mtp://",
+            "onedrive://account",
+            "smb://nas/share",
+            "dav://host/dir",
+            "davs://host/dir",
+            "afp://host/share",
+            "nfs://host/export",
+            "gphoto2://camera",
+        ] {
+            assert_eq!(parse_clipboard_path(uri), Some(PathBuf::from(uri)), "{uri}");
+            assert!(is_full_path_paste(uri), "{uri}");
+        }
+        for plain in ["hello world", "src/main.rs", "https://example.com/x", "foo: bar"] {
+            assert_eq!(parse_clipboard_path(plain), None, "{plain:?}");
+            assert!(!is_full_path_paste(plain), "{plain:?}");
+        }
+    }
 }

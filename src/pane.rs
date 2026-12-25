@@ -2086,40 +2086,6 @@ impl FilePane {
         }
     }
 
-    /// Deletes for the disk analyzer; `then` runs after a move to the bin.
-    #[allow(dead_code)]
-    pub fn delete_paths(
-        &mut self,
-        paths: Vec<PathBuf>,
-        forever: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        then: impl Fn(&mut App) + 'static,
-    ) {
-        if forever {
-            self.delete_forever(paths, window, cx);
-            return;
-        }
-        let pane = cx.entity().downgrade();
-        let then = std::rc::Rc::new(then);
-        confirm_bulk(FileOp::Recycle, paths.len(), None, window, cx, move |window, cx| {
-            let (paths, then) = (paths.clone(), then.clone());
-            let _ = pane.update(cx, |_, cx| {
-                let win_id = window.window_handle().window_id().as_u64();
-                let outcome = ops::run_for_window(win_id, FileOp::Recycle, paths.clone(), None);
-                cx.spawn_in(window, async move |_, cx| match outcome.await {
-                    Ok(Ok(())) => drop(cx.update(|_, cx| then(cx))),
-                    Ok(Err(e)) => {
-                        let e = with_holders(e, paths, cx).await;
-                        let _ = cx.update(|window, cx| window.push_notification(crate::i18n::say(&e), cx));
-                    }
-                    Err(_) => {}
-                })
-                .detach();
-            });
-        });
-    }
-
     /// Drops an active inline rename (e.g. folder changed or item vanished) and
     /// returns focus to the pane if the inline input was holding focus.
     fn drop_inline_rename(&mut self, cx: &mut Context<Self>) {

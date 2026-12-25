@@ -926,7 +926,6 @@ PIN (если требуется)	PIN (falls erforderlich)
 Не удалось выполнить «{}»: {}	Fehler beim Ausführen von „{}“: {}
 Открыть Полку	Regal öffnen
 Облачные диски	Cloud-Laufwerke
-Инструменты	Tools
 Облака и FTP	Clouds & FTP
 LocalSend (LAN)	LocalSend (LAN)
 Кто держит файл	Gesperrt von
@@ -1036,7 +1035,6 @@ LocalSend — передача файлов по сети (Ctrl+Shift+L)	LocalSe
 Анализ диска	Festplattenanalyse
 Полка	Regal
 Автоорганизатор	Organizer
-Тест скорости	Geschwindigkeitstest
 Таблица	Tabelle
 Плитка	Kacheln
 Репозиторий	Repository
@@ -1081,7 +1079,6 @@ LocalSend — передача файлов по сети (Ctrl+Shift+L)	LocalSe
 Индикатор ветки Git в строке состояния	Git-Zweig-Abzeichen in der Statusleiste
 Видимость модулей и кнопок	Sichtbarkeit von Modulen & Schaltflächen
 Терминал	Terminal
-Колонки свойств	Eigenschaftsspalten
 Корзина в боковой панели	Papierkorb in der Seitenleiste
 Фоновый режим	Hintergrundmodus
 Диагностика	Diagnose
@@ -2369,7 +2366,6 @@ xdg-open завершился с кодом {}	xdg-open wurde mit Code {} beende
 Удалить ветку	Zweig löschen
 Убрать с полки	Aus Regal entfernen
 Откройте две разные папки в двухпанельном режиме для сравнения	Öffnen Sie zum Vergleichen zwei verschiedene Ordner im Dual-Pane-Modus
-Палитра команд ({})	Befehlspalette ({})
 Терракотовый	Terrakotta
 Убрать из индекса	Nicht bereitstellen
 Откатить изменения	Änderungen verwerfen
@@ -2436,10 +2432,7 @@ xdg-open завершился с кодом {}	xdg-open wurde mit Code {} beende
 Конвертация без потерь качества	Verlustfreie Konvertierung
 {} файлов → *.{}	{} Dateien → *.{}
 {} файлов	{} Dateien
-Формат	Format
 Результат	Ausgabe
-Папка: {}	Ordner: {}
-Конвертировать	Konvertieren
 Параметры…	Optionen…
 ← / → — выбор формата · Enter — конвертировать · Esc — закрыть	← / → Format wählen · Enter konvertieren · Esc schließen
 Закрыть дубликаты вкладок	Doppelte Tabs schließen
@@ -2448,7 +2441,6 @@ xdg-open завершился с кодом {}	xdg-open wurde mit Code {} beende
 Закрыть панель сплита	Geteilten Bereich schließen
 Быстрый переход	Schneller Sprung
 Папка или файл: часть пути или имени	Ordner oder Datei: Teil des Pfads oder Namens
-Папки	Ordner
 ↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит	↑↓ auswählen · Enter öffnen · Strg+Enter in geteiltem Bereich öffnen
 WebDAV: небезопасный или некорректный редирект	WebDAV: unsichere oder ungültige Weiterleitung
 WebDAV: неподдерживаемый редирект или слишком много перенаправлений	WebDAV: nicht unterstützte Weiterleitung oder zu viele Weiterleitungen
@@ -2751,3 +2743,122 @@ glTF ссылается на файл вне своей папки: {}	Der glTF 
 Адрес	Adresse
 Логин	Benutzername
 Выбрано: {} · {}	Ausgewählt: {} · {}
+Файл хранится только в облаке: сначала загрузите его на диск	Die Datei ist nur in der Cloud gespeichert: Laden Sie sie zuerst auf die Festplatte herunter
+Ничего не выделено	Nichts ausgewählt
+Эти элементы нельзя перенести	Diese Elemente können nicht verschoben werden
+Git-панель не принимает файлы	Das Git-Panel nimmt keine Dateien an
+Анализ диска не принимает файлы	Die Datenträgeranalyse nimmt keine Dateien an
+Страница загрузок не принимает файлы	Die Downloadseite nimmt keine Dateien an
+В «Недавние» нельзя перенести файлы	In „Zuletzt“ können keine Dateien verschoben werden
+Архив только для чтения: добавлять можно в zip и tar	Archiv ist schreibgeschützt: Dateien lassen sich nur zu ZIP und TAR hinzufügen
+Нельзя копировать или перемещать папку в саму себя	Ein Ordner kann nicht in sich selbst kopiert oder verschoben werden
+Облако не поддерживает загрузку сюда	Diese Cloud unterstützt das Hochladen hierher nicht
+В корзину можно удалить только локальные файлы	In den Papierkorb können nur lokale Dateien verschoben werden
+Здесь нельзя создать папку	Hier kann kein Ordner erstellt werden
+Сравнение работает только для папок и списков файлов	Der Vergleich funktioniert nur für Ordner und Dateilisten
+● активно	● aktiv
+Модуль отключён в настройках	Modul ist in den Einstellungen deaktiviert
+Только в списке файлов	Nur in der Dateiliste verfügbar
+Только для обычных папок	Nur für lokale Ordner
+Нужны две панели	Zwei Bereiche erforderlich
+Выберите два файла	Wählen Sie zwei Dateien aus
+Сюда нельзя вставить файлы	Hier können keine Dateien eingefügt werden
+Уже на верхнем уровне	Bereits auf der obersten Ebene
+Вторая панель не принимает файлы	Der andere Bereich nimmt keine Dateien an
+Сравнение работает только для папок	Der Vergleich funktioniert nur für Ordner
+В корзине нельзя переименовать	Im Papierkorb kann nicht umbenannt werden
+Открыта одна панель	Nur ein Bereich ist geöffnet
+Стартовую страницу нельзя закрепить	Die Startseite kann nicht angeheftet werden
+Нет локальной папки для терминала	Kein lokaler Ordner für das Terminal
+Вкладка загрузок отключена	Der Downloads-Tab ist deaktiviert
+Восстановить расположение интерфейса	Benutzeroberflächen-Layout zurücksetzen
+Расположение интерфейса восстановлено	Benutzeroberflächen-Layout wiederhergestellt
+Файлы и поиск	Dateien & Suche
+Расширения	Erweiterungen
+Обзор файлов	Dateiansicht
+Фото и документы	Fotos & Dokumente
+Показывать вкладку «Загрузки» (история загрузок записывается в фоне всегда).	Downloads-Tab anzeigen (Der Downloadverlauf wird immer im Hintergrund aufgezeichnet).
+видеоплеер и конвертация через ffmpeg	Videoplayer und Konvertierung über ffmpeg
+Добавьте облако выше — оно появится в боковой панели и на Главной и откроется как обычный диск.	Fügen Sie oben eine Cloud hinzu – sie erscheint in der Seitenleiste und auf der Startseite und öffnet sich wie ein lokales Laufwerk.
+В этом окне нечего отменять	In diesem Fenster gibt es nichts rückgängig zu machen
+В этом окне нечего повторять	In diesem Fenster gibt es nichts zu wiederholen
+использует дополнительные возможности	nutzt zusätzliche Funktionen
+Это заявленные возможности плагина — операционная система их не ограничивает.	Dies sind die angegebenen Funktionen des Plugins – das Betriebssystem schränkt sie nicht ein.
+Неизвестно	Unbekannt
+Шестнадцатеричный просмотр (Hex)	Hex-Ansicht
+Назад к списку	Zurück zur Liste
+Карбон светлая	Carbon Hell
+Из архива нельзя удалить в корзину	Aus einem Archiv kann nicht in den Papierkorb gelöscht werden
+В корзине используйте «Восстановить»	Verwenden Sie im Papierkorb „Wiederherstellen“
+Показывать отдельную вкладку со списком и историей загрузок плагинов.	Zeigt einen eigenen Tab mit der Liste und dem Verlauf der Plugin-Downloads an.
+Записывать историю загрузок	Downloadverlauf aufzeichnen
+Сохранять историю и ссылки завершённых загрузок плагинов в фоне, даже если вкладка «Загрузки» скрыта.	Speichert Verlauf und Links abgeschlossener Plugin-Downloads im Hintergrund, auch wenn der Downloads-Tab ausgeblendet ist.
+ссылка набора иконок вне официального каталога	Icon-Paket-URL liegt außerhalb des offiziellen Katalogs
+недопустимый идентификатор набора иконок	ungültige Icon-Paket-ID
+не удалось открыть архив набора иконок: {}	Icon-Paket-Archiv konnte nicht geöffnet werden: {}
+в архиве слишком много файлов	Archiv enthält zu viele Dateien
+архив содержит символическую ссылку	Archiv enthält einen symbolischen Link
+небезопасный путь в архиве: {}	unsicherer Pfad im Archiv: {}
+недопустимый файл в архиве набора иконок: {}	ungültige Datei im Icon-Paket-Archiv: {}
+файл повторяется в архиве: {}	Datei ist im Archiv doppelt vorhanden: {}
+в архиве слишком много данных	Archiv enthält zu viele Daten
+в наборе иконок нет файлов иконок	Das Icon-Paket enthält keine Icon-Dateien
+не удалось прочитать файл архива: {}	Archivdatei konnte nicht gelesen werden: {}
+не удалось создать папку набора иконок: {}	Icon-Paket-Ordner konnte nicht erstellt werden: {}
+не удалось установить набор иконок: {}	Icon-Paket konnte nicht installiert werden: {}
+не удалось записать файл набора иконок: {}	Icon-Paket-Datei konnte nicht geschrieben werden: {}
+ссылка языка вне официального каталога	Sprach-URL liegt außerhalb des offiziellen Katalogs
+некорректный файл языка: {}	ungültige Sprachdatei: {}
+в файле языка нет переводов	Die Sprachdatei enthält keine Übersetzungen
+Каталог иконок	Icon-Katalog
+Каталог иконок сообщества	Community-Icon-Katalog
+Наборов иконок не найдено	Keine Icon-Pakete gefunden
+Иконок: {}	Icons: {}
+Каталог языков	Sprachkatalog
+Каталог языков сообщества	Community-Sprachkatalog
+Языковые пакеты сообщества из kitsuneorg/folderfox-community	Community-Sprachpakete aus kitsuneorg/folderfox-community
+Языков не найдено	Keine Sprachen gefunden
+Переведено: {}%	Übersetzt: {} %
+декодер AV1 недоступен	AV1-Decoder nicht verfügbar
+Файлов из интернета (Mark of the Web): {}	Dateien aus dem Internet (Mark of the Web): {}
+Разблокировано файлов: {}	Entsperrte Dateien: {}
+Проверены первые {} файлов	Die ersten {} Dateien wurden geprüft
+Разблокировано файлов: {}. Ошибка: {}	Entsperrte Dateien: {}. Fehler: {}
+Смотреть	Ansehen
+Показывать «Что нового» после обновления	„Was ist neu“ nach einem Update anzeigen
+Что нового в FolderFox	Was ist neu in FolderFox?
+Открывать папки в FolderFox?	Ordner in FolderFox öffnen?
+Если нажать «Да», FolderFox станет программой по умолчанию для папок. Это можно в любой момент изменить в «Настройки → Система».	Mit „Ja“ wird FolderFox zum Standardprogramm für Ordner. Dies lässt sich jederzeit in „Einstellungen → System“ ändern.
+Не сейчас	Nicht jetzt
+Да, сделать основным	Ja, als Standard festlegen
+тег:	tag:
+архив содержит повторяющиеся имена файлов	Archiv enthält doppelte Dateinamen
+папка набора иконок уже существует и не создана каталогом	Icon-Paket-Ordner existiert bereits und wurde nicht vom Katalog erstellt
+локальный файл языка изменён пользователем и не перезаписан	Lokale Sprachdatei wurde vom Benutzer geändert und nicht überschrieben
+Облако	Cloud
+В облаке	Nur in der Cloud
+На устройстве	Lokal verfügbar
+Всегда на устройстве	Immer auf diesem Gerät
+Всегда хранить на устройстве	Immer auf diesem Gerät behalten
+Освободить место	Speicherplatz freigeben
+Не удалось изменить облачное состояние: {}	Der Cloud-Status konnte nicht geändert werden: {}
+Закреплено на устройстве: {}	Auf diesem Gerät angeheftet: {}
+Запрошено освобождение места: {}	Freigabe von Speicherplatz angefordert: {}
+Поиск по содержимому…	Dateiinhalte durchsuchen…
+Фильтр по тегам (tag:важное)…	Nach Tags filtern (tag:wichtig)…
+Семантический поиск…	Semantische Suche…
+Семантика	Semantik
+текст:	text:
+Оставьте пустым, чтобы не менять	Leer lassen, um nichts zu ändern
+Подключение успешно	Verbindung erfolgreich
+Проверить соединение	Verbindung prüfen
+Добавьте облако или FTP ниже — оно появится в боковой панели и на Главной и откроется как обычный диск.	Fügen Sie unten eine Cloud oder FTP hinzu – sie erscheint in der Seitenleiste und auf der Startseite und öffnet sich wie ein reguläres Laufwerk.
+Добавьте облако ниже — оно появится в боковой панели и на Главной и откроется как обычный диск.	Fügen Sie unten eine Cloud hinzu – sie erscheint in der Seitenleiste und auf der Startseite und öffnet sich wie ein reguläres Laufwerk.
+FTP: замена не завершена	FTP: Ersetzen nicht abgeschlossen
+{}: переименовать {} в {} не удалось ({}); вернуть прежний файл из {} не удалось ({}); старая версия осталась в {}, новая — в {}	{}: Umbenennen von {} in {} fehlgeschlagen ({}); Wiederherstellen der vorherigen Datei aus {} fehlgeschlagen ({}); alte Version verblieb in {}, neue in {}
+{}; отложить прежний файл {} как {} не удалось: {}	{}; vorherige Datei {} konnte nicht als {} beiseitegelegt werden: {}
+SFTP: замена не завершена	SFTP: Ersetzen nicht abgeschlossen
+{}: {}; вернуть прежний файл из {} не удалось ({}); старая версия осталась в {}	{}: {}; Wiederherstellen der vorherigen Datei aus {} fehlgeschlagen ({}); alte Version verblieb in {}
+{}: состояние прежнего файла {} неизвестно после сбоя переноса в {} ({}); проверьте {} и {}	{}: Zustand der vorherigen Datei {} nach fehlgeschlagenem Verschieben nach {} unbekannt ({}); prüfen Sie {} und {}
+Недопустимый URL сервера отправки тем	Ungültige URL des Theme-Einreichungsservers
+Профиль был изменён в другом окне. Обновите данные и сохраните снова.	Das Profil wurde in einem anderen Fenster geändert. Aktualisieren Sie die Daten und speichern Sie erneut.

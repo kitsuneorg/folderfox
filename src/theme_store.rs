@@ -9,8 +9,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 
+use crate::catalog_http::{
+    agent, custom_catalog_file_url_allowed, download_bytes, is_allowed_custom_url, same_origin, sha256_hex,
+    valid_sha256,
+};
 use crate::i18n::{tr, trf};
 use crate::themes::{ROLES, UserTheme};
 
@@ -76,19 +79,24 @@ fn custom_catalog_url() -> Option<String> {
     std::env::var("FOLDERFOX_THEME_CATALOG_URL")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://127.0.0.1"))
+        .filter(|s| is_allowed_custom_url(s))
 }
 
 fn catalog_url() -> String {
     custom_catalog_url().unwrap_or_else(|| DEFAULT_CATALOG_URL.to_string())
 }
 
-pub fn submit_url() -> String {
-    std::env::var("FOLDERFOX_THEME_SUBMIT_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://127.0.0.1"))
-        .unwrap_or_else(|| DEFAULT_SUBMIT_URL.to_string())
+fn resolve_submit_url(env_val: Option<&str>) -> Result<String, String> {
+    match env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(DEFAULT_SUBMIT_URL.to_string()),
+        Some(url) if is_allowed_custom_url(url) => Ok(url.to_string()),
+        Some(_) => Err(tr("Недопустимый URL сервера отправки тем").to_string()),
+    }
+}
+
+pub fn submit_url() -> Result<String, String> {
+    let val = std::env::var("FOLDERFOX_THEME_SUBMIT_URL").ok();
+    resolve_submit_url(val.as_deref())
 }
 
 fn is_allowed_theme_url(url: &str) -> bool {
@@ -103,6 +111,13 @@ fn is_allowed_theme_url(url: &str) -> bool {
         && !rest.contains(['?', '#'])
 }
 
+fn item_url_allowed(url: &str, custom_catalog: Option<&str>) -> bool {
+    let Some(custom) = custom_catalog else {
+        return is_allowed_theme_url(url);
+    };
+    same_origin(url, custom) && custom_catalog_file_url_allowed(url, custom, ".json")
+}
+
 pub fn is_safe_pr_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix(ALLOWED_PR_URL_PREFIX) else {
         return false;
@@ -114,15 +129,6 @@ fn cache_path() -> Option<PathBuf> {
     crate::util::config_dir().map(|d| d.join("theme-catalog-cache.json"))
 }
 
-fn agent() -> ureq::Agent {
-    crate::util::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .timeout_global(Some(TIMEOUT))
-        .max_redirects(0)
-        .build()
-        .into()
-}
-
 fn parse_hex_rgb(s: &str) -> Option<u32> {
     let hex = s.trim().trim_start_matches('#');
     if hex.len() != 6 {
@@ -131,21 +137,13 @@ fn parse_hex_rgb(s: &str) -> Option<u32> {
     u32::from_str_radix(hex, 16).ok()
 }
 
-fn valid_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 /// Parses `index.json` into validated catalog entries, skipping malformed or duplicate items.
 pub fn parse_catalog(json: &str) -> Result<Vec<CatalogTheme>, String> {
+    let custom = custom_catalog_url();
+    parse_catalog_with(json, custom.as_deref())
+}
+
+fn parse_catalog_with(json: &str, custom_catalog: Option<&str>) -> Result<Vec<CatalogTheme>, String> {
     let raw: RawIndex =
         serde_json::from_str(json).map_err(|e| trf("некорректный JSON каталога: {}", &[&e]))?;
     let mut out = Vec::with_capacity(raw.themes.len());
@@ -155,6 +153,7 @@ pub fn parse_catalog(json: &str) -> Result<Vec<CatalogTheme>, String> {
         let id = e.id.trim();
         let name = e.name.trim();
         let name_chars = name.chars().count();
+        let url = e.url.trim();
         if id.is_empty()
             || name.is_empty()
             || name_chars > 40
@@ -175,7 +174,7 @@ pub fn parse_catalog(json: &str) -> Result<Vec<CatalogTheme>, String> {
             }
         }
         let Some(accent) = parse_hex_rgb(&e.accent) else { continue };
-        if !ok || !valid_sha256(&e.sha256) || !e.url.starts_with("https://") {
+        if !ok || !valid_sha256(&e.sha256) || !item_url_allowed(url, custom_catalog) {
             continue;
         }
         let author = if e.author.trim().is_empty() {
@@ -190,7 +189,7 @@ pub fn parse_catalog(json: &str) -> Result<Vec<CatalogTheme>, String> {
             dark: e.dark,
             colors,
             accent,
-            url: e.url,
+            url: url.to_string(),
             sha256: e.sha256.to_ascii_lowercase(),
         });
     }
@@ -204,28 +203,10 @@ pub fn load_cached() -> Option<Vec<CatalogTheme>> {
     parse_catalog(&text).ok()
 }
 
-fn download_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let mut resp = agent()
-        .get(url)
-        .header("User-Agent", &format!("FolderFox/{}", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(max_bytes + 1)
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
-    if out.len() as u64 > max_bytes {
-        return Err(tr("ответ превышает допустимый размер").into());
-    }
-    Ok(out)
-}
-
 /// Fetches the latest community theme catalog from GitHub and updates the local cache.
 pub fn fetch_catalog() -> Result<Vec<CatalogTheme>, String> {
     let url = catalog_url();
-    let bytes = download_bytes(&url, MAX_INDEX_BYTES)?;
+    let bytes = download_bytes(&url, MAX_INDEX_BYTES, TIMEOUT)?;
     let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
     let themes = parse_catalog(&text)?;
     if let Some(path) = cache_path() {
@@ -237,10 +218,11 @@ pub fn fetch_catalog() -> Result<Vec<CatalogTheme>, String> {
 /// Downloads a catalog theme, verifies its SHA-256 digest and palette metadata,
 /// and installs it into `catalog-<id>.json` without overwriting local user themes.
 pub fn install_theme(entry: &CatalogTheme) -> Result<UserTheme, String> {
-    if custom_catalog_url().is_none() && !is_allowed_theme_url(&entry.url) {
+    let custom = custom_catalog_url();
+    if !item_url_allowed(&entry.url, custom.as_deref()) {
         return Err(tr("ссылка темы вне официального каталога").into());
     }
-    let bytes = download_bytes(&entry.url, MAX_THEME_BYTES)?;
+    let bytes = download_bytes(&entry.url, MAX_THEME_BYTES, TIMEOUT)?;
     let actual = sha256_hex(&bytes);
     if actual != entry.sha256.to_ascii_lowercase() {
         return Err(trf("не совпал SHA-256 (ожидалось {}, получено {})", &[&entry.sha256, &actual]));
@@ -292,8 +274,8 @@ struct SubmitResponse {
 pub fn submit_theme(req: &SubmitRequest) -> Result<SubmitResult, String> {
     let body = build_submit_payload(req)?;
     let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-    let url = submit_url();
-    let mut resp = agent()
+    let url = submit_url()?;
+    let mut resp = agent(TIMEOUT)
         .post(&url)
         .header("User-Agent", &format!("FolderFox/{}", env!("CARGO_PKG_VERSION")))
         .header("Content-Type", "application/json")
@@ -333,6 +315,7 @@ pub fn submit_theme(req: &SubmitRequest) -> Result<SubmitResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog_http::{is_allowed_custom_url, sha256_hex};
 
     #[test]
     fn parses_catalog_index_and_skips_malformed_entries() {
@@ -411,5 +394,67 @@ mod tests {
         assert!(is_safe_pr_url("https://github.com/kitsuneorg/folderfox-community/pull/42"));
         assert!(!is_safe_pr_url("https://github.com/kitsuneorg/folderfox-community/pull/42?evil=1"));
         assert!(!is_safe_pr_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn rejects_spoofed_and_cross_origin_theme_urls() {
+        assert!(is_allowed_custom_url("https://example.com/index.json"));
+        assert!(is_allowed_custom_url("http://127.0.0.1:8080/index.json"));
+        for bad in [
+            "http://127.0.0.1.evil.com/index.json",
+            "http://127.0.0.1@evil.com/index.json",
+            "http://127.0.0.1:0/index.json",
+            "http://localhost/index.json",
+            "http://127.0.0.2/index.json",
+        ] {
+            assert!(!is_allowed_custom_url(bad), "{bad} should be rejected");
+        }
+        let custom = Some("http://127.0.0.1:8080/index.json");
+        assert!(item_url_allowed("http://127.0.0.1:8080/themes/midnight-fox.json", custom));
+        for bad in [
+            "http://127.0.0.1.evil.com/themes/midnight-fox.json",
+            "http://127.0.0.1:9090/themes/midnight-fox.json",
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/midnight-fox.json",
+            "http://127.0.0.1:8080/../midnight-fox.json",
+            "http://127.0.0.1:8080/themes/a.json?x=1",
+        ] {
+            assert!(!item_url_allowed(bad, custom), "{bad} should be rejected");
+        }
+        assert!(!item_url_allowed("http://127.0.0.1:8080/themes/a.json", None));
+        assert!(item_url_allowed(
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/a.json",
+            None
+        ));
+    }
+
+    #[test]
+    fn custom_theme_catalog_parser_rejects_cross_origin_entries() {
+        let sha = sha256_hex(b"theme");
+        let colors = r##"["#10141c", "#171d28", "#e6ebf5", "#94a0b8", "#273145", "#1f2838"]"##;
+        let raw = format!(
+            r##"{{
+              "themes": [
+                {{"id":"ok","name":"OK","dark":true,"colors":{colors},"accent":"#e5714a","url":"http://127.0.0.1:8080/themes/ok.json","sha256":"{sha}"}},
+                {{"id":"cross","name":"Cross","dark":true,"colors":{colors},"accent":"#e5714a","url":"http://127.0.0.1:9090/themes/cross.json","sha256":"{sha}"}},
+                {{"id":"official","name":"Official","dark":true,"colors":{colors},"accent":"#e5714a","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/official.json","sha256":"{sha}"}},
+                {{"id":"spoof","name":"Spoof","dark":true,"colors":{colors},"accent":"#e5714a","url":"http://127.0.0.1.evil.com/themes/spoof.json","sha256":"{sha}"}}
+              ]
+            }}"##
+        );
+        let list = parse_catalog_with(&raw, Some("http://127.0.0.1:8080/index.json")).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "ok");
+    }
+
+    #[test]
+    fn invalid_submit_url_override_fails_closed() {
+        assert_eq!(resolve_submit_url(None).unwrap(), DEFAULT_SUBMIT_URL);
+        assert_eq!(resolve_submit_url(Some("   ")).unwrap(), DEFAULT_SUBMIT_URL);
+        assert_eq!(
+            resolve_submit_url(Some("http://127.0.0.1:8787/submit")).unwrap(),
+            "http://127.0.0.1:8787/submit"
+        );
+        assert!(resolve_submit_url(Some("http://evil.example/submit")).is_err());
+        assert!(resolve_submit_url(Some("not-a-url")).is_err());
     }
 }

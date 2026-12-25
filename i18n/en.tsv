@@ -926,7 +926,6 @@ PIN (если требуется)	PIN (if required)
 Не удалось выполнить «{}»: {}	Failed to run "{}": {}
 Открыть Полку	Open shelf
 Облачные диски	Cloud drives
-Инструменты	Tools
 Облака и FTP	Clouds & FTP
 LocalSend (LAN)	LocalSend (LAN)
 Кто держит файл	Locked by
@@ -1036,7 +1035,6 @@ LocalSend — передача файлов по сети (Ctrl+Shift+L)	LocalSe
 Анализ диска	Disk analysis
 Полка	Shelf
 Автоорганизатор	Organizer
-Тест скорости	Speed test
 Таблица	Table
 Плитка	Tiles
 Репозиторий	Repository
@@ -1081,7 +1079,6 @@ LocalSend — передача файлов по сети (Ctrl+Shift+L)	LocalSe
 Индикатор ветки Git в строке состояния	Git branch badge in status bar
 Видимость модулей и кнопок	Modules & buttons visibility
 Терминал	Terminal
-Колонки свойств	Property columns
 Корзина в боковой панели	Recycle Bin in sidebar
 Фоновый режим	Background mode
 Диагностика	Diagnostics
@@ -1502,7 +1499,6 @@ Shell-скрипт	Shell script
 Найдено: {}, {}	Found: {}, {}
 {} в файлах: {}	{}, files: {}
 Показать всё	Show everything
-Содержимое	Contents
 Последнее изменение	Last change
 Что можно удалить	Reclaimable space
 В корзину перемещено: {}, {}	Moved to the bin: {}, {}
@@ -2369,7 +2365,6 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Удалить ветку	Delete branch
 Убрать с полки	Remove from Shelf
 Откройте две разные папки в двухпанельном режиме для сравнения	Open two different folders in dual-pane mode to compare
-Палитра команд ({})	Command palette ({})
 Терракотовый	Terracotta
 Убрать из индекса	Unstage
 Откатить изменения	Discard changes
@@ -2436,10 +2431,7 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Конвертация без потерь качества	Lossless conversion
 {} файлов → *.{}	{} files → *.{}
 {} файлов	{} files
-Формат	Format
 Результат	Output
-Папка: {}	Folder: {}
-Конвертировать	Convert
 Параметры…	Options…
 ← / → — выбор формата · Enter — конвертировать · Esc — закрыть	← / → choose format · Enter convert · Esc close
 Закрыть дубликаты вкладок	Close duplicate tabs
@@ -2448,7 +2440,6 @@ xdg-open завершился с кодом {}	xdg-open exited with code {}
 Закрыть панель сплита	Close split pane
 Быстрый переход	Quick jump
 Папка или файл: часть пути или имени	Folder or file: part of path or name
-Папки	Folders
 ↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит	↑↓ select · Enter open · Ctrl+Enter open in split
 WebDAV: небезопасный или некорректный редирект	WebDAV: unsafe or invalid redirect
 WebDAV: неподдерживаемый редирект или слишком много перенаправлений	WebDAV: unsupported redirect or too many redirects
@@ -2852,14 +2843,10 @@ Git-панель не принимает файлы	The Git panel does not accep
 Не удалось изменить облачное состояние: {}	Could not change cloud sync state: {}
 Закреплено на устройстве: {}	Pinned to this device: {}
 Запрошено освобождение места: {}	Requested to free up space: {}
-Назад	Back
 Поиск по содержимому…	Search file contents…
 Фильтр по тегам (tag:важное)…	Filter by tags (tag:important)…
 Семантический поиск…	Semantic search…
-Авто	Auto
-Имя	Name
 Содержимое	Content
-Теги	Tags
 Семантика	Semantic
 текст:	text:
 Оставьте пустым, чтобы не менять	Leave blank to keep unchanged
@@ -2867,3 +2854,11 @@ Git-панель не принимает файлы	The Git panel does not accep
 Проверить соединение	Test connection
 Добавьте облако или FTP ниже — оно появится в боковой панели и на Главной и откроется как обычный диск.	Add a cloud or FTP account below — it will appear in the sidebar and on Home and open like a regular drive.
 Добавьте облако ниже — оно появится в боковой панели и на Главной и откроется как обычный диск.	Add a cloud account below — it will appear in the sidebar and on Home and open like a regular drive.
+FTP: замена не завершена	FTP: overwrite incomplete
+{}: переименовать {} в {} не удалось ({}); вернуть прежний файл из {} не удалось ({}); старая версия осталась в {}, новая — в {}	{}: failed to rename {} to {} ({}); failed to restore the previous file from {} ({}); the old version remains at {}, the new one at {}
+{}; отложить прежний файл {} как {} не удалось: {}	{}; failed to move previous file {} aside as {}: {}
+SFTP: замена не завершена	SFTP: overwrite incomplete
+{}: {}; вернуть прежний файл из {} не удалось ({}); старая версия осталась в {}	{}: {}; failed to restore the previous file from {} ({}); the old version remains at {}
+{}: состояние прежнего файла {} неизвестно после сбоя переноса в {} ({}); проверьте {} и {}	{}: state of previous file {} is unknown after move to {} failed ({}); check {} and {}
+Недопустимый URL сервера отправки тем	Invalid theme submission server URL
+Профиль был изменён в другом окне. Обновите данные и сохраните снова.	The profile was modified in another window. Refresh and save again.

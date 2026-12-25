@@ -110,8 +110,8 @@ fn commit_light_refresh(expected_gen: u64, profiles: CloudProfiles, stamp: Optio
 }
 
 /// The accounts as stored, without decrypting any secret (cached in RAM;
-/// invalidated on `save_profiles` and refreshed off the UI thread when
-/// `clouds.json` is modified externally).
+/// invalidated on `mutate_profiles_blocking` and refreshed off the UI thread
+/// when `clouds.json` is modified externally).
 pub fn load_profiles_light() -> CloudProfiles {
     let mut g = LIGHT_PROFILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(cached) = g.as_mut() {
@@ -128,7 +128,7 @@ pub fn load_profiles_light() -> CloudProfiles {
                 if let Some(f) = profiles_file() {
                     let cur_stamp = file_stamp(&f);
                     if cur_stamp != prev_stamp {
-                        let reloaded: CloudProfiles = crate::util::load_json_resilient(&f);
+                        let reloaded = load_profiles_read_only(&f);
                         commit_light_refresh(cache_gen, reloaded, cur_stamp);
                     }
                 }
@@ -141,7 +141,7 @@ pub fn load_profiles_light() -> CloudProfiles {
     }
     let file = profiles_file();
     let stamp = file.as_deref().and_then(file_stamp);
-    let loaded: CloudProfiles = file.map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
+    let loaded = file.map(|f| load_profiles_read_only(&f)).unwrap_or_default();
     *g = Some(LightCache {
         profiles: loaded.clone(),
         stamp,
@@ -181,10 +181,21 @@ fn apply_session_secrets(profiles: &mut CloudProfiles) {
     }
 }
 
+/// Loads both decrypted profiles and the exact raw on-disk snapshot (plus
+/// in-process secret generations) for optimistic conflict detection in `CloudModal`.
+fn load_profiles_snapshot() -> (CloudProfiles, CloudProfiles, std::collections::HashMap<String, u64>) {
+    let raw = profiles_file().map(|f| load_profiles_read_only(&f)).unwrap_or_default();
+    let gens = snapshot_secret_gens();
+    let full = unlock_profiles(raw.clone());
+    (full, raw, gens)
+}
+
 pub fn load_profiles() -> CloudProfiles {
-    let mut profiles: CloudProfiles = profiles_file()
-        .map(|f| crate::util::load_json_resilient(&f))
-        .unwrap_or_default();
+    let raw = profiles_file().map(|f| load_profiles_read_only(&f)).unwrap_or_default();
+    unlock_profiles(raw)
+}
+
+fn unlock_profiles(mut profiles: CloudProfiles) -> CloudProfiles {
     // A secret that cannot be unlocked stays empty: the stored blob or
     // reference must never be sent to a server as a password.
     #[cfg(windows)]
@@ -224,6 +235,8 @@ enum SecretOnDisk {
     Token(String),
     /// Write again what the file already holds for an unchanged or locked secret.
     Keep(String),
+    /// Leave the disk field empty without clearing any in-memory session secret.
+    KeepEmpty,
     /// The user changed the password, but the keychain rejected it: keep the
     /// old disk reference, hold the new secret in memory for this session, and
     /// warn the user.
@@ -242,27 +255,25 @@ fn secret_on_disk(
     protect: impl FnOnce(&str) -> Result<String, String>,
 ) -> SecretOnDisk {
     let stored = stored.filter(|s| !s.is_empty());
-    // No password in memory: it could not be read, or there is none. The
-    // window cannot empty the password of an account, only remove the account.
+    // No password in memory or left blank in an edit: keep whatever is on disk
+    // without clearing any session-only fallback secret.
     if secret.is_empty() {
-        return stored.map_or(SecretOnDisk::Token(String::new()), |s| SecretOnDisk::Keep(s.to_string()));
+        return stored.map_or(SecretOnDisk::KeepEmpty, |s| SecretOnDisk::Keep(s.to_string()));
+    }
+    // Password was not changed in this edit and a stored reference already
+    // exists on disk: keep it without calling `protect`, so a stale window
+    // snapshot never overwrites a password updated elsewhere.
+    if !password_changed
+        && let Some(s) = stored
+    {
+        return SecretOnDisk::Keep(s.to_string());
     }
     match (protect(secret), stored) {
         (Ok(token), _) => SecretOnDisk::Token(token),
         (Err(_), Some(s)) if password_changed => SecretOnDisk::KeepSessionFallback(s.to_string()),
-        // Password was not changed in this edit, so what is stored still fits.
         (Err(_), Some(s)) => SecretOnDisk::Keep(s.to_string()),
         (Err(_), None) => SecretOnDisk::SessionOnly,
     }
-}
-
-/// Writes `clouds.json`. Secrets are stored only through the system keychain;
-/// when that fails, an account keeps the reference it already has, and a new
-/// or changed secret is kept in memory for this session and NOT written to
-/// disk. Returns the names of profiles whose secret was not saved, or the
-/// error when `clouds.json` could not be written. Blocks (keychain + disk).
-fn save_profiles(p: &CloudProfiles) -> Result<Vec<String>, String> {
-    save_profiles_with_changes(p, &HashSet::new())
 }
 
 enum SessionUpdate {
@@ -320,6 +331,9 @@ fn plan_profile_secrets(
                 }
                 prof.secret = old;
             }
+            SecretOnDisk::KeepEmpty => {
+                prof.secret.clear();
+            }
             SecretOnDisk::KeepSessionFallback(old) => {
                 session_updates.push((prof.id.clone(), SessionUpdate::Set(prof.secret.clone())));
                 prof.secret = old;
@@ -335,26 +349,209 @@ fn plan_profile_secrets(
     (session_updates, unsaved)
 }
 
-fn save_profiles_with_changes(
-    p: &CloudProfiles,
-    changed_secret_ids: &HashSet<String>,
-) -> Result<Vec<String>, String> {
-    let mut to_save = p.clone();
-    // Read again: the cached list may miss what another window has saved.
-    let stored: CloudProfiles = profiles_file().map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
-    let (session_updates, unsaved) =
-        plan_profile_secrets(&mut to_save, &stored, changed_secret_ids, protect_for_disk);
-    let written = match profiles_file() {
-        Some(f) => crate::util::write_json_atomic(&f, &to_save, true).map_err(|e| e.to_string()),
-        None => Err(tr("нет папки настроек").to_string()),
+enum ProfileUpdate {
+    Insert(CloudProfile),
+    Update {
+        profile: CloudProfile,
+        /// Exact raw on-disk profile snapshot captured when this window loaded
+        /// `clouds.json`; required so an edit can never proceed without a baseline.
+        expected_disk: CloudProfile,
+        /// In-process secret generation for this profile when the window loaded
+        /// (detects Linux libsecret rotations where `secret-tool:<id>` is unchanged).
+        expected_secret_gen: u64,
+    },
+    Remove(String),
+}
+
+struct ProfileMutation {
+    saved_id: Option<String>,
+    unsaved: Vec<String>,
+    removed: Option<CloudProfile>,
+}
+
+/// Serializes read-modify-write cycles on `clouds.json` across windows.
+static CLOUDS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Monotonic per-profile generation bumped whenever a password/secret is
+/// explicitly replaced, so concurrent windows detect Linux keychain rotations
+/// whose `secret-tool:<id>` disk token string does not change.
+static SECRET_GENS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> =
+    std::sync::Mutex::new(None);
+
+fn secret_gen_of(id: &str) -> u64 {
+    SECRET_GENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(id).copied())
+        .unwrap_or(0)
+}
+
+fn bump_secret_gen(id: &str) {
+    let mut g = SECRET_GENS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
+    let entry = map.entry(id.to_string()).or_insert(0);
+    *entry = entry.wrapping_add(1);
+}
+
+fn snapshot_secret_gens() -> std::collections::HashMap<String, u64> {
+    SECRET_GENS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// Strict loader for read-modify-write mutations: treats a missing file as
+/// empty, but propagates read/parse errors so a corrupt `clouds.json` is never
+/// silently wiped or reported as a successful removal.
+fn load_profiles_strict(file: &std::path::Path) -> Result<CloudProfiles, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CloudProfiles::default()),
+        Err(e) => return Err(e.to_string()),
     };
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// Read-only loader for UI/cache callers: never renames or quarantines a
+/// corrupt `clouds.json`, so [`load_profiles_strict`] still fails closed on
+/// subsequent writes instead of mistaking a quarantined file for an empty list.
+fn load_profiles_read_only(file: &std::path::Path) -> CloudProfiles {
+    match load_profiles_strict(file) {
+        Ok(p) => p,
+        Err(e) => {
+            crate::debug_log!("clouds.json read failed (left untouched on disk): {e}");
+            CloudProfiles::default()
+        }
+    }
+}
+
+fn ensure_unique_id(profiles: &CloudProfiles, desired: &str) -> String {
+    if profiles.find(desired).is_none() {
+        return desired.to_string();
+    }
+    for n in 1u64.. {
+        let candidate = format!("{desired}-{n}");
+        if profiles.find(&candidate).is_none() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Applies one change to the freshest `clouds.json`: reloads the file under
+/// [`CLOUDS_LOCK`], changes only the one profile, and writes it back
+/// atomically. Other profiles saved by another window are kept as they are.
+/// Secrets of the changed profile go through [`plan_profile_secrets`]; when
+/// the keychain fails, the stored reference is kept and the new secret lives
+/// only in memory for this session. Returns the final persisted id and the
+/// names of profiles whose secret was not saved.
+fn mutate_profiles_in(
+    file: &std::path::Path,
+    update: ProfileUpdate,
+    changed_secret_ids: &HashSet<String>,
+    protect: impl FnMut(&str, &str) -> Result<String, String>,
+) -> Result<ProfileMutation, String> {
+    let _guard = CLOUDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let stored = load_profiles_strict(file)?;
+    let mut profiles = stored.clone();
+    let mut removed = None;
+    let mut saved_id = None;
+    let mut session_updates = Vec::new();
+    let mut unsaved = Vec::new();
+    let mut changed = true;
+    let mut effective_changed = changed_secret_ids.clone();
+    let profile_to_save = match update {
+        ProfileUpdate::Insert(mut profile) => {
+            let unique_id = ensure_unique_id(&stored, &profile.id);
+            if unique_id != profile.id {
+                if effective_changed.remove(&profile.id) {
+                    effective_changed.insert(unique_id.clone());
+                }
+                profile.id = unique_id;
+            }
+            saved_id = Some(profile.id.clone());
+            Some(profile)
+        }
+        ProfileUpdate::Update { profile, expected_disk, expected_secret_gen } => {
+            let Some(current) = stored.find(&profile.id) else {
+                return Err(trf("Облако «{}» не найдено", &[&profile.id]));
+            };
+            if &expected_disk != current || expected_secret_gen != secret_gen_of(&profile.id) {
+                return Err(tr("Профиль был изменён в другом окне. Обновите данные и сохраните снова.").to_string());
+            }
+            saved_id = Some(profile.id.clone());
+            Some(profile)
+        }
+        ProfileUpdate::Remove(id) => {
+            removed = profiles.find(&id).cloned();
+            changed = profiles.remove(&id);
+            None
+        }
+    };
+    let mut secret_changed_id = None;
+    if let Some(profile) = profile_to_save {
+        let id = profile.id.clone();
+        if effective_changed.contains(&id) {
+            secret_changed_id = Some(id.clone());
+        }
+        let old = stored.find(&id).cloned();
+        let mut single = CloudProfiles { profiles: vec![profile] };
+        let old_set = CloudProfiles { profiles: old.into_iter().collect() };
+        let (updates, names) = plan_profile_secrets(&mut single, &old_set, &effective_changed, protect);
+        // `protect` may already have mutated the system keychain (e.g. Linux
+        // `secret-tool`) even if the subsequent `clouds.json` write fails;
+        // bump the generation now so other windows never miss the rotation.
+        if let Some(ref cid) = secret_changed_id
+            && names.is_empty()
+        {
+            bump_secret_gen(cid);
+        }
+        session_updates = updates;
+        unsaved = names;
+        let saved = single.profiles.remove(0);
+        profiles.upsert(saved);
+    }
+    if !changed {
+        return Ok(ProfileMutation { saved_id, unsaved, removed });
+    }
+    let written = crate::util::write_json_atomic(file, &profiles, true).map_err(|e| e.to_string());
     // Apply in-memory session updates only after `clouds.json` is written.
     if written.is_ok() {
         apply_session_updates(session_updates);
+        if let Some(id) = secret_changed_id
+            && !unsaved.is_empty()
+        {
+            bump_secret_gen(&id);
+        }
     }
     invalidate_light_cache();
     crate::cloud_vfs::invalidate_accounts();
-    written.map(|()| unsaved)
+    written.map(|()| ProfileMutation { saved_id, unsaved, removed })
+}
+
+fn mutate_profiles_blocking(
+    update: ProfileUpdate,
+    changed_secret_ids: &HashSet<String>,
+) -> Result<ProfileMutation, String> {
+    let file = profiles_file().ok_or_else(|| tr("нет папки настроек").to_string())?;
+    mutate_profiles_in(&file, update, changed_secret_ids, protect_for_disk)
+}
+
+fn save_profile_blocking(
+    profile: &CloudProfile,
+    edit_baseline: Option<(CloudProfile, u64)>,
+    changed_secret_ids: &HashSet<String>,
+) -> Result<ProfileMutation, String> {
+    let update = match edit_baseline {
+        None => ProfileUpdate::Insert(profile.clone()),
+        Some((expected_disk, expected_secret_gen)) => ProfileUpdate::Update {
+            profile: profile.clone(),
+            expected_disk,
+            expected_secret_gen,
+        },
+    };
+    mutate_profiles_blocking(update, changed_secret_ids)
 }
 
 /// Asks before an account is forgotten together with its password.
@@ -416,15 +613,11 @@ fn evict_profile_credentials(p: &CloudProfile) {
 /// Removes a saved cloud/FTP profile and its stored secret. Blocks (keychain +
 /// disk); call from a background worker.
 fn remove_profile_blocking(id: &str) -> Result<(), String> {
-    let mut profiles = load_profiles();
-    let removed = profiles.find(id).cloned();
-    if profiles.remove(id) {
+    let mutation = mutate_profiles_blocking(ProfileUpdate::Remove(id.to_string()), &HashSet::new())?;
+    if let Some(old) = mutation.removed {
         // The list goes first: the keychain entry is dropped only once the
         // account is really gone from the file.
-        save_profiles(&profiles)?;
-        if let Some(old) = removed {
-            evict_profile_credentials(&old);
-        }
+        evict_profile_credentials(&old);
         #[cfg(target_os = "linux")]
         crate::linux_vault::clear_secret(id);
         session_secret_clear(id);
@@ -483,12 +676,22 @@ pub fn open(on_open: OpenAccount, window: &mut Window, cx: &mut App) {
 struct CloudModal {
     on_open: OpenAccount,
     profiles: CloudProfiles,
+    /// Exact raw on-disk snapshot from the last load/save, used for optimistic
+    /// conflict detection when saving an edit.
+    disk_profiles: CloudProfiles,
+    /// In-process secret generations at the time of the last load/save.
+    secret_gens: std::collections::HashMap<String, u64>,
     /// Full profiles (with secrets) are still loading in the background.
     loaded: bool,
     /// A save is running in the background.
     saving: bool,
     /// The saved profile being edited in the form, if any.
     editing_id: Option<String>,
+    /// Disk snapshot and secret generation captured when `start_edit` populated
+    /// the form. Never silently fast-forwarded on conflict or unrelated
+    /// disconnects, so retrying Save with stale form fields cannot bypass
+    /// conflict detection.
+    edit_baseline: Option<(CloudProfile, u64)>,
     /// A connection test is running in the background.
     testing: bool,
     /// Generation of the running test; stale results are discarded.
@@ -569,10 +772,12 @@ impl CloudModal {
         // Show the account list immediately, then unlock secrets off the UI thread.
         let light = load_profiles_light();
         cx.spawn(async move |this, cx| {
-            let full = cx.background_executor().spawn(async { load_profiles() }).await;
+            let (full, raw, gens) = cx.background_executor().spawn(async { load_profiles_snapshot() }).await;
             let _ = this.update(cx, |this, cx| {
                 if !this.loaded {
                     this.profiles = full;
+                    this.disk_profiles = raw;
+                    this.secret_gens = gens;
                     this.loaded = true;
                     cx.notify();
                 }
@@ -581,10 +786,13 @@ impl CloudModal {
         .detach();
         Self {
             on_open,
-            profiles: light,
+            profiles: light.clone(),
+            disk_profiles: light,
+            secret_gens: std::collections::HashMap::new(),
             loaded: false,
             saving: false,
             editing_id: None,
+            edit_baseline: None,
             testing: false,
             test_gen: 0,
             test_status: None,
@@ -668,6 +876,11 @@ impl CloudModal {
     fn start_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.profiles.find(id).cloned() else { return };
         self.editing_id = Some(id.to_string());
+        self.edit_baseline = self
+            .disk_profiles
+            .find(id)
+            .cloned()
+            .map(|disk| (disk, self.secret_gens.get(id).copied().unwrap_or(0)));
         self.new_kind = p.kind;
         self.new_insecure_tls = p.insecure_tls;
         self.name_in.update(cx, |i, cx| i.set_value(p.name.clone(), window, cx));
@@ -688,6 +901,7 @@ impl CloudModal {
 
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_id = None;
+        self.edit_baseline = None;
         self.clear_fields(window, cx, true);
         self.error = None;
         self.invalidate_test();
@@ -714,11 +928,13 @@ impl CloudModal {
                 }
             }
         } else {
+            static NEW_ID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let id = format!("cloud-{ts}");
+            let seq = NEW_ID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = format!("cloud-{ts}-{seq}");
             match self.form_profile(id, None, cx) {
                 Ok(p) => (p, None, None),
                 Err(e) => {
@@ -730,6 +946,22 @@ impl CloudModal {
         };
         let edited_id = profile.id.clone();
         let was_edit = editing.is_some();
+        let edit_baseline = if was_edit {
+            let Some(baseline) = self.edit_baseline.clone() else {
+                self.error = Some(tr("Профиль был изменён в другом окне. Обновите данные и сохраните снова.").to_string());
+                cx.notify();
+                return;
+            };
+            Some(baseline)
+        } else {
+            None
+        };
+        let mut saved_profile = profile.clone();
+        if was_edit && !password_changed {
+            // Do not send this window's stale decrypted secret back to disk or
+            // session fallback; keep whatever another window most recently saved.
+            saved_profile.secret.clear();
+        }
         let mut changed_secrets = HashSet::new();
         if password_changed {
             changed_secrets.insert(edited_id.clone());
@@ -748,40 +980,54 @@ impl CloudModal {
         self.saving = true;
         self.invalidate_test();
         cx.notify();
-        let profiles = self.profiles.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let edited_id_bg = edited_id.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let saved = save_profiles_with_changes(&profiles, &changed_secrets);
-                    if saved.is_ok() && was_edit {
+                    let saved = save_profile_blocking(&saved_profile, edit_baseline, &changed_secrets);
+                    if let Ok(ref mutation) = saved
+                        && was_edit
+                    {
                         if let Some(old) = old_profile {
                             evict_profile_credentials(&old);
                         }
-                        crate::cloud_vfs::mark_dirty_accounts(std::slice::from_ref(&edited_id_bg));
+                        if let Some(ref real_id) = mutation.saved_id {
+                            crate::cloud_vfs::mark_dirty_accounts(std::slice::from_ref(real_id));
+                        }
                     }
-                    saved
+                    let snapshot = load_profiles_snapshot();
+                    (saved, snapshot)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving = false;
-                match result {
-                    Ok(unsaved) => {
-                        if !unsaved.is_empty() {
+                let (saved, (fresh_full, fresh_raw, fresh_gens)) = result;
+                match saved {
+                    Ok(mutation) => {
+                        this.profiles = fresh_full;
+                        this.disk_profiles = fresh_raw;
+                        this.secret_gens = fresh_gens;
+                        if !mutation.unsaved.is_empty() {
                             window.push_notification(
                                 tr("Пароль/ключ не сохранён: системное хранилище секретов недоступно. Он действует только до закрытия FolderFox."),
                                 cx,
                             );
                         }
                         this.editing_id = None;
+                        this.edit_baseline = None;
                         this.error = None;
                         this.clear_fields(window, cx, false);
                         this.invalidate_test();
                         cx.refresh_windows();
                     }
                     Err(e) => {
-                        this.profiles = previous;
+                        if fresh_raw.profiles.is_empty() && !previous.profiles.is_empty() {
+                            this.profiles = previous;
+                        } else {
+                            this.profiles = fresh_full;
+                            this.disk_profiles = fresh_raw;
+                            this.secret_gens = fresh_gens;
+                        }
                         this.error = Some(trf(
                             "Не удалось сохранить список облаков: {}",
                             &[&crate::i18n::say(&e)],
@@ -863,37 +1109,35 @@ impl CloudModal {
             self.cancel_edit(window, cx);
         }
         let previous = self.profiles.clone();
-        let removed_profile = self.profiles.find(id).cloned();
         if self.profiles.remove(id) {
-            let profiles = self.profiles.clone();
             let id = id.to_string();
             self.saving = true;
             cx.notify();
             cx.spawn(async move |this, cx| {
-                let id_bg = id.clone();
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let saved = save_profiles(&profiles);
-                        if saved.is_ok() {
-                            if let Some(old) = removed_profile {
-                                evict_profile_credentials(&old);
-                            }
-                            #[cfg(target_os = "linux")]
-                            crate::linux_vault::clear_secret(&id_bg);
-                            session_secret_clear(&id_bg);
-                        }
-                        saved
+                        let res = remove_profile_blocking(&id);
+                        let snapshot = load_profiles_snapshot();
+                        (res, snapshot)
                     })
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.saving = false;
-                    if let Err(e) = result {
-                        this.profiles = previous;
-                        this.error = Some(trf(
-                            "Не удалось сохранить список облаков: {}",
-                            &[&crate::i18n::say(&e)],
-                        ));
+                    let (res, (fresh_full, fresh_raw, fresh_gens)) = result;
+                    match res {
+                        Ok(()) => {
+                            this.profiles = fresh_full;
+                            this.disk_profiles = fresh_raw;
+                            this.secret_gens = fresh_gens;
+                        }
+                        Err(e) => {
+                            this.profiles = previous;
+                            this.error = Some(trf(
+                                "Не удалось сохранить список облаков: {}",
+                                &[&crate::i18n::say(&e)],
+                            ));
+                        }
                     }
                     cx.refresh_windows();
                     cx.notify();
@@ -1302,8 +1546,8 @@ mod secret_tests {
         assert_eq!(secret_on_disk("pw", None, true, down), SecretOnDisk::SessionOnly);
         assert_eq!(secret_on_disk("pw", Some(""), true, down), SecretOnDisk::SessionOnly);
         assert_eq!(secret_on_disk("pw", None, true, up), SecretOnDisk::Token("secret-tool:a".into()));
-        // An account without a password stays without one.
-        assert_eq!(secret_on_disk("", None, false, down), SecretOnDisk::Token(String::new()));
+        // An account without a password on disk stays empty without clearing any session secret.
+        assert_eq!(secret_on_disk("", None, false, down), SecretOnDisk::KeepEmpty);
     }
 
     #[test]
@@ -1603,5 +1847,210 @@ mod profile_edit_tests {
             folderfox_cloud::sftp::has_host_key_prompt(),
             "SFTP test connection must initialize the host-key prompt via cloud_vfs::usable"
         );
+    }
+}
+
+#[cfg(test)]
+mod profile_race_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn p(id: &str, name: &str, secret: &str) -> CloudProfile {
+        CloudProfile {
+            id: id.into(),
+            name: name.into(),
+            kind: CloudKind::WebDav,
+            endpoint: "https://cloud.example".into(),
+            username: "alice".into(),
+            secret: secret.into(),
+            root_path: String::new(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        }
+    }
+
+    fn tokenize(_: &str, secret: &str) -> Result<String, String> {
+        Ok(format!("tok:{secret}"))
+    }
+
+    fn read(file: &std::path::Path) -> CloudProfiles {
+        crate::util::load_json_resilient(file)
+    }
+
+    #[test]
+    fn stale_add_and_edit_preserve_profiles_from_other_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clouds.json");
+        let a = p("race-a", "A", "tok:a");
+        let b_old = p("race-b", "B old", "tok:b");
+        crate::util::write_json_atomic(&file, &CloudProfiles { profiles: vec![a, b_old] }, true).unwrap();
+
+        // This window's snapshot does not know about profile A added elsewhere.
+        let stale = CloudProfiles { profiles: vec![p("race-b", "B old", "b-secret")] };
+        assert!(stale.find("race-a").is_none());
+
+        let mut b_new = p("race-b", "B new", "b-secret-new");
+        b_new.endpoint = "https://new.example".into();
+        let changed: HashSet<String> = ["race-b".to_string()].into_iter().collect();
+        let edited = mutate_profiles_in(
+            &file,
+            ProfileUpdate::Update {
+                profile: b_new,
+                expected_disk: p("race-b", "B old", "tok:b"),
+                expected_secret_gen: secret_gen_of("race-b"),
+            },
+            &changed,
+            tokenize,
+        )
+        .unwrap();
+        assert_eq!(edited.saved_id.as_deref(), Some("race-b"));
+        let after_edit = read(&file);
+        let kept_a = after_edit.find("race-a").expect("profile A must survive an edit in another window");
+        assert_eq!((kept_a.name.as_str(), kept_a.secret.as_str()), ("A", "tok:a"));
+        let edited_b = after_edit.find("race-b").unwrap();
+        assert_eq!(edited_b.name, "B new");
+        assert_eq!(edited_b.secret, "tok:b-secret-new");
+
+        // Adding profile B from a stale snapshot that still lacks A keeps A.
+        let c = p("race-c", "C", "c-secret");
+        let added = mutate_profiles_in(
+            &file,
+            ProfileUpdate::Insert(c),
+            &["race-c".to_string()].into_iter().collect(),
+            tokenize,
+        )
+        .unwrap();
+        assert!(added.unsaved.is_empty());
+        assert_eq!(added.saved_id.as_deref(), Some("race-c"));
+        let after_add = read(&file);
+        assert_eq!(after_add.find("race-a").unwrap().secret, "tok:a");
+        assert!(after_add.find("race-b").is_some());
+        assert_eq!(after_add.find("race-c").unwrap().secret, "tok:c-secret");
+    }
+
+    #[test]
+    fn stale_disconnect_preserves_profiles_from_other_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clouds.json");
+        let a = p("race-drop-a", "A", "tok:a");
+        let b = p("race-drop-b", "B", "tok:b");
+        crate::util::write_json_atomic(&file, &CloudProfiles { profiles: vec![a.clone(), b] }, true).unwrap();
+
+        // A stale snapshot has A but not the profile B saved by another window.
+        let stale = CloudProfiles { profiles: vec![a] };
+        assert!(stale.find("race-drop-b").is_none());
+
+        let removed = mutate_profiles_in(
+            &file,
+            ProfileUpdate::Remove("race-drop-a".into()),
+            &HashSet::new(),
+            tokenize,
+        )
+        .unwrap();
+        assert_eq!(removed.removed.as_ref().map(|p| p.id.as_str()), Some("race-drop-a"));
+        let after = read(&file);
+        assert!(after.find("race-drop-a").is_none());
+        let kept_b = after.find("race-drop-b").expect("profile B must survive a disconnect in another window");
+        assert_eq!((kept_b.name.as_str(), kept_b.secret.as_str()), ("B", "tok:b"));
+    }
+
+    #[test]
+    fn unchanged_password_edit_detects_concurrent_conflict_and_preserves_session_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clouds.json");
+        // Initial profile on disk.
+        let initial = p("acc-conflict", "Old name", "tok:old-pw");
+        crate::util::write_json_atomic(&file, &CloudProfiles { profiles: vec![initial.clone()] }, true).unwrap();
+        let gen_at_load = secret_gen_of("acc-conflict");
+        session_secret_clear("acc-conflict");
+
+        // Window 1 changes BOTH endpoint and password.
+        let mut w1 = p("acc-conflict", "Old name", "new-pw");
+        w1.endpoint = "https://new-server.example".into();
+        let w1_changed: HashSet<String> = ["acc-conflict".to_string()].into_iter().collect();
+        mutate_profiles_in(
+            &file,
+            ProfileUpdate::Update {
+                profile: w1,
+                expected_disk: initial.clone(),
+                expected_secret_gen: gen_at_load,
+            },
+            &w1_changed,
+            tokenize,
+        )
+        .unwrap();
+
+        // Window 2 still holds the old snapshot (old endpoint), edits only name
+        // and tries to save: must fail with conflict rather than pairing the
+        // old endpoint with Window 1's new password.
+        let stale_edit = p("acc-conflict", "Renamed", "");
+        let mut protect_called = false;
+        let conflict = mutate_profiles_in(
+            &file,
+            ProfileUpdate::Update {
+                profile: stale_edit,
+                expected_disk: initial,
+                expected_secret_gen: gen_at_load,
+            },
+            &HashSet::new(),
+            |_, _| {
+                protect_called = true;
+                Ok("tok:stale".into())
+            },
+        );
+        assert!(conflict.is_err(), "conflicting stale edit must be rejected");
+        assert!(!protect_called, "conflicting edit must not call protect()");
+        let after = read(&file);
+        let acc = after.find("acc-conflict").unwrap();
+        assert_eq!(acc.endpoint, "https://new-server.example");
+        assert_eq!(acc.secret, "tok:new-pw");
+
+        // Session-only secret (empty on disk) must NOT be cleared when editing
+        // without changing the password.
+        let mem_only = p("acc-mem", "Mem", "");
+        crate::util::write_json_atomic(&file, &CloudProfiles { profiles: vec![mem_only.clone()] }, true).unwrap();
+        session_secret_set("acc-mem", "live-session-pw");
+        let mem_edit = p("acc-mem", "Mem Renamed", "");
+        mutate_profiles_in(
+            &file,
+            ProfileUpdate::Update {
+                profile: mem_edit,
+                expected_disk: mem_only,
+                expected_secret_gen: secret_gen_of("acc-mem"),
+            },
+            &HashSet::new(),
+            tokenize,
+        )
+        .unwrap();
+        assert_eq!(session_secret_get("acc-mem").as_deref(), Some("live-session-pw"));
+        session_secret_clear("acc-mem");
+    }
+
+    #[test]
+    fn duplicate_insert_id_is_disambiguated_and_corrupt_file_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clouds.json");
+        let first = p("cloud-1", "First", "pw1");
+        let second = p("cloud-1", "Second", "pw2");
+        let c1: HashSet<String> = ["cloud-1".to_string()].into_iter().collect();
+        let m1 = mutate_profiles_in(&file, ProfileUpdate::Insert(first), &c1, tokenize).unwrap();
+        let m2 = mutate_profiles_in(&file, ProfileUpdate::Insert(second), &c1, tokenize).unwrap();
+        assert_eq!(m1.saved_id.as_deref(), Some("cloud-1"));
+        assert_eq!(m2.saved_id.as_deref(), Some("cloud-1-1"));
+        let after = read(&file);
+        assert_eq!(after.profiles.len(), 2);
+        assert_eq!(after.find("cloud-1").unwrap().name, "First");
+        let other = after.find("cloud-1-1").unwrap();
+        assert_eq!(other.name, "Second");
+        assert_eq!(other.secret, "tok:pw2");
+
+        // Corrupt clouds.json must remain untouched by read-only loads and fail
+        // closed on subsequent mutations.
+        std::fs::write(&file, b"{not valid json").unwrap();
+        assert!(load_profiles_read_only(&file).profiles.is_empty());
+        assert!(file.exists(), "read-only load must not quarantine clouds.json");
+        assert!(mutate_profiles_in(&file, ProfileUpdate::Remove("cloud-1".into()), &HashSet::new(), tokenize).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{not valid json");
     }
 }

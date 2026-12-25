@@ -213,6 +213,18 @@ pub(crate) fn next_seq() -> u64 {
     SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// An unguessable, per-call token for temporary/backup remote filenames so
+/// concurrent clients or restarted processes never collide on `.part`/`.bak`.
+pub(crate) fn unique_temp_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    let seq = next_seq();
+    let pid = std::process::id();
+    let a = RandomState::new().hash_one((pid, seq, 0u8));
+    let b = RandomState::new().hash_one((pid, seq, 1u8));
+    format!("{a:016x}{b:016x}-{seq}")
+}
+
 /// Error text of a transfer stopped by [`Progress::cancelled`].
 pub const CANCELLED: &str = "cancelled";
 
