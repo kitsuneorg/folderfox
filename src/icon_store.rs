@@ -1,4 +1,4 @@
-//! Online community icon pack catalog (`kitsuneorg/folderfox-icons`).
+//! Online community icon pack catalog (`kitsuneorg/folderfox-community`, `icons/`).
 //!
 //! All network calls run off the UI thread and are strictly user-initiated
 //! (never triggered automatically at startup or when Settings opens).
@@ -13,9 +13,9 @@ use sha2::{Digest as _, Sha256};
 use crate::i18n::{tr, trf};
 
 pub const DEFAULT_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/index.json";
+    "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/index.json";
 pub const ALLOWED_PACK_URL_PREFIX: &str =
-    "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/";
+    "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/";
 const MAX_INDEX_BYTES: u64 = 1 << 20; // 1 MiB
 const MAX_PACK_BYTES: u64 = 16 << 20; // 16 MiB
 const MAX_PACK_FILES: usize = 2048;
@@ -638,7 +638,7 @@ mod tests {
                   "id": "my-pack",
                   "name": "My Pack",
                   "author": "alice",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/my-pack.zip",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/my-pack.zip",
                   "sha256": "{sha}",
                   "count": 12,
                   "preview": " "
@@ -676,7 +676,7 @@ mod tests {
                 {{
                   "id": "community",
                   "name": "Community Pack",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/community.zip",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/community.zip",
                   "sha256": "{}"
                 }}
               ]
@@ -735,7 +735,7 @@ mod tests {
         assert!(item_url_allowed("http://127.0.0.1:8080/nested/a.zip", custom));
         assert!(item_url_allowed("http://[::1]:8080/a.zip", Some("http://[::1]:8080/index.json")));
         for bad in [
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/a.zip",
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/a.zip",
             "http://127.0.0.1:9999/packs/a.zip",
             "http://127.0.0.1:8080.evil.com/a.zip",
             "http://127.0.0.1@evil.com/a.zip",
@@ -750,7 +750,7 @@ mod tests {
         }
         assert!(!item_url_allowed("http://127.0.0.1:8080/packs/a.zip", None));
         assert!(item_url_allowed(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/a.zip",
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/a.zip",
             None
         ));
     }
@@ -763,7 +763,7 @@ mod tests {
               "packs": [
                 {{"id":"ok","name":"OK","url":"http://127.0.0.1:8080/packs/ok.zip","sha256":"{sha}"}},
                 {{"id":"cross","name":"Cross","url":"http://127.0.0.1:9090/packs/cross.zip","sha256":"{sha}"}},
-                {{"id":"official","name":"Official","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/o.zip","sha256":"{sha}"}},
+                {{"id":"official","name":"Official","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/o.zip","sha256":"{sha}"}},
                 {{"id":"spoof","name":"Spoof","url":"http://127.0.0.1.evil.com/x.zip","sha256":"{sha}"}}
               ]
             }}"#
@@ -779,22 +779,22 @@ mod tests {
     #[test]
     fn validates_pack_urls_strictly() {
         assert!(is_allowed_pack_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/my-pack.zip"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/my-pack.zip"
         ));
         assert!(!is_allowed_pack_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/../secret.zip"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/../secret.zip"
         ));
         assert!(!is_allowed_pack_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/sub/my-pack.zip"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/sub/my-pack.zip"
         ));
         assert!(!is_allowed_pack_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/my-pack.json"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/my-pack.json"
         ));
         assert!(!is_allowed_pack_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/my-pack.zip?x=1"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/my-pack.zip?x=1"
         ));
         assert!(!is_allowed_pack_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/my-pack.zip#x"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/my-pack.zip#x"
         ));
         assert!(!is_allowed_pack_url("https://evil.example/my-pack.zip"));
     }

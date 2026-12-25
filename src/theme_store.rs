@@ -1,4 +1,4 @@
-//! Online community theme catalog (`kitsuneorg/folderfox-themes`) and 1-click
+//! Online community theme catalog (`kitsuneorg/folderfox-community`) and 1-click
 //! theme publisher (via Cloudflare Worker -> GitHub Pull Request for review).
 //!
 //! All network calls run off the UI thread and are strictly user-initiated
@@ -15,13 +15,13 @@ use crate::i18n::{tr, trf};
 use crate::themes::{ROLES, UserTheme};
 
 pub const DEFAULT_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/index.json";
+    "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/index.json";
 pub const DEFAULT_SUBMIT_URL: &str =
     "https://folderfox-theme-submit.kitsuneorg.workers.dev/submit";
 const ALLOWED_THEME_URL_PREFIX: &str =
-    "https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/themes/";
+    "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/";
 const ALLOWED_PR_URL_PREFIX: &str =
-    "https://github.com/kitsuneorg/folderfox-themes/pull/";
+    "https://github.com/kitsuneorg/folderfox-community/pull/";
 const MAX_INDEX_BYTES: u64 = 1 << 20; // 1 MiB
 const MAX_THEME_BYTES: u64 = 16 * 1024; // 16 KiB
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -288,7 +288,7 @@ struct SubmitResponse {
 }
 
 /// Submits a user theme to the Cloudflare Worker, which opens a PR in
-/// `kitsuneorg/folderfox-themes` for maintainer approval.
+/// `kitsuneorg/folderfox-community` for maintainer approval.
 pub fn submit_theme(req: &SubmitRequest) -> Result<SubmitResult, String> {
     let body = build_submit_payload(req)?;
     let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
@@ -348,7 +348,7 @@ mod tests {
                   "dark": true,
                   "colors": ["#10141c", "#171d28", "#e6ebf5", "#94a0b8", "#273145", "#1f2838"],
                   "accent": "#e5714a",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/themes/midnight-fox.json",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/midnight-fox.json",
                   "sha256": "{sha}"
                 }},
                 {{
@@ -398,18 +398,18 @@ mod tests {
     #[test]
     fn validates_theme_and_pr_urls_strictly() {
         assert!(is_allowed_theme_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/themes/midnight-fox.json"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/midnight-fox.json"
         ));
         assert!(!is_allowed_theme_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/themes/../secret.json"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/../secret.json"
         ));
         assert!(!is_allowed_theme_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/themes/a.json?x=1"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/a.json?x=1"
         ));
         assert!(!is_allowed_theme_url("https://evil.example/a.json"));
 
-        assert!(is_safe_pr_url("https://github.com/kitsuneorg/folderfox-themes/pull/42"));
-        assert!(!is_safe_pr_url("https://github.com/kitsuneorg/folderfox-themes/pull/42?evil=1"));
+        assert!(is_safe_pr_url("https://github.com/kitsuneorg/folderfox-community/pull/42"));
+        assert!(!is_safe_pr_url("https://github.com/kitsuneorg/folderfox-community/pull/42?evil=1"));
         assert!(!is_safe_pr_url("javascript:alert(1)"));
     }
 }

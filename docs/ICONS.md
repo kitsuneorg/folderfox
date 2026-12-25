@@ -163,18 +163,19 @@ instead of a strip.
 ## Community icon catalog
 
 FolderFox includes a built-in online icon catalog client in `src/icon_store.rs`
-for `kitsuneorg/folderfox-icons`, mirroring the `theme_store` trust model:
+for `kitsuneorg/folderfox-community` (`icons/`), mirroring the `theme_store` trust model:
 user-initiated downloads only, HTTPS, size limits, SHA-256 verification before
 opening an archive, and bounded safe extraction.
 
 ### Repository layout
 
 ```text
-kitsuneorg/folderfox-icons/
-├── index.json
-└── packs/
-    ├── my-pack.zip
-    └── another-pack.zip
+kitsuneorg/folderfox-community/
+└── icons/
+    ├── index.json
+    └── packs/
+        ├── my-pack.zip
+        └── another-pack.zip
 ```
 
 `index.json`:
@@ -187,7 +188,7 @@ kitsuneorg/folderfox-icons/
       "id": "my-pack",
       "name": "My Pack",
       "author": "alice",
-      "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/my-pack.zip",
+      "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/my-pack.zip",
       "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "count": 42,
       "preview": "https://example.com/preview.png"
@@ -214,8 +215,8 @@ kitsuneorg/folderfox-icons/
   (`MAX_EXTRACTED_BYTES`).
 - Timeout: 15 seconds; redirects are disabled (`max_redirects(0)`).
 - Default URLs:
-  - Index: `https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/index.json`
-  - Packs prefix: `https://raw.githubusercontent.com/kitsuneorg/folderfox-icons/main/packs/`
+  - Index: `https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/index.json`
+  - Packs prefix: `https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/`
 - Unless overridden, installs require the exact pack URL prefix above and a
   basename ending in `.zip` with no `/`, `\`, `..`, `?`, `#` or control
   characters.

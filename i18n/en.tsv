@@ -2664,7 +2664,7 @@ Folder Time Machine использует теневые копии Windows (VSS 
 Каталог тем	Theme catalog
 Отправка…	Submitting…
 Отправить в каталог	Submit to catalog
-Тема отправится как PR в kitsuneorg/folderfox-themes и появится у всех после апрува.	Your theme will be opened as a PR in kitsuneorg/folderfox-themes and appear for everyone after approval.
+Тема отправится как PR в kitsuneorg/folderfox-community и появится у всех после апрува.	Your theme will be opened as a PR in kitsuneorg/folderfox-community and appear for everyone after approval.
 Открыть PR	Open PR
 Каталог тем сообщества	Community theme catalog
 Тем не найдено	No themes found
@@ -2824,7 +2824,7 @@ Git-панель не принимает файлы	The Git panel does not accep
 Иконок: {}	Icons: {}
 Каталог языков	Language catalog
 Каталог языков сообщества	Community language catalog
-Языковые пакеты сообщества из kitsuneorg/folderfox-languages	Community language packs from kitsuneorg/folderfox-languages
+Языковые пакеты сообщества из kitsuneorg/folderfox-community	Community language packs from kitsuneorg/folderfox-community
 Языков не найдено	No languages found
 Переведено: {}%	Translated: {}%
 декодер AV1 недоступен	av1 decoder unavailable

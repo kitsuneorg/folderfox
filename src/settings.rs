@@ -1370,7 +1370,7 @@ impl SettingsView {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child(tr("Тема отправится как PR в kitsuneorg/folderfox-themes и появится у всех после апрува.")),
+                                .child(tr("Тема отправится как PR в kitsuneorg/folderfox-community и появится у всех после апрува.")),
                         ),
                 )
             })
@@ -1623,7 +1623,7 @@ impl SettingsView {
                         })),
                 )
                 .child(div().text_xs().text_color(muted).child(tr(
-                    "Языковые пакеты сообщества из kitsuneorg/folderfox-languages",
+                    "Языковые пакеты сообщества из kitsuneorg/folderfox-community",
                 ))),
         );
         if self.lang_catalog_open {

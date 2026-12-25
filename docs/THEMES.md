@@ -144,11 +144,11 @@ rescans. **Export theme…** writes the current theme as
 
 ## Online community catalog (implemented)
 
-The opt-in catalog lives in `kitsuneorg/folderfox-themes` and is driven by
+The opt-in catalog lives in `kitsuneorg/folderfox-community` and is driven by
 `src/theme_store.rs`. Network requests are user-initiated only (opening the
 catalog or refreshing it), never at startup.
 
-- Catalog index: `https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/index.json`
+- Catalog index: `https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/index.json`
 - Default submit endpoint:
   `https://folderfox-theme-submit.kitsuneorg.workers.dev/submit`
 - Environment overrides (must start with `https://` or `http://127.0.0.1`):
@@ -172,7 +172,7 @@ catalog or refreshing it), never at startup.
       "dark": true,
       "colors": ["#10141c", "#171d28", "#e6ebf5", "#94a0b8", "#273145", "#1f2838"],
       "accent": "#e5714a",
-      "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/themes/midnight-fox.json",
+      "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/midnight-fox.json",
       "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     }
   ]
@@ -191,7 +191,7 @@ Parser rules (`parse_catalog`):
 - `accent`: hex string; `sha256`: 64 hex characters (validated, normalized to
   lowercase); `url`: must start with `https://`.
 - Install-time URL allowlist: the URL must start with the exact prefix
-  `https://raw.githubusercontent.com/kitsuneorg/folderfox-themes/main/themes/`,
+  `https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/`,
   with a non-empty remainder ending in `.json` and containing no `/`, `\`,
   `..`, `?`, or `#`. This allowlist is skipped only when
   `FOLDERFOX_THEME_CATALOG_URL` is set for local testing.
@@ -235,17 +235,17 @@ app's current dark/light theme and accent) to the submit URL as JSON:
   `anonymous` when empty. An empty UI name uses the generated "My theme N"
   name.
 - The Cloudflare Worker opens a pull request against
-  `kitsuneorg/folderfox-themes` for maintainer review. Expected response:
+  `kitsuneorg/folderfox-community` for maintainer review. Expected response:
   `{"ok": true, "pr_url": "...", "pr_number": 42}`; on failure
   `{"ok": false, "error": "..."}`.
 - `pr_url` is shown only if it matches
-  `https://github.com/kitsuneorg/folderfox-themes/pull/<digits>` (digits only,
+  `https://github.com/kitsuneorg/folderfox-community/pull/<digits>` (digits only,
   no query/fragment).
 
 ### Manual PR / local testing
 
 To add a theme by hand, put the theme JSON at
-`themes/<id>.json` in `kitsuneorg/folderfox-themes`, compute its SHA-256
+`themes/<id>.json` in `kitsuneorg/folderfox-community`, compute its SHA-256
 (`sha256sum themes/<id>.json`), and add its catalog entry to `index.json`.
 Test locally by running a local HTTP server on `127.0.0.1` and pointing
 `FOLDERFOX_THEME_CATALOG_URL` (and optionally

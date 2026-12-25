@@ -1,4 +1,4 @@
-//! Online community language catalog (`kitsuneorg/folderfox-languages`).
+//! Online community language catalog (`kitsuneorg/folderfox-community`, `languages/`).
 //!
 //! All network calls run off the UI thread and are strictly user-initiated
 //! (never triggered automatically at startup or when Settings opens).
@@ -14,9 +14,9 @@ use sha2::{Digest as _, Sha256};
 use crate::i18n::{tr, trf};
 
 pub const DEFAULT_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/index.json";
+    "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/index.json";
 pub const ALLOWED_LANG_URL_PREFIX: &str =
-    "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/";
+    "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/";
 const MAX_INDEX_BYTES: u64 = 1 << 20; // 1 MiB
 const MAX_LANG_BYTES: u64 = 4 << 20; // 4 MiB
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -405,7 +405,7 @@ mod tests {
                   "code": "fr",
                   "name": "Français",
                   "author": "alice",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json",
                   "sha256": "{sha}",
                   "coverage": 87
                 }},
@@ -418,19 +418,19 @@ mod tests {
                 {{
                   "code": "ru",
                   "name": "Russian",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/ru.json",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/ru.json",
                   "sha256": "{sha}"
                 }},
                 {{
                   "code": "en",
                   "name": "English",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/en.json",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/en.json",
                   "sha256": "{sha}"
                 }},
                 {{
                   "code": "template",
                   "name": "Template",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/template.json",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/template.json",
                   "sha256": "{sha}"
                 }},
                 {{
@@ -442,7 +442,7 @@ mod tests {
                 {{
                   "code": "de",
                   "name": "Deutsch",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/de.json",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/de.json",
                   "sha256": "{}",
                   "coverage": 101
                 }},
@@ -455,7 +455,7 @@ mod tests {
                 {{
                   "code": "zh",
                   "name": "中文",
-                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/zh.json",
+                  "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/zh.json",
                   "sha256": "{sha}"
                 }}
               ]
@@ -493,11 +493,11 @@ mod tests {
         let raw = format!(
             r##"{{
               "languages": [
-                {{"code":"FR","name":"Français","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json","sha256":"{sha}"}},
-                {{"code":"fr","name":"Français 2","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json","sha256":"{sha}"}},
-                {{"code":"RU","name":"Russian","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/ru.json","sha256":"{sha}"}},
-                {{"code":"En","name":"English","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/en.json","sha256":"{sha}"}},
-                {{"code":"Template","name":"Template","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/template.json","sha256":"{sha}"}}
+                {{"code":"FR","name":"Français","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json","sha256":"{sha}"}},
+                {{"code":"fr","name":"Français 2","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json","sha256":"{sha}"}},
+                {{"code":"RU","name":"Russian","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/ru.json","sha256":"{sha}"}},
+                {{"code":"En","name":"English","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/en.json","sha256":"{sha}"}},
+                {{"code":"Template","name":"Template","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/template.json","sha256":"{sha}"}}
               ]
             }}"##
         );
@@ -552,7 +552,7 @@ mod tests {
         assert!(item_url_allowed("http://127.0.0.1:8080/fr.json", custom));
         assert!(item_url_allowed("http://[::1]:8080/fr.json", Some("http://[::1]:8080/index.json")));
         for bad in [
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json",
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json",
             "http://127.0.0.1:9999/languages/fr.json",
             "http://127.0.0.1:8080.evil.com/fr.json",
             "http://127.0.0.1@evil.com/fr.json",
@@ -567,7 +567,7 @@ mod tests {
         }
         assert!(!item_url_allowed("http://127.0.0.1:8080/fr.json", None));
         assert!(item_url_allowed(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json",
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json",
             None
         ));
     }
@@ -580,7 +580,7 @@ mod tests {
               "languages": [
                 {{"code":"ok","name":"OK","url":"http://127.0.0.1:8080/ok.json","sha256":"{sha}"}},
                 {{"code":"cross","name":"Cross","url":"http://127.0.0.1:9090/cross.json","sha256":"{sha}"}},
-                {{"code":"official","name":"Official","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json","sha256":"{sha}"}},
+                {{"code":"official","name":"Official","url":"https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json","sha256":"{sha}"}},
                 {{"code":"spoof","name":"Spoof","url":"http://127.0.0.1.evil.com/x.json","sha256":"{sha}"}}
               ]
             }}"##
@@ -596,19 +596,19 @@ mod tests {
     #[test]
     fn validates_language_urls_strictly() {
         assert!(is_allowed_lang_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json"
         ));
         assert!(!is_allowed_lang_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/../secret.json"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/../secret.json"
         ));
         assert!(!is_allowed_lang_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.zip"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.zip"
         ));
         assert!(!is_allowed_lang_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/a/b.json"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/a/b.json"
         ));
         assert!(!is_allowed_lang_url(
-            "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json?x=1"
+            "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json?x=1"
         ));
         assert!(!is_allowed_lang_url("https://evil.example/fr.json"));
     }

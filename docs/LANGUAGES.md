@@ -169,7 +169,7 @@ Built-in languages are maintained in this repository:
 ## Community language catalog
 
 FolderFox includes a built-in online language catalog client in
-`src/lang_store.rs` for `kitsuneorg/folderfox-languages`, mirroring the
+`src/lang_store.rs` for `kitsuneorg/folderfox-community` (`languages/`), mirroring the
 `theme_store`/`icon_store` trust model: user-initiated downloads only, HTTPS,
 size limits, SHA-256 verification before parsing, and atomic install into the
 local language folder.
@@ -177,11 +177,12 @@ local language folder.
 ### Repository layout
 
 ```text
-kitsuneorg/folderfox-languages/
-├── index.json
+kitsuneorg/folderfox-community/
 └── languages/
-    ├── fr.json
-    └── de.json
+    ├── index.json
+    └── files/
+        ├── fr.json
+        └── de.json
 ```
 
 `index.json`:
@@ -194,7 +195,7 @@ kitsuneorg/folderfox-languages/
       "code": "fr",
       "name": "Français",
       "author": "alice",
-      "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/fr.json",
+      "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/fr.json",
       "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "coverage": 87
     }
@@ -223,8 +224,8 @@ kitsuneorg/folderfox-languages/
   `i18n::MAX_FILE`).
 - Timeout: 15 seconds; redirects are disabled (`max_redirects(0)`).
 - Default URLs:
-  - Index: `https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/index.json`
-  - Language files prefix: `https://raw.githubusercontent.com/kitsuneorg/folderfox-languages/main/languages/`
+  - Index: `https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/index.json`
+  - Language files prefix: `https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/languages/files/`
 - Unless overridden, installs require the exact language URL prefix above and
   a basename ending in `.json` with no `/`, `\`, `..`, `?`, `#` or control
   characters.

@@ -293,12 +293,12 @@ It connects to the network only for:
   come from the GitHub releases of this repository; with plugins installed
   and their updates on, the list is fetched once a day. The downloader connects to the links you give it and fetches
   yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg. The Semantic Search plugin downloads the EmbeddingGemma 2 GGUF model from Hugging Face and `llama.cpp` binaries from GitHub only when you trigger a download or index; all indexing and search runs locally.
-- the opt-in community catalogs (`kitsuneorg/folderfox-themes`, `kitsuneorg/folderfox-icons`, `kitsuneorg/folderfox-languages`): only
-  when you open a catalog in Settings, FolderFox fetches its index and the
-  theme, icon pack, or translation file you choose from
-  `raw.githubusercontent.com/kitsuneorg/...`; a theme you submit from
-  Settings is sent to the project's submission endpoint, which opens a pull
-  request against `kitsuneorg/folderfox-themes`.
+- the opt-in community catalog (`kitsuneorg/folderfox-community`): only
+  when you open the Themes, Icon Packs, or Languages catalog in Settings,
+  FolderFox fetches its index and the file you choose from
+  `raw.githubusercontent.com/kitsuneorg/folderfox-community`; a theme you
+  submit from Settings is sent to the project's submission endpoint, which
+  opens a pull request against `kitsuneorg/folderfox-community`.
 
 The browser extension sends links only to FolderFox on this computer. The list
 of files and the button over videos need access to the sites you open; they are
