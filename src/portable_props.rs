@@ -180,7 +180,7 @@ pub fn read_portable_properties(path: &Path, canonicals: &[String]) -> Vec<PropV
     let is_pdf = ext == "pdf";
 
     let img_dims = if is_image && canonicals.iter().any(|c| c == "System.Image.Dimensions") {
-        image::image_dimensions(path).ok()
+        read_image_dimensions(path)
     } else {
         None
     };
@@ -268,9 +268,44 @@ struct AudioMeta {
     title: Option<String>,
 }
 
+fn read_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if crate::preview::is_modern_photo_ext(path) || crate::photo_codecs::is_modern_photo_file(path) {
+        match crate::preview_client::decode_photo_thumb(path, 64) {
+            Ok((_, _, _, info)) => {
+                return info.iter().find_map(|(_, value)| {
+                    let (w, h) = value.split_once('×')?;
+                    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+                });
+            }
+            Err(crate::preview_client::WorkerError::Unavailable) => {}
+            Err(_) => return None,
+        }
+    }
+    image::image_dimensions(path).ok()
+}
+
 fn read_audio_props(path: &Path) -> Option<AudioMeta> {
+    match crate::preview_client::inspect_audio(path, 0) {
+        Ok((meta, _cover)) => Some(AudioMeta {
+            duration_ms: meta.duration_secs.unwrap_or(0).saturating_mul(1000),
+            bitrate_kbps: meta.bitrate_kbps,
+            artist: meta.artist,
+            album: meta.album,
+            title: meta.title,
+        }),
+        Err(crate::preview_client::WorkerError::Unavailable) => read_audio_props_in_process(path),
+        Err(_) => None,
+    }
+}
+
+fn read_audio_props_in_process(path: &Path) -> Option<AudioMeta> {
     use lofty::file::{AudioFile as _, TaggedFileExt as _};
     use lofty::tag::Accessor as _;
+    const MAX_AUDIO_BYTES: u64 = 512 << 20;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_AUDIO_BYTES {
+        return None;
+    }
     let tagged = lofty::read_from_path(path).ok()?;
     let props = tagged.properties();
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());

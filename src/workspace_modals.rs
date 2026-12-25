@@ -293,7 +293,7 @@ impl TabSearchView {
             self.accepted = true;
             let ws = self.workspace.clone();
             let _ = ws.update(cx, |this, cx| {
-                this.settings_view = None;
+                this.close_overlays(cx);
                 this.activate(ix, window, cx);
             });
             window.close_dialog(cx);
@@ -304,6 +304,7 @@ impl TabSearchView {
             self.accepted = true;
             let ws = self.workspace.clone();
             let _ = ws.update(cx, |this, cx| {
+                this.close_overlays(cx);
                 if ix < this.closed_tabs.len() {
                     let spec = this.closed_tabs.remove(ix);
                     this.open_spec(spec, window, cx);
@@ -348,7 +349,7 @@ impl Render for TabSearchView {
                     .hover(move |s| s.bg(hover))
                     .on_click(move |_, window, cx| {
                         let _ = ws_pick.update(cx, |this, cx| {
-                            this.settings_view = None;
+                            this.close_overlays(cx);
                             this.activate(ix, window, cx);
                         });
                         window.close_dialog(cx);

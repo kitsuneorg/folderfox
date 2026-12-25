@@ -66,49 +66,6 @@ fn ink_on(accent: Hsla) -> Hsla {
     }
 }
 
-/// Asks before permanently emptying the Recycle Bin from the sidebar dock.
-fn open_empty_trash_dialog(window: &mut Window, cx: &mut App) {
-    let count = crate::trash::items().map(|items| items.len()).unwrap_or(0);
-    if count == 0 {
-        window.push_notification(tr("Корзина пуста."), cx);
-        return;
-    }
-    let _ = window.open_centered(cx, move |dialog, _, _| {
-        dialog
-            .title(tr("Очистить корзину?"))
-            .child(trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count]))
-            // Permanent destruction: require an explicit button click, not bare Enter.
-            .on_ok(|_, _, _| false)
-            .on_cancel(|_, _, _| true)
-            .footer(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("sidebar-empty-trash-cancel")
-                            .label(tr("Отмена"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new("sidebar-empty-trash-ok").danger().label(tr("Очистить")).on_click(
-                            move |_, window, cx| {
-                                window.close_dialog(cx);
-                                let done = crate::ops::empty_trash_job();
-                                crate::trash::reset_non_empty_cache();
-                                cx.spawn(async move |cx| {
-                                    let _ = done.await;
-                                    crate::trash::reset_non_empty_cache();
-                                    cx.update(|cx| cx.refresh_windows());
-                                })
-                                .detach();
-                            },
-                        ),
-                    ),
-            )
-    });
-}
-
 /// Dialog to put a pinned folder into an existing or a new group.
 fn open_pin_group_dialog(path: PathBuf, window: &mut Window, cx: &mut App) {
     let groups = session::pin_groups();
@@ -398,7 +355,7 @@ impl Workspace {
         let mut left_any = false;
         if ui.home_quick_access {
             let mut places_list = v_flex().gap_0p5();
-            for (i, place) in self.places.iter().enumerate().filter(|(_, p)| !fs::is_home(&p.path)) {
+            for (i, place) in self.places.iter().enumerate().filter(|(_, p)| !crate::location::Location::parse(&p.path).is_home()) {
                 let shown = crate::place_names::display_or(&place.path, place.label.to_string(), cx);
                 places_list = places_list.child(
                     h_flex()
@@ -520,7 +477,12 @@ impl Workspace {
         let mut right_col = v_flex().flex_1().min_w(crate::ui::s(320.));
         if ui.home_recent {
             let mut recent_list = v_flex().gap_0p5();
-            let recents: Vec<&PathBuf> = self.recent.iter().filter(|p| !fs::is_home(p)).take(14).collect();
+            let recents: Vec<&PathBuf> = self
+                .recent
+                .iter()
+                .filter(|p| crate::location::Location::parse(p).caps().has(crate::location::LocationCaps::CAN_RECENT))
+                .take(14)
+                .collect();
             if recents.is_empty() {
                 recent_list = recent_list.child(div().px_2p5().py_1().text_xs().text_color(muted).child(tr("Нет недавних папок")));
             } else {
@@ -665,7 +627,7 @@ impl Workspace {
                     .w_full()
                     .pt_3()
                     .border_t_1()
-                    .border_color(border)
+                    .border_color(border.opacity(0.6))
                     .gap_2()
                     .flex_wrap()
                     .when(ui.feat_disk_usage, |d| {
@@ -1040,22 +1002,19 @@ impl Workspace {
                     .child(trf("+{} ещё", &[&(count - shelf::PREVIEW_LEN)])),
             );
         }
-        let stack = stack.on_drag(DraggedFiles { paths }, |d, _, _, cx| {
+        let visual = pane::DragVisual::from_paths(paths.as_ref(), &folders);
+        let stack = stack.on_drag(DraggedFiles { paths }, move |d, _, _, cx| {
             let label = match d.paths.as_ref() {
                 [one] => fs::display_name(one),
                 many => trf("Файлов: {}", &[&many.len()]),
             };
-            cx.new(|_| pane::DragPreview { label: label.into(), show_hint: false })
+            let visual = visual.clone();
+            let preview = pane::DragPreview::new(label, false, visual, cx);
+            cx.new(move |_| preview)
         });
 
         let pane = self.pane().read(cx);
-        let dir = &pane.path;
-        let disabled = pane.is_search()
-            || pane.in_trash()
-            || fs::is_home(dir)
-            || crate::disk_usage::is_page(dir)
-            || crate::downloads_ui::is_page(dir)
-            || crate::git_ui::is_page(dir);
+        let disabled = !pane.caps().has(crate::location::LocationCaps::PASTE);
         let mut card = card.child(stack);
         for (id, label, op) in [
             ("sb-shelf-copy", tr("Копировать сюда"), ops::FileOp::Copy),
@@ -1224,7 +1183,7 @@ impl Workspace {
             .px_1()
             .py_1()
             .border_t_1()
-            .border_color(border)
+            .border_color(border.opacity(0.6))
             .max_h(crate::ui::s(76.))
             .overflow_y_scroll();
         for (i, ws) in workspaces.into_iter().enumerate() {
@@ -1299,9 +1258,7 @@ impl Workspace {
             let active_pane = tab.active();
             let is_search_tab = active_pane.read(cx).is_search();
             let tab_path = active_pane.read(cx).path.clone();
-            let is_home = fs::is_home(&tab_path);
-            let is_analysis = crate::disk_usage::is_page(&tab_path);
-            let is_downloads = crate::downloads_ui::is_page(&tab_path);
+            let tab_loc = active_pane.read(cx).location().clone();
             let (drop_p1, drop_p2) = (tab_path.clone(), tab_path);
             let group: SharedString = format!("sidebar-tab-{ix}").into();
             let row = h_flex()
@@ -1349,7 +1306,7 @@ impl Workspace {
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
                         window.prevent_default();
-                        this.settings_view = None;
+                        this.close_overlays(cx);
                         this.activate(ix, window, cx);
                     }),
                 )
@@ -1372,14 +1329,14 @@ impl Workspace {
                 .child({
                     let icon_name = if is_search_tab {
                         Lucide::Search
-                    } else if is_downloads {
-                        Lucide::Download
-                    } else if is_analysis {
-                        Lucide::ChartPie
-                    } else if is_home {
-                        Lucide::House
                     } else {
-                        Lucide::Folder
+                        match tab_loc {
+                            crate::location::Location::Downloads => Lucide::Download,
+                            crate::location::Location::DiskUsage(_) => Lucide::ChartPie,
+                            crate::location::Location::Git(_) => Lucide::GitBranch,
+                            crate::location::Location::Home => Lucide::House,
+                            _ => Lucide::Folder,
+                        }
                     };
                     Icon::new(icon_name)
                         .size_3p5()
@@ -1445,7 +1402,7 @@ impl Workspace {
                         cx.notify();
                     }),
                 )
-                .child(div().h(px(1.)).w_full().bg(if active_resize { primary } else { border }))
+                .child(div().h(px(1.)).w_full().bg(if active_resize { primary } else { border.opacity(0.6) }))
         });
         v_flex()
             .w_full()
@@ -1477,7 +1434,7 @@ impl Workspace {
                             .icon(IconName::Plus)
                             .named_tooltip(tr("Новая вкладка"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings_view = None;
+                                this.close_overlays(cx);
                                 this.on_new_tab(&NewTab, window, cx);
                             })),
                     ),
@@ -1592,7 +1549,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .overflow_hidden()
                 .border_b_1()
-                .border_color(border)
+                .border_color(border.opacity(0.6))
                 .child(
                     div()
                         .id("sidebar-places")
@@ -1689,16 +1646,14 @@ impl Workspace {
         };
 
         // Compact single-row tool dock at the bottom of the sidebar (fits 170 px):
-        // 3 primary tools + "Инструменты" overflow menu + Recycle Bin on the right.
+        // primary tools + "Инструменты" overflow menu + Recycle Bin on the right.
+        // Downloads stays in the main toolbar and the overflow menu, so the dock
+        // does not repeat it while both are visible.
         let shelf_card = (ui_dock.show_sidebar_tools && ui_dock.feat_shelf)
             .then(|| self.render_shelf_card(compact, cx));
         let dl_offered = crate::downloads_ui::offered(cx);
         let any_overflow_tool = true;
-        let any_dock_tool = ui_dock.feat_git
-            || ui_dock.feat_disk_usage
-            || ui_dock.feat_terminal
-            || ui_dock.feat_recycle
-            || any_overflow_tool;
+        let any_dock_tool = true;
         let tools_dock = (ui_dock.show_sidebar_tools && any_dock_tool && !compact).then(|| {
             let ws_menu = cx.entity().downgrade();
             let ui_m = ui_dock.clone();
@@ -1707,19 +1662,6 @@ impl Workspace {
                 .min_w_0()
                 .gap_0p5()
                 .items_center()
-                .when(dl_offered, |d| {
-                    d.child(
-                        Button::new("sb-dock-downloads")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Download)
-                            .selected(crate::downloads_ui::is_page(&self.pane().read(cx).path))
-                            .named_tooltip(trf("Загрузки  {}", &[&keymap::shortcut("OpenDownloads", cx)]))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_open_downloads(&OpenDownloads, window, cx);
-                            })),
-                    )
-                })
                 .when(ui_dock.feat_disk_usage, |d| {
                     d.child(
                         Button::new("sb-dock-disk")
@@ -1842,15 +1784,6 @@ impl Workspace {
                                             }),
                                     );
                                 }
-                                if ui_m.feat_speedtest {
-                                    menu = menu.item(
-                                        PopupMenuItem::new(tr("Тест скорости диска/сети…"))
-                                            .icon(Lucide::Gauge)
-                                            .on_click(move |_, window, cx| {
-                                                crate::speedtest::open(window, cx);
-                                            }),
-                                    );
-                                }
                                 menu
                             }),
                     )
@@ -1863,7 +1796,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .items_center()
                 .border_t_1()
-                .border_color(border)
+                .border_color(border.opacity(0.6))
                 .child(tools)
                 .when(ui_dock.feat_recycle, |d| {
                     let non_empty = crate::trash::cached_non_empty();
@@ -1891,7 +1824,7 @@ impl Workspace {
                                 PopupMenuItem::new(tr("Очистить корзину"))
                                     .icon(Lucide::Trash)
                                     .on_click(move |_, window, cx| {
-                                        open_empty_trash_dialog(window, cx);
+                                        crate::pane::confirm_empty_trash(None, None, window, cx);
                                     }),
                             )
                         });
@@ -1930,7 +1863,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .bg(sidebar_bg)
                 .border_r_1()
-                .border_color(border)
+                .border_color(border.opacity(0.6))
                 .text_sm()
                 .child(switch)
                 .when_some(vertical_tabs_section, |d, tabs| d.child(tabs))
@@ -1958,7 +1891,7 @@ impl Workspace {
             let def_label = place.label.to_string();
             let shown = crate::place_names::display_or(&place.path, def_label.clone(), cx);
             let (alias_p, alias_def) = (place.path.clone(), def_label);
-            let allow_alias = !fs::is_home(&place.path);
+            let allow_alias = !crate::location::Location::parse(&place.path).is_home();
             list = list.child(
                 item(("place", i).into(), place.path.clone(), cx)
                     .when(allow_alias, |d| {
@@ -2477,19 +2410,119 @@ impl Workspace {
             .flex_shrink_0()
             .bg(sidebar_bg)
             .border_r_1()
-            .border_color(border)
+            .border_color(border.opacity(0.6))
             .text_sm()
             .when(!compact, |d| d.track_focus(&self.sidebar_focus))
             .child(switch)
             .when_some(vertical_tabs_section, |d, tabs| d.child(tabs))
             .child(div().id("sidebar").flex_1().min_h_0().overflow_y_scroll().child(list.pb_2()))
             .when_some(shelf_card, |d, card| {
-                d.child(div().w_full().flex_shrink_0().border_t_1().border_color(border).pt_1().child(card))
+                d.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(border.opacity(0.6))
+                        .pt_1()
+                        .child(card),
+                )
             })
             .children(tools_dock)
             .when_some((!compact).then(|| self.render_workspaces_strip(cx)).flatten(), |d, strip| {
                 d.child(strip)
             })
+            .into_any_element()
+    }
+}
+
+impl Workspace {
+    pub(super) fn hop_sidebar_shows_pins(&self, window: &Window, cx: &App) -> bool {
+        let ui = crate::settings::General::get(cx).ui;
+        if !ui.show_sidebar || self.focus_mode || self.sidebar_tree || self.settings_view.is_some() {
+            return false;
+        }
+        // Same layout rules as `render`: a narrow window folds the sidebar to
+        // the rail, where the pinned rows are not visible.
+        let width = f32::from(window.viewport_size().width) / crate::ui::scale();
+        let lists = self.tabs.get(self.active).map_or(1, |t| t.layout.columns()) as f32;
+        let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
+        let preview_right = self.preview.is_some() && !self.preview_bottom;
+        let preview_w = if preview_right { self.preview_w + SPLITTER_W } else { 0. };
+        let narrow = width < 720. || (width - (self.sidebar_w + SPLITTER_W) - preview_w < need);
+        let effective_rail = self.rail_collapsed || narrow;
+        !effective_rail
+    }
+
+    /// Pointer over the hover strip (`part` 0) or the slid-out panel (1):
+    /// open after a short dwell, close a little after the pointer leaves both.
+    pub(super) fn peek_hover(&mut self, part: usize, over: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.peek_over[part] = over;
+        let want = self.peek_over.iter().any(|o| *o);
+        if want == self.sidebar_peek {
+            self._peek_task = None;
+            return;
+        }
+        let delay = if want { 150 } else { 220 };
+        self._peek_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(delay)).await;
+            let _ = this.update(cx, |this, cx| {
+                let want = this.peek_over.iter().any(|o| *o);
+                if this.sidebar_peek != want {
+                    this.sidebar_peek = want;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Width of the collapsed hover sidebar (design px).
+    pub(super) const STRIP_W: f32 = 48.;
+
+    /// The collapsed hover sidebar: a narrow clip of the compact sidebar, so
+    /// its icons sit exactly where the full panel draws them. Hovering it lets
+    /// the full panel grow out of it (`render_sidebar_peek`).
+    pub(super) fn render_sidebar_strip(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (bg, border) = (crate::glass::panel(cx), theme.border);
+        div()
+            .id("sidebar-strip")
+            .w(crate::ui::s(Self::STRIP_W))
+            .h_full()
+            .flex_shrink_0()
+            .bg(bg)
+            .border_r_1()
+            .border_color(border)
+            .overflow_hidden()
+            .on_hover(cx.listener(|this, over: &bool, window, cx| this.peek_hover(0, *over, window, cx)))
+            // Row icons end at ~30 px; labels start at ~38 px. Clip in between.
+            .child(div().w(crate::ui::s(31.)).h_full().overflow_hidden().child(self.render_sidebar_as(true, window, cx)))
+            .into_any_element()
+    }
+
+    /// The full sidebar growing out of the strip over the files: same left
+    /// edge, so its icons do not move; only the width animates.
+    pub(super) fn render_sidebar_peek(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let full = crate::ui::s(self.sidebar_w);
+        let strip = crate::ui::s(Self::STRIP_W);
+        div()
+            .id("sidebar-peek")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(full)
+            .overflow_hidden()
+            .occlude()
+            // It lies over the files, so it is solid on glass too.
+            .bg(cx.theme().sidebar)
+            .shadow_lg()
+            .on_hover(cx.listener(|this, over: &bool, window, cx| this.peek_hover(1, *over, window, cx)))
+            .child(self.render_sidebar(window, cx))
+            .with_animation(
+                "sidebar-peek-grow",
+                Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease),
+                move |d, t| d.w(strip + (full - strip) * t),
+            )
             .into_any_element()
     }
 }

@@ -20,7 +20,7 @@ exclude = ["crates/folderfox-preview-worker"]
 
 [package]
 name = "folderfox"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 description = "Fast native file manager for Windows and Linux (Rust + GPUI)"
 license = "MIT"
@@ -169,6 +169,7 @@ windows = { version = "0.101", features = [
 
 [lints.clippy]
 string_slice = "warn"
+disallowed_methods = "deny"
 
 [profile.release]
 opt-level = 3

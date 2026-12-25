@@ -47,7 +47,7 @@ fn main() {
     let mut seen = 0;
     receive(|msg| {
         match (&mut plugin, msg) {
-            (None, ToPlugin::Hello { lang, data, host, downloads, settings, ffmpeg }) => {
+            (None, ToPlugin::Hello { lang, data, host, downloads, settings, ffmpeg, .. }) => {
                 set_language(&lang);
                 match Plugin::start(data, host, downloads, &settings, ffmpeg) {
                     Ok(p) => plugin = Some(p),

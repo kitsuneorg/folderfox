@@ -708,20 +708,21 @@ mod grid_cache_tests {
             assert!(parse_path_chain(bad).is_none(), "{bad:?} must be refused");
         }
         let dir = tempfile::tempdir().unwrap();
-        make_name(&NameMode::NewFolder, dir.path(), "a/b/c/").unwrap();
+        make_name(0, &NameMode::NewFolder, dir.path(), "a/b/c/").unwrap();
         assert!(dir.path().join("a/b/c").is_dir());
         let kind = crate::new_file::Kind::Builtin(0);
-        make_name(&NameMode::NewFile(kind), dir.path(), "a/b/c.txt").unwrap();
+        make_name(0, &NameMode::NewFile(kind), dir.path(), "a/b/c.txt").unwrap();
         assert!(dir.path().join("a/b/c.txt").is_file());
-        assert!(make_name(&NameMode::NewFolder, dir.path(), "../escape").is_err());
+        assert!(make_name(0, &NameMode::NewFolder, dir.path(), "../escape").is_err());
         assert!(!dir.path().parent().unwrap().join("escape").exists());
     }
 
     #[gpui_kit::test]
-    fn new_folder_dialog_enter_creates_folder_and_invalid_keeps_open(cx: &mut gpui_kit::TestAppContext) {
+    fn new_folder_creates_and_renames_inline_and_invalid_keeps_open(cx: &mut gpui_kit::TestAppContext) {
         crate::test_support::init_app(cx);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
+        let default_folder = tr("Новая папка").to_string();
 
         let pane_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
         let slot = pane_slot.clone();
@@ -733,18 +734,21 @@ mod grid_cache_tests {
         let pane = pane_slot.borrow().clone().unwrap();
         vcx.run_until_parked();
 
-        // Open New Folder dialog and verify input is focused.
+        // New folder is created on disk at once and inline rename opens in its row.
         vcx.update(|window, cx| {
             pane.update(cx, |p, cx| p.on_new_folder(&NewFolder, window, cx));
         });
         vcx.run_until_parked();
 
+        assert!(dir.path().join(&default_folder).is_dir(), "NewFolder must create the folder on disk at once");
         let input = pane.read_with(vcx, |p, _| {
-            assert!(p.name_dialog.is_some(), "NewFolder must open name dialog");
-            p.name_input.clone().expect("name_input must be set")
+            assert!(p.name_dialog.is_none(), "local NewFolder uses inline rename, not a dialog");
+            let inline = p.inline_rename.as_ref().expect("inline rename must open");
+            assert_eq!(inline.original, default_folder);
+            inline.input.clone()
         });
 
-        // Pressing Enter on an empty/whitespace name must keep the dialog open (`on_ok` returns false).
+        // An empty/whitespace name keeps inline rename open.
         vcx.update(|window, cx| {
             input.update(cx, |s, cx| {
                 s.set_value("   ", window, cx);
@@ -754,12 +758,12 @@ mod grid_cache_tests {
         vcx.run_until_parked();
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
-
         pane.read_with(vcx, |p, _| {
-            assert!(p.name_dialog.is_some(), "invalid name must keep the dialog open");
+            assert!(p.inline_rename.is_some(), "invalid name must keep inline rename open");
         });
+        assert!(dir.path().join(&default_folder).is_dir(), "invalid rename must not touch the created folder");
 
-        // Entering a valid folder name and pressing Enter must create the folder and close the dialog.
+        // Enter with a valid name renames the folder on disk.
         vcx.update(|window, cx| {
             input.update(cx, |s, cx| {
                 s.set_value("CreatedByTest", window, cx);
@@ -770,13 +774,183 @@ mod grid_cache_tests {
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
 
-        assert!(
-            dir.path().join("CreatedByTest").is_dir(),
-            "Enter in NewFolder dialog must create the folder on disk"
-        );
+        assert!(dir.path().join("CreatedByTest").is_dir(), "Enter must rename the created folder on disk");
+        assert!(!dir.path().join(&default_folder).exists());
         pane.read_with(vcx, |p, _| {
-            assert!(p.name_dialog.is_none(), "dialog must close after folder creation");
+            assert!(p.inline_rename.is_none(), "inline rename must close after commit");
         });
+
+        // Escape cancels inline rename without deleting the newly created item.
+        vcx.update(|window, cx| {
+            pane.update(cx, |p, cx| p.on_new_folder(&NewFolder, window, cx));
+        });
+        vcx.run_until_parked();
+        assert!(dir.path().join(&default_folder).is_dir());
+        vcx.update(|window, cx| {
+            let input = pane.read(cx).inline_rename.as_ref().expect("inline rename").input.clone();
+            input.update(cx, |s, cx| s.set_value("CancelledName", window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(dir.path().join(&default_folder).is_dir(), "Escape must keep the created folder");
+        assert!(!dir.path().join("CancelledName").exists());
+        pane.read_with(vcx, |p, _| assert!(p.inline_rename.is_none(), "Escape must close inline rename"));
+        assert!(
+            vcx.update(|window, cx| pane.read(cx).focus_handle().is_focused(window)),
+            "Escape must keep focus on the pane"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn inline_rename_nested_path_creates_parents_and_rejects_traversal(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let default_folder = tr("Новая папка").to_string();
+
+        let pane_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let slot = pane_slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(path.clone(), window, cx));
+            *slot.borrow_mut() = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = pane_slot.borrow().clone().unwrap();
+        vcx.run_until_parked();
+
+        // Inline rename of a newly created folder to a nested relative path.
+        vcx.update(|window, cx| {
+            pane.update(cx, |p, cx| p.on_new_folder(&NewFolder, window, cx));
+        });
+        vcx.run_until_parked();
+        let input = pane.read_with(vcx, |p, _| {
+            let inline = p.inline_rename.as_ref().expect("inline rename must open");
+            assert_eq!(inline.dir, dir.path());
+            assert_eq!(inline.original_path, dir.path().join(&default_folder));
+            inline.input.clone()
+        });
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.set_value("sub/nested", window, cx);
+                s.focus(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+
+        assert!(dir.path().join("sub/nested").is_dir(), "nested inline rename must create parent folders");
+        assert!(!dir.path().join(&default_folder).exists());
+        pane.read_with(vcx, |p, _| {
+            assert!(p.inline_rename.is_none(), "inline rename must close after nested commit");
+            assert_eq!(p.selected, HashSet::from(["sub".to_string()]));
+        });
+
+        // A newly created file can likewise move into a nested path.
+        let kind = crate::new_file::Kind::Builtin(0);
+        let default_file = crate::new_file::default_name(&kind);
+        vcx.update(|window, cx| {
+            pane.update(cx, |p, cx| p.new_file(kind.clone(), window, cx));
+        });
+        vcx.run_until_parked();
+        assert!(dir.path().join(&default_file).is_file());
+        let input = pane.read_with(vcx, |p, _| {
+            p.inline_rename.as_ref().expect("file inline rename must open").input.clone()
+        });
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.set_value("notes/sub/note.txt", window, cx);
+                s.focus(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(dir.path().join("notes/sub/note.txt").is_file(), "nested file inline rename must create parents");
+        assert!(!dir.path().join(&default_file).exists());
+
+        // Traversal is refused and keeps the inline rename open without touching disk.
+        vcx.update(|window, cx| {
+            pane.update(cx, |p, cx| p.on_new_folder(&NewFolder, window, cx));
+        });
+        vcx.run_until_parked();
+        let input = pane.read_with(vcx, |p, _| {
+            p.inline_rename.as_ref().expect("second folder inline rename must open").input.clone()
+        });
+        let escape_name = format!("folderfox_escape_{}", std::process::id());
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.set_value(format!("../{escape_name}"), window, cx);
+                s.focus(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(!dir.path().parent().unwrap().join(&escape_name).exists(), "traversal must not escape the folder");
+        assert!(dir.path().join(&default_folder).is_dir(), "invalid nested name must leave the created folder");
+        pane.read_with(vcx, |p, _| {
+            assert!(p.inline_rename.is_some(), "invalid nested path must keep inline rename open");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn inline_rename_does_not_touch_foreign_item_after_navigation(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let default_folder = tr("Новая папка").to_string();
+        let foreign = dir_b.join(&default_folder);
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("keep.txt"), "foreign").unwrap();
+
+        let pane_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let slot = pane_slot.clone();
+        let opened = dir_a.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(opened.clone(), window, cx));
+            *slot.borrow_mut() = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = pane_slot.borrow().clone().unwrap();
+        vcx.run_until_parked();
+
+        // Create in dir_a and start inline rename, then navigate to dir_b which
+        // already has a folder with the same original name.
+        vcx.update(|window, cx| {
+            pane.update(cx, |p, cx| p.on_new_folder(&NewFolder, window, cx));
+        });
+        vcx.run_until_parked();
+        let input = pane.read_with(vcx, |p, _| {
+            let inline = p.inline_rename.as_ref().expect("inline rename must open");
+            assert_eq!(inline.dir, dir_a);
+            assert_eq!(inline.original, default_folder);
+            inline.input.clone()
+        });
+        vcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.set_value("RenamedAway", window, cx);
+                s.focus(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            pane.update(cx, |p, cx| p.navigate(dir_b.clone(), window, cx));
+        });
+        vcx.run_until_parked();
+
+        pane.read_with(vcx, |p, _| {
+            assert!(p.inline_rename.is_none(), "navigation must drop inline rename");
+        });
+        assert!(foreign.is_dir(), "dir_b's same-named folder must remain untouched");
+        assert_eq!(std::fs::read_to_string(foreign.join("keep.txt")).unwrap(), "foreign");
+        assert!(!dir_b.join("RenamedAway").exists(), "no foreign item may be renamed");
+        assert!(dir_a.join(&default_folder).is_dir(), "dir_a's created folder stays under its original name");
+        assert!(!dir_a.join("RenamedAway").exists());
     }
 
     #[gpui_kit::test]
@@ -1021,6 +1195,7 @@ mod grid_cache_tests {
             link: false,
             broken: false,
             encrypted: false,
+            sync_state: crate::fs::CloudSyncState::None,
             size,
             modified: None,
             hidden: false,
@@ -1052,6 +1227,7 @@ mod grid_cache_tests {
             link: false,
             broken: false,
             encrypted: false,
+            sync_state: crate::fs::CloudSyncState::None,
             size,
             modified: None,
             hidden: false,
@@ -1336,4 +1512,332 @@ mod grid_cache_tests {
         assert!(!fresh.exists());
         assert!(foreign.exists());
     }
+
+#[cfg(test)]
+mod drag_preview_and_details_tests {
+    use super::super::*;
+    use core::prelude::v1::test;
+    use std::rc::Rc;
+
+    #[test]
+    fn drag_preview_visual_covers_file_folder_and_multi() {
+        let base = Path::new("/tmp/drag-preview-tests");
+        let file = Entry::new("photo.png".into(), false, false, 12, None);
+        let file_path = base.join("photo.png");
+        match DragVisual::from_entry(base, &file, file_path.clone(), 1) {
+            DragVisual::Single(item) => {
+                assert_eq!(item.path, file_path);
+                assert!(matches!(item.fallback, IconName::File));
+                assert!(!item.is_dir);
+                assert!(item.allow_thumb, "images may show a cached thumbnail");
+            }
+            _ => panic!("one file should use a single-item visual"),
+        }
+        let folder = Entry::new("Photos".into(), true, false, 0, None);
+        match DragVisual::from_entry(base, &folder, base.join("Photos"), 1) {
+            DragVisual::Single(item) => {
+                assert!(matches!(item.fallback, IconName::Folder));
+                assert!(item.is_dir);
+                assert!(!item.allow_thumb, "folders never ask the thumbnail cache");
+            }
+            _ => panic!("one folder should use a single-item visual"),
+        }
+        match DragVisual::from_entry(base, &file, file_path, 3) {
+            DragVisual::Multiple { first: Some(item), count } => {
+                assert_eq!(count, 3);
+                assert_eq!(item.path, base.join("photo.png"));
+            }
+            _ => panic!("several files should use a multiple-item visual with a count"),
+        }
+        let paths = [PathBuf::from("/x/a.txt"), PathBuf::from("/x/b.txt")];
+        match DragVisual::from_paths(&paths, &[false, false]) {
+            DragVisual::Multiple { first: Some(item), count: 2 } => {
+                assert_eq!(item.path, paths[0]);
+                assert!(matches!(item.fallback, IconName::File));
+            }
+            _ => panic!("several shelf paths should use a multiple-item visual"),
+        }
+        match DragVisual::from_paths(&[], &[]) {
+            DragVisual::Icon(Lucide::Files) => {}
+            _ => panic!("an empty shelf drag should fall back to the Files icon"),
+        }
+    }
+
+    #[test]
+    fn details_rows_stretch_only_when_the_name_fills_the_width() {
+        assert!(FilePane::details_row_fills_width(None));
+        assert!(!FilePane::details_row_fills_width(Some(400.)));
+    }
+
+    #[gpui_kit::test]
+    fn details_row_drags_from_any_column_and_empty_space_belongs_to_the_pane(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        std::fs::write(path.join("a.txt"), "x").unwrap();
+        let slot: Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let (pane_slot, opened) = (slot.clone(), path.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(opened, window, cx));
+            *pane_slot.borrow_mut() = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1400.), px(900.)));
+        vcx.run_until_parked();
+        pane.update(vcx, |p, cx| p.show_table(cx));
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+
+        let (list, row_h) = pane.read_with(vcx, |p, _| (p.list_geometry().0, p.row_height()));
+        let none = Modifiers::default();
+        let row_y = list.origin.y + px(row_h * 0.5);
+
+        // A press on the Type column drags the row, not just its name.
+        let on_column = point(list.origin.x + px(650.), row_y);
+        vcx.simulate_mouse_down(on_column, MouseButton::Left, none);
+        vcx.simulate_mouse_move(point(on_column.x + px(18.), on_column.y), MouseButton::Left, none);
+        assert!(
+            vcx.update(|_, cx| cx.has_active_drag()),
+            "dragging any column of a Details row drags the files"
+        );
+        vcx.simulate_mouse_up(point(on_column.x + px(18.), on_column.y), MouseButton::Left, none);
+        vcx.update(|window, cx| cx.stop_active_drag(window));
+        vcx.run_until_parked();
+
+        // The empty area past the last column is background: it clears the
+        // selection and starts a rubber band instead of selecting the row.
+        let beyond_row = point(list.origin.x + px(1000.), row_y);
+        vcx.simulate_mouse_down(beyond_row, MouseButton::Left, none);
+        pane.read_with(vcx, |p, _| {
+            assert!(p.selected.is_empty(), "a press past the last column hits the pane background");
+            assert!(p.band.is_some(), "the pane background press arms a band");
+        });
+        vcx.simulate_mouse_up(beyond_row, MouseButton::Left, none);
+        vcx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn context_menu_opens_on_row_and_background_without_double_lease(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        std::fs::write(path.join("a.txt"), "x").unwrap();
+        let slot: Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let (pane_slot, opened) = (slot.clone(), path.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(opened, window, cx));
+            *pane_slot.borrow_mut() = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1100.), px(800.)));
+        vcx.run_until_parked();
+        pane.update(vcx, |p, cx| p.show_table(cx));
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+
+        let (list, row_h) = pane.read_with(vcx, |p, _| (p.list_geometry().0, p.row_height()));
+        let none = Modifiers::default();
+
+        // Right-click a Details row: the pane is borrowed inside `update_in`
+        // when the menu is built, so re-reading the entity would panic.
+        let row_at = point(list.origin.x + px(80.), list.origin.y + px(row_h * 0.5));
+        vcx.simulate_mouse_down(row_at, MouseButton::Right, none);
+        vcx.simulate_mouse_up(row_at, MouseButton::Right, none);
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+        pane.read_with(vcx, |p, _| {
+            assert!(p.ctx_menu.is_some(), "right-clicking a row must open the context menu");
+            assert_eq!(p.selected_paths(), vec![path.join("a.txt")]);
+        });
+
+        // Close the row menu, then right-click the empty background below it.
+        pane.update(vcx, |p, cx| {
+            p.ctx_menu = None;
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        let empty_at = point(list.origin.x + px(80.), list.origin.y + px(row_h * 4.5));
+        vcx.simulate_mouse_down(empty_at, MouseButton::Right, none);
+        vcx.simulate_mouse_up(empty_at, MouseButton::Right, none);
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+        pane.read_with(vcx, |p, _| {
+            assert!(p.ctx_menu.is_some(), "right-clicking the background must open the context menu");
+            assert!(p.selected.is_empty(), "background right-click clears the selection");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn multi_select_drag_from_non_name_column_carries_both_paths(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        std::fs::write(path.join("a.txt"), "a").unwrap();
+        std::fs::write(path.join("b.txt"), "b").unwrap();
+        let slot: Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let (pane_slot, opened) = (slot.clone(), path.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(opened, window, cx));
+            *pane_slot.borrow_mut() = Some(pane.clone());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1400.), px(900.)));
+        vcx.run_until_parked();
+        pane.update(vcx, |p, cx| p.show_table(cx));
+        vcx.run_until_parked();
+        vcx.run_until_parked();
+
+        let (list, row_h) = pane.read_with(vcx, |p, _| (p.list_geometry().0, p.row_height()));
+        let (row_a, row_b) = pane.read_with(vcx, |p, _| {
+            let find = |name: &str| {
+                (0..p.listing.rows.len())
+                    .find(|&r| p.listing.entry(r).is_some_and(|e| e.name == name))
+                    .unwrap_or_else(|| panic!("row {name}"))
+            };
+            (find("a.txt"), find("b.txt"))
+        });
+        let row_y = |row: usize| list.origin.y + px(row_h * (row as f32 + 0.5));
+        let col_x = list.origin.x + px(650.);
+
+        let ctrl = Modifiers { control: true, ..Modifiers::default() };
+        vcx.simulate_click(point(col_x, row_y(row_a)), ctrl);
+        vcx.simulate_click(point(col_x, row_y(row_b)), ctrl);
+        vcx.run_until_parked();
+        let mut want = vec![path.join("a.txt"), path.join("b.txt")];
+        want.sort();
+        pane.read_with(vcx, |p, _| {
+            let mut got = p.selected_paths();
+            got.sort();
+            assert_eq!(got, want, "Ctrl+click must select both rows");
+        });
+
+        let none = Modifiers::default();
+        let start = point(col_x, row_y(row_b));
+        vcx.simulate_mouse_down(start, MouseButton::Left, none);
+        vcx.simulate_mouse_move(point(start.x + px(18.), start.y), MouseButton::Left, none);
+        assert!(vcx.update(|_, cx| cx.has_active_drag()), "dragging a selected row starts a drag");
+        let mut dragged = last_drag_paths_for_test();
+        dragged.sort();
+        assert_eq!(dragged, want, "a multi-selection drag must carry every selected path");
+        vcx.simulate_mouse_up(point(start.x + px(18.), start.y), MouseButton::Left, none);
+        vcx.update(|window, cx| cx.stop_active_drag(window));
+        vcx.run_until_parked();
+    }
+}
+
+#[cfg(test)]
+mod wave3_ux_tests {
+    use super::super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn free_folder_and_file_names_number_on_conflict() {
+        assert_eq!(free_folder_name("Новая папка", &[]), "Новая папка");
+        let existing = vec!["Новая папка".to_string(), "Новая папка (2)".to_string()];
+        assert_eq!(free_folder_name("Новая папка", &existing), "Новая папка (3)");
+        assert_eq!(free_file_name("Новый файл.txt", &[]), "Новый файл.txt");
+        assert_eq!(
+            free_file_name("Новый файл.txt", &["Новый файл.txt".to_string()]),
+            "Новый файл (2).txt"
+        );
+        assert_eq!(
+            free_file_name("Новый файл.txt", &["Новый файл.txt".to_string(), "Новый файл (2).txt".to_string()]),
+            "Новый файл (3).txt"
+        );
+    }
+
+    #[test]
+    fn compressed_size_ratio_formats_in_size_column() {
+        assert_eq!(fs::compression_pct(1000, 420), Some(42));
+        assert_eq!(fs::compression_pct(0, 420), None);
+        assert_eq!(fs::format_compressed_size(1000, 420), "1000 Б (42%)");
+        let mut e = Entry::new("a.bin".into(), false, false, 1000, None);
+        e.set_compressed_size(Some(420));
+        assert_eq!(e.compressed_size(), Some(420));
+        assert_eq!(e.size, 1000);
+    }
+
+    #[gpui_kit::test]
+    fn archive_size_label_shows_compressed_ratio(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let win = cx.add_window(|w, c| FilePane::new(dir.path().to_path_buf(), w, c));
+        cx.run_until_parked();
+        win.update(cx, |pane, _, _| {
+            let mut e = Entry::new("a.bin".into(), false, false, 1000, None);
+            assert_eq!(pane.size_label(&e), "1000 Б");
+            e.set_compressed_size(Some(420));
+            assert_eq!(pane.size_label(&e), "1000 Б (42%)");
+            let mut zero = Entry::new("empty.bin".into(), false, false, 0, None);
+            zero.set_compressed_size(Some(42));
+            assert_eq!(pane.size_label(&zero), "0 Б");
+            let folder = Entry::new("sub".into(), true, false, 1000, None);
+            assert_eq!(pane.size_label(&folder), "");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn inline_rename_blur_does_not_steal_focus_and_same_dir_reload_keeps_typing(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let slot: Rc<std::cell::RefCell<Option<Entity<FilePane>>>> = Default::default();
+        let other_slot: Rc<std::cell::RefCell<Option<FocusHandle>>> = Default::default();
+        let (pane_slot, fh_slot, opened) = (slot.clone(), other_slot.clone(), root.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| FilePane::new(opened, window, cx));
+            *pane_slot.borrow_mut() = Some(pane.clone());
+            *fh_slot.borrow_mut() = Some(cx.focus_handle());
+            gpui_kit::component::Root::new(pane, window, cx)
+        });
+        let pane = slot.borrow().clone().unwrap();
+        let other = other_slot.borrow().clone().unwrap();
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+
+        // Create a folder -> inline rename starts and focuses the inline input.
+        pane.update_in(vcx, |p, window, cx| p.on_new_folder(&NewFolder, window, cx));
+        vcx.run_until_parked();
+        let (input, created_name) = pane.read_with(vcx, |p, _| {
+            let r = p.inline_rename.as_ref().expect("inline rename started");
+            (r.input.clone(), r.original.clone())
+        });
+        input.update_in(vcx, |s, window, cx| s.set_value("StillTyping", window, cx));
+
+        // Same-folder reload (watcher/network poll/background op) must keep the
+        // inline rename open and preserve what the user typed so far.
+        pane.update(vcx, |p, cx| p.reload(cx));
+        vcx.run_until_parked();
+        pane.read_with(vcx, |p, cx| {
+            let r = p.inline_rename.as_ref().expect("same-dir reload keeps inline rename");
+            assert_eq!(r.input.read(cx).value().as_str(), "StillTyping");
+        });
+
+        // Focusing another control triggers Blur -> commits rename WITHOUT
+        // stealing focus back to the pane.
+        vcx.update(|window, cx| window.focus(&other, cx));
+        vcx.run_until_parked();
+        let (other_focused, pane_focused) = vcx.update(|window, cx| {
+            let pane_fh = pane.read(cx).focus_handle();
+            (other.is_focused(window), pane_fh.is_focused(window))
+        });
+        assert!(other_focused, "Blur commit must keep focus on the newly focused control");
+        assert!(!pane_focused, "Blur commit must not steal focus back to the file pane");
+        assert!(root.join("StillTyping").is_dir(), "Blur commit renamed the folder");
+        assert!(!root.join(&created_name).exists());
+    }
+}
 

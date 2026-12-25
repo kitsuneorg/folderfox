@@ -22,7 +22,7 @@ use gpui_kit::*;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::fs::{self, Category, Entry};
 use crate::pane::DraggedFiles;
@@ -442,6 +442,13 @@ fn render_sharp(src: &Sharp, r: [f32; 4], out: (u32, u32)) -> Result<(Bgra, [f32
         Sharp::Doc(path, page) => whole(path, *page, "doc", &|side| viewers::docrender::render_page(path, *page, side)),
         Sharp::Figma(path) => whole(path, 0, "figma", &|side| viewers::figma::render(path, side).map(|(b, _)| b)),
         Sharp::Thumb(path) => whole(path, 0, "thumb", &|side| {
+            #[cfg(windows)]
+            if folderfox_win::syncroots::is_placeholder_path(path) {
+                return Err(
+                    tr("Файл хранится только в облаке (плейсхолдер) — предпросмотр пропущен без скачивания")
+                        .to_string(),
+                );
+            }
             let side = side.max(PREVIEW_THUMB * 2);
             let frame = if is_video(path) { viewers::ffmpeg::frame(path, side) } else { None };
             let bitmap = frame.or_else(|| {
@@ -452,6 +459,57 @@ fn render_sharp(src: &Sharp, r: [f32; 4], out: (u32, u32)) -> Result<(Bgra, [f32
             bitmap.ok_or_else(|| tr("Страница не отрисовалась").to_string())
         }),
     }
+}
+
+/// Modern photo formats decoded in `folderfox-preview-worker`.
+const MODERN_PHOTO_EXTS: &[&str] = &["jxl", "avif", "heic", "heif", "jp2", "j2k", "jpx", "jpf", "j2c", "jpc"];
+
+pub(crate) fn is_modern_photo_ext(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| MODERN_PHOTO_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+
+/// Modern photo by extension or by content sniffing (a renamed JXL/HEIF/AVIF
+/// file must still stay in the isolated worker). Blocking file I/O: call from
+/// background threads only; Windows cloud placeholders are never opened.
+fn is_modern_photo(path: &Path) -> bool {
+    if is_modern_photo_ext(path) {
+        return true;
+    }
+    #[cfg(windows)]
+    if folderfox_win::syncroots::is_placeholder_path(path) {
+        return false;
+    }
+    crate::photo_codecs::is_modern_photo_file(path)
+}
+
+/// Decodes a modern photo thumbnail in the isolated worker. Falls back to the
+/// in-process reader only when the worker itself is unavailable, never on a
+/// worker crash/corrupt/limit/timeout.
+fn modern_photo_thumb(path: &Path, size: u32, task: &ThumbTask) -> Option<(u32, u32, Vec<u8>)> {
+    if task.is_stale() {
+        return None;
+    }
+    let decoded = crate::preview_client::with_thumb_abort(task.generation.clone(), task.expected, || {
+        crate::preview_client::decode_photo_thumb(path, size)
+    });
+    match decoded {
+        Ok((w, h, px, _)) => Some((w, h, px)),
+        Err(crate::preview_client::WorkerError::Unavailable) if !task.is_stale() => {
+            viewers::util::thumbnail_path(path, size).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Error kind of the picture decoder in `Kind::Image`.
+enum ImageLoadError {
+    /// Superseded by a newer preview request.
+    Stale,
+    /// Show a thumbnail with these details instead.
+    Thumb(Info),
+    /// Worker failed on a modern photo: report the error, never decode it here.
+    Worker(String),
 }
 
 /// A picture file decoded: frames with delays, its details and, when it is
@@ -1495,12 +1553,11 @@ impl Preview {
         // folders (listed through FolderFox) and shell thumbnails work there,
         // unless archive files are unpacked for the preview.
         let packed = fs::archive::split(&path).filter(|(_, inner)| !inner.is_empty());
-        let virtual_path = entry.full().is_some() || fs::is_shell_path(&path) || packed.is_some();
-        let can_hex = !entry.is_dir
-            && !virtual_path
-            && !fs::is_home(&path)
-            && !crate::gvfs::is_uri(&path)
-            && !crate::cloud_vfs::is_cloud(&path);
+        let loc = crate::location::Location::parse(&path);
+        let virtual_path = entry.full().is_some()
+            || matches!(loc, crate::location::Location::Shell(_))
+            || packed.is_some();
+        let can_hex = !entry.is_dir && !virtual_path && loc.is_on_disk();
         self.hex_path = can_hex.then(|| path.clone());
         if self.hex_mode && can_hex {
             self.load_hex(path, cx);
@@ -1570,7 +1627,14 @@ impl Preview {
             Kind::Folder => self.show_folder(path, cx),
             Kind::Model => self.load(
                 false,
-                move || crate::model3d::load(&path, &ext),
+                move || {
+                    let generation = crate::preview_client::active_render_generation();
+                    match crate::preview_client::load_model3d(&path, &ext, generation) {
+                        Ok(tris) => crate::model3d::Mesh::new(tris),
+                        Err(crate::preview_client::WorkerError::Unavailable) => crate::model3d::load(&path, &ext),
+                        Err(e) => Err(e.to_string()),
+                    }
+                },
                 |this, loaded, cx| match loaded {
                     Ok(mesh) => this.show_model(mesh, cx),
                     Err(e) => this.set_content(Content::Note(trf("Модель не открылась: {}", &[&crate::i18n::say(&e)]).into())),
@@ -1636,9 +1700,29 @@ impl Preview {
                 let thumb = path.clone();
                 self.load(
                     true,
-                    move || match decode_image(&path) {
-                        Ok(found) => Ok(found),
-                        Err(_) => Err(image_info(&path)),
+                    move || {
+                        if is_modern_photo(&path) {
+                            let generation = crate::preview_client::active_render_generation();
+                            match crate::preview_client::decode_photo(&path, viewers::DETAIL_SIDE, generation) {
+                                Ok((w, h, px, info)) => {
+                                    let (shown, sharp) = split_picture((w, h, px));
+                                    let (sw, sh, spx) = shown;
+                                    let frames = image::RgbaImage::from_raw(sw, sh, spx)
+                                        .map(|b| vec![image::Frame::new(b)])
+                                        .unwrap_or_default();
+                                    return Ok((frames, info, sharp));
+                                }
+                                Err(crate::preview_client::WorkerError::Unavailable) => {
+                                    // Worker missing: legacy reader handles the fallback.
+                                }
+                                Err(crate::preview_client::WorkerError::Stale) => return Err(ImageLoadError::Stale),
+                                Err(e) => return Err(ImageLoadError::Worker(e.to_string())),
+                            }
+                        }
+                        match decode_image(&path) {
+                            Ok(found) => Ok(found),
+                            Err(_) => Err(ImageLoadError::Thumb(image_info(&path))),
+                        }
                     },
                     move |this, loaded, cx| match loaded {
                         Ok((frames, info, sharp)) => {
@@ -1646,7 +1730,11 @@ impl Preview {
                             this.set_content(frames_to_image(frames).map(Content::Picture).unwrap_or(Content::None));
                             this.sharp = sharp;
                         }
-                        Err(info) => this.load_thumb(thumb, info, cx),
+                        Err(ImageLoadError::Stale) => {}
+                        Err(ImageLoadError::Thumb(info)) => this.load_thumb(thumb, info, cx),
+                        Err(ImageLoadError::Worker(e)) => {
+                            this.set_content(Content::Note(crate::i18n::say(&e).into()))
+                        }
                     },
                     cx,
                 )
@@ -1921,7 +2009,7 @@ impl Preview {
         self._task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(90)).await;
             let image = if crate::cloud_vfs::is_cloud(&path) {
-                cloud_thumbnail(path.clone(), PREVIEW_THUMB).await
+                cloud_thumbnail(path.clone(), PREVIEW_THUMB, ThumbTask::untracked()).await
             } else {
                 thumbnail(path.clone(), PREVIEW_THUMB).await
             };
@@ -2413,8 +2501,9 @@ pub struct ThumbCache {
     order: std::collections::VecDeque<(ThumbKey, u64)>,
     clock: u64,
     /// Monotonic generation bumped by `clear_all()` so in-flight background
-    /// thumbnail tasks started earlier discard their results instead of refilling RAM.
-    generation: u64,
+    /// thumbnail tasks started earlier abort before spawning work and discard
+    /// their results instead of refilling RAM.
+    generation: Arc<AtomicU64>,
     /// Memory of the pictures in `map`.
     bytes: usize,
     /// LIFO waiting queue + O(1) membership set.
@@ -2426,6 +2515,26 @@ pub struct ThumbCache {
 }
 
 type ThumbKey = (PathBuf, Option<SystemTime>);
+
+#[derive(Clone)]
+struct ThumbTask {
+    generation: Arc<AtomicU64>,
+    expected: u64,
+}
+
+impl ThumbTask {
+    fn untracked() -> Self {
+        Self { generation: Arc::new(AtomicU64::new(0)), expected: 0 }
+    }
+
+    fn is_stale(&self) -> bool {
+        self.generation.load(Ordering::Acquire) != self.expected
+    }
+}
+
+/// Last published cache totals for diagnostics (`report.rs`), readable without
+/// touching GPUI application state.
+static THUMB_MEM_STATS: Mutex<(usize, usize)> = Mutex::new((0, 0));
 
 struct GlobalThumbs(Entity<ThumbCache>);
 impl Global for GlobalThumbs {}
@@ -2450,7 +2559,7 @@ impl ThumbCache {
             map: Default::default(),
             order: Default::default(),
             clock: 0,
-            generation: 0,
+            generation: Arc::new(AtomicU64::new(0)),
             bytes: 0,
             queue: Default::default(),
             queued: Default::default(),
@@ -2468,15 +2577,41 @@ impl ThumbCache {
         cx.global::<GlobalThumbs>().0.clone()
     }
 
+    pub fn try_global(cx: &App) -> Option<Entity<ThumbCache>> {
+        cx.try_global::<GlobalThumbs>().map(|g| g.0.clone())
+    }
+
+    /// Cache-only lookup: returns an already-decoded thumbnail without scheduling work.
+    pub fn peek(&self, path: &Path, modified: Option<SystemTime>) -> Option<Arc<RenderImage>> {
+        let key = (path.to_path_buf(), modified);
+        self.map.get(&key).and_then(|(img, _)| img.clone())
+    }
+
     fn compact_order(&mut self) {
         let map = &self.map;
         self.order.retain(|(k, stamp)| map.get(k).is_some_and(|(_, s)| *s == *stamp));
     }
 
+    /// Pure read-only snapshot of cached thumbnails: `(entry_count, total_bytes)`.
+    pub fn stats(&self) -> (usize, usize) {
+        (self.map.len(), self.bytes)
+    }
+
+    /// Process-wide snapshot of the last known thumbnail cache totals.
+    pub fn memory_stats() -> (usize, usize) {
+        *THUMB_MEM_STATS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish_stats(&self) {
+        let stats = self.stats();
+        *THUMB_MEM_STATS.lock().unwrap_or_else(|e| e.into_inner()) = stats;
+    }
+
     /// Drops all cached thumbnail bitmaps and frees their GPU textures across all windows.
-    /// Bumps `generation` so any in-flight background decode discards its result cleanly.
+    /// Bumps `generation` so any in-flight background decode aborts before spawning
+    /// worker work and discards its result cleanly.
     pub fn clear_all(&mut self, cx: &mut Context<Self>) {
-        self.generation = self.generation.wrapping_add(1);
+        self.generation.fetch_add(1, Ordering::AcqRel);
         for (_, (image, _)) in self.map.drain() {
             if let Some(img) = image {
                 cx.drop_image(img, None);
@@ -2488,6 +2623,7 @@ impl ThumbCache {
         self.running.clear();
         self.failed.clear();
         self.bytes = 0;
+        self.publish_stats();
     }
 
     fn enqueue(&mut self, key: ThumbKey) {
@@ -2542,11 +2678,17 @@ impl ThumbCache {
         {
             self.queued.remove(&key);
             self.running.insert(key.clone());
-            let generation = self.generation;
+            let generation = self.generation.clone();
+            let task_gen = generation.load(Ordering::Acquire);
+            let task = ThumbTask { generation, expected: task_gen };
             cx.spawn(async move |this, cx| {
-                let image = thumbnail_any(key.0.clone()).await;
+                if task.is_stale() {
+                    return;
+                }
+                let image = thumbnail_any(key.0.clone(), task.clone()).await;
+                // `finish_decode` checks the generation again and drops any stale GPU image.
                 let _ = this.update(cx, |c, cx| {
-                    c.finish_decode(generation, key, image, cx);
+                    c.finish_decode(task_gen, key, image, cx);
                 });
             })
             .detach();
@@ -2560,7 +2702,7 @@ impl ThumbCache {
         image: Option<Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) {
-        if self.generation != generation {
+        if self.generation.load(Ordering::Acquire) != generation {
             // Cache was cleared while this decode was in flight: drop GPU image and do not refill.
             if let Some(img) = image {
                 cx.drop_image(img, None);
@@ -2608,48 +2750,244 @@ impl ThumbCache {
         if self.order.len() > self.map.len().saturating_mul(2).saturating_add(64) {
             self.compact_order();
         }
+        self.publish_stats();
         evicted
     }
 
 }
 
+/// True when `path` has a worker-backed thumbnail fallback on the isolated
+/// [`preview_client::THUMB`] slot (vector/document/design formats and modern
+/// photo codecs on all platforms).
+pub(crate) fn has_worker_thumbnail(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "svg"
+            | "svgz"
+            | "pdf"
+            | "psd"
+            | "psb"
+            | "fig"
+            | "jxl"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "jp2"
+            | "j2k"
+            | "jpx"
+            | "jpf"
+            | "j2c"
+            | "jpc"
+    )
+}
+
+/// Fallback thumbnail decoder routed to the isolated [`preview_client::THUMB`]
+/// worker slot for vector/document/design formats when OS/freedesktop caches
+/// do not already have a thumbnail.
+fn worker_thumbnail(path: &Path, size: u32, task: &ThumbTask) -> Option<Bitmap> {
+    if task.is_stale() {
+        return None;
+    }
+    crate::preview_client::with_thumb_abort(task.generation.clone(), task.expected, || {
+        if task.is_stale() {
+            return None;
+        }
+        #[cfg(windows)]
+        if folderfox_win::syncroots::is_placeholder_path(path) {
+            return None;
+        }
+        if is_modern_photo(path) {
+            return crate::preview_client::decode_photo_thumb(path, size).ok().map(|(w, h, px, _)| (w, h, px));
+        }
+        let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+        crate::preview_client::with_thumb_slot(|| {
+            if task.is_stale() {
+                return None;
+            }
+            match ext.as_str() {
+                "svg" | "svgz" => viewers::svg::render(path, size).ok().map(|(b, _)| b),
+                "pdf" => viewers::pdf::render_page(path, 0, size).ok(),
+                "psd" | "psb" => viewers::psd::load(path).ok().map(|(b, _)| b),
+                "fig" => viewers::figma::render(path, size).ok().map(|(b, _)| b),
+                "jxl" | "avif" | "heic" | "heif" | "jp2" | "j2k" | "jpx" | "jpf" | "j2c" | "jpc" => {
+                    crate::preview_client::decode_photo_thumb(path, size).ok().map(|(w, h, px, _)| (w, h, px))
+                }
+                _ => None,
+            }
+        })
+    })
+}
+
 /// Shell thumbnails on Windows; elsewhere images decoded and scaled here.
-async fn thumbnail_any(path: PathBuf) -> Option<Arc<RenderImage>> {
+async fn thumbnail_any(path: PathBuf, task: ThumbTask) -> Option<Arc<RenderImage>> {
+    if task.is_stale() {
+        return None;
+    }
     if crate::cloud_vfs::is_cloud(&path) {
-        return cloud_thumbnail(path, THUMB_SIZE as u32).await;
+        return cloud_thumbnail(path, THUMB_SIZE as u32, task).await;
+    }
+    if is_modern_photo_ext(&path) {
+        #[cfg(windows)]
+        if folderfox_win::syncroots::is_placeholder_path(&path) {
+            return None;
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let p = path.clone();
+        let worker = task.clone();
+        std::thread::spawn(move || {
+            let decoded = if worker.is_stale() { None } else { modern_photo_thumb(&p, THUMB_SIZE as u32, &worker) };
+            let _ = tx.send(decoded);
+        });
+        let decoded = rx.await.ok().flatten()?;
+        if task.is_stale() {
+            return None;
+        }
+        return to_image(decoded);
     }
     if cfg!(windows) {
         // Formats a plain Windows shows as an icon.
         let own = path.extension().is_some_and(|e| crate::photo_codecs::OWN_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()));
         if !own {
-            return thumbnail(path, THUMB_SIZE as u32).await;
+            // A renamed modern photo must still route to the isolated worker
+            // before the shell or the in-process decoder sees it. The sniff is
+            // blocking I/O, so it runs off this async thread.
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let p = path.clone();
+            let worker = task.clone();
+            std::thread::spawn(move || {
+                let sniffed = if worker.is_stale() {
+                    None
+                } else {
+                    is_modern_photo(&p).then(|| modern_photo_thumb(&p, THUMB_SIZE as u32, &worker))
+                };
+                let _ = tx.send(sniffed);
+            });
+            if let Some(decoded) = rx.await.ok().flatten() {
+                if task.is_stale() {
+                    return None;
+                }
+                return to_image(decoded?);
+            }
+            if task.is_stale() {
+                return None;
+            }
+            if let Some(img) = thumbnail(path.clone(), THUMB_SIZE as u32).await {
+                if task.is_stale() {
+                    return None;
+                }
+                return Some(img);
+            }
+            if task.is_stale() {
+                return None;
+            }
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let worker = task.clone();
+            std::thread::spawn(move || {
+                let decoded = if worker.is_stale() { None } else { worker_thumbnail(&path, THUMB_SIZE as u32, &worker) };
+                let _ = tx.send(decoded);
+            });
+            let decoded = rx.await.ok().flatten()?;
+            if task.is_stale() {
+                return None;
+            }
+            return to_image(decoded);
         }
     }
     let (tx, rx) = futures::channel::oneshot::channel();
     let p = path.clone();
+    let worker = task.clone();
     std::thread::spawn(move || {
-        let decoded = viewers::util::thumbnail_path(&p, THUMB_SIZE as u32).ok();
+        #[cfg(windows)]
+        if folderfox_win::syncroots::is_placeholder_path(&p) {
+            let _ = tx.send(None);
+            return;
+        }
+        let decoded = if worker.is_stale() {
+            None
+        } else if is_modern_photo(&p) {
+            modern_photo_thumb(&p, THUMB_SIZE as u32, &worker)
+        } else {
+            viewers::util::thumbnail_path(&p, THUMB_SIZE as u32).ok()
+        };
         let _ = tx.send(decoded);
     });
     match rx.await.ok().flatten() {
-        Some(bitmap) => to_image(bitmap),
-        // Videos, PDFs, documents: the freedesktop thumbnails.
-        None => thumbnail(path, THUMB_SIZE as u32).await,
+        Some(bitmap) => {
+            if task.is_stale() {
+                return None;
+            }
+            to_image(bitmap)
+        }
+        // Videos, PDFs, documents: freedesktop thumbnails first, then isolated THUMB worker fallback.
+        None => {
+            if task.is_stale() {
+                return None;
+            }
+            match thumbnail(path.clone(), THUMB_SIZE as u32).await {
+                Some(img) => {
+                    if task.is_stale() {
+                        return None;
+                    }
+                    Some(img)
+                }
+                None => {
+                    if task.is_stale() {
+                        return None;
+                    }
+                    let (tx, rx) = futures::channel::oneshot::channel();
+                    let worker = task.clone();
+                    std::thread::spawn(move || {
+                        let decoded =
+                            if worker.is_stale() { None } else { worker_thumbnail(&path, THUMB_SIZE as u32, &worker) };
+                        let _ = tx.send(decoded);
+                    });
+                    let decoded = rx.await.ok().flatten()?;
+                    if task.is_stale() {
+                        return None;
+                    }
+                    to_image(decoded)
+                }
+            }
+        }
     }
 }
 
 /// A picture of a cloud image: its small preview or the downloaded file,
 /// decoded here on every platform (never the shell or freedesktop, which
 /// would not understand the address).
-async fn cloud_thumbnail(path: PathBuf, size: u32) -> Option<Arc<RenderImage>> {
+async fn cloud_thumbnail(path: PathBuf, size: u32, task: ThumbTask) -> Option<Arc<RenderImage>> {
+    if task.is_stale() {
+        return None;
+    }
     let (tx, rx) = futures::channel::oneshot::channel();
+    let worker = task.clone();
     std::thread::spawn(move || {
-        let decoded = crate::cloud_vfs::thumbnail_source(&path).and_then(|local| {
-            viewers::util::thumbnail_path(&local, size).ok()
-        });
+        let decoded = if worker.is_stale() {
+            None
+        } else {
+            crate::cloud_vfs::thumbnail_source(&path).and_then(|local| {
+                if worker.is_stale() {
+                    return None;
+                }
+                #[cfg(windows)]
+                if folderfox_win::syncroots::is_placeholder_path(&local) {
+                    return None;
+                }
+                if is_modern_photo(&local) {
+                    modern_photo_thumb(&local, size, &worker)
+                } else {
+                    viewers::util::thumbnail_path(&local, size).ok().or_else(|| worker_thumbnail(&local, size, &worker))
+                }
+            })
+        };
         let _ = tx.send(decoded);
     });
-    to_image(rx.await.ok().flatten()?)
+    let decoded = rx.await.ok().flatten()?;
+    if task.is_stale() {
+        return None;
+    }
+    to_image(decoded)
 }
 
 /// The shell's picture of `path`: the icon of a program. Needs a COM thread.
@@ -2671,6 +3009,11 @@ async fn thumbnail(path: PathBuf, size: u32) -> Option<Arc<RenderImage>> {
         None if is_video(&path) => {
             let (tx, rx) = futures::channel::oneshot::channel();
             std::thread::spawn(move || {
+                #[cfg(windows)]
+                if folderfox_win::syncroots::is_placeholder_path(&path) {
+                    let _ = tx.send(None);
+                    return;
+                }
                 let _ = tx.send(viewers::ffmpeg::frame(&path, size));
             });
             rx.await.ok().flatten()
@@ -2684,1076 +3027,8 @@ fn is_video(path: &Path) -> bool {
     path.extension().is_some_and(|e| VIDEO_EXTS.contains(&e.to_string_lossy().to_lowercase().as_str()))
 }
 
-impl Render for Preview {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        prof_scope!("preview render");
-        let _part = crate::perf::part("preview");
-        // First: it may retire the sharp part drawn before.
-        self.update_detail(window, cx);
-        for image in self.retired.drain(..) {
-            cx.drop_image(image, None);
-        }
-        if let Content::HandlerPending(path) = &self.content {
-            let path = path.clone();
-            self.start_handler(path, window, cx);
-        }
-        if matches!(self.content, Content::Stream(_)) {
-            self.ensure_stream_input(window, cx);
-        }
-        if std::mem::take(&mut self.clear_find_input)
-            && let Some(input) = self.find_input.clone()
-        {
-            window.defer(cx, move |window, cx| {
-                input.update(cx, |input, cx| input.set_value("", window, cx));
-            });
-        }
-        let settings = PreviewSettings::get(cx);
-        let quick = self.quick;
-        let hints = settings.hints && !quick;
-        // A dialog drawn over the pane would hide behind the handler's window.
-        let covered = window.has_active_dialog(cx);
-        let theme = cx.theme();
-        let (border, muted, fg, primary, find_bg) =
-            (theme.border, theme.muted_foreground, theme.foreground, theme.primary, theme.muted);
-
-        let big_icon = |icon: IconName| {
-            div()
-                .flex()
-                .justify_center()
-                .py_6()
-                .child(Icon::new(icon).size_16().text_color(muted))
-        };
-        let note = |text: &str| div().text_xs().text_color(muted).child(text.to_string());
-        let mut fills = false;
-        let body: AnyElement = match &self.content {
-            Content::Empty => div().text_sm().text_color(muted).child(tr("Выберите файл")).into_any_element(),
-            Content::Loading | Content::HandlerPending(_) => {
-                div().text_sm().text_color(muted).child(tr("Загрузка…")).into_any_element()
-            }
-            Content::Picture(image) => {
-                fills = true;
-                self.render_loupe(image, hints, cx)
-            }
-            Content::Icon(image) => div()
-                .flex()
-                .justify_center()
-                .py_4()
-                .child(img(image.clone()).size(crate::ui::s(64.)).object_fit(ObjectFit::Contain))
-                .into_any_element(),
-            Content::Text { text, truncated, spans } => {
-                let spans: Vec<_> = spans
-                    .iter()
-                    .flat_map(|s| s.iter())
-                    .map(|(range, [r, g, b], bold, italic)| {
-                        let color = gpui_kit::rgb((*r as u32) << 16 | (*g as u32) << 8 | *b as u32);
-                        (
-                            range.clone(),
-                            HighlightStyle {
-                                color: Some(color.into()),
-                                font_weight: bold.then_some(FontWeight::BOLD),
-                                font_style: italic.then_some(FontStyle::Italic),
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .collect();
-                let block = div()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .text_color(fg)
-                    .child(self.selectable_text(text.clone(), spans, cx));
-                v_flex()
-                    .gap_1()
-                    .child(block)
-                    .when(*truncated, |d| d.child(note(tr("… показано начало файла"))))
-                    .into_any_element()
-            }
-            Content::Stream(view) => {
-                fills = true;
-                let stream = view.stream.clone();
-                let (scanned, size, done) = stream.progress();
-                let lines = stream.lines();
-                let status = if stream.failed() {
-                    trf("Строк: {} · ошибка чтения файла", &[&lines])
-                } else if done {
-                    trf("Строк: {}", &[&lines])
-                } else {
-                    trf("индексация… {} строк ({}%)", &[&lines, &(scanned * 100 / size.max(1)).min(100)])
-                };
-                let digits = lines.to_string().len().max(3) as f32;
-                let gutter = crate::ui::s(digits * 7. + 10.);
-                let rows = stream;
-                let match_line = view.current_match;
-                let accent = theme.accent;
-                let list = uniform_list("preview-stream", lines, move |range, _, _| {
-                    range
-                        .map(|i| {
-                            let text = rows.line(i);
-                            h_flex()
-                                .id(("stream-line", i))
-                                .h(crate::ui::s(16.))
-                                .gap_2()
-                                .when(match_line == Some(i), |d| d.bg(accent))
-                                .child(div().w(gutter).flex_shrink_0().text_color(muted).child((i + 1).to_string()))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(text.unwrap_or_else(|| "…".to_string())),
-                                )
-                        })
-                        .collect()
-                })
-                .track_scroll(&view.scroll)
-                .size_full();
-                let search_input = view.search_input.clone();
-                let search_status = view.search_status.clone();
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(quick, |d| d.px_2().pb_1())
-                    .gap_1()
-                    .when_some(search_input, |d, input| {
-                        let prev_in = input.clone();
-                        let next_in = input.clone();
-                        d.child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(div().flex_1().min_w_0().child(Input::new(&input).xsmall()))
-                                .child(
-                                    Button::new("stream-prev")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::ChevronUp)
-                                        .named_tooltip(tr("Предыдущее совпадение"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let q = prev_in.read(cx).value().to_string();
-                                            this.stream_submit_query(&q, true, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("stream-next")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::ChevronDown)
-                                        .named_tooltip(tr("Следующее совпадение"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let q = next_in.read(cx).value().to_string();
-                                            this.stream_submit_query(&q, false, cx);
-                                        })),
-                                )
-                                .when_some(search_status.clone(), |d, s| d.child(note(&s))),
-                        )
-                    })
-                    .child(note(&status))
-                    .child(
-                        v_flex()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .text_color(fg)
-                            .child(list)
-                            .child(gpui_kit::component::scroll::Scrollbar::vertical(&view.scroll)),
-                    )
-                    .into_any_element()
-            }
-            Content::Markdown { truncated, state } => {
-                let copied_key = match self.copy_flash {
-                    Some(CopyTarget::MarkdownCode(key)) => Some(key),
-                    _ => None,
-                };
-                let weak = cx.entity().downgrade();
-                let scroll = self.text_scroll.clone();
-                let expanded = *truncated;
-                v_flex()
-                    .gap_1()
-                    .child(
-                        TextView::new(state)
-                            .selectable(true)
-                            .text_sm()
-                            .w_full()
-                            .on_reveal(move |line, _, _| {
-                                let viewport = scroll.bounds();
-                                let mut offset = scroll.offset();
-                                if line.bottom() > viewport.bottom() {
-                                    offset.y -= line.bottom() - viewport.bottom();
-                                } else if line.top() < viewport.top() {
-                                    offset.y += viewport.top() - line.top();
-                                }
-                                scroll.set_offset(offset);
-                            })
-                            .code_block_actions(move |block, _window, _cx| {
-                                let code = block.code().to_string();
-                                let key = code_hash(&code);
-                                let copied = copied_key == Some(key);
-                                let weak = weak.clone();
-                                Button::new(("md-code-copy", key))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if copied { IconName::Check } else { IconName::Copy })
-                                    .named_tooltip(if copied { tr("Скопировано") } else { tr("Копировать") })
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.flash_copy(CopyTarget::MarkdownCode(key), cx);
-                                        });
-                                    })
-                                    .into_any_element()
-                            })
-                            .on_link_click(|url, _, window, cx| open_markdown_link(url.as_ref(), window, cx)),
-                    )
-                    .when(expanded, |d| d.child(note(tr("… показано начало файла"))))
-                    .into_any_element()
-            }
-            Content::Folder(stats) => {
-                let s = stats.lock().unwrap_or_else(|e| e.into_inner());
-                let mut kinds: Vec<(Category, (u64, u64))> = s.by_kind.iter().map(|(k, v)| (*k, *v)).collect();
-                kinds.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(b.1.0.cmp(&a.1.0)));
-                let total = s.bytes.max(1);
-                v_flex()
-                    .gap_2()
-                    .child(big_icon(IconName::Folder))
-                    .child(div().text_sm().text_color(fg).child(trf("Папок: {} · файлов: {}", &[&s.dirs, &s.files])))
-                    .child(div().text_sm().text_color(fg).child(trf("Вес: {}{}", &[&fs::format_size(s.bytes), &if s.done { "" } else { tr("  (считаю…)") }])))
-                    .child(note(&trf("Всего внутри: файлов {}, папок {}{}", &[&s.total_files, &s.total_dirs, &(if s.unreadable > 0 { trf(", без доступа: {}", &[&s.unreadable]) } else { String::new() })])))
-                    .children(kinds.into_iter().map(|(kind, (count, bytes))| {
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().text_color(fg).child(kind.label()))
-                                    .child(div().text_color(muted).child(format!("{count} · {}", fs::format_size(bytes)))),
-                            )
-                            .child(
-                                div().h(crate::ui::s(3.)).w_full().rounded_full().bg(border).child(
-                                    div().h_full().rounded_full().bg(primary).w(relative(bytes as f32 / total as f32)),
-                                ),
-                            )
-                    }))
-                    .into_any_element()
-            }
-            Content::Archive(view) => {
-                let o = &view.overview;
-                let packed = self.entry.as_ref().map(|e| e.size).unwrap_or(0);
-                const ROWS: usize = 2000;
-                let accent = cx.theme().accent;
-                v_flex()
-                    .gap_2()
-                    .child(div().text_sm().text_color(fg).child(trf("Файлов: {} · папок: {}", &[&o.files, &o.dirs])))
-                    .child(div().text_sm().text_color(fg).child(trf("Распаковано: {}{}", &[&fs::format_size(o.bytes), &(if o.bytes > 0 && packed > 0 && packed < o.bytes {
-                            trf(" · сжато до {}%", &[&((packed as f64 * 100. / o.bytes as f64).round().clamp(1., 99.))])
-                        } else {
-                            String::new()
-                        })])))
-                    .when(hints, |d| d.child(note(tr("Клик — предпросмотр, двойной клик — открыть, перетащите в панель — распаковать"))))
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(border)
-                            .child(div().text_xs().text_color(muted).truncate().child(fs::archive::single_line_name(&format!(
-                                "{}/{}",
-                                self.entry.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
-                                view.inner
-                            ))))
-                            .when(!view.inner.is_empty(), |d| {
-                                let up = view.inner.rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
-                                d.child(
-                                    h_flex()
-                                        .id("archive-up")
-                                        .gap_2()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(accent))
-                                        .child(Icon::new(IconName::ArrowUp).size_3().text_color(muted))
-                                        .child(div().text_color(fg).child(".."))
-                                        .on_click(cx.listener(move |this, _, _, cx| this.archive_enter(up.clone(), cx))),
-                                )
-                            })
-                            .children(view.entries.iter().take(ROWS).enumerate().map(|(i, e)| {
-                                let path = view.path_of(&e.name);
-                                let child = if view.inner.is_empty() {
-                                    e.name.clone()
-                                } else {
-                                    format!("{}/{}", view.inner, e.name)
-                                };
-                                let is_dir = e.is_dir;
-                                let open_path = path.clone();
-                                let shown_name = fs::archive::single_line_name(&e.name);
-                                let label: SharedString = shown_name.clone().into();
-                                let selected = view.selected == Some(i);
-                                h_flex()
-                                    .id(("archive-row", i))
-                                    .gap_2()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .when(selected, |d| d.bg(accent))
-                                    .hover(move |s| s.bg(accent))
-                                    .child(
-                                        Icon::new(if is_dir { IconName::Folder } else { IconName::File })
-                                            .size_3()
-                                            .text_color(muted),
-                                    )
-                                    .child(div().flex_1().min_w_0().truncate().text_color(fg).child(shown_name))
-                                    .when(!is_dir, |d| {
-                                        let preview_path = open_path.clone();
-                                        d.child(div().flex_shrink_0().text_color(muted).child(fs::format_size(e.size)))
-                                            .child(
-                                                Button::new(("archive-eye", i))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(IconName::Eye)
-                                                    .named_tooltip(tr("Просмотр"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Content::Archive(view) = &mut this.content
-                                                            && let Some(entry) = view.entries.get(i).cloned()
-                                                        {
-                                                            view.selected = Some(i);
-                                                            this.open_in_archive(preview_path.clone(), entry, cx);
-                                                        }
-                                                    })),
-                                            )
-                                    })
-                                    .on_drag(DraggedFiles { paths: Arc::from([path]) }, move |_, _, _, cx| {
-                                        cx.new(|_| DragLabel(label.clone()))
-                                    })
-                                    // On press, like the panes: a click that moves
-                                    // the mouse a little starts a drag instead of
-                                    // a click and would do nothing.
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                            if ev.click_count < 2 {
-                                                if let Content::Archive(view) = &mut this.content {
-                                                    view.selected = Some(i);
-                                                }
-                                            } else if is_dir {
-                                                this.archive_enter(child.clone(), cx);
-                                            } else {
-                                                crate::ops::open_reporting(open_path.clone(), window, cx);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                            }))
-                            .when(view.entries.len() > ROWS, |d| {
-                                d.child(note(&trf("… и ещё {}", &[&(view.entries.len() - ROWS)])))
-                            }),
-                    )
-                    .into_any_element()
-            }
-            Content::Document { doc, sheet } => {
-                fills = matches!(doc, viewers::office::Doc::Sheets(_));
-                self.render_document(doc, *sheet, cx)
-            }
-            Content::Email(email) => {
-                let rows = [
-                    (tr("Тема"), email.subject.as_str(), true),
-                    (tr("От"), email.from.as_str(), false),
-                    (tr("Кому"), email.to.as_str(), false),
-                    (tr("Копия"), email.cc.as_str(), false),
-                    (tr("Дата"), email.date.as_str(), false),
-                ];
-                let mut card = v_flex()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(theme.secondary);
-                for (label, value, bold) in rows {
-                    if value.is_empty() {
-                        continue;
-                    }
-                    card = card.child(
-                        h_flex()
-                            .gap_2()
-                            .items_start()
-                            .text_xs()
-                            .child(div().w(crate::ui::s(56.)).flex_shrink_0().text_color(muted).child(label))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(fg)
-                                    .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                    .child(value.to_string()),
-                            ),
-                    );
-                }
-                let attachments = (!email.attachments.is_empty()).then(|| {
-                    v_flex()
-                        .gap_1()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(border)
-                        .bg(theme.secondary)
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(muted)
-                                .child(tr("Вложения")),
-                        )
-                        .children(email.attachments.iter().map(|a| {
-                            let detail = if a.content_type.is_empty() {
-                                fs::format_size(a.size_bytes as u64)
-                            } else {
-                                format!("{} · {}", fs::format_size(a.size_bytes as u64), a.content_type)
-                            };
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .text_xs()
-                                .child(div().flex_1().min_w_0().truncate().text_color(fg).child(a.name.clone()))
-                                .child(div().flex_shrink_0().text_color(muted).child(detail))
-                        }))
-                });
-                let body = div()
-                    .p_2()
-                    .text_sm()
-                    .text_color(fg)
-                    .child(self.selectable_text(email.body.clone().into(), Vec::new(), cx));
-                v_flex()
-                    .gap_2()
-                    .w_full()
-                    .child(card)
-                    .when_some(attachments, |d, a| d.child(a))
-                    .child(body)
-                    .into_any_element()
-            }
-            Content::Torrent(info) => {
-                const ROWS: usize = 2000;
-                let mut rows: Vec<(&'static str, String)> = vec![
-                    (tr("Общий размер"), fs::format_size(info.total_size)),
-                    (tr("Файлов"), info.files.len().to_string()),
-                    (
-                        tr("Части"),
-                        format!("{} × {}", info.piece_count, fs::format_size(info.piece_length)),
-                    ),
-                ];
-                if let Some(created) = info
-                    .creation_date
-                    .and_then(torrent_time)
-                    .map(|t| fs::format_time(Some(t)))
-                    .filter(|s| !s.is_empty())
-                {
-                    rows.push((tr("Дата создания"), created));
-                }
-                if !info.created_by.is_empty() {
-                    rows.push((tr("Создано программой"), info.created_by.clone()));
-                }
-                if !info.comment.is_empty() {
-                    rows.push((tr("Комментарий"), info.comment.clone()));
-                }
-                if !info.trackers.is_empty() {
-                    let shown = info.trackers.iter().take(3).cloned().collect::<Vec<_>>().join("\n");
-                    let extra = info.trackers.len().saturating_sub(3);
-                    let text = if extra > 0 {
-                        format!("{shown}\n{}", trf("… и ещё {}", &[&extra]))
-                    } else {
-                        shown
-                    };
-                    rows.push((tr("Трекеры"), text));
-                }
-                let magnet = info.magnet.clone();
-                let mut card = v_flex()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .bg(theme.secondary)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(fg)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(info.name.clone()),
-                            )
-                            .when(info.private, |d| {
-                                d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(primary)
-                                        .text_color(theme.primary_foreground)
-                                        .text_xs()
-                                        .child(tr("Приватный")),
-                                )
-                            }),
-                    );
-                for (label, value) in rows {
-                    card = card.child(
-                        h_flex()
-                            .gap_2()
-                            .items_start()
-                            .text_xs()
-                            .child(div().w(crate::ui::s(88.)).flex_shrink_0().text_color(muted).child(label))
-                            .child(div().flex_1().min_w_0().text_color(fg).child(value)),
-                    );
-                }
-                card = card.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .text_xs()
-                        .child(div().w(crate::ui::s(88.)).flex_shrink_0().text_color(muted).child(tr("Инфо-хэш")))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(fg)
-                                .child(info.info_hash.clone()),
-                        )
-                        .child(
-                            Button::new("torrent-copy-magnet")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Copy)
-                                .label(tr("Копировать magnet"))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(magnet.clone()));
-                                }),
-                        ),
-                );
-                let mut list = v_flex()
-                    .gap_0p5()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(border)
-                    .children(info.files.iter().take(ROWS).enumerate().map(|(i, file)| {
-                        h_flex()
-                            .id(("torrent-row", i))
-                            .gap_2()
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .child(Icon::new(IconName::File).size_3().text_color(muted))
-                            .child(div().flex_1().min_w_0().truncate().text_color(fg).child(file.path.clone()))
-                            .child(div().flex_shrink_0().text_color(muted).child(fs::format_size(file.size)))
-                    }));
-                if info.files.len() > ROWS {
-                    list = list.child(note(&trf("… и ещё {}", &[&(info.files.len() - ROWS)])));
-                }
-                v_flex()
-                    .gap_2()
-                    .w_full()
-                    .child(card)
-                    .child(list)
-                    .into_any_element()
-            }
-            Content::Hex { text, total, truncated } => v_flex()
-                .gap_1()
-                .w_full()
-                .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_xs()
-                        .text_color(fg)
-                        .child(self.selectable_text(text.clone(), Vec::new(), cx)),
-                )
-                .when(*truncated, |d| {
-                    d.child(note(&trf(
-                        "Показаны первые {} из {}",
-                        &[&fs::format_size(viewers::hex::DEFAULT_LIMIT as u64), &fs::format_size(*total)],
-                    )))
-                })
-                .into_any_element(),
-            Content::Video(v) => {
-                fills = true;
-                self.render_video(v, hints, window, cx)
-            }
-            Content::Pdf(p) => {
-                fills = true;
-                let (page, pages) = (p.page, p.pages);
-                v_flex()
-                    .flex_1()
-                    .min_h(crate::ui::s(200.))
-                    .gap_2()
-                    .child(match &p.image {
-                        Some(image) => self.render_loupe(image, hints, cx),
-                        None if p.rendering => div().flex_1().text_sm().text_color(muted).child(tr("Рендер…")).into_any_element(),
-                        None => note(tr("Страница не отрисовалась")).into_any_element(),
-                    })
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .justify_center()
-                            .child(
-                                Button::new("pdf-prev")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::ChevronLeft)
-                                    .named_tooltip(tr("Назад"))
-                                    .disabled(page == 0)
-                                    .on_click(cx.listener(|this, _, _, cx| this.turn_page(-1, cx))),
-                            )
-                            .child(div().text_xs().text_color(muted).child(format!("{} / {}", page + 1, pages)))
-                            .child(
-                                Button::new("pdf-next")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::ChevronRight)
-                                    .named_tooltip(tr("Вперёд"))
-                                    .disabled(page + 1 >= pages)
-                                    .on_click(cx.listener(|this, _, _, cx| this.turn_page(1, cx))),
-                            ),
-                    )
-                    .into_any_element()
-            }
-            Content::Handler(host) => {
-                fills = true;
-                let host = host.clone();
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h(crate::ui::s(240.))
-                    .child(
-                        canvas(
-                            move |bounds, window, _| {
-                                if covered {
-                                    host.place(None);
-                                    return;
-                                }
-                                let scale = window.scale_factor();
-                                let p = |v: Pixels| (f32::from(v) * scale).round() as i32;
-                                host.place(Some((
-                                    p(bounds.origin.x),
-                                    p(bounds.origin.y),
-                                    p(bounds.size.width),
-                                    p(bounds.size.height),
-                                )));
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .size_full(),
-                    )
-                    .into_any_element()
-            }
-            Content::None => {
-                let mut d = v_flex().gap_2().child(big_icon(IconName::File));
-                if self.hex_path.is_some() && !self.hex_mode {
-                    d = d.child(
-                        Button::new("preview-show-hex")
-                            .ghost()
-                            .xsmall()
-                            .label(tr("Показать в Hex"))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_hex(cx))),
-                    );
-                }
-                d.into_any_element()
-            }
-            Content::Note(text) => {
-                let mut d = v_flex().gap_2().child(div().text_sm().text_color(muted).child(text.clone()));
-                if self.hex_path.is_some() && !self.hex_mode {
-                    d = d.child(
-                        Button::new("preview-show-hex")
-                            .ghost()
-                            .xsmall()
-                            .label(tr("Показать в Hex"))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_hex(cx))),
-                    );
-                }
-                d.into_any_element()
-            }
-            Content::Model(m) => v_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .id("model-view")
-                        .w_full()
-                        .h(crate::ui::s(THUMB_SIZE as f32))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_grab()
-                        .child(match &m.image {
-                            Some(image) => img(image.clone())
-                                .size_full()
-                                .object_fit(ObjectFit::Contain)
-                                .into_any_element(),
-                            None => div().text_sm().text_color(muted).child(tr("Рендер…")).into_any_element(),
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                                if let Content::Model(m) = &mut this.content {
-                                    m.drag = Some((ev.position, m.view));
-                                }
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, _| {
-                                if let Content::Model(m) = &mut this.content {
-                                    m.drag = None;
-                                }
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                            let Content::Model(m) = &mut this.content else { return };
-                            let Some((start, view)) = m.drag else { return };
-                            if ev.pressed_button != Some(MouseButton::Left) {
-                                m.drag = None;
-                                return;
-                            }
-                            let dx = f32::from(ev.position.x - start.x);
-                            let dy = f32::from(ev.position.y - start.y);
-                            m.view.yaw = view.yaw + dx * 0.012;
-                            m.view.pitch = (view.pitch + dy * 0.012).clamp(-1.55, 1.55);
-                            this.render_model(cx);
-                        }))
-                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                            let Content::Model(m) = &mut this.content else { return };
-                            let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
-                            m.view.zoom = (m.view.zoom * (1. + dy * 0.004)).clamp(0.2, 12.);
-                            cx.stop_propagation();
-                            this.render_model(cx);
-                        })),
-                )
-                .child(note(&m.info))
-                .when(hints, |d| d.child(note(tr("Мышь — вращать, колесо — масштаб"))))
-                .into_any_element(),
-        };
-
-        // A chevron that folds a block away; remembered in the settings.
-        let fold = |id: &'static str, open: bool, next: PreviewSettings, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .flex_shrink_0()
-                .cursor_pointer()
-                .text_color(muted)
-                .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size_3())
-                .on_click(cx.listener(move |_, _, _, cx| crate::settings::set_preview_settings(next.clone(), cx)))
-        };
-        let info = (!self.info.is_empty()).then(|| {
-            let open = settings.props;
-            let next = PreviewSettings { props: !open, ..settings.clone() };
-            v_flex()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(fold("fold-props", open, next, cx))
-                        .child(tr("Свойства")),
-                )
-                .when(open, |d| {
-                    d.children(self.info.iter().map(|(label, value)| {
-                        h_flex()
-                            .gap_2()
-                            .items_start()
-                            .text_xs()
-                            .child(div().w(crate::ui::s(110.)).flex_shrink_0().text_color(muted).child(label.clone()))
-                            .child(div().flex_1().min_w_0().text_color(fg).child(value.clone()))
-                    }))
-                })
-        });
-
-        let details = self.entry.as_ref().map(|e| {
-            let open = settings.details;
-            let next = PreviewSettings { details: !open, ..settings.clone() };
-            let line = |label: &'static str, value: String| {
-                h_flex()
-                    .gap_2()
-                    .items_start()
-                    .text_xs()
-                    .child(div().w(crate::ui::s(110.)).flex_shrink_0().text_color(muted).child(label))
-                    .child(div().flex_1().min_w_0().text_color(fg).child(value))
-            };
-            v_flex()
-                .gap_0p5()
-                .pt_2()
-                .border_t_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(fold("fold-details", open, next, cx))
-                        .child(div().min_w_0().truncate().text_sm().text_color(fg).child(fs::archive::single_line_name(&e.name))),
-                )
-                .when(open, |d| {
-                    d.child(line(tr("Тип"), e.type_label()))
-                        .when(!e.is_dir, |d| d.child(line(tr("Размер"), fs::format_size(e.size))))
-                        .child(line(tr("Изменён"), fs::format_time(e.modified)))
-                })
-        });
-
-        let back: Option<AnyElement> = self.back.as_ref().map(|(_, e, inner)| {
-            let label = fs::archive::single_line_name(&if inner.is_empty() { e.name.clone() } else { format!("{}/{}", e.name, inner) });
-            h_flex()
-                .id("preview-back")
-                .gap_2()
-                .px_1()
-                .py_0p5()
-                .rounded_sm()
-                .text_xs()
-                .text_color(fg)
-                .cursor_pointer()
-                .hover(move |s| s.bg(find_bg))
-                .child(Icon::new(IconName::ArrowLeft).size_3())
-                .child(div().truncate().child(label))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.back_to_archive(cx);
-                    cx.notify();
-                }))
-                .into_any_element()
-        });
-        let searchable = self.find_supported();
-        let hex_toggle = !quick && self.hex_path.is_some();
-        let header_title = (!quick && back.is_none()).then(|| {
-            if let Some((count, bytes)) = self.multi_sel {
-                Some(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child(trf("Выбрано: {} · {}", &[&count, &fs::format_size(bytes)])),
-                )
-            } else {
-                self.entry.as_ref().map(|e| {
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child(fs::archive::single_line_name(&e.name))
-                })
-            }
-        }).flatten();
-        let header: Option<AnyElement> = if back.is_some() || hex_toggle || (!quick && (searchable || self.multi_sel.is_some())) {
-            Some(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .w_full()
-                    .children(back)
-                    .children(header_title)
-                    .child(div().flex_1())
-                    .when(!quick && searchable, |d| {
-                        d.child(
-                            Button::new("preview-find-toggle")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Search)
-                                .selected(self.find_open)
-                                .named_tooltip(tr("Поиск в предпросмотре (Ctrl+F)"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.find_open {
-                                        this.close_find(window, cx);
-                                    } else {
-                                        this.open_find(window, cx);
-                                    }
-                                })),
-                        )
-                    })
-                    .when(hex_toggle, |d| {
-                        d.child(
-                            Button::new("preview-hex-toggle")
-                                .ghost()
-                                .xsmall()
-                                .label("Hex")
-                                .selected(self.hex_mode)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_hex(cx))),
-                        )
-                    })
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-        let find_bar: Option<AnyElement> = if self.find_open
-            && matches!(self.find_support(), FindSupport::Text | FindSupport::Markdown | FindSupport::Table)
-        {
-            let status = self.find_status_text();
-            let is_table = self.find_support() == FindSupport::Table;
-            let no_matches = !is_table && self.find_matches.is_empty();
-            self.find_input.clone().map(|input| {
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(find_bg)
-                    .child(div().flex_1().min_w_0().child(Input::new(&input).xsmall()))
-                    .when_some(status, |d, s| {
-                        d.child(div().flex_shrink_0().text_xs().text_color(muted).child(s))
-                    })
-                    .when(!is_table, |d| {
-                        d.child(
-                            Button::new("preview-find-prev")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::ChevronUp)
-                                .named_tooltip(tr("Предыдущее совпадение"))
-                                .disabled(no_matches)
-                                .on_click(cx.listener(|this, _, _, cx| this.step_match(-1, cx))),
-                        )
-                        .child(
-                            Button::new("preview-find-next")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::ChevronDown)
-                                .named_tooltip(tr("Следующее совпадение"))
-                                .disabled(no_matches)
-                                .on_click(cx.listener(|this, _, _, cx| this.step_match(1, cx))),
-                        )
-                    })
-                    .child(
-                        Button::new("preview-find-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .named_tooltip(tr("Закрыть"))
-                            .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
-                    )
-                    .into_any_element()
-            })
-        } else {
-            None
-        };
-        let has_top = header.is_some() || find_bar.is_some();
-        let top = v_flex().gap_1().w_full().children(header).children(find_bar);
-        let root = v_flex()
-            .id("preview")
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &crate::workspace::FocusFilter, window, cx| {
-                if this.find_supported() {
-                    this.open_find(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let key = ev.keystroke.key.as_str();
-                let m = &ev.keystroke.modifiers;
-                if key == "escape"
-                    && !m.control
-                    && !m.alt
-                    && !m.platform
-                    && this.dismiss_find(window, cx)
-                {
-                    cx.stop_propagation();
-                    return;
-                }
-                if (m.control || m.platform) && !m.alt && !m.shift {
-                    if key == "f" {
-                        if this.find_supported() {
-                            this.open_find(window, cx);
-                            cx.stop_propagation();
-                        }
-                        return;
-                    }
-                    if matches!(key, "c" | "insert") {
-                        if let Some(text) = this.copy_text() {
-                            let cell = match (&this.content, this.sheet_cell) {
-                                (Content::Document { doc: viewers::office::Doc::Sheets(_), .. }, Some(cell)) => {
-                                    Some(cell)
-                                }
-                                _ => None,
-                            };
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            if let Some((r, c)) = cell {
-                                this.flash_copy(CopyTarget::SheetCell(r, c), cx);
-                            }
-                            cx.stop_propagation();
-                            return;
-                        }
-                    } else if key == "a" && this.select_all() {
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                }
-                match &this.content {
-                    Content::Pdf(_) => {
-                        // Quick Look steps between files with Left/Right, so
-                        // there only PageUp/PageDown turn the pages.
-                        let zoomed = this.loupe.zoomed();
-                        let arrows_turn = !this.quick && !zoomed;
-                        if key == "pageup" || (arrows_turn && key == "left") {
-                            this.turn_page(-1, cx);
-                            cx.stop_propagation();
-                        } else if key == "pagedown" || (arrows_turn && key == "right") {
-                            this.turn_page(1, cx);
-                            cx.stop_propagation();
-                        }
-                    }
-                    Content::Video(v) if key == "space" => {
-                        v.player.toggle_pause();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    _ => {}
-                }
-            }))
-            .size_full()
-            .map(|d| match (quick, fills) {
-                // Edge to edge: the window has the shape of the file.
-                (true, true) => d.gap_2(),
-                (true, false) => d.p_3().gap_3(),
-                _ => d.p_3().gap_3().border_l_1().border_color(border),
-            })
-            .when(has_top, |d| d.child(top));
-        // Next to an icon the details are all there is to see.
-        let about = !quick || self.quick_info || matches!(self.look_size(), Some(LookSize::Card));
-        let bare = info.is_none();
-        let (info, details) = (info.filter(|_| about), details.filter(|_| about && (bare || !quick || self.quick_info)));
-        if quick && fills {
-            let has = info.is_some() || details.is_some();
-            let below = v_flex().px_3().pb_2().gap_2().flex_shrink_0().children(info).children(details);
-            let content = v_flex().flex_1().min_h_0().w_full().child(body);
-            return crate::motion::fade("preview-in", root.overflow_hidden().child(content).when(has, |d| d.child(below)));
-        }
-        // Pictures, pages and the handler's window take the free height;
-        // nothing scrolls. Text-like content scrolls inside a tracked body so
-        // the find bar stays put and an external reload can keep the offset.
-        if fills {
-            let has = info.is_some() || details.is_some();
-            let below = v_flex().gap_2().flex_shrink_0().children(info).children(details);
-            let content = v_flex().flex_1().min_h_0().w_full().child(body);
-            return crate::motion::fade("preview-in", root.overflow_hidden().child(content).when(has, |d| d.child(below)));
-        }
-        let content = div()
-            .id("preview-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.text_scroll)
-            .child(v_flex().gap_3().w_full().child(body).children(info).children(details))
-            .into_any_element();
-        crate::motion::fade("preview-in", root.overflow_hidden().child(content))
-    }
-}
+#[path = "preview_render.rs"]
+mod render_view;
 
 impl Preview {
     /// The playing video: frames sized to the box, click to pause, a seek
@@ -5126,6 +4401,10 @@ mod imp {
                     if reply.is_canceled() {
                         continue;
                     }
+                    if folderfox_win::syncroots::is_placeholder_path(&path) {
+                        let _ = reply.send(None);
+                        continue;
+                    }
                     let _ = reply.send(thumbnail(&path, size));
                 }
             });
@@ -5608,7 +4887,7 @@ mod thumb_cache_tests {
             c.enqueue(k1.clone());
             c.enqueue(k2.clone());
             assert_eq!(c.queue.len(), 2);
-            let old_gen = c.generation;
+            let old_gen = c.generation.load(Ordering::Acquire);
             c.running.insert(k1.clone());
             // Real clear_all while k1 is in flight: bumps generation and clears queues.
             c.clear_all(cx);
@@ -5622,7 +4901,7 @@ mod thumb_cache_tests {
             assert_eq!(c.bytes, 0);
 
             // Current-generation completion populates cache via real `finish_decode` and compacts LRU order.
-            let cur_gen = c.generation;
+            let cur_gen = c.generation.load(Ordering::Acquire);
             c.running.insert(k2.clone());
             c.finish_decode(cur_gen, k2.clone(), Some(img2), cx);
             assert!(c.map.contains_key(&k2));
@@ -5631,6 +4910,19 @@ mod thumb_cache_tests {
             }
             assert!(c.order.len() <= 128, "order queue leaked: {}", c.order.len());
         });
+    }
+
+    #[gpui_kit::test]
+    fn thumb_task_generation_is_shared_with_clear_all(cx: &mut gpui_kit::TestAppContext) {
+        let cache = cx.new(|_| ThumbCache::new_empty());
+        let (generation, expected) = cache.read_with(cx, |c, _| {
+            let expected = c.generation.load(Ordering::Acquire);
+            (c.generation.clone(), expected)
+        });
+        let task = ThumbTask { generation, expected };
+        assert!(!task.is_stale());
+        cache.update(cx, |c, cx| c.clear_all(cx));
+        assert!(task.is_stale());
     }
 
     struct ThumbHost {
@@ -5663,13 +4955,13 @@ mod thumb_cache_tests {
         cx.run_until_parked();
 
         // Clearing the cache drops GPU textures across all remaining windows via App::drop_image.
-        let gen_before = cache.read_with(cx, |c, _| c.generation);
+        let gen_before = cache.read_with(cx, |c, _| c.generation.load(Ordering::Acquire));
         cache.update(cx, |c, cx| c.clear_all(cx));
         let _ = w2.update(cx, |_, window, _| window.refresh());
         cx.run_until_parked();
 
         cache.read_with(cx, |c, _| {
-            assert_eq!(c.generation, gen_before.wrapping_add(1));
+            assert_eq!(c.generation.load(Ordering::Acquire), gen_before.wrapping_add(1));
             assert!(c.map.is_empty());
             assert_eq!(c.bytes, 0);
         });

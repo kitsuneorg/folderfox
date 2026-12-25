@@ -104,6 +104,64 @@ pub fn tags_of(path: &Path, cx: &App) -> Vec<TagDef> {
         .unwrap_or_default()
 }
 
+/// Recognizes a leading `tag:<name>` or `тег:<name>` filter token (case-insensitive
+/// prefix) and returns the tag name up to the next whitespace.
+pub fn parse_tag_filter(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let rest = if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tag:")) {
+        &s[4..]
+    } else if s.get(..7).is_some_and(|p| p.to_lowercase() == "тег:") {
+        &s[7..]
+    } else {
+        return None;
+    };
+    let rest = rest.trim_start();
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let tag = rest[..end].trim_matches(|c| c == '\x22' || c == '\'');
+    (!tag.is_empty()).then_some(tag)
+}
+
+/// Case-insensitive substring match of `query` against any assigned tag's name.
+#[cfg(test)]
+pub fn matches_tag_query(tags: &[TagDef], query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return false;
+    }
+    tags.iter().any(|t| t.name.to_lowercase().contains(&q))
+}
+
+/// Rewrites `тег:` filter tokens to `tag:` so `folderfox_core::tags::TagQuery`
+/// understands them too; returns the input unchanged when there is no such token.
+pub fn normalize_tag_prefixes(input: &str) -> String {
+    if !input.to_lowercase().contains("тег:") {
+        return input.to_string();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let at_boundary = i == 0 || {
+            let prev = chars[i - 1];
+            !prev.is_alphanumeric() && prev != '_'
+        };
+        let is_ru_prefix = at_boundary
+            && i + 4 <= chars.len()
+            && matches!(chars[i], 'т' | 'Т')
+            && matches!(chars[i + 1], 'е' | 'Е')
+            && matches!(chars[i + 2], 'г' | 'Г')
+            && chars[i + 3] == ':';
+        if is_ru_prefix {
+            out.push_str("tag:");
+            i += 4;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub fn open_picker(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
     if paths.is_empty() {
         return;
@@ -206,5 +264,55 @@ mod tests {
         assert!(store.has_tag(Path::new("/d/a"), "blue"));
         assert!(store.has_tag(Path::new("/d/c"), "red"));
         assert!(!store.has_tag(Path::new("/d/b"), "red"));
+    }
+
+    #[test]
+    fn parses_tag_filters_in_both_languages() {
+        use super::{normalize_tag_prefixes, parse_tag_filter};
+        assert_eq!(parse_tag_filter("tag:Review"), Some("Review"));
+        assert_eq!(parse_tag_filter("  TAG:Review  "), Some("Review"));
+        assert_eq!(parse_tag_filter("тег:Важное"), Some("Важное"));
+        assert_eq!(parse_tag_filter("ТЕГ:Важное"), Some("Важное"));
+        assert_eq!(parse_tag_filter("tag:work report"), Some("work"));
+        assert_eq!(parse_tag_filter("tag:\"work\""), Some("work"));
+        assert_eq!(parse_tag_filter("tag:"), None);
+        assert_eq!(parse_tag_filter("report tag:work"), None);
+        assert_eq!(parse_tag_filter("plain filter"), None);
+
+        assert_eq!(normalize_tag_prefixes("тег:Важное"), "tag:Важное");
+        assert_eq!(normalize_tag_prefixes("-тег:Важное text"), "-tag:Важное text");
+        assert_eq!(normalize_tag_prefixes("tag:red work"), "tag:red work");
+    }
+
+    #[test]
+    fn normalizes_ru_tag_prefix_inside_parentheses_brackets_and_bang() {
+        use super::normalize_tag_prefixes;
+        assert_eq!(
+            normalize_tag_prefixes("(тег:Важное OR тег:Архив)"),
+            "(tag:Важное OR tag:Архив)"
+        );
+        assert_eq!(normalize_tag_prefixes("[тег:Важное]"), "[tag:Важное]");
+        assert_eq!(normalize_tag_prefixes("!тег:Архив"), "!tag:Архив");
+        assert_eq!(
+            normalize_tag_prefixes("(ТЕГ:Важное OR !тег:Архив)"),
+            "(tag:Важное OR !tag:Архив)"
+        );
+    }
+
+    #[test]
+    fn matches_tag_query_is_case_insensitive_substring() {
+        use super::matches_tag_query;
+        use folderfox_core::tags::TagDef;
+        let tags = vec![
+            TagDef { id: "red".into(), name: "Review".into(), color: "ef4444".into() },
+            TagDef { id: "blue".into(), name: "Важное".into(), color: "3b82f6".into() },
+        ];
+        assert!(matches_tag_query(&tags, "review"));
+        assert!(matches_tag_query(&tags, "REV"));
+        assert!(matches_tag_query(&tags, "важ"));
+        assert!(matches_tag_query(&tags, "Важное"));
+        assert!(!matches_tag_query(&tags, "blue"));
+        assert!(!matches_tag_query(&tags, ""));
+        assert!(!matches_tag_query(&[], "review"));
     }
 }

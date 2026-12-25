@@ -39,6 +39,8 @@ struct Item {
     keys: String,
     /// Lowercased "label russian-label id group" searched by the query.
     haystack: Vec<char>,
+    /// Short translated reason when the command is unavailable in the current context.
+    disabled_reason: Option<SharedString>,
     /// An action of a plugin instead of a command.
     plugin: Option<crate::plugins_ui::Offered>,
 }
@@ -72,14 +74,16 @@ fn filter(items: &[Item], query: &str, recent: &[String]) -> Vec<usize> {
             let base = if q.is_empty() { 0 } else { score(&q, &it.haystack)? * 10 };
             // A whole-substring hit beats a scattered one.
             let bonus = if !q.is_empty() && it.haystack.windows(q.len()).any(|w| w == &q[..]) { 200 } else { 0 };
-            Some((base + bonus + recency(&it.id) * 1000 - i as i64 / 4, i))
+            // Enabled commands rank above unavailable ones so valid actions stay first.
+            let avail_penalty = if it.disabled_reason.is_some() { -50_000 } else { 0 };
+            Some((base + bonus + recency(&it.id) * 1000 + avail_penalty - i as i64 / 4, i))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     scored.into_iter().take(SHOWN_MAX).map(|(_, i)| i).collect()
 }
 
-fn items(cx: &App) -> Vec<Item> {
+fn items(cmd_ctx: Option<&crate::commands::CommandCtx>, cx: &App) -> Vec<Item> {
     let defs = keymap::actions();
     let general = crate::settings::General::get(cx);
     let plugins = crate::plugins_ui::actions(&general, folderfox_plugin::Place::Background, &[]);
@@ -89,48 +93,49 @@ fn items(cx: &App) -> Vec<Item> {
         group: "Плагины",
         keys: String::new(),
         haystack: format!("{} {}", a.label, a.row()).to_lowercase().chars().collect(),
+        disabled_reason: None,
         plugin: Some(a),
     });
-    let ui = crate::settings::General::get(cx).ui;
-    let allowed = |id: &str| match id {
-        "OpenDiskUsage" => ui.feat_disk_usage,
-        "OpenDownloads" => crate::downloads_ui::offered(cx),
-        "OpenShelf" | "AddToShelf" => ui.feat_shelf,
-        "OpenTagPicker" => ui.feat_tags,
-        "OpenOrganizer" => ui.feat_organizer,
-        "OpenGitPanel" => ui.feat_git,
-        "OpenRecycleBin" => ui.feat_recycle,
-        "OpenCloudManager" => ui.feat_clouds,
-        "OpenLocalSend" => ui.feat_localsend,
-        "OpenSpeedTest" => ui.feat_speedtest,
-        "FindDuplicates" => ui.feat_dupes,
-        "OpenTerminal" => ui.feat_terminal,
-        "OpenPalette" => false,
-        _ => true,
-    };
     keymap::rows(cx)
         .into_iter()
-        .filter(|(id, ..)| allowed(id))
-        .map(|(id, label, group, keys, _)| {
+        .filter_map(|(id, label, group, keys, _)| {
+            let av = match cmd_ctx {
+                Some(ctx) => crate::commands::availability(id, ctx),
+                None if id == "OpenPalette" => crate::commands::Availability::Hidden,
+                None => crate::commands::Availability::Enabled,
+            };
+            if av.is_hidden() {
+                return None;
+            }
+            let disabled_reason = av.disabled_reason().map(|r| tr(r).into());
             let ru = defs.iter().find(|d| d.id == id).map(|d| d.label).unwrap_or(label);
             // Both the shown and the Russian label are searchable.
             let haystack = format!("{label} {ru} {id} {}", tr(group)).to_lowercase().chars().collect();
-            Item {
+            Some(Item {
                 id: id.to_string(),
                 label: label.into(),
                 group,
                 keys: keys.iter().map(|k| keymap::display(k)).collect::<Vec<_>>().join(" / "),
                 haystack,
+                disabled_reason,
                 plugin: None,
-            }
+            })
         })
         .chain(plugins)
         .collect()
 }
 
 /// Opens the palette as a dialog over `workspace`.
-pub fn open(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| Palette::new(items(cx), workspace, window, cx));
+///
+/// `cmd_ctx` MUST be computed by the caller before opening when invoked from
+/// inside a `Workspace` update handler to avoid re-entrantly reading `workspace`.
+pub fn open(
+    workspace: WeakEntity<Workspace>,
+    cmd_ctx: Option<crate::commands::CommandCtx>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = cx.new(|cx| Palette::new(items(cmd_ctx.as_ref(), cx), workspace, window, cx));
     let input = view.read(cx).input.clone();
     let first = std::cell::Cell::new(true);
     window.open_centered(cx, move |dialog, window, cx| {
@@ -192,6 +197,10 @@ impl Palette {
     }
 
     fn run(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reason) = self.items[ix].disabled_reason.clone() {
+            window.push_notification(reason, cx);
+            return;
+        }
         let id = self.items[ix].id.clone();
         remember(&id);
         window.close_dialog(cx);
@@ -280,6 +289,8 @@ impl Render for Palette {
                     .children(matches.into_iter().enumerate().map(|(row, ix)| {
                         let it = &self.items[ix];
                         let is_sel = row == self.selected;
+                        let disabled = it.disabled_reason.is_some();
+                        let reason = it.disabled_reason.clone();
                         h_flex()
                             .id(("palette-row", row))
                             .role(Role::ListItem)
@@ -291,13 +302,25 @@ impl Render for Palette {
                             .px_2()
                             .gap_3()
                             .rounded_md()
-                            .cursor_pointer()
+                            .when(!disabled, |d| d.cursor_pointer())
+                            .when(disabled, |d| d.opacity(0.55))
                             .when(is_sel, |d| d.bg(active))
-                            .when(!is_sel, |d| d.hover(move |s| s.bg(hover)))
-                            .child(div().text_sm().flex_shrink_0().child(it.label.clone()))
+                            .when(!is_sel && !disabled, |d| d.hover(move |s| s.bg(hover)))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .flex_shrink_0()
+                                    .when(disabled, |d| d.text_color(muted))
+                                    .child(it.label.clone()),
+                            )
                             .child(div().text_xs().text_color(muted).truncate().child(tr(it.group)))
                             .child(div().flex_1())
-                            .when(!it.keys.is_empty(), |d| d.child(crate::ui::kbd(it.keys.clone(), cx)))
+                            .when_some(reason, |d, r| {
+                                d.child(div().text_xs().text_color(muted).flex_shrink_0().child(r))
+                            })
+                            .when(!disabled && !it.keys.is_empty(), |d| {
+                                d.child(crate::ui::kbd(it.keys.clone(), cx))
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| this.run(ix, window, cx)))
                     })),
             )
@@ -310,7 +333,7 @@ mod tests {
 
     fn item(id: &'static str, label: &'static str) -> Item {
         let haystack = format!("{label} {id}").to_lowercase().chars().collect();
-        Item { id: id.into(), label: label.into(), group: "", keys: String::new(), haystack, plugin: None }
+        Item { id: id.into(), label: label.into(), group: "", keys: String::new(), haystack, disabled_reason: None, plugin: None }
     }
 
     #[test]

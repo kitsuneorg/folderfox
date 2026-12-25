@@ -403,6 +403,130 @@ pub static JOBS: Mutex<Vec<Arc<Job>>> = Mutex::new(Vec::new());
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 static PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Largest single file that may take part in parallel small-file copy batching.
+const PARALLEL_COPY_MAX_SIZE: u64 = 4 * 1024 * 1024;
+/// Minimum number of independent new targets before parallel copy workers are used.
+const PARALLEL_COPY_MIN_FILES: usize = 8;
+
+#[cfg(test)]
+static TEST_PARALLEL_HOOK_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static TEST_CANCEL_JOB_ID: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_CANCEL_REMAINING: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_FORCE_PARALLEL_JOB_ID: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_AFTER_COPY: Mutex<Option<(u64, Box<dyn FnMut(&Path) + Send>)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn maybe_test_after_copy(job: &Job, to: &Path) {
+    let mut g = TEST_AFTER_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((id, hook)) = g.as_mut()
+        && *id == job.id
+    {
+        hook(to);
+    }
+}
+
+#[cfg(test)]
+fn maybe_test_cancel_after_copy(job: &Job) {
+    if TEST_CANCEL_JOB_ID.load(Ordering::Relaxed) != job.id {
+        return;
+    }
+    let mut fired = false;
+    let _ = TEST_CANCEL_REMAINING.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        if n == 0 {
+            None
+        } else {
+            if n == 1 {
+                fired = true;
+            }
+            Some(n - 1)
+        }
+    });
+    if fired {
+        job.request_cancel();
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_rotational_sysfs(raw: &str) -> bool {
+    raw.trim() == "1"
+}
+
+/// True when any source or destination directory lies on a rotational (HDD)
+/// volume. Fails open (`false`) when the device cannot be determined.
+#[cfg(target_os = "linux")]
+fn has_rotational_drive(files: &[(PathBuf, PathBuf, u64)]) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // Deduplicate directories before calling `metadata()` so copying thousands
+    // of files from one folder performs only a handful of `stat` syscalls.
+    let mut dirs = std::collections::HashSet::new();
+    for (from, to, _) in files {
+        dirs.insert(from.parent().unwrap_or(from.as_path()));
+        dirs.insert(to.parent().unwrap_or(to.as_path()));
+    }
+    let mut devs = std::collections::HashSet::new();
+    for dir in dirs {
+        if let Ok(meta) = std::fs::metadata(dir) {
+            devs.insert(meta.dev());
+        }
+    }
+    devs.into_iter().any(|dev| {
+        let major = libc::major(dev as libc::dev_t);
+        let minor = libc::minor(dev as libc::dev_t);
+        let base = format!("/sys/dev/block/{major}:{minor}");
+        let raw = std::fs::read_to_string(format!("{base}/queue/rotational"))
+            .or_else(|_| std::fs::read_to_string(format!("{base}/../queue/rotational")));
+        raw.is_ok_and(|s| parse_rotational_sysfs(&s))
+    })
+}
+
+#[cfg(windows)]
+fn has_rotational_drive(files: &[(PathBuf, PathBuf, u64)]) -> bool {
+    use std::path::{Component, Prefix};
+    let mut checked = std::collections::HashSet::new();
+    for (from, to, _) in files {
+        for path in [from, to] {
+            let letter = match path.components().next() {
+                Some(Component::Prefix(prefix)) => match prefix.kind() {
+                    Prefix::Disk(c) | Prefix::VerbatimDisk(c) => char::from(c.to_ascii_uppercase()),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if !checked.insert(letter) {
+                continue;
+            }
+            if folderfox_win::fastcopy::is_rotational_path(path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn has_rotational_drive(_files: &[(PathBuf, PathBuf, u64)]) -> bool {
+    false
+}
+
+/// Number of worker threads safe for copying `files` in parallel.
+/// Small batches, network shares and rotational drives always stay sequential.
+fn parallel_copy_workers(files: &[(PathBuf, PathBuf, u64)]) -> usize {
+    if files.len() < PARALLEL_COPY_MIN_FILES {
+        return 1;
+    }
+    if files.iter().any(|(from, to, _)| crate::fs::is_network(from) || crate::fs::is_network(to)) {
+        return 1;
+    }
+    if has_rotational_drive(files) {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4))
+}
+
 pub(super) fn same_path(a: &Path, b: &Path) -> bool {
     crate::util::path_eq(a, b)
         || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
@@ -990,13 +1114,7 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
                 None => paths.push(src.clone()),
             }
         }
-        let added = crate::fs::archive::add_observed(arc, inner, &paths, job)?;
-        if !added.is_empty() {
-            record_transfer(crate::history::UndoEntry::ArchiveAdd {
-                archive: arc.to_path_buf(),
-                entries: added,
-            });
-        }
+        let _added = crate::fs::archive::add_observed_and_record(job.window, arc, inner, &paths, job)?;
         Ok(())
     })();
     if let Some(d) = staging {
@@ -1039,13 +1157,13 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
         Ok(entry) => entry,
         Err(e) => {
             for entry in done.entries() {
-                record_transfer(entry);
+                record_transfer(job.window, entry);
             }
             return Err(e);
         }
     };
     if let Some(entry) = entry {
-        record_transfer(entry);
+        record_transfer(job.window, entry);
     }
     let skipped = std::mem::take(&mut *job.skipped.lock().unwrap_or_else(|e| e.into_inner()));
     match skipped.first() {
@@ -1058,7 +1176,7 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
     }
 }
 
-fn record_transfer(entry: crate::history::UndoEntry) {
+fn record_transfer(window_id: u64, entry: crate::history::UndoEntry) {
     use crate::history::UndoEntry;
     let inner = match &entry {
         UndoEntry::Partial { reversible: Some(inner), .. } => inner.as_ref(),
@@ -1069,7 +1187,7 @@ fn record_transfer(entry: crate::history::UndoEntry) {
     }
     #[cfg(test)]
     let _history_guard = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-    crate::history::record(entry);
+    crate::history::record_for_window(window_id, entry);
 }
 
 impl Job {
@@ -1513,6 +1631,135 @@ fn run_planned_job(
             job.skip(from);
         }
     }
+    // Copies of small new files can run on a few workers at once. Move stays
+    // sequential (source unlink + recovery) and any conflicting/duplicate/self
+    // target stays on the sequential path so decisions never race.
+    let mut fast_lane: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+    let mut copy_workers = 0usize;
+    if job.op == FileOp::Copy {
+        #[cfg(test)]
+        let force_parallel = TEST_FORCE_PARALLEL_JOB_ID.load(Ordering::Relaxed) == job.id;
+        #[cfg(not(test))]
+        let force_parallel = false;
+        let candidate_workers = if force_parallel {
+            std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4))
+        } else {
+            parallel_copy_workers(&files)
+        };
+        if candidate_workers > 1 {
+            let mut target_counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(files.len());
+            for (_, to, _) in &files {
+                *target_counts.entry(crate::util::path_key(to)).or_insert(0) += 1;
+            }
+            let mut marks: Vec<bool> = Vec::with_capacity(files.len());
+            let mut fast_count = 0usize;
+            for (from, to, size) in &files {
+                if !job.proceed() {
+                    return Err(tr("отменено").into());
+                }
+                let unique_target = target_counts.get(&crate::util::path_key(to)).copied().unwrap_or(0) == 1;
+                let fast = *size <= PARALLEL_COPY_MAX_SIZE
+                    && !same_path(from, to)
+                    && unique_target
+                    && matches!(std::fs::symlink_metadata(to), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                marks.push(fast);
+                if fast {
+                    fast_count += 1;
+                }
+            }
+            if fast_count >= PARALLEL_COPY_MIN_FILES {
+                copy_workers = candidate_workers;
+            }
+            let mut seq_lane = Vec::new();
+            for ((from, to, size), fast) in files.into_iter().zip(marks) {
+                if fast && copy_workers > 0 {
+                    fast_lane.push((from, to, size));
+                } else {
+                    seq_lane.push((from, to, size));
+                }
+            }
+            files = seq_lane;
+        }
+    }
+    let mut retry_seq: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+    if copy_workers > 0 && !fast_lane.is_empty() {
+        let next_idx = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let completed: Mutex<Vec<crate::history::CopiedFile>> = Mutex::new(Vec::new());
+        let retry: Mutex<Vec<(PathBuf, PathBuf, u64)>> = Mutex::new(Vec::new());
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let thread_count = copy_workers.min(fast_lane.len());
+        std::thread::scope(|scope| {
+            for _ in 0..thread_count {
+                let _ = scope.spawn(|| {
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        if abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= fast_lane.len() {
+                            break;
+                        }
+                        let (from, to, size) = &fast_lane[idx];
+                        if !job.proceed() {
+                            abort.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        *job.current.lock().unwrap_or_else(|e| e.into_inner()) = crate::fs::display_name(from);
+                        match copy_file_checked(job, from, to, &mut buf, None) {
+                            Ok(receipt) => {
+                                // Snapshot the published file immediately while it is still
+                                // freshly copied, so a later edit during the rest of the batch
+                                // (or while paused) is detected by Undo and never trashed.
+                                let copied = crate::history::CopiedFile::from_disk(to.clone(), receipt.sha256);
+                                job.done_files.fetch_add(1, Ordering::Relaxed);
+                                completed
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(copied);
+                                #[cfg(test)]
+                                maybe_test_after_copy(job, to);
+                                #[cfg(test)]
+                                maybe_test_cancel_after_copy(job);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                retry
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((from.clone(), to.clone(), *size));
+                            }
+                            Err(e) => {
+                                let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(e.to_string());
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        // Every file that landed on disk is recorded for Undo, even when a
+        // sibling failed or the cancel arrived mid-batch.
+        let completed = completed.into_inner().unwrap_or_else(|e| e.into_inner());
+        for copied in completed {
+            done.record_copy(copied);
+        }
+        retry_seq = retry.into_inner().unwrap_or_else(|e| e.into_inner());
+        if job.cancel.load(Ordering::Relaxed) {
+            return Err(tr("отменено").into());
+        }
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+    }
+    if !retry_seq.is_empty() {
+        files.extend(retry_seq);
+    }
     let mut buf = vec![0u8; 1 << 20];
     for (from, mut to, size) in files {
         if !job.proceed() {
@@ -1893,6 +2140,44 @@ fn copy_file_via(job: &Job, from: &Path, to: &Path, buf: &mut [u8], part: PathBu
     copy_file_via_checked(job, from, to, buf, part, None).map(|_| ())
 }
 
+#[cfg(target_os = "linux")]
+const FICLONE: libc::c_ulong = 0x4004_9409;
+
+#[cfg(target_os = "linux")]
+const COPY_FILE_RANGE_CHUNK: u64 = 8 << 20;
+
+#[cfg(target_os = "linux")]
+fn try_ficlone(input: &std::fs::File, output: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: both descriptors stay valid for the whole ioctl call.
+    let rc = unsafe { libc::ioctl(output.as_raw_fd(), FICLONE as libc::Ioctl, input.as_raw_fd()) };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Copies in chunks via `std::io::copy` (which uses kernel `copy_file_range` on
+/// Linux with automatic stdlib fallback on EXDEV/ENOSYS/FIFO), checking `proceed`
+/// before each chunk.
+#[cfg(target_os = "linux")]
+fn copy_file_chunks(
+    input: &std::fs::File,
+    output: &std::fs::File,
+    chunk: u64,
+    proceed: &dyn Fn() -> bool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> std::io::Result<()> {
+    use std::io::Read as _;
+    loop {
+        if !proceed() {
+            return Err(std::io::Error::other(tr("отменено")));
+        }
+        let n = std::io::copy(&mut (&*input).take(chunk), &mut &*output)?;
+        if n == 0 {
+            return Ok(());
+        }
+        on_bytes(n);
+    }
+}
+
 fn copy_file_via_checked(
     job: &Job,
     from: &Path,
@@ -1918,22 +2203,62 @@ fn copy_file_via_checked(
     let mut unlocked: Option<std::fs::Metadata> = None;
     let mut bytes_copied = 0u64;
     let mut hasher = Some(sha2::Sha256::new());
+    // On Linux Copy SHA-256 is only an optional undo-history aid; a fast clone
+    // or `copy_file_range` must not read every byte back just to hash it. Move
+    // keeps the full hash + sync + verification path below unchanged.
+    #[cfg(target_os = "linux")]
+    if job.op == FileOp::Copy {
+        hasher = None;
+    }
     let mut part_stamp: Option<FileStamp> = None;
     let result = (|| -> std::io::Result<()> {
-        loop {
+        #[cfg(target_os = "linux")]
+        let mut copied_fast = false;
+        #[cfg(target_os = "linux")]
+        if job.op == FileOp::Copy {
             if !job.proceed() {
                 return Err(std::io::Error::other(tr("отменено")));
             }
-            let n = input.read(buf).map_err(read)?;
-            if n == 0 {
-                break;
+            if try_ficlone(&input, &output).is_ok() {
+                let len = output
+                    .metadata()
+                    .map_or_else(|_| meta.as_ref().map_or(0, |m| m.len()), |m| m.len());
+                bytes_copied = len;
+                job.done_bytes.fetch_add(len, Ordering::Relaxed);
+                copied_fast = true;
+            } else {
+                copy_file_chunks(
+                    &input,
+                    &output,
+                    COPY_FILE_RANGE_CHUNK,
+                    &|| job.proceed(),
+                    &mut |n| {
+                        bytes_copied = bytes_copied.saturating_add(n);
+                        job.done_bytes.fetch_add(n, Ordering::Relaxed);
+                    },
+                )
+                .map_err(write)?;
+                copied_fast = true;
             }
-            if let Some(h) = hasher.as_mut() {
-                h.update(&buf[..n]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let copied_fast = false;
+        if !copied_fast {
+            loop {
+                if !job.proceed() {
+                    return Err(std::io::Error::other(tr("отменено")));
+                }
+                let n = input.read(buf).map_err(read)?;
+                if n == 0 {
+                    break;
+                }
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&buf[..n]);
+                }
+                output.write_all(&buf[..n]).map_err(write)?;
+                bytes_copied = bytes_copied.saturating_add(n as u64);
+                job.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
             }
-            output.write_all(&buf[..n]).map_err(write)?;
-            bytes_copied = bytes_copied.saturating_add(n as u64);
-            job.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
         if let Some(t) = modified {
             let _ = output.set_modified(t);
@@ -2357,6 +2682,231 @@ mod task_job_tests {
 }
 
 #[cfg(test)]
+mod parallel_copy_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "folderfox-parcopy-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_small_batch(dir: &Path, prefix: &str, count: usize) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        for i in 0..count {
+            let path = dir.join(format!("{prefix}{i:02}.txt"));
+            let data = format!("{prefix}-{i:02}-{}", "x".repeat((i * 13) % 97)).into_bytes();
+            std::fs::write(&path, &data).unwrap();
+            out.push((path, data));
+        }
+        out
+    }
+
+    #[test]
+    fn parse_rotational_sysfs_handles_expected_values() {
+        assert!(parse_rotational_sysfs("1\n"));
+        assert!(parse_rotational_sysfs(" 1 "));
+        assert!(!parse_rotational_sysfs("0\n"));
+        assert!(!parse_rotational_sysfs(""));
+        assert!(!parse_rotational_sysfs("abc"));
+    }
+
+    #[test]
+    fn parallel_copy_workers_stays_sequential_for_small_batches() {
+        let small: Vec<(PathBuf, PathBuf, u64)> = (0..PARALLEL_COPY_MIN_FILES - 1)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("/tmp/ff-par-src-{i}")),
+                    PathBuf::from(format!("/tmp/ff-par-dst-{i}")),
+                    16,
+                )
+            })
+            .collect();
+        assert_eq!(parallel_copy_workers(&small), 1);
+        assert_eq!(parallel_copy_workers(&[]), 1);
+    }
+
+    #[test]
+    fn small_batch_copies_are_parallel_and_undoable() {
+        let d = scratch("batch24");
+        let src = d.join("src");
+        let dest = d.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        let batch = write_small_batch(&src, "f", 24);
+        let sources: Vec<PathBuf> = batch.iter().map(|(p, _)| p.clone()).collect();
+        let expected_bytes: u64 = batch.iter().map(|(_, data)| data.len() as u64).sum();
+        let job = new_job(FileOp::Copy, &sources, dest.clone());
+        let mut done = Done::default();
+        let entry = run_job_undo_into(&job, &sources, &dest, &mut done).unwrap();
+        assert_eq!(job.done_files.load(Ordering::Relaxed), 24);
+        assert_eq!(job.total_files.load(Ordering::Relaxed), 24);
+        assert_eq!(job.done_bytes.load(Ordering::Relaxed), expected_bytes);
+        for (src_path, data) in &batch {
+            let dst = dest.join(src_path.file_name().unwrap());
+            assert_eq!(&std::fs::read(&dst).unwrap(), data);
+        }
+        match entry {
+            Some(crate::history::UndoEntry::CopyManifest { files, .. }) => assert_eq!(files.len(), 24),
+            _ => panic!("expected a CopyManifest with every copied file"),
+        }
+        let leftovers: Vec<String> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mixed_batch_handles_conflicts_and_duplicate_targets_sequentially() {
+        let d = scratch("mixed");
+        let src_a = d.join("a");
+        let src_b = d.join("b");
+        let dest = d.join("dst");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let mut sources = Vec::new();
+        let mut expected_contents = Vec::new();
+        for i in 0..12 {
+            let p = src_a.join(format!("new{i:02}.txt"));
+            let data = format!("new-{i:02}");
+            std::fs::write(&p, &data).unwrap();
+            sources.push(p);
+            expected_contents.push(data);
+        }
+        std::fs::write(dest.join("conflict.txt"), "old").unwrap();
+        let conflict_src = src_a.join("conflict.txt");
+        std::fs::write(&conflict_src, "new-conflict").unwrap();
+        sources.push(conflict_src);
+        expected_contents.push("new-conflict".into());
+        let dup_a = src_a.join("dup.txt");
+        let dup_b = src_b.join("dup.txt");
+        std::fs::write(&dup_a, "from-a").unwrap();
+        std::fs::write(&dup_b, "from-b").unwrap();
+        sources.push(dup_a);
+        sources.push(dup_b);
+        expected_contents.push("from-a".into());
+        expected_contents.push("from-b".into());
+        let job = new_job(FileOp::Copy, &sources, dest.clone());
+        *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Rename);
+        let mut done = Done::default();
+        run_job_undo_into(&job, &sources, &dest, &mut done).unwrap();
+        assert_eq!(job.done_files.load(Ordering::Relaxed), 15);
+        assert_eq!(job.total_files.load(Ordering::Relaxed), 15);
+        assert_eq!(std::fs::read_to_string(dest.join("conflict.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(dest.join("dup.txt")).unwrap(), "from-a");
+        let mut actual: Vec<String> = std::fs::read_dir(&dest)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_file())
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        expected_contents.push("old".into());
+        actual.sort();
+        expected_contents.sort();
+        assert_eq!(actual, expected_contents);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cancel_mid_batch_stops_cleanly_and_records_published_copies() {
+        let _hook_lock = TEST_PARALLEL_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = scratch("cancel");
+        let src = d.join("src");
+        let dest = d.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        let batch = write_small_batch(&src, "c", 64);
+        let sources: Vec<PathBuf> = batch.iter().map(|(p, _)| p.clone()).collect();
+        let job = new_job(FileOp::Copy, &sources, dest.clone());
+        TEST_FORCE_PARALLEL_JOB_ID.store(job.id, Ordering::Relaxed);
+        TEST_CANCEL_JOB_ID.store(job.id, Ordering::Relaxed);
+        TEST_CANCEL_REMAINING.store(2, Ordering::Relaxed);
+        let mut done = Done::default();
+        let result = run_job_undo_into(&job, &sources, &dest, &mut done);
+        TEST_FORCE_PARALLEL_JOB_ID.store(0, Ordering::Relaxed);
+        TEST_CANCEL_JOB_ID.store(0, Ordering::Relaxed);
+        TEST_CANCEL_REMAINING.store(0, Ordering::Relaxed);
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("expected cancellation"),
+        };
+        assert_eq!(err, tr("отменено"));
+        let copied: Vec<_> = done.copied_files.iter().flatten().cloned().collect();
+        assert!(copied.len() >= 2, "expected published copies, got {}", copied.len());
+        assert!(copied.len() < 64, "cancel must stop before the whole batch, got {}", copied.len());
+        for cf in &copied {
+            let name = cf.path.file_name().unwrap().to_string_lossy().into_owned();
+            let idx: usize = name.strip_prefix('c').unwrap().strip_suffix(".txt").unwrap().parse().unwrap();
+            let (_, data) = &batch[idx];
+            assert_eq!(&std::fs::read(&cf.path).unwrap(), data, "{}", cf.path.display());
+        }
+        let entries: Vec<String> = std::fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), copied.len(), "only published files should remain: {entries:?}");
+        assert!(entries.iter().all(|n| !n.ends_with(".part")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn parallel_copy_snapshots_undo_metadata_immediately_after_each_file() {
+        let _hook_lock = TEST_PARALLEL_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = scratch("undo-snapshot");
+        let src = d.join("src");
+        let dest = d.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        let batch = write_small_batch(&src, "u", 24);
+        let sources: Vec<PathBuf> = batch.iter().map(|(p, _)| p.clone()).collect();
+        let job = new_job(FileOp::Copy, &sources, dest.clone());
+        TEST_FORCE_PARALLEL_JOB_ID.store(job.id, Ordering::Relaxed);
+        let mutated_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let mutated_clone = mutated_path.clone();
+        *TEST_AFTER_COPY.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            job.id,
+            Box::new(move |copied_to: &Path| {
+                let mut slot = mutated_clone.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    // Simulate the user editing a copied file before the rest of
+                    // the parallel batch finishes.
+                    std::fs::write(copied_to, b"user-edited-after-copy-extra-payload").unwrap();
+                    *slot = Some(copied_to.to_path_buf());
+                }
+            }),
+        ));
+        let mut done = Done::default();
+        let entry = run_job_undo_into(&job, &sources, &dest, &mut done).unwrap();
+        TEST_FORCE_PARALLEL_JOB_ID.store(0, Ordering::Relaxed);
+        *TEST_AFTER_COPY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mutated = mutated_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .expect("hook must have mutated one file mid-batch");
+        let files = match entry {
+            Some(crate::history::UndoEntry::CopyManifest { files, .. }) => files,
+            _ => panic!("expected CopyManifest"),
+        };
+        assert_eq!(files.len(), 24);
+        let edited_cf = files.iter().find(|f| f.path == mutated).expect("mutated file in manifest");
+        assert!(
+            !edited_cf.unchanged_on_disk(),
+            "Undo must detect a file modified mid-batch instead of trashing it"
+        );
+        let untouched_ok = files.iter().filter(|f| f.path != mutated).all(|f| f.unchanged_on_disk());
+        assert!(untouched_ok, "untouched siblings must still be eligible for Undo");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
 mod elapsed_tests {
     use super::*;
 
@@ -2578,5 +3128,90 @@ mod symlink_dest_tests {
             assert_eq!(ACTIVE_BACKGROUND.load(Ordering::Acquire), before + 1);
         }
         assert_eq!(ACTIVE_BACKGROUND.load(Ordering::Acquire), before);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_copy_fast_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("folderfox-linuxcopy-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn copy_file_chunks_copies_in_multiple_chunks() {
+        let dir = scratch("chunks");
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        let data: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        let input = std::fs::File::open(&src).unwrap();
+        let output = std::fs::OpenOptions::new().write(true).create_new(true).open(&dst).unwrap();
+        let mut chunks = 0u64;
+        let mut copied = 0u64;
+        let res = copy_file_chunks(&input, &output, 4096, &|| true, &mut |n| {
+            chunks += 1;
+            copied += n;
+        });
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(copied, data.len() as u64);
+        assert!(chunks > 1, "expected chunked copy, got {chunks} call(s)");
+        drop((input, output));
+        assert_eq!(std::fs::read(&dst).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_file_chunks_stops_between_chunks_on_cancel() {
+        let dir = scratch("cancel");
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        let data: Vec<u8> = (0..(32 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        let input = std::fs::File::open(&src).unwrap();
+        let output = std::fs::OpenOptions::new().write(true).create_new(true).open(&dst).unwrap();
+        let checks = std::cell::Cell::new(0);
+        let proceed = || {
+            let n = checks.get() + 1;
+            checks.set(n);
+            n <= 2
+        };
+        let mut copied = 0u64;
+        let res = copy_file_chunks(&input, &output, 1024, &proceed, &mut |n| copied += n);
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(copied, 2 * 1024);
+        assert!(copied < data.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_file_via_checked_falls_back_for_fifo_source() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = scratch("fallback");
+        let src = dir.join("fifo");
+        let dst = dir.join("out.bin");
+        let c = std::ffi::CString::new(src.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let writer = std::thread::spawn({
+            let src = src.clone();
+            move || {
+                let mut w = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+                std::io::Write::write_all(&mut w, b"fallback bytes").unwrap();
+            }
+        });
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&src), dir.clone());
+        let mut buf = [0u8; 64];
+        let part = dir.join("out.part");
+        let receipt = copy_file_via_checked(&job, &src, &dst, &mut buf, part, None).unwrap();
+        writer.join().unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"fallback bytes");
+        assert_eq!(receipt.bytes_copied, 14);
+        assert_eq!(job.done_bytes.load(Ordering::Relaxed), 14);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

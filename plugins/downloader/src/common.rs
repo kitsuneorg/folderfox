@@ -97,6 +97,10 @@ pub struct Progress {
     pub links: u32,
     /// Percent got of each part of the file.
     pub map: Vec<u8>,
+    /// Active downloadable media file path (e.g. largest video in a torrent) once on disk.
+    pub file: Option<PathBuf>,
+    /// True only when `file` is a verified local video safe to play while downloading.
+    pub streamable: bool,
 }
 
 pub type Report<'a> = &'a (dyn Fn(Progress) + Sync);

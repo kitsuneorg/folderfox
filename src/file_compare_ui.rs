@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
     Diff, DiffAnnotation, DiffFile, DiffLinePosition, DiffMode, DiffParseOptions, DiffSide, DiffState,
@@ -17,6 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::design::{empty_state, inline_error_banner, modal_footer, modal_header};
 use crate::i18n::{tr, trf};
 use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 
@@ -190,13 +192,44 @@ pub struct CompareFilesModal {
     _task: Option<Task<()>>,
 }
 
+pub fn subtitle(left: &Path, right: &Path) -> SharedString {
+    trf(
+        "Слева: {}  |  Справа: {}",
+        &[&crate::fs::display_name(left), &crate::fs::display_name(right)],
+    )
+    .into()
+}
+
+/// Builds an embeddable two-file comparison view.
+pub fn open_view(left: PathBuf, right: PathBuf, cx: &mut App) -> Entity<CompareFilesModal> {
+    cx.new(|cx| CompareFilesModal::new(left, right, cx))
+}
+
 pub fn open(left: PathBuf, right: PathBuf, window: &mut Window, cx: &mut App) {
+    let subtitle_text = subtitle(&left, &right);
     let view = cx.new(|cx| CompareFilesModal::new(left, right, cx));
-    window.open_resizable_centered(cx, ResizableSpec::design(880., 660., 560., 400.), move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(880., 660., 560., 400.), move |dialog, _, cx| {
         let view_close = view.clone();
+        let view_footer = view.clone();
         dialog
-            .title(tr("Сравнение файлов"))
+            .title(modal_header(
+                Lucide::FileDiff,
+                tr("Сравнение файлов"),
+                Some(subtitle_text.clone()),
+                cx,
+            ))
             .child(view.clone())
+            .footer(
+                modal_footer(cx).child(div().flex_1()).child(
+                    Button::new("cmp-files-close")
+                        .small()
+                        .label(tr("Закрыть"))
+                        .on_click(move |_, window, cx| {
+                            let _ = view_footer.update(cx, |v, cx| v.release_images(cx));
+                            window.close_dialog(cx);
+                        }),
+                ),
+            )
             .on_close(move |_, _, cx| {
                 let _ = view_close.update(cx, |v, cx| v.release_images(cx));
             })
@@ -215,6 +248,10 @@ fn is_image_ext(path: &Path) -> bool {
 }
 
 fn read_meta(path: &Path) -> Result<FileMeta, String> {
+    #[cfg(windows)]
+    if folderfox_win::syncroots::is_placeholder_path(path) {
+        return Err(tr("Файл хранится только в облаке: сначала загрузите его на диск").into());
+    }
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{}: {}", path.display(), tr("не является файлом")));
@@ -274,14 +311,57 @@ fn decode_image_rgba(path: &Path) -> Result<(image::RgbaImage, (u32, u32)), Stri
         let dims = (rgba.width(), rgba.height());
         return Ok((rgba, dims));
     }
+    if crate::preview::is_modern_photo_ext(path) || crate::photo_codecs::is_modern_photo_file(path) {
+        match crate::preview_client::decode_photo(path, 2048, 0) {
+            Ok((w, h, mut px, info)) => {
+                let expected = usize::try_from(w)
+                    .ok()
+                    .and_then(|w| w.checked_mul(h as usize))
+                    .and_then(|n| n.checked_mul(4));
+                if expected != Some(px.len()) {
+                    return Err(tr("файл повреждён или не поддерживается").to_string());
+                }
+                for p in px.as_chunks_mut::<4>().0 {
+                    p.swap(0, 2); // worker BGRA -> RGBA
+                }
+                let img = image::RgbaImage::from_raw(w, h, px)
+                    .ok_or_else(|| tr("файл повреждён или не поддерживается").to_string())?;
+                let orig = info
+                    .iter()
+                    .find_map(|(_, value)| {
+                        let (w, h) = value.split_once('×')?;
+                        Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+                    })
+                    .unwrap_or((w, h));
+                let rgba = resize_rgba(img, orig);
+                return Ok((rgba, orig));
+            }
+            Err(crate::preview_client::WorkerError::Unavailable) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     let (dyn_img, _) = crate::viewers::util::decode_image_path(path)?;
     let orig = (dyn_img.width(), dyn_img.height());
-    let resized = if orig.0 > MAX_IMAGE_SIDE || orig.1 > MAX_IMAGE_SIDE {
-        dyn_img.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, image::imageops::FilterType::Triangle)
-    } else {
-        dyn_img
-    };
+    let resized = resize_dynamic(dyn_img, orig);
     Ok((resized.to_rgba8(), orig))
+}
+
+fn resize_dynamic(img: image::DynamicImage, orig: (u32, u32)) -> image::DynamicImage {
+    if orig.0 > MAX_IMAGE_SIDE || orig.1 > MAX_IMAGE_SIDE {
+        img.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    }
+}
+
+fn resize_rgba(img: image::RgbaImage, orig: (u32, u32)) -> image::RgbaImage {
+    if orig.0 > MAX_IMAGE_SIDE || orig.1 > MAX_IMAGE_SIDE {
+        image::DynamicImage::ImageRgba8(img)
+            .resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, image::imageops::FilterType::Triangle)
+            .to_rgba8()
+    } else {
+        img
+    }
 }
 
 fn build_pixel_diff(left: &image::RgbaImage, right: &image::RgbaImage) -> (image::RgbaImage, f32) {
@@ -1180,7 +1260,7 @@ impl CompareFilesModal {
         drop_body_images(old, cx);
     }
 
-    fn release_images(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn release_images(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
         self.diff_state
             .update(cx, |state, cx| state.set_files(std::iter::empty::<DiffFile>(), cx));
@@ -1273,11 +1353,12 @@ impl Render for CompareFilesModal {
 
         let header = h_flex()
             .gap_3()
-            .p_2()
+            .px_3()
+            .py_2()
             .rounded_md()
-            .bg(secondary.opacity(0.45))
+            .bg(secondary.opacity(0.35))
             .border_1()
-            .border_color(border)
+            .border_color(border.opacity(0.6))
             .child(
                 v_flex()
                     .flex_1()
@@ -1323,10 +1404,8 @@ impl Render for CompareFilesModal {
                 .into_any_element(),
             CompareBody::Closed => div().into_any_element(),
             CompareBody::Error(err) => div()
-                .p_4()
-                .text_sm()
-                .text_color(danger)
-                .child(err.clone())
+                .p_3()
+                .child(inline_error_banner(err.clone(), cx))
                 .into_any_element(),
             CompareBody::Images(pair) => {
                 let left_img = pair.left_img.clone();
@@ -1645,9 +1724,12 @@ impl Render for CompareFilesModal {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(message)
+                        .child(empty_state(
+                            if self.identical { Lucide::Files } else { Lucide::FileDiff },
+                            message,
+                            None,
+                            cx,
+                        ))
                         .into_any_element()
                 };
 
@@ -1715,23 +1797,12 @@ impl Render for CompareFilesModal {
 
         v_flex()
             .size_full()
+            .flex_1()
             .min_h_0()
             .gap_3()
             .w_full()
             .child(header)
             .child(div().flex_1().min_h_0().min_w_0().flex().flex_col().child(content))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .child(
-                        Button::new("cmp-files-close")
-                            .label(tr("Закрыть"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.release_images(cx);
-                                window.close_dialog(cx);
-                            })),
-                    ),
-            )
     }
 }
 

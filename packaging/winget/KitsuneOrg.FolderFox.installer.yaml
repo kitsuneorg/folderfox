@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: KitsuneOrg.FolderFox
+PackageVersion: 0.8.0
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.17763.0
+InstallerType: exe
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+InstallerSwitches:
+  Silent: --silent
+  SilentWithProgress: --silent
+UpgradeBehavior: install
+Commands:
+  - folderfox
+AppsAndFeaturesEntries:
+  - DisplayName: FolderFox
+    Publisher: FolderFox developers
+    DisplayVersion: 0.8.0
+Installers:
+  # Replace the 64-zero SHA-256 with the digest of the published release asset:
+  #   sha256sum folderfox-v0.8.0-windows-x64-setup.exe
+  - Architecture: x64
+    InstallerUrl: https://github.com/kitsuneorg/folderfox/releases/download/v0.8.0/folderfox-v0.8.0-windows-x64-setup.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  # Replace the 64-zero SHA-256 with the digest of the published release asset:
+  #   sha256sum folderfox-v0.8.0-windows-arm64-setup.exe
+  - Architecture: arm64
+    InstallerUrl: https://github.com/kitsuneorg/folderfox/releases/download/v0.8.0/folderfox-v0.8.0-windows-arm64-setup.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.10.0

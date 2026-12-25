@@ -31,11 +31,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use folderfox_preview_protocol::{
-    CodeSpan, MAX_PDF_TEXT_BYTES, NativePath, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response,
-    checked_rgba_len, read_frame, write_frame,
+    AudioMeta, CodeSpan, ErrorCode, MAX_PDF_TEXT_BYTES, NativePath, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeMeta, Request,
+    Response, SheetData, SheetResult, checked_rgba_len, read_frame, write_frame,
 };
 
 pub type BgraWithInfo = ((u32, u32, Vec<u8>), Vec<(String, String)>);
+/// Decoded modern photo from the isolated worker: `(width, height, bgra, info)`.
+pub type WorkerBgra = (u32, u32, Vec<u8>, Vec<(String, String)>);
 
 /// Deadline for cheap calls (page count, cache clear).
 const LIGHT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -50,9 +52,85 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 enum CallError {
     /// Worker replied with a clean domain error (still alive and synced).
-    Domain(String),
+    Domain(ErrorCode, String),
+    /// Worker lacks the requested capability (or could not provide it).
+    Unavailable(String),
     /// Pipe / framing / protocol / crash error (must respawn worker).
     Transport(String),
+}
+
+/// Why spawning the isolated worker failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnError {
+    /// The worker binary is absent (no trusted sibling, or the OS reports
+    /// `NotFound` on spawn): callers may use the legacy in-process reader.
+    Unavailable(String),
+    /// The binary exists but failed to start or handshake (protocol/version
+    /// mismatch, timeout, EOF before `HelloAck`): never fall back in-process.
+    Failed(String),
+}
+
+enum CallFailure {
+    Timeout,
+    Stale,
+    Poisoned,
+    Backoff(Duration),
+    SpawnFailed(String),
+    Unavailable(String),
+    Domain(ErrorCode, String),
+    Transport(String),
+}
+
+/// Failure of a worker call whose fallback decision depends on the error kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerError {
+    /// No usable worker (missing binary, spawn failure, capability absent):
+    /// callers may fall back to the legacy in-process reader.
+    Unavailable,
+    /// A newer preview request superseded this one before it started.
+    Stale,
+    /// Worker crash, transport failure, or a poisoned path.
+    Crash,
+    /// Worker reported damaged/unsupported data (message from worker).
+    Corrupt(String),
+    /// Worker reported a size/pixel/frame limit (message from worker).
+    LimitExceeded(String),
+    /// The worker did not answer in time and was killed.
+    Timeout,
+    /// Other worker domain error.
+    Other(String),
+}
+
+impl fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable | Self::Crash | Self::Timeout => {
+                f.write_str(crate::i18n::tr("Предпросмотр недоступен для этого файла"))
+            }
+            Self::Stale => f.write_str(STALE_PREVIEW_MESSAGE),
+            Self::Corrupt(m) => {
+                if m.is_empty() {
+                    f.write_str(&crate::i18n::tr("файл повреждён или не поддерживается"))
+                } else {
+                    f.write_str(&crate::i18n::say(m))
+                }
+            }
+            Self::LimitExceeded(m) => {
+                if m.is_empty() {
+                    f.write_str(&crate::i18n::tr("Файл слишком большой для предпросмотра"))
+                } else {
+                    f.write_str(&crate::i18n::say(m))
+                }
+            }
+            Self::Other(m) => f.write_str(&crate::i18n::say(m)),
+        }
+    }
+}
+
+impl From<WorkerError> for String {
+    fn from(error: WorkerError) -> Self {
+        error.to_string()
+    }
 }
 
 /// The worker knows no languages: its rows come with Russian labels. Values
@@ -287,21 +365,89 @@ impl Drop for WinJob {
     }
 }
 
+/// Unpacks `tri_count` packed triangles (9 little-endian `f32` each) from a
+/// worker frame payload. Shared by STEP tessellation and 3D model loading.
+fn unpack_triangles(tri_count: usize, payload: &[u8]) -> Result<Vec<[[f32; 3]; 3]>, CallError> {
+    let expected = tri_count
+        .checked_mul(36)
+        .ok_or_else(|| CallError::Transport("triangle byte size overflow".into()))?;
+    if payload.len() != expected {
+        return Err(CallError::Transport(format!(
+            "mesh payload length {} != expected {expected}",
+            payload.len()
+        )));
+    }
+    let mut tris = Vec::with_capacity(tri_count.min(payload.len() / 36));
+    for chunk in payload.as_chunks::<36>().0 {
+        let f = |i: usize| f32::from_le_bytes([chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3]]);
+        tris.push([[f(0), f(4), f(8)], [f(12), f(16), f(20)], [f(24), f(28), f(32)]]);
+    }
+    Ok(tris)
+}
+
+/// Client-side hard caps for spreadsheet payloads so a compromised worker
+/// cannot make the UI allocate unbounded row/cell structures.
+fn validate_sheets(sheets: &[SheetData]) -> Result<(), CallError> {
+    const MAX_SHEETS: usize = 64;
+    const MAX_ROWS: usize = 2000;
+    const MAX_COLS: usize = 100;
+    const MAX_TOTAL_CELLS: usize = 100_000;
+    const MAX_CELL_TEXT_BYTES: usize = 4096;
+    if sheets.len() > MAX_SHEETS {
+        return Err(CallError::Transport(format!("sheet payload has {} sheets (cap {MAX_SHEETS})", sheets.len())));
+    }
+    let mut total_cells = 0usize;
+    for sheet in sheets {
+        if sheet.rows.len() > MAX_ROWS {
+            return Err(CallError::Transport(format!(
+                "sheet payload has {} rows (cap {MAX_ROWS})",
+                sheet.rows.len()
+            )));
+        }
+        for row in &sheet.rows {
+            if row.len() > MAX_COLS {
+                return Err(CallError::Transport(format!(
+                    "sheet payload has {} columns (cap {MAX_COLS})",
+                    row.len()
+                )));
+            }
+            total_cells = total_cells
+                .checked_add(row.len())
+                .ok_or_else(|| CallError::Transport("sheet cell count overflow".into()))?;
+            if total_cells > MAX_TOTAL_CELLS {
+                return Err(CallError::Transport(format!(
+                    "sheet payload has more than {MAX_TOTAL_CELLS} cells"
+                )));
+            }
+            for cell in row {
+                if cell.text.len() > MAX_CELL_TEXT_BYTES {
+                    return Err(CallError::Transport(format!(
+                        "sheet cell text has {} bytes (cap {MAX_CELL_TEXT_BYTES})",
+                        cell.text.len()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 impl PreviewWorkerClient {
-    pub fn spawn_trusted() -> Result<Self, String> {
-        let path = trusted_worker_path()
-            .ok_or_else(|| "folderfox-preview-worker binary not found alongside folderfox".to_string())?;
+    pub fn spawn_trusted() -> Result<Self, SpawnError> {
+        let path = trusted_worker_path().ok_or_else(|| {
+            SpawnError::Unavailable("folderfox-preview-worker binary not found alongside folderfox".to_string())
+        })?;
         Self::spawn_at(&path)
     }
 
-    pub fn spawn_at(worker_exe: &Path) -> Result<Self, String> {
+    pub fn spawn_at(worker_exe: &Path) -> Result<Self, SpawnError> {
         Self::spawn_with_env(worker_exe, &[])
     }
 
     /// Spawns the worker with extra environment variables (tests use this to
     /// switch the worker into its hidden hang/crash modes).
-    pub fn spawn_with_env(worker_exe: &Path, envs: &[(&str, &str)]) -> Result<Self, String> {
+    pub fn spawn_with_env(worker_exe: &Path, envs: &[(&str, &str)]) -> Result<Self, SpawnError> {
         let mut cmd = Command::new(worker_exe);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         for (k, v) in envs {
@@ -313,13 +459,17 @@ impl PreviewWorkerClient {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn preview worker: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SpawnError::Unavailable(format!("failed to spawn preview worker: {e}")));
+            }
+            Err(e) => return Err(SpawnError::Failed(format!("failed to spawn preview worker: {e}"))),
+        };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("preview worker stdio unavailable".to_string());
+            return Err(SpawnError::Failed("preview worker stdio unavailable".to_string()));
         };
         #[cfg(windows)]
         let job = WinJob::attach(&child);
@@ -333,10 +483,10 @@ impl PreviewWorkerClient {
             capabilities: Vec::new(),
         };
         // From here on `Drop` kills the child on any early return.
-        let dog = Watchdog::arm(client.child.clone(), HANDSHAKE_TIMEOUT)?;
-        let hello = client.handshake();
+        let dog = Watchdog::arm(client.child.clone(), HANDSHAKE_TIMEOUT).map_err(SpawnError::Failed)?;
+        let hello = client.handshake().map_err(SpawnError::Failed);
         if dog.disarm() {
-            return Err("preview worker handshake timed out".to_string());
+            return Err(SpawnError::Failed("preview worker handshake timed out".to_string()));
         }
         client.capabilities = hello?;
         Ok(client)
@@ -374,6 +524,10 @@ impl PreviewWorkerClient {
 
     pub fn capabilities(&self) -> &[String] {
         &self.capabilities
+    }
+
+    fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
     }
 
     fn next_request_id(&self) -> u64 {
@@ -417,7 +571,7 @@ impl PreviewWorkerClient {
                 }
                 Ok((width, height, payload))
             }
-            Response::Error { message, .. } => Err(CallError::Domain(message)),
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
         }
     }
@@ -436,7 +590,7 @@ impl PreviewWorkerClient {
                 }
                 Ok((page_count, local_rows(info)))
             }
-            Response::Error { message, .. } => Err(CallError::Domain(message)),
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
         }
     }
@@ -448,7 +602,7 @@ impl PreviewWorkerClient {
         })?;
         match resp {
             Response::PdfText { text } => Ok(text),
-            Response::Error { message, .. } => Err(CallError::Domain(message)),
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
         }
     }
@@ -492,7 +646,7 @@ impl PreviewWorkerClient {
                 }
                 Ok(((width, height, payload), local_rows(info)))
             }
-            Response::Error { message, .. } => Err(CallError::Domain(message)),
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
         }
     }
@@ -509,27 +663,174 @@ impl PreviewWorkerClient {
                 if rid != request_id || rgen != generation {
                     return Err(CallError::Transport("stale or mismatched worker response".into()));
                 }
-                let expected = tri_count
-                    .checked_mul(36)
-                    .ok_or_else(|| CallError::Transport("triangle byte size overflow".into()))?;
-                if payload.len() != expected {
+                unpack_triangles(tri_count, &payload)
+            }
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
+            other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
+        }
+    }
+
+    fn model3d_load_inner(
+        &mut self,
+        generation: u64,
+        path: &Path,
+        ext: &str,
+    ) -> Result<Vec<[[f32; 3]; 3]>, CallError> {
+        if !self.has_capability("model3d") {
+            return Err(CallError::Unavailable("worker lacks model3d capability".into()));
+        }
+        let request_id = self.next_request_id();
+        let (resp, payload) = self.exchange(&Request::Model3dLoad {
+            request_id,
+            generation,
+            path: NativePath::from_path(path),
+            ext: ext.to_string(),
+        })?;
+        match resp {
+            Response::StepMeshReady { request_id: rid, generation: rgen, tri_count } => {
+                if rid != request_id || rgen != generation {
+                    return Err(CallError::Transport("stale or mismatched worker response".into()));
+                }
+                unpack_triangles(tri_count, &payload)
+            }
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
+            other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
+        }
+    }
+
+    fn decode_photo_inner(
+        &mut self,
+        generation: u64,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<WorkerBgra, CallError> {
+        if !self.has_capability("photo") {
+            return Err(CallError::Unavailable("worker lacks photo capability".into()));
+        }
+        let request_id = self.next_request_id();
+        let ((width, height, payload), info) = self.bgra_call(
+            request_id,
+            generation,
+            Request::PhotoDecode {
+                request_id,
+                generation,
+                path: NativePath::from_path(path),
+                max_side,
+            },
+        )?;
+        Ok((width, height, payload, info))
+    }
+
+    fn inspect_audio_inner(
+        &mut self,
+        path: &Path,
+        cover_max_side: u32,
+    ) -> Result<(AudioMeta, Option<(u32, u32, Vec<u8>)>), CallError> {
+        if !self.has_capability("audio") {
+            return Err(CallError::Unavailable("worker lacks audio capability".into()));
+        }
+        let generation = 1;
+        let request_id = self.next_request_id();
+        let (resp, payload) = self.exchange(&Request::AudioInspect {
+            request_id,
+            generation,
+            path: NativePath::from_path(path),
+            cover_max_side,
+        })?;
+        match resp {
+            Response::AudioReady { request_id: rid, generation: rgen, meta, cover_w, cover_h } => {
+                if rid != request_id || rgen != generation {
+                    return Err(CallError::Transport("stale or mismatched worker response".into()));
+                }
+                let cover = if cover_w > 0 && cover_h > 0 {
+                    let expected = checked_rgba_len(cover_w, cover_h).map_err(CallError::Transport)?;
+                    if payload.len() != expected {
+                        return Err(CallError::Transport(format!(
+                            "worker payload length {} != expected {expected}",
+                            payload.len()
+                        )));
+                    }
+                    Some((cover_w, cover_h, payload))
+                } else {
+                    if cover_w != 0 || cover_h != 0 || !payload.is_empty() {
+                        return Err(CallError::Transport("unexpected audio cover payload".into()));
+                    }
+                    None
+                };
+                Ok((meta, cover))
+            }
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
+            other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
+        }
+    }
+
+    fn inspect_pe_inner(&mut self, path: &Path) -> Result<PeMeta, CallError> {
+        if !self.has_capability("pe") {
+            return Err(CallError::Unavailable("worker lacks pe capability".into()));
+        }
+        let generation = 1;
+        let request_id = self.next_request_id();
+        let (resp, payload) = self.exchange(&Request::PeInspect {
+            request_id,
+            generation,
+            path: NativePath::from_path(path),
+        })?;
+        if !payload.is_empty() {
+            return Err(CallError::Transport("unexpected PE payload".into()));
+        }
+        match resp {
+            Response::PeReady { request_id: rid, generation: rgen, meta } => {
+                if rid != request_id || rgen != generation {
+                    return Err(CallError::Transport("stale or mismatched worker response".into()));
+                }
+                Ok(meta)
+            }
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
+            other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
+        }
+    }
+
+    fn read_sheet_inner(
+        &mut self,
+        generation: u64,
+        path: &Path,
+        ext: &str,
+        decimal_comma: bool,
+    ) -> Result<SheetResult, CallError> {
+        if !self.has_capability("sheet") {
+            return Err(CallError::Unavailable("worker lacks sheet capability".into()));
+        }
+        let request_id = self.next_request_id();
+        let (resp, payload) = self.exchange(&Request::SheetRead {
+            request_id,
+            generation,
+            path: NativePath::from_path(path),
+            ext: ext.to_string(),
+            decimal_comma,
+        })?;
+        match resp {
+            Response::SheetReady {
+                request_id: rid,
+                generation: rgen,
+                sheet_count,
+                total_sheets,
+                meta,
+            } => {
+                if rid != request_id || rgen != generation {
+                    return Err(CallError::Transport("stale or mismatched worker response".into()));
+                }
+                let sheets: Vec<SheetData> = serde_json::from_slice(&payload)
+                    .map_err(|e| CallError::Transport(format!("invalid sheet payload: {e}")))?;
+                if sheets.len() != sheet_count {
                     return Err(CallError::Transport(format!(
-                        "step payload length {} != expected {expected}",
-                        payload.len()
+                        "sheet payload count {} != expected {sheet_count}",
+                        sheets.len()
                     )));
                 }
-                let mut tris = Vec::with_capacity(tri_count);
-                for chunk in payload.as_chunks::<36>().0 {
-                    let f = |i: usize| f32::from_le_bytes([chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3]]);
-                    tris.push([
-                        [f(0), f(4), f(8)],
-                        [f(12), f(16), f(20)],
-                        [f(24), f(28), f(32)],
-                    ]);
-                }
-                Ok(tris)
+                validate_sheets(&sheets)?;
+                Ok(SheetResult { sheets, total_sheets, meta })
             }
-            Response::Error { message, .. } => Err(CallError::Domain(message)),
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
         }
     }
@@ -558,7 +859,7 @@ impl PreviewWorkerClient {
                 }
                 Ok(spans)
             }
-            Response::Error { message, .. } => Err(CallError::Domain(message)),
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
         }
     }
@@ -567,7 +868,7 @@ impl PreviewWorkerClient {
         let (resp, _) = self.exchange(&req)?;
         match resp {
             Response::OkAck => Ok(()),
-            Response::Error { message, .. } => Err(CallError::Domain(message)),
+            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
             other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
         }
     }
@@ -620,7 +921,7 @@ impl Health {
     }
 }
 
-type Spawner = Box<dyn Fn() -> Result<PreviewWorkerClient, String> + Send + Sync>;
+type Spawner = Box<dyn Fn() -> Result<PreviewWorkerClient, SpawnError> + Send + Sync>;
 
 /// One lazily spawned worker with its own lock, deadline handling and backoff.
 struct Slot {
@@ -705,6 +1006,111 @@ impl Slot {
     /// `scope` (or `scope` was dropped) before this call got the worker. Calls
     /// on one slot are serialized; a waiting call is bounded by the deadline of
     /// the one in flight.
+    fn call_core<T>(
+        &self,
+        scope: u64,
+        generation: u64,
+        path: Option<&Path>,
+        timeout: Duration,
+        f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
+    ) -> Result<T, CallFailure> {
+        self.call_core_with_cancel(scope, generation, path, timeout, None, f)
+    }
+
+    /// Like [`Self::call_core`], but fails with `Stale` when `cancel` is
+    /// already set both at entry and right after acquiring the slot lock, so a
+    /// cancelled search worker never queues an extraction behind interactive
+    /// preview traffic.
+    fn call_core_with_cancel<T>(
+        &self,
+        scope: u64,
+        generation: u64,
+        path: Option<&Path>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
+    ) -> Result<T, CallFailure> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(CallFailure::Stale);
+        }
+        if !self.check_and_advance(scope, generation) {
+            return Err(CallFailure::Stale);
+        }
+        if let Some(p) = path {
+            let mut health = self.health();
+            if health.is_poisoned(p) {
+                return Err(CallFailure::Poisoned);
+            }
+        }
+        if thumb_aborted() {
+            return Err(CallFailure::Stale);
+        }
+        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || self.is_stale(scope, generation)
+            || thumb_aborted()
+        {
+            return Err(CallFailure::Stale);
+        }
+        if guard.is_none() {
+            if let Err(wait) = self.health().backoff.check(Instant::now()) {
+                return Err(CallFailure::Backoff(wait));
+            }
+            match (self.spawner)() {
+                Ok(c) => *guard = Some(c),
+                Err(SpawnError::Unavailable(e)) => {
+                    // Missing worker binary: no backoff, so every call keeps
+                    // reporting `Unavailable` (never `Backoff`/`Crash`).
+                    return Err(CallFailure::Unavailable(e));
+                }
+                Err(SpawnError::Failed(e)) => {
+                    self.health().backoff.fail(Instant::now());
+                    return Err(CallFailure::SpawnFailed(e));
+                }
+            }
+        }
+        let Some(client) = guard.as_mut() else {
+            return Err(CallFailure::SpawnFailed("preview worker unavailable".into()));
+        };
+        let dog = match Watchdog::arm(client.child.clone(), timeout) {
+            Ok(d) => d,
+            Err(e) => return Err(CallFailure::SpawnFailed(e)),
+        };
+        let result = f(client);
+        let fired = dog.disarm();
+        if fired {
+            *guard = None;
+            self.record_failure(path);
+            return Err(CallFailure::Timeout);
+        }
+        match result {
+            Ok(v) => {
+                self.health().backoff.success();
+                Ok(v)
+            }
+            Err(CallError::Domain(code, m)) => {
+                self.health().backoff.success();
+                Err(CallFailure::Domain(code, m))
+            }
+            Err(CallError::Unavailable(m)) => {
+                self.health().backoff.success();
+                Err(CallFailure::Unavailable(m))
+            }
+            Err(CallError::Transport(m)) => {
+                *guard = None;
+                self.record_failure(path);
+                Err(CallFailure::Transport(m))
+            }
+        }
+    }
+
+    /// Runs `f` against the slot's worker under `timeout`.
+    ///
+    /// `scope == 0 || generation == 0` means "never stale". Otherwise the call
+    /// fails with `Stale` if a newer generation was requested for the same
+    /// `scope` (or `scope` was dropped) before this call got the worker. Calls
+    /// on one slot are serialized; a waiting call is bounded by the deadline of
+    /// the one in flight.
     fn call<T>(
         &self,
         scope: u64,
@@ -713,60 +1119,59 @@ impl Slot {
         timeout: Duration,
         f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
     ) -> Result<T, PreviewError> {
-        if !self.check_and_advance(scope, generation) {
-            return Err(PreviewError::Stale);
-        }
-        if let Some(p) = path {
-            let mut health = self.health();
-            if health.is_poisoned(p) {
-                return Err(PreviewError::Poisoned);
-            }
-        }
-        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_stale(scope, generation) {
-            return Err(PreviewError::Stale);
-        }
-        if guard.is_none() {
-            if let Err(wait) = self.health().backoff.check(Instant::now()) {
-                return Err(PreviewError::Backoff(wait));
-            }
-            match (self.spawner)() {
-                Ok(c) => *guard = Some(c),
-                Err(e) => {
-                    self.health().backoff.fail(Instant::now());
-                    return Err(PreviewError::Spawn(e));
-                }
-            }
-        }
-        let Some(client) = guard.as_mut() else {
-            return Err(PreviewError::Spawn("preview worker unavailable".into()));
-        };
-        let dog = match Watchdog::arm(client.child.clone(), timeout) {
-            Ok(d) => d,
-            Err(e) => return Err(PreviewError::Spawn(e)),
-        };
-        let result = f(client);
-        let fired = dog.disarm();
-        if fired {
-            *guard = None;
-            self.record_failure(path);
-            return Err(PreviewError::Timeout);
-        }
-        match result {
-            Ok(v) => {
-                self.health().backoff.success();
-                Ok(v)
-            }
-            Err(CallError::Domain(m)) => {
-                self.health().backoff.success();
-                Err(PreviewError::Worker(m))
-            }
-            Err(CallError::Transport(m)) => {
-                *guard = None;
-                self.record_failure(path);
-                Err(PreviewError::Worker(m))
-            }
-        }
+        self.call_with_cancel(scope, generation, path, timeout, None, f)
+    }
+
+    /// Like [`Self::call`], with an optional cancellation flag checked before
+    /// and after waiting for the slot lock.
+    fn call_with_cancel<T>(
+        &self,
+        scope: u64,
+        generation: u64,
+        path: Option<&Path>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
+    ) -> Result<T, PreviewError> {
+        self.call_core_with_cancel(scope, generation, path, timeout, cancel, f)
+            .map_err(|e| match e {
+                CallFailure::Timeout => PreviewError::Timeout,
+                CallFailure::Stale => PreviewError::Stale,
+                CallFailure::Poisoned => PreviewError::Poisoned,
+                CallFailure::Backoff(d) => PreviewError::Backoff(d),
+                CallFailure::SpawnFailed(m)
+                | CallFailure::Unavailable(m)
+                | CallFailure::Domain(_, m)
+                | CallFailure::Transport(m) => PreviewError::Worker(m),
+            })
+    }
+
+    /// Like [`Self::call`], but preserving the error kind so callers can
+    /// fall back to the in-process reader only when the worker is unavailable.
+    fn call_worker<T>(
+        &self,
+        scope: u64,
+        generation: u64,
+        path: Option<&Path>,
+        timeout: Duration,
+        f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
+    ) -> Result<T, WorkerError> {
+        self.call_core(scope, generation, path, timeout, f).map_err(|e| match e {
+            CallFailure::Timeout => WorkerError::Timeout,
+            CallFailure::Stale => WorkerError::Stale,
+            CallFailure::Poisoned | CallFailure::Backoff(_) => WorkerError::Crash,
+            CallFailure::Unavailable(_) => WorkerError::Unavailable,
+            CallFailure::SpawnFailed(_) => WorkerError::Crash,
+            CallFailure::Domain(ErrorCode::LimitExceeded, m) => WorkerError::LimitExceeded(m),
+            CallFailure::Domain(ErrorCode::Corrupt | ErrorCode::NotFound, m) => WorkerError::Corrupt(m),
+            CallFailure::Domain(ErrorCode::Cancelled, _) => WorkerError::Stale,
+            CallFailure::Domain(ErrorCode::Unsupported, m) => WorkerError::Other(m),
+            CallFailure::Domain(
+                ErrorCode::InvalidRequest | ErrorCode::Internal | ErrorCode::IncompatibleProtocol,
+                m,
+            ) => WorkerError::Other(m),
+            CallFailure::Transport(_) => WorkerError::Crash,
+        })
     }
 
     fn record_failure(&self, path: Option<&Path>) {
@@ -774,6 +1179,23 @@ impl Slot {
         h.backoff.fail(Instant::now());
         if let Some(p) = path {
             h.poisoned.insert(p.to_path_buf(), poison_stamp(p));
+        }
+    }
+
+    /// Takes the idle worker out of the slot and asks it to exit cleanly.
+    /// Safe to call from any thread: a waiting call is allowed to finish first
+    /// and the next preview request spawns a fresh worker on demand.
+    fn shutdown(&self) {
+        let client = {
+            let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(mut client) = client {
+            if let Ok(dog) = Watchdog::arm(client.child.clone(), LIGHT_TIMEOUT) {
+                let _ = client.exchange(&Request::Shutdown);
+                let _ = dog.disarm();
+            }
+            // Dropping `client` reaps (or kills) the worker if it is still alive.
         }
     }
 
@@ -800,12 +1222,12 @@ impl Slot {
 /// Spawns preview workers from a single persistent thread so Linux
 /// `PR_SET_PDEATHSIG` only fires when the FolderFox process itself exits,
 /// never when a short-lived content-search or pool thread terminates.
-fn spawn_from_persistent_thread() -> Result<PreviewWorkerClient, String> {
+fn spawn_from_persistent_thread() -> Result<PreviewWorkerClient, SpawnError> {
     use std::sync::mpsc;
-    static SPAWNER_TX: std::sync::OnceLock<mpsc::Sender<mpsc::SyncSender<Result<PreviewWorkerClient, String>>>> =
+    static SPAWNER_TX: std::sync::OnceLock<mpsc::Sender<mpsc::SyncSender<Result<PreviewWorkerClient, SpawnError>>>> =
         std::sync::OnceLock::new();
     let tx = SPAWNER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<mpsc::SyncSender<Result<PreviewWorkerClient, String>>>();
+        let (tx, rx) = mpsc::channel::<mpsc::SyncSender<Result<PreviewWorkerClient, SpawnError>>>();
         let _ = std::thread::Builder::new()
             .name("folderfox-worker-spawner".into())
             .spawn(move || {
@@ -817,18 +1239,20 @@ fn spawn_from_persistent_thread() -> Result<PreviewWorkerClient, String> {
     });
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     tx.send(reply_tx)
-        .map_err(|_| "preview worker spawner thread unavailable".to_string())?;
+        .map_err(|_| SpawnError::Failed("preview worker spawner thread unavailable".to_string()))?;
     reply_rx
         .recv()
-        .map_err(|_| "preview worker spawner thread exited".to_string())?
+        .map_err(|_| SpawnError::Failed("preview worker spawner thread exited".to_string()))?
 }
 
 fn trusted_spawner() -> Spawner {
     Box::new(spawn_from_persistent_thread)
 }
 
-/// Interactive renders (preview pane).
+/// Interactive renders (preview pane and Quick Look).
 static RENDER: LazyLock<Slot> = LazyLock::new(|| Slot::new(trusted_spawner()));
+/// Dedicated thumbnail renders so grid folders never starve interactive previews.
+static THUMB: LazyLock<Slot> = LazyLock::new(|| Slot::new(trusted_spawner()));
 /// Lightweight metadata (details columns, properties).
 static META: LazyLock<Slot> = LazyLock::new(|| Slot::new(trusted_spawner()));
 
@@ -836,6 +1260,45 @@ static NEXT_RENDER_SCOPE: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static ACTIVE_RENDER_SCOPE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static IN_THUMB_SLOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static THUMB_ABORT: std::cell::RefCell<Option<(Arc<AtomicU64>, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs a background thumbnail step with a generation guard checked before the
+/// `THUMB` worker slot may spawn a process, closing the race with tray shutdown.
+pub fn with_thumb_abort<R>(generation: Arc<AtomicU64>, expected: u64, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<(Arc<AtomicU64>, u64)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            THUMB_ABORT.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+    let prev = THUMB_ABORT.with(|c| c.borrow_mut().replace((generation, expected)));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn thumb_aborted() -> bool {
+    THUMB_ABORT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|(generation, expected)| generation.load(Ordering::Acquire) != *expected)
+    })
+}
+
+/// Runs `f` routed to the dedicated [`THUMB`] worker process instead of [`RENDER`],
+/// preventing background thumbnail decoding from blocking interactive previews.
+pub fn with_thumb_slot<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_THUMB_SLOT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = IN_THUMB_SLOT.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
 }
 
 /// Allocates and registers a unique render scope ID for one `Preview` instance.
@@ -857,6 +1320,15 @@ pub fn drop_render_scope(scope: u64) {
     RENDER.drop_scope(scope);
 }
 
+/// Shuts down every idle preview worker so hiding to the tray releases their
+/// RAM. Callers should run this off the UI thread; the next preview request
+/// respawns a worker automatically.
+pub fn shutdown_all() {
+    RENDER.shutdown();
+    THUMB.shutdown();
+    META.shutdown();
+}
+
 /// Runs `f` with `(scope, generation)` bound to the current worker thread so
 /// all `RENDER` calls made inside `f` carry that preview's generation.
 pub fn with_render_scope<R>(scope: u64, generation: u64, f: impl FnOnce() -> R) -> R {
@@ -871,14 +1343,42 @@ pub fn with_render_scope<R>(scope: u64, generation: u64, f: impl FnOnce() -> R) 
     f()
 }
 
+/// Generation of the active preview render scope (`0` outside a preview load).
+pub fn active_render_generation() -> u64 {
+    ACTIVE_RENDER_SCOPE.with(|c| c.get().1)
+}
+
+fn resolve_worker_generation(generation: u64) -> (u64, u64) {
+    let (scope, active) = ACTIVE_RENDER_SCOPE.with(|c| c.get());
+    if generation != 0 {
+        (scope, generation)
+    } else if active != 0 {
+        (scope, active)
+    } else {
+        (0, 0)
+    }
+}
+
+fn effective_slot<'a>(slot: &'a Slot, render: &'a Slot, thumb: &'a Slot) -> (&'a Slot, bool) {
+    if std::ptr::eq(slot, render) && IN_THUMB_SLOT.with(std::cell::Cell::get) {
+        (thumb, true)
+    } else {
+        (slot, false)
+    }
+}
+
 fn run<T>(
     slot: &Slot,
     path: Option<&Path>,
     timeout: Duration,
     f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
 ) -> Result<T, String> {
+    let (target, is_thumb) = effective_slot(slot, &RENDER, &THUMB);
+    if is_thumb {
+        return run_with_scope(target, 0, 0, path, timeout, f);
+    }
     let (scope, generation) = ACTIVE_RENDER_SCOPE.with(std::cell::Cell::get);
-    run_with_scope(slot, scope, generation, path, timeout, f)
+    run_with_scope(target, scope, generation, path, timeout, f)
 }
 
 /// Like [`run`], with an explicit `(scope, generation)` (`0` = never stale).
@@ -893,6 +1393,20 @@ fn run_with_scope<T>(
     slot.call(scope, generation, path, timeout, f).map_err(|e| e.to_string())
 }
 
+/// Like [`run_with_scope`], with an optional cancellation flag checked before
+/// and after waiting for the slot lock.
+fn run_with_scope_cancellable<T>(
+    slot: &Slot,
+    scope: u64,
+    generation: u64,
+    path: Option<&Path>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
+) -> Result<T, String> {
+    slot.call_with_cancel(scope, generation, path, timeout, cancel, f).map_err(|e| e.to_string())
+}
+
 pub fn pdf_info(path: &Path) -> Result<(usize, Vec<(String, String)>), String> {
     run(&RENDER, Some(path), HEAVY_TIMEOUT, |c| c.pdf_info_inner(path))
 }
@@ -904,8 +1418,22 @@ pub fn pdf_page_count_light(path: &Path) -> Result<usize, String> {
 
 /// Extracts bounded text from a PDF for content search. Uses the metadata
 /// slot with a short deadline so preview rendering is never blocked.
+#[allow(dead_code)]
 pub fn extract_pdf_text(path: &Path, max_bytes: usize) -> Result<String, String> {
     run_with_scope(&META, 0, 0, Some(path), LIGHT_TIMEOUT, |c| c.pdf_text_inner(path, max_bytes))
+}
+
+/// Like [`extract_pdf_text`], but returns a stale error without spawning or
+/// invoking the worker once `cancel` is set, checked before and after waiting
+/// for the metadata slot.
+pub fn extract_pdf_text_cancellable(
+    path: &Path,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    run_with_scope_cancellable(&META, 0, 0, Some(path), LIGHT_TIMEOUT, Some(cancel), |c| {
+        c.pdf_text_inner(path, max_bytes)
+    })
 }
 
 pub fn pdf_render_page_rgba(path: &Path, page_index: usize, side: u32) -> Result<(u32, u32, Vec<u8>), String> {
@@ -940,6 +1468,7 @@ pub fn pdf_render_region(
 
 pub fn pdf_clear_cache() {
     RENDER.try_clear(Request::PdfClearCache);
+    THUMB.try_clear(Request::PdfClearCache);
 }
 
 pub fn doc_open(path: &Path) -> Result<(usize, Vec<(String, String)>), String> {
@@ -966,6 +1495,7 @@ pub fn doc_render_page(path: &Path, page_index: usize, side: u32) -> Result<(u32
 
 pub fn doc_clear_cache() {
     RENDER.try_clear(Request::DocClearCache);
+    THUMB.try_clear(Request::DocClearCache);
 }
 
 pub fn figma_render(path: &Path, side: u32) -> Result<BgraWithInfo, String> {
@@ -1028,6 +1558,7 @@ pub fn svg_render_region(
 
 pub fn svg_clear_cache() {
     RENDER.try_clear(Request::SvgClearCache);
+    THUMB.try_clear(Request::SvgClearCache);
 }
 
 /// The AV1 picture in `obu`, as `av1.rs` of the worker describes it. A
@@ -1076,6 +1607,57 @@ pub fn decode_av1(obu: &[u8]) -> Result<Vec<u8>, String> {
 
 pub fn step_tessellate(path: &Path) -> Result<Vec<[[f32; 3]; 3]>, String> {
     run(&RENDER, Some(path), HEAVY_TIMEOUT, |c| c.step_tessellate_inner(1, path))
+}
+
+/// Loads an untrusted 3D model in the isolated worker process.
+pub fn load_model3d(path: &Path, ext: &str, generation: u64) -> Result<Vec<[[f32; 3]; 3]>, WorkerError> {
+    let (scope, generation) = resolve_worker_generation(generation);
+    RENDER.call_worker(scope, generation, Some(path), HEAVY_TIMEOUT, |c| {
+        c.model3d_load_inner(generation, path, ext)
+    })
+}
+
+/// Decodes an untrusted modern photo in the isolated worker process.
+pub fn decode_photo(path: &Path, max_side: u32, generation: u64) -> Result<WorkerBgra, WorkerError> {
+    let (scope, generation) = resolve_worker_generation(generation);
+    RENDER.call_worker(scope, generation, Some(path), HEAVY_TIMEOUT, |c| {
+        c.decode_photo_inner(generation, path, max_side)
+    })
+}
+
+/// Decodes a modern photo thumbnail on the dedicated isolated `THUMB` slot.
+pub fn decode_photo_thumb(path: &Path, max_side: u32) -> Result<WorkerBgra, WorkerError> {
+    THUMB.call_worker(0, 0, Some(path), HEAVY_TIMEOUT, |c| c.decode_photo_inner(1, path, max_side))
+}
+
+/// Reads audio tags and optional cover art in the isolated worker on the
+/// metadata slot, so a heavy render cannot block it.
+pub fn inspect_audio(
+    path: &Path,
+    cover_max_side: u32,
+) -> Result<(AudioMeta, Option<(u32, u32, Vec<u8>)>), WorkerError> {
+    META.call_worker(0, 0, Some(path), HEAVY_TIMEOUT, |c| {
+        c.inspect_audio_inner(path, cover_max_side)
+    })
+}
+
+/// Reads PE metadata in the isolated worker on the metadata slot.
+pub fn inspect_pe(path: &Path) -> Result<PeMeta, WorkerError> {
+    META.call_worker(0, 0, Some(path), LIGHT_TIMEOUT, |c| c.inspect_pe_inner(path))
+}
+
+/// Reads a spreadsheet preview (`xlsx`, `xlsm`, `ods`, `xls`) in the isolated
+/// worker on the render slot.
+pub fn read_sheet(
+    path: &Path,
+    ext: &str,
+    decimal_comma: bool,
+    generation: u64,
+) -> Result<SheetResult, WorkerError> {
+    let (scope, generation) = resolve_worker_generation(generation);
+    RENDER.call_worker(scope, generation, Some(path), HEAVY_TIMEOUT, |c| {
+        c.read_sheet_inner(generation, path, ext, decimal_comma)
+    })
 }
 
 pub fn code_highlight(text: &str, name: &str, ext: &str, dark: bool) -> Option<Vec<CodeSpan>> {
@@ -1232,6 +1814,35 @@ mod tests {
     }
 
     #[test]
+    fn missing_worker_stays_unavailable_on_repeated_calls() {
+        let slot = Slot::new(Box::new(|| {
+            Err(SpawnError::Unavailable("folderfox-preview-worker binary not found alongside folderfox".into()))
+        }));
+        for attempt in 0..3 {
+            let res = slot.call_worker(0, 0, None, Duration::from_secs(1), |_| Ok::<(), CallError>(()));
+            assert_eq!(res, Err(WorkerError::Unavailable), "attempt {attempt}");
+        }
+        let res = slot.call(0, 0, None, Duration::from_secs(1), |_| Ok::<(), CallError>(()));
+        assert!(matches!(res, Err(PreviewError::Worker(_))), "{res:?}");
+    }
+
+    #[test]
+    fn failed_spawn_or_handshake_is_crash_never_unavailable() {
+        let slot = Slot::new(Box::new(|| {
+            Err(SpawnError::Failed("preview worker handshake timed out".into()))
+        }));
+        assert_eq!(
+            slot.call_worker(0, 0, None, Duration::from_secs(1), |_| Ok::<(), CallError>(())),
+            Err(WorkerError::Crash)
+        );
+        // Backoff after a hard spawn failure must still report Crash, never Unavailable.
+        assert_eq!(
+            slot.call_worker(0, 0, None, Duration::from_secs(1), |_| Ok::<(), CallError>(())),
+            Err(WorkerError::Crash)
+        );
+    }
+
+    #[test]
     fn healthy_worker_domain_error_does_not_poison_or_back_off() {
         let slot = slot_with_env(&[]);
         let p = Path::new("/nonexistent/missing.pdf");
@@ -1288,5 +1899,52 @@ mod tests {
         assert!(matches!(res, Err(PreviewError::Worker(_))), "{res:?}");
         assert!(start.elapsed() < Duration::from_millis(1500), "meta blocked {:?}", start.elapsed());
         assert_eq!(hung.join().unwrap(), Err(PreviewError::Timeout));
+    }
+
+    #[test]
+    fn thumb_slot_routes_and_answers_while_render_slot_is_hung() {
+        let render = Arc::new(slot_with_env(&[("FOLDERFOX_WORKER_TEST_HANG", "1")]));
+        let thumb = Arc::new(slot_with_env(&[]));
+        let r = render.clone();
+        let hung = thread::spawn(move || info(&r, Path::new("/nonexistent/big.pdf"), Duration::from_secs(2)));
+        thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        let res = with_thumb_slot(|| {
+            let (target, routed) = effective_slot(&render, &render, &thumb);
+            assert!(routed, "with_thumb_slot must divert RENDER calls to THUMB");
+            info(target, Path::new("/nonexistent/thumb.pdf"), Duration::from_secs(3))
+        });
+        assert!(matches!(res, Err(PreviewError::Worker(_))), "{res:?}");
+        assert!(start.elapsed() < Duration::from_millis(1500), "thumb blocked {:?}", start.elapsed());
+        assert!(!IN_THUMB_SLOT.with(std::cell::Cell::get), "IN_THUMB_SLOT must reset after return");
+        assert_eq!(hung.join().unwrap(), Err(PreviewError::Timeout));
+    }
+
+    #[test]
+    fn extract_pdf_text_cancellable_returns_immediately_when_cancelled() {
+        let cancel = AtomicBool::new(true);
+        let start = Instant::now();
+        let res = extract_pdf_text_cancellable(Path::new("/nonexistent/cancel.pdf"), 4096, &cancel);
+        assert_eq!(res, Err(STALE_PREVIEW_MESSAGE.to_string()));
+        assert!(start.elapsed() < Duration::from_millis(200), "cancelled call blocked: {:?}", start.elapsed());
+
+        // Use an isolated slot to prove a cancelled call never invokes the spawner,
+        // without racing against parallel tests that share the global `META` slot.
+        let spawned = Arc::new(AtomicBool::new(false));
+        let spawned_flag = spawned.clone();
+        let slot = Slot::new(Box::new(move || {
+            spawned_flag.store(true, Ordering::SeqCst);
+            Err(SpawnError::Unavailable("must not spawn when cancelled".into()))
+        }));
+        let res: Result<(), PreviewError> = slot.call_with_cancel(
+            0,
+            0,
+            Some(Path::new("/nonexistent/cancel.pdf")),
+            LIGHT_TIMEOUT,
+            Some(&cancel),
+            |_| Ok(()),
+        );
+        assert_eq!(res, Err(PreviewError::Stale));
+        assert!(!spawned.load(Ordering::SeqCst), "cancelled call must not spawn a preview worker");
     }
 }

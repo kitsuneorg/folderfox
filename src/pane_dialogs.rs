@@ -65,12 +65,45 @@ fn parse_path_chain(name: &str) -> Option<Vec<String>> {
     }
     let mut out = Vec::new();
     for seg in trimmed.split(['/', '\\']) {
-        if seg.is_empty() || !valid_item_name(seg) {
+        if seg.is_empty() || seg.chars().any(char::is_control) || !valid_item_name(seg) {
             return None;
         }
         out.push(seg.to_string());
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Splits a file name into stem and extension (including the dot).
+fn split_file_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    }
+}
+
+/// First free folder name: `base`, then `base (2)`, `base (3)`...
+pub(crate) fn free_folder_name(base: &str, existing: &[String]) -> String {
+    let taken: std::collections::HashSet<String> = existing.iter().map(|n| n.to_lowercase()).collect();
+    if !taken.contains(&base.to_lowercase()) {
+        return base.to_string();
+    }
+    (2u32..)
+        .map(|n| format!("{base} ({n})"))
+        .find(|candidate| !taken.contains(&candidate.to_lowercase()))
+        .unwrap_or_else(|| format!("{base} (2)"))
+}
+
+/// First free file name, numbering before the extension: `note.txt`, `note (2).txt`...
+pub(crate) fn free_file_name(base: &str, existing: &[String]) -> String {
+    let taken: std::collections::HashSet<String> = existing.iter().map(|n| n.to_lowercase()).collect();
+    if !taken.contains(&base.to_lowercase()) {
+        return base.to_string();
+    }
+    let (stem, ext) = split_file_ext(base);
+    (2u32..)
+        .map(|n| format!("{stem} ({n}){ext}"))
+        .find(|candidate| !taken.contains(&candidate.to_lowercase()))
+        .unwrap_or_else(|| format!("{stem} (2){ext}"))
 }
 
 #[derive(Clone)]
@@ -86,12 +119,20 @@ enum NameMode {
 
 /// Renames or makes the item of a name dialog (any thread): the file
 /// system work of [`FilePane::commit_name`].
-fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
+fn make_name(win_id: u64, mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
     match mode {
         NameMode::Rename(old) if fs::display_name(old) == name => Ok(()),
         // Phones (MTP) have no file system paths: the shell renames there.
-        NameMode::Rename(old) if fs::is_shell_path(old) => ops::shell_rename(old, name),
-        NameMode::NewFolder if fs::is_shell_path(dir) => ops::shell_new_folder(dir, name),
+        NameMode::Rename(old)
+            if matches!(crate::location::Location::parse(old), crate::location::Location::Shell(_)) =>
+        {
+            ops::shell_rename(old, name)
+        }
+        NameMode::NewFolder
+            if matches!(crate::location::Location::parse(dir), crate::location::Location::Shell(_)) =>
+        {
+            ops::shell_new_folder(dir, name)
+        }
         NameMode::Rename(old) => {
             let to = old.with_file_name(name);
             // Case-only rename on case-insensitive Windows targets the same
@@ -114,7 +155,7 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
             };
             if res.is_ok() {
                 crate::tags::queue_moves(&[(old.clone(), to.clone())]);
-                crate::history::record(crate::history::UndoEntry::Rename { from: old.clone(), to });
+                crate::history::record_for_window(win_id, crate::history::UndoEntry::Rename { from: old.clone(), to });
             }
             res
         }
@@ -122,7 +163,7 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
             let path = dir.join(name);
             let res = std::fs::create_dir(&path);
             if res.is_ok() {
-                crate::history::record(crate::history::UndoEntry::NewFolder(path));
+                crate::history::record_for_window(win_id, crate::history::UndoEntry::NewFolder(path));
             }
             res
         }
@@ -137,7 +178,7 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
             let path = parent.join(last.as_str());
             let res = std::fs::create_dir(&path);
             if res.is_ok() {
-                crate::history::record(crate::history::UndoEntry::NewFolder(path));
+                crate::history::record_for_window(win_id, crate::history::UndoEntry::NewFolder(path));
             }
             res
         }
@@ -152,11 +193,100 @@ fn make_name(mode: &NameMode, dir: &Path, name: &str) -> std::io::Result<()> {
             let path = parent.join(last.as_str());
             crate::new_file::create(&parent, last.as_str(), kind).map(|bytes| {
                 if let Some(bytes) = bytes {
-                    crate::history::record(crate::history::UndoEntry::NewFile { path, bytes });
+                    crate::history::record_for_window(win_id, crate::history::UndoEntry::NewFile { path, bytes });
                 }
             })
         }
     }
+}
+
+/// Renames a just-created item to a nested target path: creates the parent
+/// folders under `dir`, moves the item there and records undo/tag moves.
+fn rename_inline_nested(win_id: u64, old: &Path, target: &Path) -> std::io::Result<()> {
+    if crate::util::path_eq(old, target) {
+        return Ok(());
+    }
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if std::fs::symlink_metadata(target).is_ok() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, trf("«{}» уже существует", &[&name])));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let res = folderfox_core::fsmove::rename_no_replace(old, target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, trf("«{}» уже существует", &[&name]))
+        } else {
+            e
+        }
+    });
+    if res.is_ok() {
+        crate::tags::queue_moves(&[(old.to_path_buf(), target.to_path_buf())]);
+        crate::history::record_for_window(
+            win_id,
+            crate::history::UndoEntry::Rename { from: old.to_path_buf(), to: target.to_path_buf() },
+        );
+    }
+    res
+}
+
+/// Single shared confirmation dialog for permanently emptying the Recycle Bin
+/// (used by both the Recycle Bin command bar and the sidebar dock context menu).
+///
+/// `known_count` MUST be passed when invoked from inside a `FilePane` update
+/// handler so this helper never re-entrantly reads the borrowed pane entity.
+pub(crate) fn confirm_empty_trash(
+    pane: Option<WeakEntity<FilePane>>,
+    known_count: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let count = match known_count {
+        Some(n) => n,
+        None => crate::trash::items().map(|items| items.len()).unwrap_or(0),
+    };
+    if count == 0 {
+        window.push_notification(tr("Корзина пуста."), cx);
+        return;
+    }
+    window.open_centered(cx, move |dialog, _, _| {
+        let pane = pane.clone();
+        let on_click = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            if let Some(p) = &pane {
+                let _ = p.update(cx, |p, cx| p.run_trash(ops::empty_trash_job(), tr("Корзина очищена"), window, cx));
+            } else {
+                let done = ops::empty_trash_job();
+                crate::trash::reset_non_empty_cache();
+                cx.spawn(async move |cx| {
+                    let _ = done.await;
+                    crate::trash::reset_non_empty_cache();
+                    cx.update(|cx| cx.refresh_windows());
+                })
+                .detach();
+            }
+        };
+        dialog
+            .title(tr("Очистить корзину?"))
+            .child(trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count]))
+            // Permanent destruction: require an explicit button click, not bare Enter.
+            .on_ok(|_, _, _| false)
+            .on_cancel(|_, _, _| true)
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("empty-cancel")
+                            .label(tr("Отмена"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("empty-ok").danger().label(tr("Очистить")).on_click(move |ev, window, cx| {
+                        window.close_dialog(cx);
+                        on_click(ev, window, cx);
+                    })),
+            )
+    });
 }
 
 impl FilePane {
@@ -297,40 +427,7 @@ impl FilePane {
     /// Asks, then empties the Recycle Bin.
     pub fn trash_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.listing.entries.len();
-        if count == 0 {
-            window.push_notification(tr("Корзина пуста."), cx);
-            return;
-        }
-        let pane = cx.entity().downgrade();
-        window.open_centered(cx, move |dialog, _, _| {
-            let pane = pane.clone();
-            let run = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                let _ = pane.update(cx, |p, cx| p.run_trash(ops::empty_trash_job(), tr("Корзина очищена"), window, cx));
-                true
-            };
-            let on_click = run.clone();
-            dialog
-                .title(tr("Очистить корзину?"))
-                .child(trf("Объектов: {}. Они удалятся навсегда, отменить нельзя.", &[&count]))
-                // Permanent destruction: require an explicit button click, not bare Enter.
-                .on_ok(|_, _, _| false)
-                .on_cancel(|_, _, _| true)
-                .footer(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("empty-cancel")
-                                .label(tr("Отмена"))
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(Button::new("empty-ok").danger().label(tr("Очистить")).on_click(move |ev, window, cx| {
-                            window.close_dialog(cx);
-                            on_click(ev, window, cx);
-                        })),
-                )
-        });
+        confirm_empty_trash(Some(cx.entity().downgrade()), Some(count), window, cx);
     }
 
     /// Waits for a job of the Recycle Bin, then shows its result.
@@ -397,11 +494,56 @@ impl FilePane {
     }
 
     pub(crate) fn on_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.is_some() || self.in_trash() || fs::is_home(&self.path) {
+        if !self.caps().has(crate::location::LocationCaps::MKDIR) {
+            let msg = if self.loc.is_cloud() {
+                tr("Облако не поддерживает это действие здесь")
+            } else {
+                tr("Здесь нельзя создать папку")
+            };
+            window.push_notification(msg, cx);
             return;
         }
-        if crate::cloud_vfs::is_cloud(&self.path) && !crate::cloud_vfs::allows(&self.path, folderfox_cloud::Op::Mkdir) {
-            window.push_notification(tr("Облако не поддерживает это действие здесь"), cx);
+        if self.loc.is_on_disk()
+            && self.search.is_none()
+            && matches!(self.level().kind, ViewKind::Details | ViewKind::List)
+        {
+            if !self.listing.filter.is_empty() || self.listing.spec.is_active() {
+                self.reset_filter(window, cx);
+            }
+            let base = tr("Новая папка").to_string();
+            let existing: Vec<String> = self.listing.entries.iter().map(|e| e.name.clone()).collect();
+            let first = free_folder_name(&base, &existing);
+            let dir = self.path.clone();
+            let win_id = window.window_handle().window_id().as_u64();
+            cx.spawn_in(window, async move |this, cx| {
+                let result = cx
+                    .background_spawn({
+                        let (dir, base, first) = (dir.clone(), base.clone(), first.clone());
+                        async move {
+                            let mut candidate = first;
+                            let mut n = 1u32;
+                            while std::fs::symlink_metadata(dir.join(&candidate)).is_ok() {
+                                n += 1;
+                                candidate = format!("{base} ({n})");
+                            }
+                            make_name(win_id, &NameMode::NewFolder, &dir, &candidate)
+                                .map(|()| candidate)
+                                .map_err(|e| e.to_string())
+                        }
+                    })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(name) => {
+                        if !crate::util::path_eq(&this.path, &dir) {
+                            this.reload(cx);
+                            return;
+                        }
+                        this.finish_created_for_inline_rename(dir.clone(), name, true, 0, window, cx);
+                    }
+                    Err(e) => window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx),
+                });
+            })
+            .detach();
             return;
         }
         self.open_name_dialog(NameMode::NewFolder, window, cx);
@@ -411,7 +553,7 @@ impl FilePane {
     /// copy queue: free names on conflict, progress, cancel and undo.
     pub(crate) fn on_duplicate_files(&mut self, _: &DuplicateFiles, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
-        if paths.is_empty() || self.search.is_some() || self.in_trash() || !on_disk(&self.path) || fs::is_home(&self.path) {
+        if paths.is_empty() || self.search.is_some() || !self.caps().has(crate::location::LocationCaps::ON_DISK) {
             return;
         }
         if !paths.iter().all(|p| on_disk(p)) {
@@ -426,7 +568,7 @@ impl FilePane {
     /// local items into it through the move queue.
     pub(crate) fn on_move_to_new_folder(&mut self, _: &MoveToNewFolder, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.selected_paths();
-        if paths.is_empty() || self.search.is_some() || self.in_trash() || !on_disk(&self.path) || fs::is_home(&self.path) {
+        if paths.is_empty() || self.search.is_some() || !self.caps().has(crate::location::LocationCaps::ON_DISK) {
             return;
         }
         if !paths.iter().all(|p| on_disk(p)) {
@@ -435,13 +577,55 @@ impl FilePane {
         self.open_name_dialog(NameMode::MoveToNewFolder(paths), window, cx);
     }
 
-    /// "New file" from the folder menu: asks for the name, then creates it.
+    /// "New file" from the folder menu: creates it at once and opens inline
+    /// rename on its row for local folders; asks in a dialog elsewhere.
     pub fn new_file(&mut self, kind: crate::new_file::Kind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search.is_some() || !on_disk(&self.path) {
+        if self.search.is_some() || !self.caps().has(crate::location::LocationCaps::ON_DISK) {
             window.push_notification(tr("Здесь нельзя создать файл"), cx);
             return;
         }
-        self.open_name_dialog(NameMode::NewFile(kind), window, cx);
+        if !self.loc.is_on_disk() || !matches!(self.level().kind, ViewKind::Details | ViewKind::List) {
+            self.open_name_dialog(NameMode::NewFile(kind), window, cx);
+            return;
+        }
+        if !self.listing.filter.is_empty() || self.listing.spec.is_active() {
+            self.reset_filter(window, cx);
+        }
+        let base = crate::new_file::default_name(&kind);
+        let existing: Vec<String> = self.listing.entries.iter().map(|e| e.name.clone()).collect();
+        let first = free_file_name(&base, &existing);
+        let dir = self.path.clone();
+        let win_id = window.window_handle().window_id().as_u64();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let (dir, base, first, kind) = (dir.clone(), base.clone(), first.clone(), kind.clone());
+                    async move {
+                        let (stem, ext) = split_file_ext(&base);
+                        let mut candidate = first;
+                        let mut n = 1u32;
+                        while std::fs::symlink_metadata(dir.join(&candidate)).is_ok() {
+                            n += 1;
+                            candidate = format!("{stem} ({n}){ext}");
+                        }
+                        make_name(win_id, &NameMode::NewFile(kind), &dir, &candidate).map_err(|e| e.to_string())?;
+                        let size = std::fs::metadata(dir.join(&candidate)).map(|m| m.len()).unwrap_or(0);
+                        Ok::<_, String>((candidate, size))
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((name, size)) => {
+                    if !crate::util::path_eq(&this.path, &dir) {
+                        this.reload(cx);
+                        return;
+                    }
+                    this.finish_created_for_inline_rename(dir.clone(), name, false, size, window, cx);
+                }
+                Err(e) => window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx),
+            });
+        })
+        .detach();
     }
 
     /// Selected archive files on disk, `None` (with a notice) otherwise.
@@ -504,7 +688,8 @@ impl FilePane {
                     return;
                 };
                 if outcome.failed.is_none() && !outcome.made.is_empty() && prefs.trash_after {
-                    let gone = ops::run(FileOp::Recycle, archives.clone(), None);
+                    let win_id = window.window_handle().window_id().as_u64();
+                    let gone = ops::run_for_window(win_id, FileOp::Recycle, archives.clone(), None);
                     cx.spawn_in(window, async move |_, cx| {
                         if let Ok(Err(e)) = gone.await {
                             let _ = cx.update(|window, cx| window.push_notification(crate::i18n::say(&e), cx));
@@ -913,6 +1098,7 @@ impl FilePane {
         let select_key = segments[0].clone();
         self.name_busy = true;
         let asked = self.name_input.as_ref().map(|i| i.entity_id());
+        let win_id = window.window_handle().window_id().as_u64();
         let (mode, dir, wanted) = (self.name_mode.clone(), self.path.clone(), name.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn({
@@ -927,9 +1113,9 @@ impl FilePane {
                         }
                         NameMode::Rename(old) if fs::archive::is_inside(old) => {
                             let (arc, inner) = fs::archive::split(old).ok_or_else(|| tr("не архив").to_string())?;
-                            fs::archive::rename_inner(&arc, &inner, &wanted, &folderfox_archive::NoObserver).map(|_| ())
+                            fs::archive::rename_inner_for_window(win_id, &arc, &inner, &wanted, &folderfox_archive::NoObserver).map(|_| ())
                         }
-                        _ => make_name(&mode, &dir, &wanted).map_err(|e| e.to_string()),
+                        _ => make_name(win_id, &mode, &dir, &wanted).map_err(|e| e.to_string()),
                     }
                 }
             })
@@ -975,5 +1161,260 @@ impl FilePane {
             });
         })
         .detach();
+    }
+
+    /// Draws the inline rename field inside a row: focused editing stays in
+    /// the input, Escape cancels without touching the created item.
+    fn inline_input_el(&self, state: &Entity<InputState>, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_: &mut Self, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.inline_rename.is_some() {
+                    cx.stop_propagation();
+                    this.cancel_inline_rename(window, cx);
+                }
+            }))
+            .child(Input::new(state).small())
+            .into_any_element()
+    }
+
+    /// Inserts a just-created local item into the listing, selects it and
+    /// starts inline rename in its row. Big folders refresh asynchronously so
+    /// creating an item never clones and sorts the whole directory on the UI thread.
+    fn finish_created_for_inline_rename(
+        &mut self,
+        dir: PathBuf,
+        name: String,
+        is_dir: bool,
+        size: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = name;
+        let select_stem = !is_dir;
+        if self.listing.entries.len() >= ASYNC_REBUILD_MIN {
+            self.selected = HashSet::from([key.clone()]);
+            self.pending_select = Some(key.clone());
+            self.cursor_shown = true;
+            self.anchor = None;
+            self.reload(cx);
+            // `load` resets reveal for non-fresh listings; restore it for this item.
+            self.reveal = true;
+            self.refresh_sel_stats();
+            self.start_inline_rename(dir, key, select_stem, window, cx);
+            cx.notify();
+            return;
+        }
+        let mut entries = (*self.listing.entries).clone();
+        if !entries.iter().any(|e| e.name == key) {
+            let entry = Entry::new(
+                key.clone(),
+                is_dir,
+                key.starts_with('.'),
+                if is_dir { 0 } else { size },
+                Some(std::time::SystemTime::now()),
+            );
+            entries.push(entry);
+            self.listing.entries = Arc::new(entries);
+        }
+        self.selected = HashSet::from([key.clone()]);
+        self.pending_select = Some(key.clone());
+        self.reveal = true;
+        self.cursor_shown = true;
+        self.anchor = None;
+        self._rebuild_task = None;
+        let mut goal = self.rebuild_goal(Some(key.clone()), None, false, true, false);
+        goal.settle(self.cursor_mark());
+        self.rebuild_rev = self.rebuild_rev.wrapping_add(1);
+        self.rows_lag = false;
+        let tags = self.tag_store_for_filter(cx);
+        self.listing.rebuild_with(false, &self.path, tags);
+        self.finish_rebuild(goal, cx);
+        self.pending_select = None;
+        self.refresh_sel_stats();
+        self.start_inline_rename(dir, key, select_stem, window, cx);
+        cx.notify();
+    }
+
+    /// Creates the inline rename input for the freshly created entry `name`
+    /// and focuses it with the stem (files) or the whole name (folders) selected.
+    fn start_inline_rename(
+        &mut self,
+        dir: PathBuf,
+        name: String,
+        select_stem: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_rename.is_some() {
+            return;
+        }
+        let key = name;
+        let original = key.clone();
+        let original_path = dir.join(&key);
+        let select_end = if select_stem {
+            original.rfind('.').filter(|&i| i > 0).unwrap_or(original.len())
+        } else {
+            original.len()
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.commit_inline_rename(true, window, cx),
+            InputEvent::Blur if this.inline_rename.is_some() => this.commit_inline_rename(false, window, cx),
+            _ => {}
+        });
+        self.inline_rename = Some(InlineRename {
+            dir,
+            key: key.clone(),
+            original,
+            original_path,
+            input: input.clone(),
+            window: window.window_handle(),
+            _sub: sub,
+        });
+        // In a big folder the row may only appear after the async reload/rebuild.
+        if let Some(&row) = self.listing.row_index.get(&key) {
+            self.cursor = Some(row);
+            self.cursor_shown = true;
+            self.anchor = Some(row);
+            self.reveal_row(row, cx);
+        }
+        input.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selections(vec![(0..select_end, false)], cx);
+        });
+        cx.notify();
+    }
+
+    /// Commits inline rename: unchanged is a no-op, valid names rename off the
+    /// UI thread through `make_name` (history + tag remap), invalid stay open.
+    /// `refocus` is `true` for Enter (return focus to the file list) and
+    /// `false` for Blur (keep focus on whatever the user clicked next).
+    fn commit_inline_rename(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.inline_rename.as_ref() else { return };
+        let (dir, key, original, original_path) =
+            (rename.dir.clone(), rename.key.clone(), rename.original.clone(), rename.original_path.clone());
+        let typed = rename.input.read(cx).value().to_string();
+        // The pane navigated away or the rows changed before Blur fired:
+        // never rename a same-named item in another folder.
+        if !crate::util::path_eq(&self.path, &dir) || !crate::util::path_eq(&dir.join(&key), &original_path) {
+            self.inline_rename = None;
+            cx.notify();
+            return;
+        }
+        if typed == original {
+            self.inline_rename = None;
+            if refocus {
+                self.focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let mut name = if cfg!(windows) { typed.trim().to_owned() } else { typed.clone() };
+        let sanitize = crate::settings::General::get(cx).sanitize_rename;
+        let has_sep = name.contains('/') || name.contains('\\');
+        let segments: Vec<String> = if has_sep {
+            let Some(raw) = parse_path_chain(&name) else {
+                window.push_notification(tr("Недопустимое имя"), cx);
+                return;
+            };
+            let mut out = Vec::with_capacity(raw.len());
+            for seg in raw {
+                let seg = if sanitize { sanitize_filename(&seg) } else { seg };
+                if !valid_item_name(&seg) || seg.chars().any(char::is_control) {
+                    window.push_notification(tr("Недопустимое имя"), cx);
+                    return;
+                }
+                out.push(seg);
+            }
+            out
+        } else {
+            if sanitize {
+                name = sanitize_filename(&name);
+            }
+            if !valid_item_name(&name) || name.chars().any(char::is_control) {
+                window.push_notification(tr("Недопустимое имя"), cx);
+                return;
+            }
+            vec![name.clone()]
+        };
+        if segments.len() == 1 && segments[0] == original {
+            self.inline_rename = None;
+            if refocus {
+                self.focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        self.inline_rename = None;
+        if refocus {
+            self.focus(window, cx);
+        }
+        let old = original_path;
+        let target = segments.iter().fold(dir.clone(), |p, seg| p.join(seg));
+        let select_key = segments[0].clone();
+        let nested = segments.len() > 1;
+        let win_id = window.window_handle().window_id().as_u64();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let (dir, old, target, name) = (dir.clone(), old.clone(), target.clone(), select_key.clone());
+                    async move {
+                        if nested {
+                            rename_inline_nested(win_id, &old, &target).map_err(|e| e.to_string())
+                        } else {
+                            make_name(win_id, &NameMode::Rename(old.clone()), &dir, &name)
+                                .map_err(|e| e.to_string())
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => {
+                        read_ahead_invalidate_with_children(&dir);
+                        if !crate::util::path_eq(&this.path, &dir) {
+                            this.reload(cx);
+                            return;
+                        }
+                        let key = match this.search.is_some() {
+                            true => target.to_string_lossy().into_owned(),
+                            false => select_key.clone(),
+                        };
+                        this.selected = HashSet::from([key.clone()]);
+                        this.pending_select = Some(key);
+                        this.reveal = true;
+                        this.reload(cx);
+                        this.refresh_sel_stats();
+                        if refocus {
+                            this.focus(window, cx);
+                        }
+                    }
+                    Err(e) => {
+                        window.push_notification(trf("Ошибка: {}", &[&crate::i18n::say(&e)]), cx);
+                        this.reload(cx);
+                        if refocus {
+                            this.focus(window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Leaves inline rename without renaming or removing the created item.
+    fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inline_rename = None;
+        self.focus(window, cx);
+        cx.notify();
     }
 }

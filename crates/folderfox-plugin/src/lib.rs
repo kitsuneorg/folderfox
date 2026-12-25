@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 /// Raised when an older plugin could no longer work with the program.
 pub const API: u32 = 1;
+/// Optional host features advertised to plugins in [`ToPlugin::Hello`].
+pub const HOST_FEATURES: &[&str] = &["search", "jobs", "forms"];
 /// Longest line either side reads.
 pub const MAX_LINE: usize = 1024 * 1024;
 /// A file of this name in the data folder of a plugin: it has unfinished
@@ -47,6 +49,9 @@ pub enum Permission {
     Programs,
     /// Takes links and, if allowed, cookies from a browser.
     Browser,
+    /// Forward-compatibility fallback for permissions added in newer versions.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where an action is offered.
@@ -59,6 +64,9 @@ pub enum Place {
     Folders,
     /// A button on the plugin's card in the settings.
     Settings,
+    /// Forward-compatibility fallback for places added in newer versions.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,6 +92,9 @@ pub enum Kind {
     Toggle,
     Folder,
     Choice { options: Vec<Choice> },
+    /// Forward-compatibility fallback for field kinds added in newer versions.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -114,6 +125,9 @@ pub struct Field {
 pub enum Capability {
     /// Answers semantic/content search queries (`ToPlugin::Search` -> `FromPlugin::SearchResults`).
     Search,
+    /// Forward-compatibility fallback for capabilities added in newer versions.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One search match returned by a plugin with [`Capability::Search`].
@@ -129,6 +143,18 @@ pub struct SearchHit {
     pub snippet: String,
     /// Optional location inside the file (e.g. "p. 3", "01:24").
     pub location: String,
+}
+
+/// Lightweight compatibility header parsed before the full [`Manifest`] so
+/// unsupported API versions or newer `min_app` requirements report a clear
+/// error instead of failing on newer manifest fields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestHeader {
+    pub api: u32,
+    pub id: String,
+    pub version: String,
+    #[serde(default)]
+    pub min_app: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,11 +180,34 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn parse(text: &str) -> Result<Manifest, String> {
-        let m: Manifest = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        if !valid_id(&m.id) {
-            return Err(format!("bad id: {}", m.id));
+    /// Parses only the lightweight compatibility header (`api`, `id`, `version`, `min_app`).
+    pub fn parse_header(text: &str) -> Result<ManifestHeader, String> {
+        let header: ManifestHeader = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if !valid_id(&header.id) {
+            return Err(format!("bad id: {}", header.id));
         }
+        Ok(header)
+    }
+
+    pub fn parse(text: &str) -> Result<Manifest, String> {
+        let header = Self::parse_header(text)?;
+        if header.api != API {
+            return Err(if header.min_app.is_empty() {
+                format!("unsupported plugin API {} (expected {})", header.api, API)
+            } else {
+                format!(
+                    "unsupported plugin API {} (expected {}; requires FolderFox {} or newer)",
+                    header.api, API, header.min_app
+                )
+            });
+        }
+        let m: Manifest = serde_json::from_str(text).map_err(|e| {
+            if header.min_app.is_empty() {
+                e.to_string()
+            } else {
+                format!("manifest requires FolderFox {} or newer ({e})", header.min_app)
+            }
+        })?;
         if !plain_name(&m.program) {
             return Err(format!("bad program name: {}", m.program));
         }
@@ -209,6 +258,9 @@ pub enum ToPlugin {
         /// The ffmpeg FolderFox uses.
         #[serde(default)]
         ffmpeg: Option<PathBuf>,
+        /// Optional host features supported by this FolderFox build.
+        #[serde(default)]
+        features: Vec<String>,
     },
     Settings { settings: Values },
     Run {
@@ -252,6 +304,9 @@ pub enum Phase {
     Done,
     Failed,
     Cancelled,
+    /// Forward-compatibility fallback for job phases added in newer versions.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Phase {
@@ -279,6 +334,9 @@ pub struct Job {
     pub link: String,
     /// The finished file.
     pub file: Option<PathBuf>,
+    /// A verified local media file that can be played while the download runs.
+    #[serde(default)]
+    pub streamable: bool,
     /// Bytes per second.
     pub rate: u64,
     /// Connections that work.
@@ -320,12 +378,13 @@ pub fn send(msg: &FromPlugin) -> bool {
 }
 
 /// Reads the messages of FolderFox until it closes the input. Lines that are
-/// not understood are skipped, so a newer FolderFox can say more.
+/// not understood are logged and skipped, so a newer FolderFox can say more.
 pub fn receive(mut each: impl FnMut(ToPlugin)) {
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
-        if let Ok(msg) = serde_json::from_str(&line) {
-            each(msg);
+        match serde_json::from_str(&line) {
+            Ok(msg) => each(msg),
+            Err(err) => eprintln!("[folderfox-plugin] ignoring unrecognized message: {err}"),
         }
     }
 }
@@ -367,5 +426,217 @@ mod tests {
         assert_eq!(serde_json::from_str::<ToPlugin>(&serde_json::to_string(&msg).unwrap()).unwrap(), msg);
         let short: FromPlugin = serde_json::from_str(r#"{"type":"job","job":{"id":"1","phase":"done"}}"#).unwrap();
         assert!(matches!(short, FromPlugin::Job { job } if job.phase.is_over() && job.total == 0));
+    }
+
+    #[test]
+    fn messages_are_single_line_frames_with_newlines_escaped() {
+        let incoming = [
+            ToPlugin::Hello {
+                lang: "en".into(),
+                data: "/data".into(),
+                host: "/host".into(),
+                downloads: "/downloads".into(),
+                settings: Values::from([("key".into(), "a\nb\r\"c".into())]),
+                ffmpeg: None,
+                features: HOST_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+            },
+            ToPlugin::Run {
+                action: "go".into(),
+                dir: Some("/tmp/a\nb".into()),
+                paths: vec!["/tmp/x\ny".into()],
+                values: Values::new(),
+            },
+            ToPlugin::Search { id: 7, query: "line1\nline2".into(), root: None, limit: 10 },
+            ToPlugin::Forget { item: "item\n1".into() },
+        ];
+        for msg in incoming {
+            let line = serde_json::to_string(&msg).unwrap();
+            assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+            assert!(line.len() < MAX_LINE);
+            assert_eq!(serde_json::from_str::<ToPlugin>(&line).unwrap(), msg);
+        }
+
+        let replies = [
+            FromPlugin::Say { text: "one\ntwo".into() },
+            FromPlugin::Open { path: "/tmp/a\nb".into() },
+            FromPlugin::Idle { seen: u64::MAX },
+            FromPlugin::SearchResults {
+                id: 3,
+                items: vec![SearchHit {
+                    path: "/x".into(),
+                    score: 0.5,
+                    kind: "text".into(),
+                    snippet: "a\nb".into(),
+                    location: "p. 1".into(),
+                }],
+                error: String::new(),
+            },
+        ];
+        for msg in replies {
+            let line = serde_json::to_string(&msg).unwrap();
+            assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+            assert!(line.len() < MAX_LINE);
+            assert_eq!(serde_json::from_str::<FromPlugin>(&line).unwrap(), msg);
+        }
+
+        let frames = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&ToPlugin::Wake).unwrap(),
+            serde_json::to_string(&ToPlugin::Cancel { job: "job-1".into() }).unwrap()
+        );
+        let parsed: Vec<ToPlugin> =
+            frames.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(parsed, vec![ToPlugin::Wake, ToPlugin::Cancel { job: "job-1".into() }]);
+    }
+
+    #[test]
+    fn broken_or_unknown_message_headers_are_rejected() {
+        for bad in [
+            "",
+            "not json",
+            "{",
+            r#"{"type":"run"}"#,
+            r#"{"action":"go","paths":[],"values":{}}"#,
+            r#"{"type":"unknown"}"#,
+            r#"{"type":"Run","action":"go","paths":[],"values":{}}"#,
+            r#"{"type":"say","text":1}"#,
+            r#"{"type":"idle","seen":-1}"#,
+            r#"{"type":"job","job":{"id":1}}"#,
+            r#"{"type":"run","action":"go","paths":[],"values":{}} trailing"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ToPlugin>(bad).is_err()
+                    && serde_json::from_str::<FromPlugin>(bad).is_err(),
+                "frame should be rejected by both directions: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_edge_headers_and_limits_are_checked() {
+        let minimal = r#"{"api":1,"id":"demo","version":"1","name":{"en":"Demo"},"about":{},"program":"demo-1"}"#;
+        let m = Manifest::parse(minimal).unwrap();
+        assert!(m.permissions.is_empty() && m.capabilities.is_empty() && m.actions.is_empty() && m.settings.is_empty());
+        assert_eq!(m.name.get("en"), "Demo");
+
+        for bad in [
+            r#"{"api":1,"id":"demo""#,
+            r#"{"api":-1,"id":"demo","version":"1","name":{},"about":{},"program":"demo"}"#,
+            r#"{"api":1,"id":"x","version":"1","name":{},"about":{},"program":"demo"}"#,
+            r#"{"api":1,"id":"demo","version":"1","name":{},"about":{},"program":"demo","actions":[{"id":"Bad","title":{},"places":[]}]}"#,
+            r#"{"api":2,"id":"demo","version":"1","name":{},"about":{},"program":"demo"}"#,
+        ] {
+            assert!(Manifest::parse(bad).is_err(), "should reject: {bad}");
+        }
+
+        assert_eq!((valid_id("ab"), valid_id(&"a".repeat(40))), (true, true));
+        assert!(!valid_id(&"a".repeat(41)));
+        assert!(!valid_id("-ab") && valid_id("a-b"));
+        for reserved in ["con", "prn", "aux", "nul", "com1", "lpt9"] {
+            assert!(!valid_id(reserved), "{reserved}");
+        }
+        assert!(valid_id("com10") && valid_id("lpt99"));
+        assert_eq!((plain_name(&"a".repeat(100)), plain_name(&"a".repeat(101))), (true, false));
+        assert!(!plain_name("плагин"));
+    }
+
+    #[test]
+    fn unknown_future_enums_and_fields_survive_manifest_and_messages() {
+        let future_manifest = r#"{
+            "api": 1,
+            "id": "future-plug",
+            "version": "1.2.0",
+            "min_app": "0.8.0",
+            "name": { "en": "Future" },
+            "about": { "en": "Forward-compat test" },
+            "program": "future-plug",
+            "future_metadata": { "nested": [1, 2, 3] },
+            "permissions": ["network", "clipboard", "gpu"],
+            "capabilities": ["search", "preview-v2"],
+            "actions": [
+                {
+                    "id": "inspect",
+                    "title": { "en": "Inspect" },
+                    "places": ["background", "toolbar"],
+                    "form": [
+                        {
+                            "id": "level",
+                            "title": { "en": "Level" },
+                            "type": "slider",
+                            "min": 0,
+                            "max": 100,
+                            "default": "50"
+                        }
+                    ]
+                }
+            ],
+            "settings": [
+                {
+                    "id": "accent",
+                    "title": { "en": "Accent" },
+                    "type": "colorpicker",
+                    "alpha": true
+                }
+            ]
+        }"#;
+        let m = Manifest::parse(future_manifest).unwrap();
+        assert_eq!(m.permissions, vec![Permission::Network, Permission::Unknown, Permission::Unknown]);
+        assert_eq!(m.capabilities, vec![Capability::Search, Capability::Unknown]);
+        assert_eq!(m.actions[0].places, vec![Place::Background, Place::Unknown]);
+        assert_eq!(m.actions[0].form[0].kind, Kind::Unknown);
+        assert_eq!(m.actions[0].form[0].default, "50");
+        assert_eq!(m.settings[0].kind, Kind::Unknown);
+
+        let future_job: FromPlugin =
+            serde_json::from_str(r#"{"type":"job","job":{"id":"1","phase":"verifying"}}"#).unwrap();
+        assert!(matches!(future_job, FromPlugin::Job { job } if job.phase == Phase::Unknown && !job.phase.is_over()));
+    }
+
+    #[test]
+    fn manifest_header_checks_api_and_min_app_before_full_deserialization() {
+        let v2_manifest = r#"{"api":99,"id":"future","version":"2.0.0","min_app":"2.0.0","v2_schema":{"only":true}}"#;
+        let header = Manifest::parse_header(v2_manifest).unwrap();
+        assert_eq!(
+            header,
+            ManifestHeader { api: 99, id: "future".into(), version: "2.0.0".into(), min_app: "2.0.0".into() }
+        );
+        let err = Manifest::parse(v2_manifest).unwrap_err();
+        assert!(err.contains("99") && err.contains("2.0.0"), "unexpected error: {err}");
+
+        let broken_newer_app = r#"{"api":1,"id":"future","version":"1.5.0","min_app":"9.0.0","name":"wrong-type"}"#;
+        let err = Manifest::parse(broken_newer_app).unwrap_err();
+        assert!(err.contains("9.0.0"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn hello_features_roundtrip_and_default_when_missing() {
+        let msg = ToPlugin::Hello {
+            lang: "ru".into(),
+            data: "/data".into(),
+            host: "/host".into(),
+            downloads: "/dl".into(),
+            settings: Values::new(),
+            ffmpeg: None,
+            features: HOST_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+        };
+        let encoded = serde_json::to_string(&msg).unwrap();
+        let decoded: ToPlugin = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, msg);
+        match decoded {
+            ToPlugin::Hello { features, .. } => {
+                assert_eq!(features, vec!["search", "jobs", "forms"]);
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+
+        let legacy = r#"{"type":"hello","lang":"en","data":"/d","host":"/h","downloads":"/dl","settings":{}}"#;
+        let decoded: ToPlugin = serde_json::from_str(legacy).unwrap();
+        match decoded {
+            ToPlugin::Hello { features, ffmpeg, .. } => {
+                assert!(features.is_empty());
+                assert!(ffmpeg.is_none());
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
     }
 }

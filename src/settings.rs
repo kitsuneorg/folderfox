@@ -41,22 +41,22 @@ const SEARCH_LINKS: &[(Page, &str, &str, &str)] = &[
     (Page::Look, "Тема и палитра", "Цвета и скругление", "appearance theme dark light colors palette"),
     (Page::Look, "Масштаб и набор иконок", "Шрифты", "scale icons dpi fonts"),
     (Page::Look, "Стекло и металл", "Движение", "glass blur opacity motion animation"),
-    (Page::Layout, "Панели и элементы окна", "Вид вкладок", "interface layout panels sidebar tabs modules"),
-    (Page::Layout, "Облака", "Места и сеть", "cloud webdav nextcloud sftp immich cloudreve network"),
-    (Page::Menu, "Команды меню", "Открыть с помощью", "context menu right click open with"),
-    (Page::Menu, "Пользовательские действия", "Команды меню", "custom actions commands context menu"),
-    (Page::Archives, "Создание архивов", "Распаковка", "archives zip rar 7z extract compression"),
-    (Page::Archives, "Конвертация", "Путь к ffmpeg (пусто — найти в PATH)", "convert ffmpeg quality"),
-    (Page::Preview, "Что показывать", "Тяжёлые файлы", "preview pdf video audio images raw size limit"),
-    (Page::Preview, "Вокруг предпросмотра", "Быстрый просмотр: автозапуск", "quick look autoplay"),
-    (Page::Search, "Поиск по диску (Ctrl+E)", "Диски в индексе", "search engine index everything locate fzf"),
-    (Page::Plugins, "Плагины", "Плагины", "plugins extensions addons"),
-    (Page::Programs, "Скачать ffmpeg, mpv, fzf", "внешние программы", "programs download tools ffmpeg mpv fzf"),
+    (Page::Workspace, "Панели и элементы окна", "Вид вкладок", "interface layout panels sidebar tabs modules"),
+    (Page::Workspace, "Облака", "Места и сеть", "cloud webdav nextcloud sftp immich cloudreve network"),
+    (Page::Workspace, "Команды меню", "Открыть с помощью", "context menu right click open with"),
+    (Page::Workspace, "Пользовательские действия", "Команды меню", "custom actions commands context menu"),
+    (Page::Files, "Создание архивов", "Распаковка", "archives zip rar 7z extract compression"),
+    (Page::Files, "Конвертация", "Путь к ffmpeg (пусто — найти в PATH)", "convert ffmpeg quality"),
+    (Page::Files, "Что показывать", "Тяжёлые файлы", "preview pdf video audio images raw size limit"),
+    (Page::Files, "Вокруг предпросмотра", "Быстрый просмотр: автозапуск", "quick look autoplay"),
+    (Page::Files, "Поиск по диску (Ctrl+E)", "Диски в индексе", "search engine index everything locate fzf"),
+    (Page::Extensions, "Плагины", "Плагины", "plugins extensions addons"),
+    (Page::Extensions, "Скачать ffmpeg, mpv, fzf", "внешние программы", "programs download tools ffmpeg mpv fzf"),
     (Page::System, "Файловые операции и очередь дисков", "Очередь операций по дискам", "copy disk queue recycle bin"),
     (Page::System, "Файловый менеджер по умолчанию", "Фоновый режим", "system integration explorer default tray"),
     (Page::System, "Перенос настроек", "Диагностика", "import export portable diagnostics"),
     (Page::System, "Обновления", "Тихие фоновые обновления", "automatic updates mirror proxy"),
-    (Page::Developer, "Редактор кода", "Терминал", "developer editor terminal git debug"),
+    (Page::Extensions, "Редактор кода", "Терминал", "developer editor terminal git debug"),
     (Page::Keys, "Горячие клавиши", "Найти команду", "keyboard shortcuts hotkeys bindings"),
     (Page::About, "Обновления", "О программе", "about version updates"),
     (Page::About, "Сообщить о проблеме", "Диагностика", "report bug feedback"),
@@ -207,6 +207,17 @@ pub struct SettingsView {
     theme_catalog_error: Option<SharedString>,
     theme_catalog: Vec<crate::theme_store::CatalogTheme>,
     theme_installing: Option<String>,
+    icon_catalog_open: bool,
+    icon_catalog_loading: bool,
+    icon_catalog_error: Option<SharedString>,
+    icon_catalog: Vec<crate::icon_store::CatalogIconPack>,
+    icon_installing: Option<String>,
+    lang_catalog_open: bool,
+    lang_catalog_loading: bool,
+    lang_catalog_error: Option<SharedString>,
+    lang_catalog: Vec<crate::lang_store::CatalogLanguage>,
+    lang_installing: Option<String>,
+    installed_lang_codes: std::collections::HashSet<String>,
     look_note: Option<SharedString>,
     i18n_note: Option<SharedString>,
     langs: Vec<(String, String)>,
@@ -337,7 +348,9 @@ impl SettingsView {
                 let owner = window.window_handle().window_id();
                 let search = query_input.clone();
                 move |ev, window, cx| {
-                    if window.window_handle().window_id() != owner {
+                    if window.window_handle().window_id() != owner
+                        || gpui_kit::component::WindowExt::has_active_dialog(window, cx)
+                    {
                         return;
                     }
                     let recording = view.read_with(cx, |v, _| v.capture.is_some()).unwrap_or(false);
@@ -408,6 +421,39 @@ impl SettingsView {
             });
         })
         .detach();
+        // Which language files exist on disk, read off the UI thread.
+        cx.spawn(async move |this, cx| {
+            let codes: std::collections::HashSet<String> = cx
+                .background_spawn(async {
+                    crate::i18n::dir()
+                        .and_then(|d| std::fs::read_dir(d).ok())
+                        .map(|rd| {
+                            rd.flatten()
+                                .filter_map(|e| {
+                                    let p = e.path();
+                                    if p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_none_or(|n| n.starts_with('.'))
+                                    {
+                                        return None;
+                                    }
+                                    if p.extension().is_some_and(|x| x == "json") {
+                                        p.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<std::collections::HashSet<String>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.installed_lang_codes = codes;
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
             tab: Page::General,
             dev_tools: None,
@@ -455,6 +501,17 @@ impl SettingsView {
             theme_catalog_error: None,
             theme_catalog: Vec::new(),
             theme_installing: None,
+            icon_catalog_open: false,
+            icon_catalog_loading: false,
+            icon_catalog_error: None,
+            icon_catalog: Vec::new(),
+            icon_installing: None,
+            lang_catalog_open: false,
+            lang_catalog_loading: false,
+            lang_catalog_error: None,
+            lang_catalog: Vec::new(),
+            lang_installing: None,
+            installed_lang_codes: Default::default(),
             look_note: None,
             i18n_note: None,
             langs,
@@ -747,24 +804,32 @@ impl SettingsView {
                     cx,
                 ));
                 self.render_general_section(cx)
+                    .child(self.render_language_catalog_card(cx))
                     .child(self.settings_card("Файлы", files, cx))
                     .child(self.settings_card("Переименование", rename, cx))
                     .into_any_element()
             }
-            Page::Look => self.render_appearance(window, cx).into_any_element(),
-            Page::Layout => self
-                .render_interface_section(cx)
+            Page::Workspace => v_flex()
+                .gap_4()
+                .child(self.render_interface_section(cx))
                 .child(self.render_hidden_drives_section(cx))
+                .child(self.render_menu_section(cx))
                 .into_any_element(),
-            Page::Menu => self.render_menu_section(cx).into_any_element(),
-            Page::Archives => self.render_archives_section(cx).into_any_element(),
-            Page::Preview => self.render_preview(cx).into_any_element(),
-            Page::Search => self.render_search_section(cx).into_any_element(),
-            Page::Plugins => self.render_plugins_section(cx).into_any_element(),
-            Page::Programs => self.render_programs_section(cx).into_any_element(),
-            Page::System => self.render_system_section(cx).into_any_element(),
-            Page::Developer => self.render_developer_section(cx).into_any_element(),
+            Page::Look => self.render_appearance(window, cx).into_any_element(),
+            Page::Files => v_flex()
+                .gap_4()
+                .child(self.render_preview(cx))
+                .child(self.render_archives_section(cx))
+                .child(self.render_search_section(cx))
+                .into_any_element(),
+            Page::Extensions => v_flex()
+                .gap_4()
+                .child(self.render_plugins_section(cx))
+                .child(self.render_programs_section(cx))
+                .child(self.render_developer_section(cx))
+                .into_any_element(),
             Page::Keys => self.render_keys(cx).into_any_element(),
+            Page::System => self.render_system_section(cx).into_any_element(),
             Page::About => v_flex()
                 .gap_4()
                 .child(crate::about::header(cx))
@@ -971,6 +1036,155 @@ impl SettingsView {
                     Err(e) => {
                         this.look_note = Some(trf("Не удалось установить тему: {}", &[&crate::i18n::say(&e)]).into());
                     }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_icon_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.icon_catalog_loading {
+            return;
+        }
+        let load_cache = self.icon_catalog.is_empty();
+        self.icon_catalog_loading = true;
+        self.icon_catalog_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if load_cache {
+                let cached =
+                    cx.background_spawn(async { crate::icon_store::load_cached() }).await;
+                if let Some(list) = cached {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.icon_catalog.is_empty() {
+                            this.icon_catalog = list;
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            let res = cx.background_spawn(async { crate::icon_store::fetch_catalog() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.icon_catalog_loading = false;
+                match res {
+                    Ok(list) => this.icon_catalog = list,
+                    Err(e) => this.icon_catalog_error = Some(crate::i18n::say(&e).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_catalog_icon_pack(
+        &mut self,
+        entry: crate::icon_store::CatalogIconPack,
+        cx: &mut Context<Self>,
+    ) {
+        if self.icon_installing.is_some() {
+            return;
+        }
+        self.icon_installing = Some(entry.id.clone());
+        self.icon_catalog_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    crate::icon_store::install_pack(&entry).map(|pack_name| {
+                        let packs = crate::icon_theme::list_packs();
+                        (pack_name, packs)
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.icon_installing = None;
+                match res {
+                    Ok((pack_name, packs)) => {
+                        this.icon_packs = packs;
+                        let mut g = General::get(cx);
+                        g.icon_pack = pack_name;
+                        set_general(g, cx);
+                        crate::icons::IconCache::global(cx).update(cx, |c, cx| {
+                            c.clear_cache(cx);
+                            cx.notify();
+                        });
+                        cx.refresh_windows();
+                    }
+                    Err(e) => this.icon_catalog_error = Some(crate::i18n::say(&e).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_lang_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.lang_catalog_loading {
+            return;
+        }
+        let load_cache = self.lang_catalog.is_empty();
+        self.lang_catalog_loading = true;
+        self.lang_catalog_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            if load_cache {
+                let cached =
+                    cx.background_spawn(async { crate::lang_store::load_cached() }).await;
+                if let Some(list) = cached {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.lang_catalog.is_empty() {
+                            this.lang_catalog = list;
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            let res = cx.background_spawn(async { crate::lang_store::fetch_catalog() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.lang_catalog_loading = false;
+                match res {
+                    Ok(list) => this.lang_catalog = list,
+                    Err(e) => this.lang_catalog_error = Some(crate::i18n::say(&e).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_catalog_language(
+        &mut self,
+        entry: crate::lang_store::CatalogLanguage,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lang_installing.is_some() {
+            return;
+        }
+        self.lang_installing = Some(entry.code.clone());
+        self.lang_catalog_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    crate::lang_store::install_language(&entry).map(|(code, name)| {
+                        crate::i18n::preload_user_language(&code);
+                        let langs = crate::i18n::user_languages().0;
+                        (code, name, langs)
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.lang_installing = None;
+                match res {
+                    Ok((code, _name, langs)) => {
+                        this.installed_lang_codes.insert(code.clone());
+                        this.langs = langs;
+                        let mut g = General::get(cx);
+                        g.language = code;
+                        set_general(g, cx);
+                    }
+                    Err(e) => this.lang_catalog_error = Some(crate::i18n::say(&e).into()),
                 }
                 cx.notify();
             });
@@ -1274,6 +1488,248 @@ impl SettingsView {
             )
     }
 
+    /// Collapsible online icon pack catalog panel under Scale & icon pack.
+    fn render_icon_catalog(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (muted, border, fg, danger) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.foreground,
+            theme.danger,
+        );
+        let loading = self.icon_catalog_loading;
+        let err = self.icon_catalog_error.clone();
+        let installing = self.icon_installing.clone();
+        let mut panel = v_flex()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child(tr("Каталог иконок сообщества")),
+                    )
+                    .child(
+                        Button::new("icon-catalog-refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::RefreshCw)
+                            .disabled(loading)
+                            .label(if loading { tr("Загрузка…") } else { tr("Обновить") })
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_icon_catalog(cx))),
+                    ),
+            )
+            .when_some(err, |box_d, e| {
+                box_d.child(div().text_xs().text_color(danger).child(e))
+            })
+            .when(self.icon_catalog.is_empty() && !loading && self.icon_catalog_error.is_none(), |box_d| {
+                box_d.child(div().text_xs().text_color(muted).child(tr("Наборов иконок не найдено")))
+            });
+        if !self.icon_catalog.is_empty() {
+            let mut list = v_flex().gap_1();
+            for item in self.icon_catalog.clone() {
+                let folder = format!("catalog-{}", item.id);
+                let is_installed = self.icon_packs.iter().any(|p| p == &folder);
+                let busy = installing.as_deref() == Some(item.id.as_str());
+                let count_text = item.count.map(|n| trf("Иконок: {}", &[&n]));
+                let item_clone = item.clone();
+                let row = h_flex()
+                    .id(ElementId::Name(format!("icon-cat-row-{}", item.id).into()))
+                    .gap_2()
+                    .items_center()
+                    .py_1()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate()
+                                            .child(item.name.clone()),
+                                    )
+                                    .when_some(count_text, |h, c| {
+                                        h.child(div().text_xs().text_color(muted).child(c))
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(muted).truncate().child(item.author.clone())),
+                    )
+                    .child(
+                        Button::new(ElementId::Name(format!("icon-cat-install-{}", item.id).into()))
+                            .xsmall()
+                            .when(!is_installed, |b| b.primary())
+                            .when(is_installed, |b| b.ghost())
+                            .disabled(busy)
+                            .label(if busy {
+                                tr("Установка…")
+                            } else if is_installed {
+                                tr("Переустановить")
+                            } else {
+                                tr("Установить")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.install_catalog_icon_pack(item_clone.clone(), cx);
+                            })),
+                    );
+                list = list.child(row);
+            }
+            panel = panel.child(list);
+        }
+        panel
+    }
+
+    /// Collapsible online language catalog panel for General -> Language.
+    fn render_language_catalog_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (muted, border, fg, danger) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.foreground,
+            theme.danger,
+        );
+        let mut body = v_flex().gap_2().child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    Button::new("lang-catalog-toggle")
+                        .small()
+                        .icon(Lucide::Globe)
+                        .selected(self.lang_catalog_open)
+                        .label(tr("Каталог языков"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.lang_catalog_open = !this.lang_catalog_open;
+                            if this.lang_catalog_open && this.lang_catalog.is_empty() {
+                                this.refresh_lang_catalog(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(div().text_xs().text_color(muted).child(tr(
+                    "Языковые пакеты сообщества из kitsuneorg/folderfox-languages",
+                ))),
+        );
+        if self.lang_catalog_open {
+            let loading = self.lang_catalog_loading;
+            let err = self.lang_catalog_error.clone();
+            let installing = self.lang_installing.clone();
+            let mut panel = v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .child(tr("Каталог языков сообщества")),
+                        )
+                        .child(
+                            Button::new("lang-catalog-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(Lucide::RefreshCw)
+                                .disabled(loading)
+                                .label(if loading { tr("Загрузка…") } else { tr("Обновить") })
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh_lang_catalog(cx))),
+                        ),
+                )
+                .when_some(err, |box_d, e| {
+                    box_d.child(div().text_xs().text_color(danger).child(e))
+                })
+                .when(self.lang_catalog.is_empty() && !loading && self.lang_catalog_error.is_none(), |box_d| {
+                    box_d.child(div().text_xs().text_color(muted).child(tr("Языков не найдено")))
+                });
+            if !self.lang_catalog.is_empty() {
+                let mut list = v_flex().gap_1();
+                for item in self.lang_catalog.clone() {
+                    let is_installed = self.installed_lang_codes.contains(&item.code);
+                    let busy = installing.as_deref() == Some(item.code.as_str());
+                    let coverage = item.coverage.map(|c| trf("Переведено: {}%", &[&c]));
+                    let item_clone = item.clone();
+                    let row = h_flex()
+                        .id(ElementId::Name(format!("lang-cat-row-{}", item.code).into()))
+                        .gap_2()
+                        .items_center()
+                        .py_1()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .truncate()
+                                                .child(format!("{} ({})", item.name, item.code)),
+                                        )
+                                        .when_some(coverage, |h, c| {
+                                            h.child(div().text_xs().text_color(muted).child(c))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(item.author.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(format!("lang-cat-install-{}", item.code).into()))
+                                .xsmall()
+                                .when(!is_installed, |b| b.primary())
+                                .when(is_installed, |b| b.ghost())
+                                .disabled(busy)
+                                .label(if busy {
+                                    tr("Установка…")
+                                } else if is_installed {
+                                    tr("Обновить")
+                                } else {
+                                    tr("Установить")
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.install_catalog_language(item_clone.clone(), cx);
+                                })),
+                        );
+                    list = list.child(row);
+                }
+                panel = panel.child(list);
+            }
+            body = body.child(panel);
+        }
+        self.settings_card("Каталог языков", body, cx)
+    }
+
     fn render_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = cx.try_global::<Appearance>().cloned().unwrap_or_default();
         let theme = cx.theme();
@@ -1366,15 +1822,19 @@ impl SettingsView {
                     Some(c) => vec![c[0], c[1], c[2], c[5]].into_iter().map(crate::themes::color).collect(),
                     None => Vec::new(),
                 };
+                let tip_name = name.clone();
                 row = row.child(
                     v_flex()
                         .id(("palette", i))
-                        .w(crate::ui::s(104.))
+                        .w(crate::ui::s(136.))
                         .rounded_md()
                         .overflow_hidden()
                         .border_2()
                         .border_color(if on { primary } else { border })
                         .cursor_pointer()
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip_name.clone()).build(window, cx)
+                        })
                         .child(
                             h_flex()
                                 .h(crate::ui::s(26.))
@@ -1637,10 +2097,29 @@ impl SettingsView {
                         cx.notify();
                     })),
             )
+            .child(
+                Button::new("icon-catalog-toggle")
+                    .small()
+                    .icon(Lucide::Globe)
+                    .selected(self.icon_catalog_open)
+                    .label(tr("Каталог иконок"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.icon_catalog_open = !this.icon_catalog_open;
+                        if this.icon_catalog_open && this.icon_catalog.is_empty() {
+                            this.refresh_icon_catalog(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    })),
+            )
             ;
             (list, preview)
         };
-        let icon_packs = v_flex().gap_2().child(icon_packs).child(preview);
+        let mut icon_section = v_flex().gap_2().child(icon_packs).child(preview);
+        if self.icon_catalog_open {
+            icon_section = icon_section.child(self.render_icon_catalog(cx));
+        }
+        let icon_packs = icon_section;
 
         let theme_files = self.render_theme_files(dark, cx).into_any_element();
         let glass_body = self.render_glass(&current, window, cx);
@@ -2360,6 +2839,7 @@ impl SettingsView {
             "fast-recycle" => |g| &mut g.fast_recycle,
             "disk-queue" => |g| &mut g.disk_queue_enabled,
             "auto-update" => |g| &mut g.auto_update,
+            "show-whats-new" => |g| &mut g.show_whats_new,
             "feat-clouds" => |g| &mut g.ui.feat_clouds,
             _ => return None,
         })
@@ -2666,6 +3146,18 @@ impl SettingsView {
                 },
                 cx,
             ))
+            .child(self.toggle_row(
+                "show-whats-new",
+                general.show_whats_new,
+                "Показывать «Что нового» после обновления",
+                None,
+                |_, cx| {
+                    let mut g = General::get(cx);
+                    g.show_whats_new = !g.show_whats_new;
+                    set_general(g, cx);
+                },
+                cx,
+            ))
             .child(
                 div().w(crate::ui::s(340.)).child(Input::new(&self.mirror_input).small()),
             )
@@ -2694,7 +3186,7 @@ impl SettingsView {
             .child(self.settings_card("Файловый менеджер по умолчанию", fm_body, cx))
             .child(self.settings_card("Диагностика", tools_body, cx))
             .child(self.related(
-                &[(Page::Menu, "своё или системное меню"), (Page::About, "версия и отчёт о проблеме")],
+                &[(Page::Workspace, "своё или системное меню"), (Page::About, "версия и отчёт о проблеме")],
                 cx,
             ))
     }

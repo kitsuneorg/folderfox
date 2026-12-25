@@ -32,6 +32,7 @@ pub fn demo(sink: Sink, names: &[&str]) -> Result<(), String> {
 
 pub const DEMO_FILES: [&str; 5] = ["folderfox.exe", "folderfox-look.exe", "folderfox-preview-worker.exe", "folderfox_dialog.dll", "README.md"];
 
+#[cfg(any(windows, test))]
 fn is_folderfox_dialog_dll(path: &str) -> bool {
     path.to_ascii_lowercase().contains("folderfox_dialog.dll")
 }

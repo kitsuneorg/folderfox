@@ -1,6 +1,6 @@
 [package]
 name = "folderfox-dialog"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 description = "FolderFox as Windows Open/Save File Dialog: per-user HKCU COM server DLL"

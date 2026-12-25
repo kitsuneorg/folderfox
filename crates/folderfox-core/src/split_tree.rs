@@ -241,4 +241,94 @@ mod tests {
         let json = serde_json::to_string(&tree).unwrap();
         assert_eq!(serde_json::from_str::<SplitNode>(&json).unwrap(), tree);
     }
+
+    #[test]
+    fn split_at_depth_limit_leaves_tree_unchanged() {
+        let mut tree = SplitNode::single(1);
+        let mut id = 1;
+        while tree.split_pane(id, id + 1, SplitAxis::Horizontal) {
+            id += 1;
+        }
+        let snapshot = tree.clone();
+        assert!(!tree.split_pane(id, id + 1, SplitAxis::Vertical));
+        assert!(!tree.split_pane_at(id, id + 1, SplitAxis::Vertical, true));
+        assert_eq!(tree, snapshot);
+
+        let mut small = SplitNode::single(1);
+        assert!(!small.split_pane_at(1, 1, SplitAxis::Horizontal, true));
+        assert_eq!(small, SplitNode::single(1));
+    }
+
+    #[test]
+    fn closing_a_nested_leaf_keeps_its_sibling_subtree() {
+        let mut tree = SplitNode::from_dual(1, Some(2));
+        assert!(tree.split_pane(2, 3, SplitAxis::Vertical));
+        assert!(tree.split_pane(3, 4, SplitAxis::Horizontal));
+        let snapshot = tree.clone();
+        assert!(!tree.close_pane(99));
+        assert_eq!(tree, snapshot);
+
+        assert!(tree.close_pane(4));
+        assert_eq!(ids(&tree), vec![1, 2, 3]);
+        assert_eq!(tree.move_focus(3, FocusDir::Right), 1);
+        assert!(tree.close_pane(3));
+        assert_eq!(ids(&tree), vec![1, 2]);
+        assert!(tree.close_pane(2));
+        assert_eq!(tree, SplitNode::single(1));
+        assert!(!tree.close_pane(1));
+    }
+
+    #[test]
+    fn clamp_ratios_fixes_nan_and_out_of_range_nested_splits() {
+        let mut tree = SplitNode::single(1);
+        assert!(tree.split_pane(1, 2, SplitAxis::Horizontal));
+        assert!(tree.split_pane(2, 3, SplitAxis::Vertical));
+        assert!(tree.split_pane(3, 4, SplitAxis::Horizontal));
+        if let SplitNode::Split { ratio, second, .. } = &mut tree {
+            *ratio = 1.5;
+            if let SplitNode::Split { ratio: middle, second: right, .. } = second.as_mut() {
+                *middle = f32::NAN;
+                if let SplitNode::Split { ratio: inner, .. } = right.as_mut() {
+                    *inner = -0.2;
+                }
+            }
+        }
+        tree.clamp_ratios();
+        let SplitNode::Split { ratio, second, .. } = &tree else { unreachable!() };
+        assert_eq!(*ratio, MAX_PANE_RATIO);
+        let SplitNode::Split { ratio: middle, second: right, .. } = second.as_ref() else { unreachable!() };
+        assert_eq!(*middle, 0.5);
+        let SplitNode::Split { ratio: inner, .. } = right.as_ref() else { unreachable!() };
+        assert_eq!(*inner, MIN_PANE_RATIO);
+    }
+
+    #[test]
+    fn columns_count_max_for_mixed_nested_rows() {
+        let mut tree = SplitNode::from_dual(1, Some(2));
+        assert!(tree.split_pane(1, 3, SplitAxis::Vertical));
+        assert_eq!(tree.columns(), 2);
+        assert!(tree.split_pane(2, 4, SplitAxis::Vertical));
+        assert_eq!(tree.columns(), 2);
+        assert!(tree.split_pane(4, 5, SplitAxis::Horizontal));
+        assert_eq!(tree.columns(), 3);
+        assert_eq!(ids(&tree), vec![1, 3, 2, 4, 5]);
+        assert_eq!(tree.first_id(), 1);
+    }
+
+    #[test]
+    fn focus_cycles_through_every_direction_and_recovers_unknown_id() {
+        let tree = SplitNode::from_dual(1, Some(2));
+        assert_eq!(tree.move_focus(1, FocusDir::Right), 2);
+        assert_eq!(tree.move_focus(1, FocusDir::Down), 2);
+        assert_eq!(tree.move_focus(2, FocusDir::Right), 1);
+        assert_eq!(tree.move_focus(2, FocusDir::Down), 1);
+        assert_eq!(tree.move_focus(1, FocusDir::Left), 2);
+        assert_eq!(tree.move_focus(1, FocusDir::Up), 2);
+        assert_eq!(tree.move_focus(2, FocusDir::Left), 1);
+        assert_eq!(tree.move_focus(2, FocusDir::Up), 1);
+        assert_eq!(tree.move_focus(99, FocusDir::Left), 1);
+        assert_eq!(tree.move_focus(99, FocusDir::Right), 1);
+        assert_eq!(SplitNode::single(7).move_focus(7, FocusDir::Right), 7);
+        assert_eq!(SplitNode::single(7).move_focus(8, FocusDir::Left), 7);
+    }
 }

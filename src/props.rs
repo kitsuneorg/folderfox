@@ -37,8 +37,10 @@ struct Facts {
     file_bytes: u64,
     index: Option<IndexInfo>,
     single_file: Option<(PathBuf, u64)>,
-    /// Windows: the single file carries a Mark-of-the-Web `Zone.Identifier`.
-    has_motw: bool,
+    /// Windows: selected regular files carrying a Mark-of-the-Web `Zone.Identifier`.
+    motw_paths: Vec<PathBuf>,
+    /// Some selected files were beyond the MOTW probe/list limit.
+    motw_truncated: bool,
 }
 
 pub struct Props {
@@ -169,29 +171,24 @@ impl Props {
         cx.notify();
     }
 
-    fn unblock_motw(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.unblock_running {
+    fn unblock_motw(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unblock_running || paths.is_empty() {
             return;
         }
         self.unblock_running = true;
         cx.notify();
         let facts = self.facts.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let stream = ads_path(&path);
-            let res = cx.background_spawn(async move { std::fs::remove_file(stream) }).await;
+            let (done, err) = cx.background_spawn(async move { unblock_motw_paths(&paths) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.unblock_running = false;
-                match res {
-                    Ok(()) => {
-                        if let Some(f) = facts.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                            f.has_motw = false;
-                        }
-                        window.push_notification(tr("Файл разблокирован"), cx);
-                    }
-                    Err(e) => window.push_notification(
-                        trf("Не удалось разблокировать файл: {}", &[&crate::i18n::say(&e.to_string())]),
-                        cx,
-                    ),
+                if !done.is_empty()
+                    && let Some(f) = facts.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                {
+                    f.motw_paths.retain(|p| !done.contains(p));
+                }
+                if let Some(message) = unblock_notice(done.len(), err.as_deref()) {
+                    window.push_notification(message, cx);
                 }
                 cx.notify();
             });
@@ -259,13 +256,15 @@ impl Render for Props {
         let mut list = v_flex().gap_1();
         let mut index_info = None;
         let mut single_file = None;
-        let mut has_motw = false;
+        let mut motw_paths: Vec<PathBuf> = Vec::new();
+        let mut motw_truncated = false;
         match facts.as_ref() {
             None => list = list.child(div().text_sm().text_color(muted).child(tr("Читается…"))),
             Some(f) => {
                 index_info = f.index.clone();
                 single_file = f.single_file.clone();
-                has_motw = f.has_motw;
+                motw_paths = f.motw_paths.clone();
+                motw_truncated = f.motw_truncated;
                 // The size goes after the name, type and location rows.
                 let (head, tail) = f.rows.split_at(f.rows.len().min(3));
                 for (label, value) in head.iter().cloned().chain(self.size_rows(f)).chain(tail.iter().cloned()) {
@@ -282,19 +281,48 @@ impl Render for Props {
         drop(facts);
 
         let index_row = index_info.map(|info| index_controls(info, muted, cx));
-        let motw_row = has_motw.then(|| {
-            let path = self.paths[0].clone();
+        let motw_row = (!motw_paths.is_empty() || motw_truncated).then(|| {
+            let paths = motw_paths;
             let busy = self.unblock_running;
+            let truncated = motw_truncated;
+            if paths.is_empty() {
+                return h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(trf("Проверены первые {} файлов", &[&MAX_MOTW_CHECK])),
+                    )
+                    .into_any_element();
+            }
+            let label: String = if paths.len() > 1 {
+                trf("Файлов из интернета (Mark of the Web): {}", &[&paths.len()])
+            } else {
+                tr("Файл получен из интернета (Mark of the Web)").to_string()
+            };
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(div().flex_1().min_w_0().text_sm().child(tr("Файл получен из интернета (Mark of the Web)")))
+                .child(div().flex_1().min_w_0().text_sm().child(label))
+                .when(truncated, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(trf("Проверены первые {} файлов", &[&MAX_MOTW_CHECK])),
+                    )
+                })
                 .child(
                     Button::new("props-unblock")
                         .small()
                         .disabled(busy)
                         .label(tr("Разблокировать"))
-                        .on_click(cx.listener(move |this, _, window, cx| this.unblock_motw(path.clone(), window, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| this.unblock_motw(paths.clone(), window, cx))),
                 )
                 .into_any_element()
         });
@@ -516,9 +544,59 @@ fn ads_path(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// At most this many selected files are probed for MOTW streams.
+const MAX_MOTW_CHECK: usize = 256;
+/// At most this many MOTW-carrying files are offered for bulk unblock.
+const MAX_MOTW_FILES: usize = 256;
+
+/// Removes the `Zone.Identifier` stream of every path with `remove`; returns
+/// the paths that were unblocked and the first error, if any.
+fn unblock_paths(
+    paths: &[PathBuf],
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> (Vec<PathBuf>, Option<String>) {
+    let mut done = Vec::new();
+    let mut first_err = None;
+    for path in paths {
+        match remove(&ads_path(path)) {
+            Ok(()) => done.push(path.clone()),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+    (done, first_err)
+}
+
+fn unblock_motw_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, Option<String>) {
+    unblock_paths(paths, |p| std::fs::remove_file(p))
+}
+
+/// The notice after unblocking: both the count that worked and the first error.
+fn unblock_notice(done: usize, err: Option<&str>) -> Option<String> {
+    match err {
+        Some(e) if done == 0 => {
+            Some(trf("Не удалось разблокировать файл: {}", &[&crate::i18n::say(e)]))
+        }
+        Some(e) => Some(trf(
+            "Разблокировано файлов: {}. Ошибка: {}",
+            &[&done, &crate::i18n::say(e)],
+        )),
+        None if done == 1 => Some(tr("Файл разблокирован").to_string()),
+        None if done > 0 => Some(trf("Разблокировано файлов: {}", &[&done])),
+        None => None,
+    }
+}
+
 /// Rows of facts about `paths` (stat, link target, owner...), in display order.
 fn read_facts(paths: &[PathBuf]) -> Facts {
     let mut f = Facts::default();
+    let mut motw_checked = 0usize;
+    if paths.len() > MAX_MOTW_CHECK {
+        f.motw_truncated = true;
+    }
     for p in paths {
         // Use symlink_metadata so directory symlinks are not walked or double-counted.
         match std::fs::symlink_metadata(p) {
@@ -529,6 +607,19 @@ fn read_facts(paths: &[PathBuf]) -> Facts {
             Ok(m) => {
                 f.files = f.files.saturating_add(1);
                 f.file_bytes = f.file_bytes.saturating_add(m.len());
+                if m.is_file() {
+                    if motw_checked >= MAX_MOTW_CHECK || f.motw_paths.len() >= MAX_MOTW_FILES {
+                        f.motw_truncated = true;
+                    } else {
+                        motw_checked += 1;
+                        if folderfox_archive::read_motw(p).is_some() {
+                            f.motw_paths.push(p.clone());
+                            if f.motw_paths.len() >= MAX_MOTW_FILES {
+                                f.motw_truncated = true;
+                            }
+                        }
+                    }
+                }
             }
             Err(_) => {}
         }
@@ -541,7 +632,6 @@ fn read_facts(paths: &[PathBuf]) -> Facts {
         let is_dir = meta.as_ref().is_ok_and(|m| m.is_dir());
         if !is_dir && !is_link && meta.as_ref().is_ok_and(|m| m.is_file()) {
             f.single_file = Some((p.clone(), meta.as_ref().map_or(0, |m| m.len())));
-            f.has_motw = folderfox_archive::read_motw(p).is_some();
         }
         if !is_link && is_dir {
             f.index = Some(read_index_info(p));
@@ -802,6 +892,26 @@ mod tests {
     }
 
     #[test]
+    fn bulk_unblock_removes_motw_streams_and_reports_first_error() {
+        let dir = std::env::temp_dir().join(format!("folderfox-props-motw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let stream = super::ads_path(&a);
+        std::fs::write(&stream, b"[ZoneTransfer]\nZoneId=3\n").unwrap();
+        let (done, err) = super::unblock_paths(&[a.clone(), b.clone()], |p| std::fs::remove_file(p));
+        assert_eq!(done, vec![a.clone()]);
+        assert!(err.is_some(), "missing stream on b must be reported");
+        assert!(!stream.exists());
+        let (done2, err2) = super::unblock_paths(&[a.clone()], |p| std::fs::remove_file(p));
+        assert!(done2.is_empty() && err2.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reads_facts_of_files_and_folders() {
         let dir = std::env::temp_dir().join(format!("folderfox-props-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -812,6 +922,36 @@ mod tests {
         let f = read_facts(&[dir.join("a.txt")]);
         let name = tr("Имя").to_string();
         assert!(f.rows.iter().any(|(l, v)| *l == name && v == "a.txt"), "{:?}", f.rows);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_unblock_reports_count_and_first_error() {
+        let notice = super::unblock_notice(2, Some("access denied")).unwrap();
+        assert!(
+            notice.contains('2') && notice.contains("access denied") && (notice.contains("Ошибка") || notice.contains("Error")),
+            "{notice}"
+        );
+        assert!(super::unblock_notice(1, None).is_some());
+        assert!(super::unblock_notice(0, Some("e")).is_some());
+        assert!(super::unblock_notice(0, None).is_none());
+    }
+
+    #[test]
+    fn motw_truncation_flag_for_many_paths() {
+        let dir = std::env::temp_dir().join(format!("folderfox-props-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let limit = super::MAX_MOTW_CHECK;
+        let paths: Vec<_> = (0..=limit)
+            .map(|i| {
+                let p = dir.join(format!("f{i}.bin"));
+                std::fs::write(&p, b"x").unwrap();
+                p
+            })
+            .collect();
+        assert!(!read_facts(&paths[..limit]).motw_truncated);
+        assert!(read_facts(&paths).motw_truncated);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

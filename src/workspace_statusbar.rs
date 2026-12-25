@@ -55,9 +55,16 @@ impl Render for StatusBarView {
                 && tab.active().read(cx).selection_count() > 0
             {
                 let key = keymap::shortcut("CopyOrRefresh", cx);
-                let dest = other.read(cx).path.clone();
-                if !key.is_empty() && !fs::is_home(&dest) && !crate::gvfs::is_uri(&dest) {
-                    text = format!("{text} · {}", trf("{} — копировать в «{}»", &[&key, &fs::display_name(&dest)]));
+                let other_pane = other.read(cx);
+                let src_has_rows = tab.active().read(cx).caps().has(crate::location::LocationCaps::ROWS);
+                if !key.is_empty()
+                    && src_has_rows
+                    && crate::location::can_receive_transfer(other_pane.location())
+                {
+                    text = format!(
+                        "{text} · {}",
+                        trf("{} — копировать в «{}»", &[&key, &fs::display_name(&other_pane.path)])
+                    );
                 }
             }
             text

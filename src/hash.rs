@@ -177,6 +177,10 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Computes MD5, SHA-256, SHA-384, SHA-512 and CRC32 for `path` in one streaming pass.
 pub fn compute_file_hashes(path: &Path, cancel: &AtomicBool, progress: &AtomicU64) -> Result<FileHashes, String> {
+    #[cfg(windows)]
+    if folderfox_win::syncroots::is_placeholder_path(path) {
+        return Err(crate::i18n::tr("Файл хранится только в облаке: сначала загрузите его на диск").to_string());
+    }
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut md5 = md5::Md5::new();
     let mut sha = Sha256::new();

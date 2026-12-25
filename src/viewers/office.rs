@@ -2,6 +2,7 @@
 //! text with `zip` + `quick-xml`. No styling, no layout: just the content.
 
 use crate::i18n::tr;
+use folderfox_preview_protocol::{SheetAlign, SheetData};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -708,9 +709,66 @@ fn odf(z: &mut Zip, kind: &OdfKind) -> Result<Odf, String> {
 
 // ------------------------------------------------------------------ entry
 
+fn proto_sheet(data: SheetData) -> Sheet {
+    let rows: Vec<Vec<String>> = data
+        .rows
+        .iter()
+        .map(|r| r.iter().map(|c| c.text.clone()).collect())
+        .collect();
+    let styles: Vec<Vec<CellStyle>> = data
+        .rows
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|c| CellStyle {
+                    bold: c.bold,
+                    italic: c.italic,
+                    color: c.color,
+                    fill: c.fill,
+                    align: match c.align {
+                        SheetAlign::Auto => Align::Auto,
+                        SheetAlign::Left => Align::Left,
+                        SheetAlign::Center => Align::Center,
+                        SheetAlign::Right => Align::Right,
+                    },
+                    number: c.number,
+                })
+                .collect()
+        })
+        .collect();
+    Sheet { name: data.name, rows, styles, widths: data.widths }
+}
+
 pub fn load(path: &Path, ext: &str) -> Result<(Doc, Info), String> {
-    let mut z = ZipReader::open(path).map_err(|_| tr("Файл повреждён или это не документ Office").to_string())?;
     let ext = ext.to_ascii_lowercase();
+    if matches!(ext.as_str(), "xlsx" | "xlsm" | "ods" | "xls") {
+        match crate::preview_client::read_sheet(
+            path,
+            &ext,
+            crate::i18n::language() == 0,
+            crate::preview_client::active_render_generation(),
+        ) {
+            Ok(result) => {
+                let mut info = Info::new();
+                info.push((tr("Листов").into(), result.total_sheets.to_string()));
+                for (label, value) in [
+                    (tr("Заголовок"), result.meta.title),
+                    (tr("Автор"), result.meta.author),
+                    (tr("Изменил"), result.meta.modified_by),
+                    (tr("Изменён"), result.meta.modified),
+                ] {
+                    if let Some(v) = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                        info.push((label.into(), v));
+                    }
+                }
+                let sheets = result.sheets.into_iter().map(proto_sheet).collect();
+                return Ok((Doc::Sheets(sheets), info));
+            }
+            Err(crate::preview_client::WorkerError::Unavailable) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let mut z = ZipReader::open(path).map_err(|_| tr("Файл повреждён или это не документ Office").to_string())?;
     let mut info = Info::new();
     let doc = match ext.as_str() {
         "docx" | "docm" | "dotx" => {

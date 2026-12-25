@@ -768,6 +768,17 @@ pub fn parse_uri(uri: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Drops cached tokens and idle pooled connections for `p` (after edit or disconnect).
+pub fn evict_account(p: &CloudProfile) {
+    match p.kind {
+        CloudKind::Immich => immich::evict(p),
+        CloudKind::Cloudreve => cloudreve::evict(p),
+        CloudKind::Sftp => sftp::evict(p),
+        CloudKind::Ftp => ftp::evict(p),
+        CloudKind::Nextcloud | CloudKind::WebDav | CloudKind::S3 => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,7 +926,7 @@ mod tests {
                 Some(self.0)
             }
         }
-        let data = vec![1u8; 100];
+        let data = [1u8; 100];
         assert_eq!(copy_with(&mut &data[..], &mut Vec::new(), &Limited(100)), Ok(100));
         assert_eq!(copy_with(&mut &data[..], &mut Vec::new(), &Limited(99)), Err(TOO_LARGE.to_string()));
         // A huge body is abandoned right after limit + 1 bytes are read.
@@ -940,5 +951,54 @@ mod tests {
         assert_eq!(u, "cloud://immich-home/Albums/Trip 2026");
         assert_eq!(parse_uri(&u), Some(("immich-home", "Albums/Trip 2026")));
         assert_eq!(parse_uri("cloud://nc/"), Some(("nc", "")));
+    }
+
+    #[test]
+    fn uri_and_scheme_edge_cases() {
+        assert_eq!(make_uri("p", ""), "cloud://p/");
+        assert_eq!(make_uri("p", "///"), "cloud://p/");
+        assert_eq!(make_uri("p", "/a//b/"), "cloud://p/a//b");
+        assert_eq!(parse_uri("cloud://p/a//b"), Some(("p", "a//b")));
+        assert_eq!(parse_uri("cloud://p"), Some(("p", "")));
+        assert_eq!(parse_uri("cloud://p///a//"), Some(("p", "a")));
+        assert_eq!(parse_uri("cloud://"), None);
+        assert_eq!(parse_uri("cloud:///a"), None);
+        assert_eq!(parse_uri("http://p/a"), None);
+        assert_eq!(parse_uri("cloud://p/a?x=1"), Some(("p", "a?x=1")));
+
+        assert_eq!(pct_encode(""), "");
+        assert_eq!(pct_encode("A-z_~.!"), "A-z_~.%21");
+        assert_eq!(pct_encode("é"), "%C3%A9");
+        assert_eq!(with_scheme("  https://Example.com/// "), "https://Example.com");
+        assert_eq!(with_scheme("user@10.0.0.1:80"), "http://user@10.0.0.1:80");
+        assert_eq!(with_scheme("nas.local."), "http://nas.local.");
+        assert_eq!(with_scheme("  cloud.example.com  "), "https://cloud.example.com");
+    }
+
+    #[test]
+    fn rfc3339_http_date_and_split_edges() {
+        assert_eq!(parse_rfc3339("2024-05-01t12:34:56z"), Some(1714566896));
+        assert_eq!(parse_rfc3339("2024-05-01 12:34:56"), Some(1714566896));
+        assert_eq!(parse_rfc3339("2024-05-01T12:34:56+02:00"), Some(1714559696));
+        assert_eq!(parse_rfc3339("2024-05-01T12:34:56-01:30"), Some(1714572296));
+        assert_eq!(parse_rfc3339("2024-05-01T12:34"), Some(1714566840));
+        for bad in ["", "2024-05-01", "2024-05-01T", "2024-13-01T00:00:00Z", "2024-05-32T00:00:00Z", "garbage"] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_http_date("Wed, 01 May 2024 12:34:56 GMT"), Some(1714566896));
+        assert_eq!(parse_http_date("01 may 2024 12:34:56 GMT"), Some(1714566896));
+        assert_eq!(parse_http_date("wed, 01 May 2024 12:34:56 +0000"), Some(1714566896));
+        for bad in ["", ",", "01 May 2024", "01 Foo 2024 12:34:56 GMT", "01 May 2024 notatime GMT"] {
+            assert_eq!(parse_http_date(bad), None, "{bad:?}");
+        }
+        assert_eq!(split_rel("///"), ("", ""));
+        assert_eq!(split_rel("/a/b/"), ("a", "b"));
+        assert_eq!(split_rel("a//b"), ("a/", "b"));
+        assert!(looks_missing("404 NOT FOUND") && looks_missing("no such file"));
+        assert!(!looks_missing(""));
+        assert!(is_unsupported(UNSUPPORTED) && !is_unsupported("other"));
+        assert!(can_prune_empty_dir(CloudKind::Ftp) && can_prune_empty_dir(CloudKind::Sftp) && can_prune_empty_dir(CloudKind::S3));
+        assert!(!can_prune_empty_dir(CloudKind::WebDav) && !can_prune_empty_dir(CloudKind::Immich));
+        assert!(!can_move_within(CloudKind::Immich) && can_move_within(CloudKind::WebDav));
     }
 }

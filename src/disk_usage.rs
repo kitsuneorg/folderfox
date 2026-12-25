@@ -312,6 +312,8 @@ pub struct DiskView {
     dup_set: Arc<HashSet<usize>>,
     children_rows: Arc<Vec<usize>>,
     filter_gen: u64,
+    #[cfg(test)]
+    rescan_count: usize,
     _filter_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -322,6 +324,8 @@ impl DiskView {
         let mut view = Self {
             pane,
             focus,
+            #[cfg(test)]
+            rescan_count: 0,
             dir: None,
             tree: None,
             at: 0,
@@ -587,8 +591,17 @@ impl DiskView {
         self.start(tree.root.clone(), Some((tree, Changed::Folders(mine))), cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_rescan_count(&self) -> usize {
+        self.rescan_count
+    }
+
     /// F5: reads the folder on screen again with everything inside.
     pub fn rescan(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.rescan_count = self.rescan_count.wrapping_add(1);
+        }
         if matches!(self.tab, Tab::Cleanup(_)) {
             if self.dir.is_some() {
                 self.reload_category(cx);
@@ -2375,6 +2388,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn pages_and_folders() {
         let dir = if cfg!(windows) { r"C:\Users\me" } else { "/home/me" };
         let p = page(Path::new(dir));

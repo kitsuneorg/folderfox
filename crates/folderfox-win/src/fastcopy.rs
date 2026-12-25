@@ -180,6 +180,21 @@ fn probe_drive(letter: char) -> Drive {
     }
 }
 
+/// True when `path` lives on a rotational (HDD) volume.
+pub fn is_rotational_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(c) | Prefix::VerbatimDisk(c) => {
+                let letter = char::from(c.to_ascii_uppercase());
+                matches!(probe_drive(letter), Drive::Hdd)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn batch_workers(jobs: &[CopyJob]) -> usize {
     use std::path::{Component, Prefix};
     // Cache per batch so remapped drives are detected on the next transfer.

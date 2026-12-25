@@ -60,7 +60,20 @@ fn split(path: &Path) -> Option<(String, String)> {
     Some((scheme.to_ascii_lowercase(), rest.trim_start_matches('/').to_string()))
 }
 
+/// A GVfs network/virtual scheme URI (`smb://`, `sftp://`, `network:///`, etc.),
+/// excluding FolderFox's dedicated locations (`trash:///`, `recent:///`,
+/// `disk:///`, `downloads:///`, `git:///`). Works identically on every OS so
+/// [`crate::location::Location::parse`] stays platform-consistent.
+pub fn is_scheme_uri(path: &Path) -> bool {
+    split(path).is_some_and(|(s, _)| {
+        s != "trash"
+            && s != "recent"
+            && (MOUNTED.contains(&s.as_str()) || BROWSED.contains(&s.as_str()))
+    })
+}
+
 /// A GVfs URI rather than a file system path.
+#[allow(clippy::disallowed_methods)]
 pub fn is_uri(path: &Path) -> bool {
     // The Recycle Bin is a virtual folder on every system.
     crate::trash::is_trash(path)
@@ -73,6 +86,7 @@ pub fn is_uri(path: &Path) -> bool {
 
 /// Listed with `gio list` rather than mounted: browse-only schemes and an
 /// SMB server without a share (its list of shares).
+#[allow(clippy::disallowed_methods)]
 pub fn is_browsed(path: &Path) -> bool {
     if crate::disk_usage::is_page(path)
         || crate::downloads_ui::is_page(path)
@@ -376,6 +390,7 @@ mod imp {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

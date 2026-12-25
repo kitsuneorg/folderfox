@@ -1117,4 +1117,61 @@ mod tests {
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn path_encoding_and_server_normalization_edges() {
+        assert_eq!(encode_key("a b/ф+1/%?#.txt"), "a%20b/%D1%84%2B1/%25%3F%23.txt");
+        assert_eq!(encode_key(""), "");
+        assert_eq!(encode_key("///"), "///");
+        assert_eq!(decode(""), "");
+        assert_eq!(decode("a%20b+1.txt"), "a b 1.txt");
+        assert_eq!(decode("%"), "%");
+        assert_eq!(decode("%2"), "%2");
+        assert_eq!(decode("%zz"), "%zz");
+        assert_eq!(decode("%FF"), "�");
+        assert_eq!(decode("%2f"), "/");
+
+        let s = server(&account("https://S3.Example.com:443/photos//2026/", "/a//b/")).unwrap();
+        assert_eq!((s.origin.as_str(), s.host.as_str(), s.base.as_str()), ("https://s3.example.com", "s3.example.com", "photos/2026/a/b"));
+        let s = server(&account("http://MinIO.Local:80", "")).unwrap();
+        assert_eq!((s.origin.as_str(), s.base.as_str()), ("http://minio.local", ""));
+        assert!(server(&account("https://user@host", "")).is_err());
+        assert!(server(&account("", "")).is_err());
+        assert_eq!(locate(&s, ""), (String::new(), String::new()));
+        assert_eq!(locate(&s, "///"), (String::new(), String::new()));
+        let s = server(&account("https://s3.example.com/", "")).unwrap();
+        assert_eq!(locate(&s, "/a/b/"), ("a".into(), "b".into()));
+        assert_eq!(region_of("s3.us-gov-west-1.amazonaws.com"), "us-gov-west-1");
+        assert_eq!(region_of("storage.yandexcloud.net"), "ru-central1");
+        assert_eq!(region_of("minio.internal"), "us-east-1");
+        assert_eq!(join("/a/", "b"), "a/b");
+        assert_eq!(join("", "b"), "b");
+    }
+
+    #[test]
+    fn listing_parser_and_name_edges() {
+        let xml = "<L><EncodingType>url</EncodingType><Contents>\
+            <Key>a%2Fb%20c+%D1%84</Key><Size>not-a-number</Size>\
+            <LastModified>bad</LastModified><ETag></ETag></Contents>\
+            <CommonPrefixes><Prefix>a%2F</Prefix></CommonPrefixes></L>";
+        let page = parse_page(xml, true).unwrap();
+        assert_eq!(page.objects, [Object { key: "a/b c ф".into(), size: 0, size_parsed: false, modified: None, etag: None }]);
+        assert_eq!(page.prefixes, ["a/"]);
+        let empty = parse_page("<L></L>", false).unwrap();
+        assert_eq!(empty, Page::default());
+        assert!(parse_page("<L><Contents><Key>broken", false).is_err());
+
+        for bad in ["", ".", "..", "a/b"] {
+            assert!(bad_name(bad), "{bad:?}");
+        }
+        assert!(!bad_name("a b?#.txt") && !bad_name("файл.txt") && !bad_name("a\\b"));
+        let p = account("https://s3.example.com/test", "");
+        assert!(target(&p, "", "").is_err());
+        assert!(target(&p, "", "..").is_err());
+        assert!(target(&p, "", "a/b").is_err());
+        assert_eq!(target(&p, "dir", "a b.txt").unwrap(), ("test".into(), "dir/a b.txt".into()));
+        let root = account("https://s3.example.com", "");
+        assert_eq!(target(&root, "", "x").unwrap_err(), UNSUPPORTED);
+        assert!(target(&root, "", "").is_err());
+    }
 }

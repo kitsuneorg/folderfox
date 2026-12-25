@@ -144,9 +144,9 @@ fn main() {
                     }
                     "clear-index" => {
                         let cfg = st.cfg.read().unwrap().clone();
+                        let index_path = cfg.index_path();
                         let mut store = st.store.write().unwrap();
-                        store.clear();
-                        let _ = fs::remove_file(cfg.index_path());
+                        let _ = store.clear_disk(&index_path);
                         send(&FromPlugin::Say {
                             text: cfg.t("Semantic index cleared.", "Индекс умного поиска очищен.").into(),
                         });
@@ -171,7 +171,15 @@ fn main() {
     });
 
     if let Some(st) = state {
-        st.runtime.lock().unwrap().stop();
+        for ctl in st.jobs.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            ctl.cancelled.store(true, Ordering::Relaxed);
+        }
+        st.runtime.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        let index_path = st.cfg.read().unwrap_or_else(|e| e.into_inner()).index_path();
+        let mut store = st.store.write().unwrap_or_else(|e| e.into_inner());
+        if store.has_wal() {
+            let _ = store.compact(&index_path);
+        }
     }
 }
 
@@ -340,23 +348,40 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
             }
         }
 
-        // Prune deleted files under these roots.
+        // Prune deleted files under these roots and compact if anything was removed.
+        let index_path = cfg.index_path();
+        let mut save_res: Result<(), String> = Ok(());
         {
             let mut store = st.store.write().unwrap();
+            let mut pruned = false;
             for root in &targets {
-                store.prune_missing_under(root);
+                if store.prune_missing_under(root) {
+                    pruned = true;
+                }
+            }
+            if pruned {
+                if let Err(e) = store.compact(&index_path) {
+                    save_res = Err(e);
+                }
             }
         }
 
         let total = files.len() as u64;
         let mut indexed = 0u64;
-        let mut last_save = Instant::now();
 
         for (i, (path, size, mtime)) in files.iter().enumerate() {
+            if save_res.is_err() {
+                break;
+            }
             if let Err(e) = ctl.wait_if_paused() {
-                let _ = st.store.read().unwrap().save(&cfg.index_path());
                 finish_job(&st, &job_id, &title, &dest, &ctl, Err(e));
                 return;
+            }
+            // Skip Windows online-only cloud placeholders BEFORE `needs_index` / upsert
+            // so we neither trigger cloud recall nor record empty chunks that would
+            // permanently prevent indexing after the user downloads the file locally.
+            if extract::is_cloud_placeholder_path(path) {
+                continue;
             }
             let done = (i + 1) as u64;
             if !st.store.read().unwrap().needs_index(path, *size, *mtime) {
@@ -375,7 +400,8 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                     .and_then(|e| e.to_str())
                     .and_then(|e| extract::classify_extension(&e.to_ascii_lowercase()))
                     .unwrap_or("text");
-                st.store.write().unwrap().upsert_file(
+                if let Err(e) = st.store.write().unwrap().upsert_file_wal(
+                    &index_path,
                     IndexedFile {
                         path: path.clone(),
                         size: *size,
@@ -383,17 +409,15 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                         kind: kind.to_string(),
                     },
                     Vec::new(),
-                );
-                if last_save.elapsed() >= Duration::from_secs(15) {
-                    let _ = st.store.read().unwrap().save(&cfg.index_path());
-                    last_save = Instant::now();
+                ) {
+                    save_res = Err(e);
+                    break;
                 }
                 continue;
             };
             let mut embedded_chunks = Vec::new();
             for item in extracted.items {
                 if let Err(e) = ctl.wait_if_paused() {
-                    let _ = st.store.read().unwrap().save(&cfg.index_path());
                     finish_job(&st, &job_id, &title, &dest, &ctl, Err(e));
                     return;
                 }
@@ -415,7 +439,8 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                 }
             }
             if !embedded_chunks.is_empty() {
-                st.store.write().unwrap().upsert_file(
+                if let Err(e) = st.store.write().unwrap().upsert_file_wal(
+                    &index_path,
                     IndexedFile {
                         path: path.clone(),
                         size: *size,
@@ -423,16 +448,14 @@ fn spawn_index(st: Arc<State>, targets: Vec<PathBuf>) {
                         kind: extracted.kind.to_string(),
                     },
                     embedded_chunks,
-                );
-                indexed += 1;
-                if last_save.elapsed() >= Duration::from_secs(15) {
-                    let _ = st.store.read().unwrap().save(&cfg.index_path());
-                    last_save = Instant::now();
+                ) {
+                    save_res = Err(e);
+                    break;
                 }
+                indexed += 1;
             }
         }
 
-        let save_res = st.store.read().unwrap().save(&cfg.index_path());
         if let Ok(()) = &save_res {
             let total_files = st.store.read().unwrap().file_count();
             send(&FromPlugin::Say {

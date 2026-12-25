@@ -29,6 +29,7 @@ mod collections_ui;
 mod archive_dialog;
 mod askpass;
 mod columns;
+mod commands;
 mod folder_sizes;
 mod convert_craft;
 mod convert_photo_ui;
@@ -64,16 +65,19 @@ mod hash;
 mod history;
 mod i18n;
 mod icon_fd;
+mod icon_store;
 mod icon_theme;
 mod icons;
 mod index;
 mod index_changes;
 mod instance;
 mod keymap;
+mod lang_store;
 #[cfg(target_os = "linux")]
 mod linux_ext;
 mod linux_vault;
 mod localsend_ui;
+mod location;
 mod look;
 mod menu;
 mod mft_build;
@@ -111,6 +115,7 @@ mod settings_file;
 mod shelf;
 mod sysaccent;
 mod wsl;
+mod workspace_tools;
 mod convert;
 mod convert_radial_ui;
 mod disk_cleanup;
@@ -358,6 +363,11 @@ fn main() {
                     folderfox_win::memory::trim_working_set();
                     #[cfg(target_os = "linux")]
                     linux_ext::trim_memory();
+                    // Idle preview worker processes hold dozens of MB; let them
+                    // exit cleanly off the UI thread and respawn on demand.
+                    let _ = std::thread::Builder::new()
+                        .name("folderfox-worker-stop".into())
+                        .spawn(preview_client::shutdown_all);
                     return;
                 }
                 // Do not silently abort active transfers: keep the process alive

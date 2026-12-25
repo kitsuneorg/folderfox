@@ -37,6 +37,7 @@ pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, ArchiveError> {
             path: f.name.clone(),
             is_dir: f.is_directory,
             size: f.size,
+            compressed_size: None,
             modified: filetime_to_system(u64::from(f.last_modified_date)),
             encrypted: !f.is_directory && a.is_file_encrypted(i),
         })
@@ -337,5 +338,72 @@ mod tests {
         .unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_and_corrupt_sevenz_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("empty.7z", &b""[..]),
+            ("garbage.7z", b"not a 7z archive"),
+            ("signature.7z", b"7z\xbc\xaf\x27\x1c\x00\x04"),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            assert!(list(&p).is_err(), "{name}: list must fail");
+            let mut called = false;
+            let res = for_each_entry(&p, None, |_, _, _| {
+                called = true;
+                Ok(())
+            });
+            assert!(res.is_err(), "{name}: extraction must fail");
+            assert!(!called, "{name}: no entry should be delivered");
+        }
+        let src = dir.path().join("f.txt");
+        std::fs::write(&src, vec![b'x'; 4096]).unwrap();
+        let good = dir.path().join("good.7z");
+        create_observed(
+            &good,
+            &[(src, "f.txt".to_string())],
+            Packing { level: 1, dict: None, password: None },
+            &crate::NoObserver,
+        )
+        .unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        for (i, cut) in [bytes.len() / 2, bytes.len() - 1].into_iter().enumerate() {
+            let p = dir.path().join(format!("cut{i}.7z"));
+            std::fs::write(&p, &bytes[..cut]).unwrap();
+            assert!(list(&p).is_err(), "cut {cut}: list must fail");
+            assert!(for_each_entry(&p, None, |_, _, _| Ok(())).is_err(), "cut {cut}: extraction must fail");
+        }
+    }
+
+    #[test]
+    fn streaming_extraction_obeys_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("big.bin");
+        std::fs::write(&src, vec![b'a'; 200_000]).unwrap();
+        let arc = dir.path().join("big.7z");
+        create_observed(
+            &arc,
+            &[(src, "big.bin".to_string())],
+            Packing { level: 0, dict: None, password: None },
+            &crate::NoObserver,
+        )
+        .unwrap();
+        let run = |limit: u64| -> Result<Vec<u8>, ArchiveError> {
+            let used = std::sync::atomic::AtomicU64::new(0);
+            let mut out = Vec::new();
+            for_each_entry(&arc, None, |_, is_dir, r| {
+                if !is_dir {
+                    crate::copy_observed_limited(r, &mut out, &used, limit, "limit", &crate::NoObserver)?;
+                }
+                Ok(())
+            })?;
+            Ok(out)
+        };
+        assert_eq!(run(200_000).unwrap().len(), 200_000);
+        let err = run(100_000).unwrap_err();
+        assert!(matches!(err, ArchiveError::LimitExceeded(ref m) if m == "limit"), "{err}");
     }
 }

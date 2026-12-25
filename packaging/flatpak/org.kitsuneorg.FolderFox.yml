@@ -1,0 +1,79 @@
+# Flatpak manifest for FolderFox.
+#
+# The application ID is io.github.kitsuneorg.FolderFox, matching
+# packaging/folderfox.appdata.xml. Use this app-id consistently when building
+# and submitting (Flathub expects the manifest to be named
+# io.github.kitsuneorg.FolderFox.yml as well).
+app-id: io.github.kitsuneorg.FolderFox
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: folderfox
+
+finish-args:
+  # Display: X11 fallback and native Wayland, plus shared memory and GPU.
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  # File manager: browse, mount, and transfer files on the host.
+  - --filesystem=host
+  - --filesystem=/media
+  - --filesystem=/mnt
+  - --filesystem=/run/media
+  - --filesystem=xdg-run/gvfs
+  - --filesystem=xdg-run/gvfsd
+  # Network: S3, SFTP, FTP/FTPS, WebDAV, Immich, Cloudreve, LocalSend.
+  - --share=network
+  # Desktop integration and optional system services.
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.FileManager1
+  - --talk-name=org.gtk.vfs.*
+  - --system-talk-name=org.freedesktop.UDisks2
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/folderfox/cargo
+    CARGO_NET_OFFLINE: 'true'
+
+modules:
+  # Main workspace: builds folderfox and folderfox-look from the root Cargo.lock.
+  - name: folderfox
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --locked --offline -p folderfox
+      - install -Dm755 target/release/folderfox /app/bin/folderfox
+      - install -Dm755 target/release/folderfox-look /app/bin/folderfox-look
+      - install -Dm644 packaging/folderfox.desktop /app/share/applications/io.github.kitsuneorg.FolderFox.desktop
+      - install -Dm644 packaging/folderfox.png /app/share/icons/hicolor/256x256/apps/folderfox.png
+      - install -Dm644 packaging/folderfox.png /app/share/icons/hicolor/256x256/apps/io.github.kitsuneorg.FolderFox.png
+      - install -Dm644 packaging/folderfox.appdata.xml /app/share/metainfo/io.github.kitsuneorg.FolderFox.appdata.xml
+    sources:
+      - type: git
+        url: https://github.com/kitsuneorg/folderfox.git
+        tag: v0.8.0
+        commit: 6f859a72975a318a5e10c5628b7cb5393617184d
+      - cargo-sources-root.json
+
+  # Separate standalone workspace with its own Cargo.lock; uses its own build
+  # directory/CARGO_HOME so both generated cargo/config files stay independent.
+  - name: folderfox-preview-worker
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/folderfox-preview-worker/cargo
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo build --release --locked --offline --manifest-path crates/folderfox-preview-worker/Cargo.toml --target-dir target
+      - install -Dm755 target/release/folderfox-preview-worker /app/bin/folderfox-preview-worker
+    sources:
+      - type: git
+        url: https://github.com/kitsuneorg/folderfox.git
+        tag: v0.8.0
+        commit: 6f859a72975a318a5e10c5628b7cb5393617184d
+      - cargo-sources-worker.json

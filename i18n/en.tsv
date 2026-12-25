@@ -2751,3 +2751,119 @@ glTF ссылается на файл вне своей папки: {}	The glTF 
 Адрес	Address
 Логин	Username
 Выбрано: {} · {}	Selected: {} · {}
+Файл хранится только в облаке: сначала загрузите его на диск	This file is online-only in the cloud: download it to disk first
+Ничего не выделено	Nothing selected
+Эти элементы нельзя перенести	These items cannot be transferred
+Git-панель не принимает файлы	The Git panel does not accept files
+Анализ диска не принимает файлы	Disk Usage does not accept files
+Страница загрузок не принимает файлы	Downloads page does not accept files
+В «Недавние» нельзя перенести файлы	Cannot transfer files into Recent
+Архив только для чтения: добавлять можно в zip и tar	Archive is read-only: only zip and tar accept additions
+Нельзя копировать или перемещать папку в саму себя	Cannot copy or move a folder into itself
+Облако не поддерживает загрузку сюда	This cloud does not support uploading here
+В корзину можно удалить только локальные файлы	Only local files can be moved to the Recycle Bin
+Здесь нельзя создать папку	Cannot create a folder here
+Сравнение работает только для папок и списков файлов	Comparison only works on folders and file lists
+● активно	● active
+Модуль отключён в настройках	Module is disabled in Settings
+Только в списке файлов	Only available in file list
+Только для обычных папок	Only for local folders
+Нужны две панели	Requires dual pane
+Выберите два файла	Select two files
+Сюда нельзя вставить файлы	Cannot paste files here
+Уже на верхнем уровне	Already at top level
+Вторая панель не принимает файлы	Other pane does not accept files
+Сравнение работает только для папок	Comparison only works on folders
+В корзине нельзя переименовать	Cannot rename items in Recycle Bin
+Открыта одна панель	Only one pane is open
+Стартовую страницу нельзя закрепить	Cannot pin the Start page
+Нет локальной папки для терминала	No local folder for terminal
+Вкладка загрузок отключена	Downloads tab is disabled
+Восстановить расположение интерфейса	Reset UI layout
+Расположение интерфейса восстановлено	UI layout restored
+Файлы и поиск	Files & search
+Расширения	Extensions
+Обзор файлов	File browsing
+Фото и документы	Photos & documents
+Показывать вкладку «Загрузки» (история загрузок записывается в фоне всегда).	Show the Downloads tab (download history is always recorded in the background).
+видеоплеер и конвертация через ffmpeg	video player and conversion via ffmpeg
+Добавьте облако выше — оно появится в боковой панели и на Главной и откроется как обычный диск.	Add a cloud account above — it will appear in the sidebar and on Home and open like a local drive.
+В этом окне нечего отменять	Nothing to undo in this window
+В этом окне нечего повторять	Nothing to redo in this window
+использует дополнительные возможности	uses additional capabilities
+Это заявленные возможности плагина — операционная система их не ограничивает.	These are declared plugin capabilities and are not enforced by the operating system.
+Неизвестно	Unknown
+Шестнадцатеричный просмотр (Hex)	Hex view
+Назад к списку	Back to list
+Карбон светлая	Carbon Light
+Из архива нельзя удалить в корзину	Cannot move archive entries to the Recycle Bin
+В корзине используйте «Восстановить»	Use Restore in the Recycle Bin
+Показывать отдельную вкладку со списком и историей загрузок плагинов.	Show a dedicated tab with the list and history of plugin downloads.
+Записывать историю загрузок	Record download history
+Сохранять историю и ссылки завершённых загрузок плагинов в фоне, даже если вкладка «Загрузки» скрыта.	Keep history and links of completed plugin downloads in the background even when the Downloads tab is hidden.
+ссылка набора иконок вне официального каталога	icon pack URL is outside the official catalog
+недопустимый идентификатор набора иконок	invalid icon pack ID
+не удалось открыть архив набора иконок: {}	could not open icon pack archive: {}
+в архиве слишком много файлов	archive has too many files
+архив содержит символическую ссылку	archive contains a symbolic link
+небезопасный путь в архиве: {}	unsafe path in archive: {}
+недопустимый файл в архиве набора иконок: {}	invalid file in icon pack archive: {}
+файл повторяется в архиве: {}	duplicate file in archive: {}
+в архиве слишком много данных	archive contains too much data
+в наборе иконок нет файлов иконок	icon pack contains no icon files
+не удалось прочитать файл архива: {}	could not read archive file: {}
+не удалось создать папку набора иконок: {}	could not create icon pack folder: {}
+не удалось установить набор иконок: {}	could not install icon pack: {}
+не удалось записать файл набора иконок: {}	could not write icon pack file: {}
+ссылка языка вне официального каталога	language URL is outside the official catalog
+некорректный файл языка: {}	invalid language file: {}
+в файле языка нет переводов	language file has no translations
+Каталог иконок	Icon catalog
+Каталог иконок сообщества	Community icon catalog
+Наборов иконок не найдено	No icon packs found
+Иконок: {}	Icons: {}
+Каталог языков	Language catalog
+Каталог языков сообщества	Community language catalog
+Языковые пакеты сообщества из kitsuneorg/folderfox-languages	Community language packs from kitsuneorg/folderfox-languages
+Языков не найдено	No languages found
+Переведено: {}%	Translated: {}%
+декодер AV1 недоступен	av1 decoder unavailable
+Файлов из интернета (Mark of the Web): {}	Files from the Internet (Mark of the Web): {}
+Разблокировано файлов: {}	Files unblocked: {}
+Проверены первые {} файлов	Checked the first {} files
+Разблокировано файлов: {}. Ошибка: {}	Files unblocked: {}. Error: {}
+Смотреть	Watch
+Показывать «Что нового» после обновления	Show "What's new" after an update
+Что нового в FolderFox	What's new in FolderFox
+Открывать папки в FolderFox?	Open folders in FolderFox?
+Если нажать «Да», FolderFox станет программой по умолчанию для папок. Это можно в любой момент изменить в «Настройки → Система».	Clicking "Yes" makes FolderFox the default program for folders. You can change this anytime in Settings → System.
+Не сейчас	Not now
+Да, сделать основным	Yes, make default
+тег:	tag:
+архив содержит повторяющиеся имена файлов	archive contains duplicate file names
+папка набора иконок уже существует и не создана каталогом	icon pack folder already exists and was not created by the catalog
+локальный файл языка изменён пользователем и не перезаписан	local language file was modified by the user and was not overwritten
+Облако	Cloud
+В облаке	Online-only
+На устройстве	Available locally
+Всегда на устройстве	Always on this device
+Всегда хранить на устройстве	Always keep on this device
+Освободить место	Free up space
+Не удалось изменить облачное состояние: {}	Could not change cloud sync state: {}
+Закреплено на устройстве: {}	Pinned to this device: {}
+Запрошено освобождение места: {}	Requested to free up space: {}
+Назад	Back
+Поиск по содержимому…	Search file contents…
+Фильтр по тегам (tag:важное)…	Filter by tags (tag:important)…
+Семантический поиск…	Semantic search…
+Авто	Auto
+Имя	Name
+Содержимое	Content
+Теги	Tags
+Семантика	Semantic
+текст:	text:
+Оставьте пустым, чтобы не менять	Leave blank to keep unchanged
+Подключение успешно	Connection succeeded
+Проверить соединение	Test connection
+Добавьте облако или FTP ниже — оно появится в боковой панели и на Главной и откроется как обычный диск.	Add a cloud or FTP account below — it will appear in the sidebar and on Home and open like a regular drive.
+Добавьте облако ниже — оно появится в боковой панели и на Главной и откроется как обычный диск.	Add a cloud account below — it will appear in the sidebar and on Home and open like a regular drive.

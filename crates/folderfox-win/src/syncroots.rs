@@ -6,6 +6,7 @@
 //! (no WinRT or package identity required).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
@@ -16,10 +17,66 @@ use windows::core::{PCWSTR, PWSTR};
 use crate::localized::{expand_env, resolve_indirect};
 use crate::wide::{from_wide, wide};
 
-// Windows Cloud Files placeholder attributes.
+// Windows Cloud Files placeholder & pin attributes.
 pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
 pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+pub const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+pub const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
 pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// Sync state of an item inside a Windows Cloud Files sync root (OneDrive, etc.),
+/// decoded purely from Win32 file attributes without triggering cloud recall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudSyncState {
+    /// Not a cloud placeholder or pinned sync file.
+    Local,
+    /// Online-only stub: opening data would download from the cloud.
+    OnlineOnly,
+    /// Hydrated locally on disk (may be freed by Storage Sense).
+    AvailableLocally,
+    /// Explicitly pinned ("Always keep on this device").
+    AlwaysKeepOnDevice,
+}
+
+/// True when `reparse_tag` (`WIN32_FIND_DATAW.dwReserved0` when
+/// `FILE_ATTRIBUTE_REPARSE_POINT` is set) is a Windows Cloud Files placeholder
+/// tag (`IO_REPARSE_TAG_CLOUD`..`IO_REPARSE_TAG_CLOUD_F`, `0x9000_001A`..`0x9000_F01A`).
+pub fn is_cloud_reparse_tag(reparse_tag: u32) -> bool {
+    (reparse_tag & 0xF000_0FFF) == 0x9000_001A
+}
+
+/// Classifies `win32_attrs` (and optional reparse tag + sync-root membership)
+/// into [`CloudSyncState`] without triggering cloud recall.
+///
+/// Per Microsoft's Files On-Demand semantics, `FILE_ATTRIBUTE_UNPINNED` is NOT
+/// "Available locally" (it marks items eligible for dehydration / online-only);
+/// a hydrated file inside a Cloud Files sync root without `OFFLINE`/`RECALL_*`
+/// and without `PINNED` is `AvailableLocally`.
+pub fn cloud_sync_state_in_root(win32_attrs: u32, reparse_tag: u32, in_sync_root: bool) -> CloudSyncState {
+    const ATTR_REPARSE: u32 = 0x0000_0400;
+    if is_cloud_placeholder(win32_attrs) {
+        CloudSyncState::OnlineOnly
+    } else if win32_attrs & FILE_ATTRIBUTE_PINNED != 0 {
+        CloudSyncState::AlwaysKeepOnDevice
+    } else if (win32_attrs & ATTR_REPARSE != 0 && is_cloud_reparse_tag(reparse_tag)) || in_sync_root {
+        CloudSyncState::AvailableLocally
+    } else {
+        CloudSyncState::Local
+    }
+}
+
+/// Classifies `win32_attrs` into [`CloudSyncState`] without triggering recall.
+pub fn cloud_sync_state(win32_attrs: u32) -> CloudSyncState {
+    cloud_sync_state_in_root(win32_attrs, 0, false)
+}
+
+/// Inspects [`CloudSyncState`] via `symlink_metadata` (never triggers recall).
+pub fn cloud_sync_state_path(path: &Path) -> CloudSyncState {
+    use std::os::windows::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path)
+        .map(|m| cloud_sync_state(m.file_attributes()))
+        .unwrap_or(CloudSyncState::Local)
+}
 
 /// True when reading file contents would trigger an unwanted cloud download
 /// (OneDrive / Proton Drive / iCloud / Dropbox online-only placeholder).
@@ -38,11 +95,163 @@ pub fn is_placeholder_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+// Windows Cloud Files API (`CfSetPinState`) pin state and flag values.
+pub const CF_PIN_STATE_UNSPECIFIED: u32 = 0;
+pub const CF_PIN_STATE_PINNED: u32 = 1;
+pub const CF_PIN_STATE_UNPINNED: u32 = 2;
+pub const CF_SET_PIN_FLAG_NONE: u32 = 0;
+pub const CF_SET_PIN_FLAG_RECURSE: u32 = 1;
+
+/// Pin state requested from the Cloud Files API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinState {
+    Unspecified,
+    Pinned,
+    Unpinned,
+}
+
+/// Maps [`PinState`] to its `CF_PIN_STATE` value.
+pub fn pin_state_code(state: PinState) -> u32 {
+    match state {
+        PinState::Unspecified => CF_PIN_STATE_UNSPECIFIED,
+        PinState::Pinned => CF_PIN_STATE_PINNED,
+        PinState::Unpinned => CF_PIN_STATE_UNPINNED,
+    }
+}
+
+/// `CF_SET_PIN_FLAGS` for [`set_pin_state`]; only directories can recurse.
+pub fn set_pin_flags(is_dir: bool, recurse: bool) -> u32 {
+    if is_dir && recurse { CF_SET_PIN_FLAG_RECURSE } else { CF_SET_PIN_FLAG_NONE }
+}
+
+fn normalize_sync_path(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    while s.len() > 1 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+/// True when `path` is one of the `roots` or lies inside one of them.
+/// Case-insensitive with a path-component boundary (`C:\OneDrive2` is not
+/// inside `C:\OneDrive`).
+pub fn is_path_in_sync_roots(path: &Path, roots: &[SyncRoot]) -> bool {
+    let p = normalize_sync_path(path);
+    roots.iter().any(|r| {
+        let root = normalize_sync_path(&r.path);
+        if root.is_empty() {
+            return false;
+        }
+        p == root || p.strip_prefix(&root).is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+type CfSetPinStateFn =
+    unsafe extern "system" fn(windows::Win32::Foundation::HANDLE, u32, u32, *mut *mut core::ffi::c_void) -> i32;
+
+fn cf_set_pin_state_fn() -> Option<CfSetPinStateFn> {
+    static FN: OnceLock<Option<CfSetPinStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows::core::{s, w};
+        // Restrict to System32 so portable builds in Downloads cannot load a
+        // rogue `cldapi.dll` placed next to the executable.
+        let module = LoadLibraryExW(w!("cldapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let proc = GetProcAddress(module, s!("CfSetPinState"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, CfSetPinStateFn>(proc))
+    })
+}
+
+/// Sets the Cloud Files pin state of `path` ("Always keep on this device" /
+/// "Free up space") without following symlinks or triggering cloud recall.
+pub fn set_pin_state(path: &Path, state: PinState, recurse: bool) -> std::io::Result<()> {
+    use crate::wide::long_path;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    };
+
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to change the pin state of a symlink",
+        ));
+    }
+    let is_dir = meta.is_dir();
+    let Some(cf_set_pin_state) = cf_set_pin_state_fn() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Cloud Files API (cldapi.dll) is unavailable",
+        ));
+    };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    let wide = long_path(path);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (FILE_READ_DATA | READ_CONTROL).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+    }
+    .map(HandleGuard)
+    .map_err(|e| std::io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32))?;
+
+    let hr = unsafe {
+        cf_set_pin_state(
+            handle.0,
+            pin_state_code(state),
+            set_pin_flags(is_dir, recurse),
+            std::ptr::null_mut(),
+        )
+    };
+    if hr < 0 {
+        return Err(std::io::Error::from_raw_os_error(hr));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncRoot {
     pub name: String,
     pub path: PathBuf,
     pub provider: String,
+}
+
+/// Cached Cloud Files sync roots registered under `SyncRootManager` (60 s TTL).
+/// Deliberately excludes non-CFAPI pinned Explorer namespace folders so right-click
+/// context menus never hit the registry on every click or offer `CfSetPinState`
+/// where Cloud Files is not registered.
+pub fn discover_cfapi_roots_cached() -> Vec<SyncRoot> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Vec<SyncRoot>)>> = OnceLock::new();
+    const TTL: Duration = Duration::from_secs(60);
+    let cell = CACHE.get_or_init(|| Mutex::new((None, Vec::new())));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0.is_none_or(|at| at.elapsed() >= TTL) {
+        guard.1 = list_sync_root_manager();
+        guard.0 = Some(Instant::now());
+    }
+    guard.1.clone()
 }
 
 /// Discovers all cloud sync folders registered for this Windows account.
@@ -292,10 +501,54 @@ fn reg_get_u32(key: HKEY, val: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
+    fn root(path: &str) -> SyncRoot {
+        SyncRoot { name: "OneDrive".into(), path: PathBuf::from(path), provider: "OneDrive".into() }
+    }
+
     #[test]
     fn placeholder_flag_detection() {
         assert!(is_cloud_placeholder(FILE_ATTRIBUTE_OFFLINE));
         assert!(is_cloud_placeholder(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS));
         assert!(!is_cloud_placeholder(0x20)); // ARCHIVE
+    }
+
+    #[test]
+    fn cloud_sync_state_attributes() {
+        assert_eq!(cloud_sync_state(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS), CloudSyncState::OnlineOnly);
+        assert_eq!(cloud_sync_state(FILE_ATTRIBUTE_RECALL_ON_OPEN), CloudSyncState::OnlineOnly);
+        assert_eq!(cloud_sync_state(FILE_ATTRIBUTE_PINNED), CloudSyncState::AlwaysKeepOnDevice);
+        assert_eq!(cloud_sync_state(FILE_ATTRIBUTE_UNPINNED), CloudSyncState::Local);
+        assert_eq!(
+            cloud_sync_state_in_root(0x400, 0x9000_001A, false),
+            CloudSyncState::AvailableLocally
+        );
+        assert_eq!(cloud_sync_state_in_root(0x20, 0, true), CloudSyncState::AvailableLocally);
+        assert_eq!(cloud_sync_state(0x20), CloudSyncState::Local);
+    }
+
+    #[test]
+    fn pin_state_codes_and_flags() {
+        assert_eq!(pin_state_code(PinState::Unspecified), CF_PIN_STATE_UNSPECIFIED);
+        assert_eq!(pin_state_code(PinState::Pinned), CF_PIN_STATE_PINNED);
+        assert_eq!(pin_state_code(PinState::Unpinned), CF_PIN_STATE_UNPINNED);
+        assert_eq!(set_pin_flags(true, false), CF_SET_PIN_FLAG_NONE);
+        assert_eq!(set_pin_flags(false, false), CF_SET_PIN_FLAG_NONE);
+        assert_eq!(set_pin_flags(true, true), CF_SET_PIN_FLAG_RECURSE);
+        assert_eq!(set_pin_flags(false, true), CF_SET_PIN_FLAG_NONE);
+    }
+
+    #[test]
+    fn path_in_sync_root_boundary() {
+        let roots = vec![root(r"C:\Users\me\OneDrive")];
+        assert!(is_path_in_sync_roots(Path::new(r"C:\Users\me\OneDrive"), &roots));
+        assert!(is_path_in_sync_roots(Path::new(r"c:\users\ME\onedrive\Documents\a.txt"), &roots));
+        assert!(is_path_in_sync_roots(Path::new(r"C:\Users\me\OneDrive\"), &roots));
+        assert!(!is_path_in_sync_roots(Path::new(r"C:\Users\me\OneDrive2\a.txt"), &roots));
+        assert!(!is_path_in_sync_roots(Path::new(r"C:\Users\me\OneDrive.bak"), &roots));
+        assert!(!is_path_in_sync_roots(Path::new(r"C:\Other"), &roots));
+        assert!(!is_path_in_sync_roots(Path::new(r"C:\Users\me\OneDrive"), &[]));
+        let drive = vec![root(r"C:\")];
+        assert!(is_path_in_sync_roots(Path::new(r"C:\anything"), &drive));
+        assert!(is_path_in_sync_roots(Path::new(r"C:\"), &drive));
     }
 }

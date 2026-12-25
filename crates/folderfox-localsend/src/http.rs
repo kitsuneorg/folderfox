@@ -63,6 +63,7 @@ struct ServerState {
 }
 
 /// Starts the LocalSend HTTPS server on `port` (or falls back to an OS-assigned port).
+#[allow(clippy::too_many_arguments)]
 pub fn start_server(
     mut me: DeviceInfo,
     identity: Identity,

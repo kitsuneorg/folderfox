@@ -34,6 +34,7 @@ pub fn list(arc: &Path, comp: Comp) -> Result<Vec<ArchiveItem>, String> {
             path,
             is_dir: et.is_dir(),
             size: e.size(),
+            compressed_size: None,
             modified: h.mtime().ok().map(|t| UNIX_EPOCH + Duration::from_secs(t)),
             encrypted: false,
         });
@@ -998,6 +999,123 @@ mod tests {
         .unwrap();
         assert_eq!(got, vec![("a.txt".into(), b"frame-one".to_vec()), ("b.txt".into(), b"frame-two".to_vec())]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_and_corrupt_tar_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = write_tar_bytes(&[("a.txt", b"hello world"), ("b.txt", b"second entry")]).unwrap();
+        // Cutting through the second entry's body leaves the archive incomplete.
+        for (i, cut) in [600usize, 1024 + 600].into_iter().enumerate() {
+            let p = dir.path().join(format!("cut{i}.tar"));
+            std::fs::write(&p, &good[..cut]).unwrap();
+            assert!(list(&p, Comp::Plain).is_err(), "cut {cut}: list must fail");
+            assert!(
+                extract_entries(&p, Comp::Plain, dir.path(), &|_| true, &crate::NoObserver, |_, _, _| Ok(None)).is_err(),
+                "cut {cut}: extraction must fail"
+            );
+        }
+        let garbage = dir.path().join("garbage.tar");
+        std::fs::write(&garbage, b"this is definitely not a tar archive").unwrap();
+        assert!(list(&garbage, Comp::Plain).is_err());
+        assert!(
+            extract_entries(&garbage, Comp::Plain, dir.path(), &|_| true, &crate::NoObserver, |_, _, _| Ok(None))
+                .is_err()
+        );
+        // A truncated compressed stream must fail even if its header is intact.
+        let gz = crate::streams::compress_bytes(&good, Comp::Gz, 1).unwrap();
+        let bad_gz = dir.path().join("cut.tar.gz");
+        std::fs::write(&bad_gz, &gz[..gz.len() / 2]).unwrap();
+        assert!(list(&bad_gz, Comp::Gz).is_err());
+    }
+
+    #[test]
+    fn symlinks_never_escape_or_get_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = dir.path().join("sym.tar");
+        {
+            let mut b = tar::Builder::new(std::fs::File::create(&arc).unwrap());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(2);
+            h.set_mode(0o644);
+            b.append_data(&mut h, "ok.txt", &b"ok"[..]).unwrap();
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "link", "../../outside.txt").unwrap();
+            b.into_inner().unwrap();
+        }
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let outside = dir.path().join("outside.txt");
+        let warnings = Warnings::default();
+        let report = extract_entries(&arc, Comp::Plain, &dest, &|_| true, &warnings, |path, is_dir, data| {
+            let Some(rel) = crate::safe_rel(path) else { return Ok(None) };
+            let target = dest.join(rel);
+            if is_dir {
+                std::fs::create_dir_all(&target)?;
+                return Ok(None);
+            }
+            let (mut f, actual) = crate::create_new_unique(&target)?;
+            io::copy(data, &mut f)?;
+            Ok(Some(actual))
+        })
+        .unwrap();
+        assert_eq!((report.extracted, report.skipped), (1, 1));
+        assert!(std::fs::symlink_metadata(dest.join("link")).is_err());
+        assert!(!outside.exists());
+        assert_eq!(std::fs::read(dest.join("ok.txt")).unwrap(), b"ok");
+        let got = warnings.0.lock().unwrap();
+        assert!(got.iter().any(|w| w.starts_with("link: ")), "{got:?}");
+    }
+
+    #[test]
+    fn traversal_tar_entries_are_skipped_or_confined() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = dir.path().join("trav.tar");
+        // tar::Builder refuses `..` in names, so build with placeholders and
+        // patch the raw headers (keeping their checksums valid).
+        let entries: [(&str, &[u8]); 3] =
+            [("../evil.txt", &b"evil"[..]), ("/etc/passwd", b"passwd"), ("ok.txt", b"ok")];
+        let mut bytes = {
+            let mut b = tar::Builder::new(Vec::new());
+            for (_, body) in entries {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(body.len() as u64);
+                h.set_mode(0o644);
+                b.append_data(&mut h, "placeholder", body).unwrap();
+            }
+            b.into_inner().unwrap()
+        };
+        let mut off = 0usize;
+        for (name, body) in entries {
+            bytes[off..off + 100].fill(0);
+            bytes[off..off + name.len()].copy_from_slice(name.as_bytes());
+            bytes[off + 148..off + 156].copy_from_slice(b"        ");
+            let sum: u32 = bytes[off..off + 512].iter().map(|&b| u32::from(b)).sum();
+            let checksum = format!("{sum:06o}\0 ");
+            bytes[off + 148..off + 156].copy_from_slice(checksum.as_bytes());
+            off += 512 + body.len().div_ceil(512) * 512;
+        }
+        std::fs::write(&arc, bytes).unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let report = extract_entries(&arc, Comp::Plain, &dest, &|_| true, &crate::NoObserver, |path, _, data| {
+            let Some(rel) = crate::safe_rel(path) else { return Ok(None) };
+            let target = dest.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let (mut f, actual) = crate::create_new_unique(&target)?;
+            io::copy(data, &mut f)?;
+            Ok(Some(actual))
+        })
+        .unwrap();
+        assert!(!dir.path().join("evil.txt").exists());
+        assert_eq!(std::fs::read(dest.join("ok.txt")).unwrap(), b"ok");
+        assert_eq!(std::fs::read(dest.join("etc/passwd")).unwrap(), b"passwd");
+        assert_eq!(report.extracted, 2);
     }
 
     #[test]

@@ -38,7 +38,6 @@ pub enum ToolbarItem {
 #[serde(default)]
 pub struct ToolbarLayout {
     pub items: Vec<ToolbarItem>,
-    pub compact: bool,
 }
 
 impl Default for ToolbarLayout {
@@ -49,15 +48,9 @@ impl Default for ToolbarLayout {
                 ToolbarItem::AddressBar,
                 ToolbarItem::SearchBox,
                 ToolbarItem::Separator,
-                ToolbarItem::NewFolder,
                 ToolbarItem::DualPane,
                 ToolbarItem::Preview,
-                ToolbarItem::DiskUsage,
-                ToolbarItem::Shelf,
-                ToolbarItem::Terminal,
-                ToolbarItem::Settings,
             ],
-            compact: false,
         }
     }
 }
@@ -142,8 +135,8 @@ mod tests {
         let json = serde_json::to_string(&layout).unwrap();
         assert_eq!(serde_json::from_str::<ToolbarLayout>(&json).unwrap(), layout);
 
-        // Old files: enum variants as plain strings, no `compact` field.
-        let old = r#"{"items":["NavButtons","AddressBar","Separator","Preview"]}"#;
+        // Old files: enum variants as plain strings, unknown `compact` field ignored.
+        let old = r#"{"items":["NavButtons","AddressBar","Separator","Preview"],"compact":true}"#;
         let parsed: ToolbarLayout = serde_json::from_str(old).unwrap();
         assert_eq!(
             parsed.items,
@@ -154,7 +147,6 @@ mod tests {
                 ToolbarItem::Preview,
             ]
         );
-        assert!(!parsed.compact);
 
         // Old enum-only values still decode after adding the Custom variant.
         let one: ToolbarItem = serde_json::from_str("\"Settings\"").unwrap();
@@ -172,7 +164,6 @@ mod tests {
         };
         let with_custom = ToolbarLayout {
             items: vec![ToolbarItem::Custom(custom.clone()), ToolbarItem::NavButtons],
-            compact: true,
         };
         let json = serde_json::to_string(&with_custom).unwrap();
         let back: ToolbarLayout = serde_json::from_str(&json).unwrap();
@@ -220,7 +211,6 @@ mod tests {
         assert_eq!(layout.items.len(), before.len() - 1);
 
         // Reset restores the defaults.
-        layout.compact = true;
         layout.reset();
         assert_eq!(layout, ToolbarLayout::default());
     }

@@ -66,6 +66,11 @@ pub struct CopiedFile {
     pub sha256: Option<[u8; 32]>,
     /// Raw symlink target (`read_link`) when the copied item is a symlink.
     pub link_target: Option<PathBuf>,
+    /// `(dev, ino, ctime, ctime_nsec)` on Unix: kernel-updated on any write,
+    /// rename-over, or `utimensat` mtime spoof, protecting Undo even when
+    /// `sha256` is omitted (e.g. `FICLONE` / `copy_file_range`).
+    #[cfg(unix)]
+    pub unix_identity: Option<(u64, u64, i64, i64)>,
 }
 
 impl CopiedFile {
@@ -73,16 +78,45 @@ impl CopiedFile {
         let meta = std::fs::symlink_metadata(&path).ok();
         if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
             let link_target = std::fs::read_link(&path).ok();
-            return Self { path, len: 0, modified: None, sha256: None, link_target };
+            return Self {
+                path,
+                len: 0,
+                modified: None,
+                sha256: None,
+                link_target,
+                #[cfg(unix)]
+                unix_identity: None,
+            };
         }
         let len = meta.as_ref().map_or(0, |m| m.len());
         let modified = meta.as_ref().and_then(|m| m.modified().ok());
-        Self { path, len, modified, sha256, link_target: None }
+        #[cfg(unix)]
+        let unix_identity = meta.as_ref().map(|m| {
+            use std::os::unix::fs::MetadataExt as _;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+        });
+        Self {
+            path,
+            len,
+            modified,
+            sha256,
+            link_target: None,
+            #[cfg(unix)]
+            unix_identity,
+        }
     }
 
     #[allow(dead_code)]
     pub fn from_link(path: PathBuf, target: PathBuf) -> Self {
-        Self { path, len: 0, modified: None, sha256: None, link_target: Some(target) }
+        Self {
+            path,
+            len: 0,
+            modified: None,
+            sha256: None,
+            link_target: Some(target),
+            #[cfg(unix)]
+            unix_identity: None,
+        }
     }
 
     pub fn unchanged_on_disk(&self) -> bool {
@@ -105,6 +139,14 @@ impl CopiedFile {
         }
         if self.modified.is_some() && meta.modified().ok() != self.modified {
             return false;
+        }
+        #[cfg(unix)]
+        if let Some(expected_id) = self.unix_identity {
+            use std::os::unix::fs::MetadataExt as _;
+            let now_id = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+            if now_id != expected_id {
+                return false;
+            }
         }
         if let Some(expected) = self.sha256 {
             let Ok(mut f) = std::fs::File::open(&self.path) else {
@@ -133,26 +175,77 @@ pub struct UndoResult {
     pub affected_dirs: Vec<PathBuf>,
 }
 
+static NEXT_ENTRY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_entry_id() -> u64 {
+    NEXT_ENTRY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug)]
+struct ScopedEntry {
+    id: u64,
+    window_id: u64,
+    entry: UndoEntry,
+}
+
 #[derive(Default)]
 struct Stacks {
-    undo: Vec<UndoEntry>,
-    redo: Vec<UndoEntry>,
+    undo: Vec<ScopedEntry>,
+    redo: Vec<ScopedEntry>,
     record_gen: u64,
+    /// Per-window monotonic operation counter so activity in Window B never
+    /// suppresses Redo creation or Redo retry preservation in Window A.
+    window_gens: Option<HashMap<u64, u64>>,
+    /// Window IDs already closed/released: late-finishing background ops from a
+    /// closed window record under `0` so Ctrl+Z in a new window still sees them.
+    closed_windows: Option<std::collections::HashSet<u64>>,
     in_flight: usize,
     in_flight_replaced: Vec<PathBuf>,
+}
+
+impl Stacks {
+    fn window_gen(&self, window_id: u64) -> u64 {
+        if window_id == 0 {
+            self.record_gen
+        } else {
+            self.window_gens.as_ref().and_then(|m| m.get(&window_id).copied()).unwrap_or(0)
+        }
+    }
+
+    fn resolve_window_id(&self, window_id: u64) -> u64 {
+        if window_id != 0
+            && self.closed_windows.as_ref().is_some_and(|c| c.contains(&window_id))
+        {
+            0
+        } else {
+            window_id
+        }
+    }
+
+    fn bump_gen(&mut self, window_id: u64) {
+        self.record_gen = self.record_gen.wrapping_add(1);
+        if window_id != 0 {
+            let map = self.window_gens.get_or_insert_with(HashMap::new);
+            let slot = map.entry(window_id).or_insert(0);
+            *slot = slot.wrapping_add(1);
+        }
+    }
 }
 
 static STACKS: Mutex<Stacks> = Mutex::new(Stacks {
     undo: Vec::new(),
     redo: Vec::new(),
     record_gen: 0,
+    window_gens: None,
+    closed_windows: None,
     in_flight: 0,
     in_flight_replaced: Vec::new(),
 });
 /// Serializes actual filesystem undo/redo I/O across threads and windows without blocking `record()`.
 static APPLY_LOCK: Mutex<()> = Mutex::new(());
 
-type HistoryJob = (bool, mpsc::SyncSender<Result<UndoResult, String>>);
+/// `(is_redo, window_id (0 = any window), reply)`
+type HistoryJob = (bool, u64, mpsc::SyncSender<Result<UndoResult, String>>);
 static WORKER: OnceLock<mpsc::Sender<HistoryJob>> = OnceLock::new();
 
 fn worker_tx() -> &'static mpsc::Sender<HistoryJob> {
@@ -161,9 +254,13 @@ fn worker_tx() -> &'static mpsc::Sender<HistoryJob> {
         let _ = std::thread::Builder::new()
             .name("folderfox-history".into())
             .spawn(move || {
-                while let Ok((is_redo, reply)) = rx.recv() {
+                while let Ok((is_redo, win_id, reply)) = rx.recv() {
                     let _activity = crate::ops::acquire_activity();
-                    let res = if is_redo { redo() } else { undo() };
+                    let res = if is_redo {
+                        redo_for_window(win_id)
+                    } else {
+                        undo_for_window(win_id)
+                    };
                     let _ = reply.send(res);
                 }
             });
@@ -171,11 +268,17 @@ fn worker_tx() -> &'static mpsc::Sender<HistoryJob> {
     })
 }
 
-/// Enqueues an undo operation into the single FIFO history worker so rapid
-/// Ctrl+Z / Ctrl+Y presses never interleave or race on intermediate paths.
+/// Enqueues an undo operation for any window (tests/legacy callers).
+#[allow(dead_code)]
 pub fn dispatch_undo() -> mpsc::Receiver<Result<UndoResult, String>> {
+    dispatch_undo_for_window(0)
+}
+
+/// Enqueues an undo operation scoped to `window_id` so Ctrl+Z in Window B
+/// never silently undoes a file operation performed in Window A.
+pub fn dispatch_undo_for_window(window_id: u64) -> mpsc::Receiver<Result<UndoResult, String>> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    if worker_tx().send((false, reply_tx)).is_err() {
+    if worker_tx().send((false, window_id, reply_tx)).is_err() {
         let (fb_tx, fb_rx) = mpsc::sync_channel(1);
         let _ = fb_tx.send(Err(tr("Очередь отмены недоступна").to_string()));
         return fb_rx;
@@ -183,10 +286,16 @@ pub fn dispatch_undo() -> mpsc::Receiver<Result<UndoResult, String>> {
     reply_rx
 }
 
-/// Enqueues a redo operation into the single FIFO history worker.
+/// Enqueues a redo operation for any window (tests/legacy callers).
+#[allow(dead_code)]
 pub fn dispatch_redo() -> mpsc::Receiver<Result<UndoResult, String>> {
+    dispatch_redo_for_window(0)
+}
+
+/// Enqueues a redo operation scoped to `window_id`.
+pub fn dispatch_redo_for_window(window_id: u64) -> mpsc::Receiver<Result<UndoResult, String>> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    if worker_tx().send((true, reply_tx)).is_err() {
+    if worker_tx().send((true, window_id, reply_tx)).is_err() {
         let (fb_tx, fb_rx) = mpsc::sync_channel(1);
         let _ = fb_tx.send(Err(tr("Очередь отмены недоступна").to_string()));
         return fb_rx;
@@ -194,11 +303,45 @@ pub fn dispatch_redo() -> mpsc::Receiver<Result<UndoResult, String>> {
     reply_rx
 }
 
-fn trim_stack(stack: &mut Vec<UndoEntry>) {
+/// Re-homes a closing window's undo/redo entries to the shared scope (`0`) so
+/// Ctrl+Z in a newly opened window (e.g. after hiding to tray) can still undo
+/// operations performed before the previous window closed.
+pub fn release_window(window_id: u64) {
+    if window_id == 0 {
+        return;
+    }
+    let mut guard = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    let s = &mut *guard;
+    for entry in s.undo.iter_mut().chain(s.redo.iter_mut()) {
+        if entry.window_id == window_id {
+            entry.window_id = 0;
+        }
+    }
+    if let Some(map) = s.window_gens.as_mut() {
+        map.remove(&window_id);
+    }
+    let closed = s.closed_windows.get_or_insert_with(std::collections::HashSet::new);
+    if closed.len() >= 256 {
+        closed.clear();
+    }
+    closed.insert(window_id);
+}
+
+fn trim_stack(stack: &mut Vec<ScopedEntry>) {
     if stack.len() > MAX_STACK {
         let extra = stack.len() - MAX_STACK;
         stack.drain(..extra);
     }
+}
+
+fn pop_for_window(stack: &mut Vec<ScopedEntry>, window_id: u64) -> Option<ScopedEntry> {
+    if window_id == 0 {
+        return stack.pop();
+    }
+    let idx = stack
+        .iter()
+        .rposition(|s| s.window_id == window_id || s.window_id == 0)?;
+    Some(stack.remove(idx))
 }
 
 /// True if `entry_path` collides with any replaced destination (same path,
@@ -263,16 +406,36 @@ fn strip_replaced(entry: UndoEntry, replaced: &[PathBuf]) -> Option<UndoEntry> {
     }
 }
 
-/// Invalidates older undo entries whose destinations were overwritten by a
-/// later job so a second Ctrl+Z cannot move the newly replaced file back to an
-/// earlier job's source.
+/// Invalidates older undo and redo entries across all windows whose targets
+/// were overwritten by a later job so neither Ctrl+Z nor Ctrl+Y can move a
+/// newly replaced file from another window back to an earlier path.
 pub fn invalidate_replaced(paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-    let old = std::mem::take(&mut s.undo);
-    s.undo = old.into_iter().filter_map(|e| strip_replaced(e, paths)).collect();
+    let old_undo = std::mem::take(&mut s.undo);
+    s.undo = old_undo
+        .into_iter()
+        .filter_map(|se| {
+            strip_replaced(se.entry, paths).map(|entry| ScopedEntry {
+                id: se.id,
+                window_id: se.window_id,
+                entry,
+            })
+        })
+        .collect();
+    let old_redo = std::mem::take(&mut s.redo);
+    s.redo = old_redo
+        .into_iter()
+        .filter_map(|se| {
+            strip_replaced(se.entry, paths).map(|entry| ScopedEntry {
+                id: se.id,
+                window_id: se.window_id,
+                entry,
+            })
+        })
+        .collect();
     if s.in_flight > 0 {
         s.in_flight_replaced.extend(paths.iter().cloned());
     }
@@ -280,10 +443,25 @@ pub fn invalidate_replaced(paths: &[PathBuf]) {
 
 /// Identity of an archive file at the moment entries were added to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ArchiveStamp {
+pub(crate) struct ArchiveStamp {
     len: u64,
     modified: Option<std::time::SystemTime>,
     dev_ino: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug)]
+struct ArchiveStampRecord {
+    entry_id: u64,
+    /// `None` marks a non-undoable barrier (e.g. ArchiveRename or broken continuity).
+    stamp: Option<ArchiveStamp>,
+    /// True only when this add observed the exact `stamp` left by the immediately
+    /// preceding ArchiveAdd under the archive lock (proving no external edit occurred
+    /// between them). Only then may undoing this add refresh the predecessor's stamp.
+    contiguous_with_prev: bool,
+}
+
+pub(crate) fn archive_stamp_of(path: &Path) -> Option<ArchiveStamp> {
+    archive_stamp(path)
 }
 
 fn archive_stamp(path: &Path) -> Option<ArchiveStamp> {
@@ -301,71 +479,169 @@ fn archive_stamp(path: &Path) -> Option<ArchiveStamp> {
     Some(ArchiveStamp { len: meta.len(), modified: meta.modified().ok(), dev_ino })
 }
 
-fn archive_stamps() -> &'static Mutex<HashMap<PathBuf, Vec<Option<ArchiveStamp>>>> {
-    static STAMPS: OnceLock<Mutex<HashMap<PathBuf, Vec<Option<ArchiveStamp>>>>> = OnceLock::new();
+fn archive_stamps() -> &'static Mutex<HashMap<PathBuf, Vec<ArchiveStampRecord>>> {
+    static STAMPS: OnceLock<Mutex<HashMap<PathBuf, Vec<ArchiveStampRecord>>>> = OnceLock::new();
     STAMPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Remembers the archive state right after an "add to archive" job, so Undo
-/// can refuse when the archive was changed externally since then.
-fn remember_archive_stamp(archive: &Path) {
+fn archive_key(archive: &Path) -> PathBuf {
+    crate::fs::archive::canonical_archive_key(archive)
+}
+
+/// Remembers the archive state right after an "add to archive" job, bound to
+/// the owning history `entry_id` so Undo refuses both external edits AND later
+/// operations performed on the same archive from another window.
+///
+/// When `before_stamp` is supplied (captured under the per-archive lock),
+/// continuity with the prior `ArchiveAdd` is verified: if an external edit
+/// modified the archive between two adds, the older add's stamp is permanently
+/// invalidated so undoing the newer add can never grant trust to the older one.
+fn remember_archive_stamp_for(
+    archive: &Path,
+    entry_id: u64,
+    before_stamp: Option<Option<ArchiveStamp>>,
+    after_stamp: Option<ArchiveStamp>,
+) {
+    let key = archive_key(archive);
     let mut stamps = archive_stamps().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = stamps.entry(archive.to_path_buf()).or_default();
+    let entry = stamps.entry(key).or_default();
+    let contiguous_with_prev = match (before_stamp, entry.last_mut()) {
+        (Some(before), Some(prev)) => {
+            if prev.stamp.is_some() && prev.stamp == before {
+                true
+            } else {
+                // External edit broke continuity: older entry can never be safely undone.
+                prev.stamp = None;
+                false
+            }
+        }
+        _ => false,
+    };
     if entry.len() >= MAX_STACK {
         let drop = entry.len() + 1 - MAX_STACK;
         entry.drain(..drop);
     }
-    entry.push(archive_stamp(archive));
+    entry.push(ArchiveStampRecord {
+        entry_id,
+        stamp: after_stamp,
+        contiguous_with_prev,
+    });
 }
 
-fn remember_entry_stamp(entry: &UndoEntry) {
+#[cfg(test)]
+fn remember_archive_stamp(archive: &Path) {
+    remember_archive_stamp_for(archive, 0, None, archive_stamp(archive));
+}
+
+fn remember_entry_stamp(entry_id: u64, entry: &UndoEntry) {
     match entry {
-        UndoEntry::ArchiveAdd { archive, .. } => remember_archive_stamp(archive),
-        UndoEntry::Partial { reversible: Some(inner), .. } => remember_entry_stamp(inner),
+        UndoEntry::ArchiveAdd { archive, .. } => {
+            remember_archive_stamp_for(archive, entry_id, None, archive_stamp(archive));
+        }
+        UndoEntry::ArchiveRename { archive, .. } => {
+            // Barrier: an earlier ArchiveAdd must not undo across a later rename.
+            remember_archive_stamp_for(archive, entry_id, None, None);
+        }
+        UndoEntry::Partial { reversible: Some(inner), .. } => remember_entry_stamp(entry_id, inner),
         _ => {}
     }
 }
 
-fn check_archive_unchanged(archive: &Path) -> Result<(), String> {
+/// Records an `ArchiveAdd` together with its pre-write archive stamp (must be
+/// called while holding the per-archive lock so stamp recording and undo checks
+/// are strictly serialized).
+pub(crate) fn record_archive_add(
+    window_id: u64,
+    archive: &Path,
+    before_stamp: Option<ArchiveStamp>,
+    entries: Vec<String>,
+) {
+    let id = next_entry_id();
+    let key = archive_key(archive);
+    remember_archive_stamp_for(&key, id, Some(before_stamp), archive_stamp(&key));
+    let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    let window_id = s.resolve_window_id(window_id);
+    s.bump_gen(window_id);
+    s.undo.push(ScopedEntry {
+        id,
+        window_id,
+        entry: UndoEntry::ArchiveAdd { archive: key, entries },
+    });
+    trim_stack(&mut s.undo);
+    if window_id == 0 {
+        s.redo.clear();
+    } else {
+        s.redo.retain(|r| r.window_id != window_id && r.window_id != 0);
+    }
+}
+
+fn check_archive_unchanged(archive: &Path, entry_id: u64) -> Result<(), String> {
+    let key = archive_key(archive);
     let stamps = archive_stamps().lock().unwrap_or_else(|e| e.into_inner());
-    let expected = stamps.get(archive).and_then(|v| v.last()).cloned();
-    let Some(expected) = expected else {
+    let last = stamps.get(&key).and_then(|v| v.last()).cloned();
+    let Some(rec) = last else {
         return Err(tr("Не удалось проверить состояние архива: записи не удалены").to_string());
     };
-    if expected.is_none() || archive_stamp(archive) != expected {
+    if entry_id != 0 && rec.entry_id != entry_id {
+        return Err(tr("Архив изменён после добавления: отмена остановлена, записи не удалены").to_string());
+    }
+    if rec.stamp.is_none() || archive_stamp(&key) != rec.stamp {
         return Err(tr("Архив изменён после добавления: отмена остановлена, записи не удалены").to_string());
     }
     Ok(())
 }
 
-fn pop_archive_stamp(archive: &Path) {
+fn pop_archive_stamp(archive: &Path, entry_id: u64) {
+    let key = archive_key(archive);
     let mut stamps = archive_stamps().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(v) = stamps.get_mut(archive) {
-        v.pop();
-        if let Some(prev) = v.last_mut() {
-            // Rewriting the archive during this undo changed its mtime/len;
-            // refresh the next older ArchiveAdd entry for the same archive so
-            // consecutive undos keep working.
-            *prev = archive_stamp(archive);
+    if let Some(v) = stamps.get_mut(&key) {
+        let popped = if v.last().is_some_and(|r| entry_id == 0 || r.entry_id == entry_id) {
+            v.pop()
         } else {
-            stamps.remove(archive);
+            None
+        };
+        if let Some(prev) = v.last_mut() {
+            // Only refresh the older ArchiveAdd stamp when we proved continuity
+            // (no external edit occurred between the two adds).
+            if popped.as_ref().is_some_and(|r| r.contiguous_with_prev) && prev.stamp.is_some() {
+                prev.stamp = archive_stamp(&key);
+            }
+        } else {
+            stamps.remove(&key);
         }
     }
 }
 
+#[cfg(test)]
 pub fn record(entry: UndoEntry) {
-    remember_entry_stamp(&entry);
+    record_for_window(crate::ui::active_window(), entry);
+}
+
+pub fn record_for_window(window_id: u64, entry: UndoEntry) {
+    let id = next_entry_id();
+    remember_entry_stamp(id, &entry);
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-    s.record_gen = s.record_gen.wrapping_add(1);
-    s.undo.push(entry);
+    let window_id = s.resolve_window_id(window_id);
+    s.bump_gen(window_id);
+    s.undo.push(ScopedEntry { id, window_id, entry });
     trim_stack(&mut s.undo);
-    s.redo.clear();
+    if window_id == 0 {
+        s.redo.clear();
+    } else {
+        s.redo.retain(|r| r.window_id != window_id && r.window_id != 0);
+    }
 }
 
 /// A copy of the current undo stack, oldest first, for read-only views such as
 /// Folder Time Machine.
 pub fn undo_snapshot() -> Vec<UndoEntry> {
-    STACKS.lock().unwrap_or_else(|e| e.into_inner()).undo.clone()
+    STACKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .undo
+        .iter()
+        .map(|s| s.entry.clone())
+        .collect()
 }
 
 #[allow(dead_code)]
@@ -378,14 +654,30 @@ pub fn can_redo() -> bool {
     !STACKS.lock().unwrap_or_else(|e| e.into_inner()).redo.is_empty()
 }
 
+#[cfg(test)]
 pub fn undo() -> Result<UndoResult, String> {
+    undo_for_window(0)
+}
+
+pub fn undo_for_window(window_id: u64) -> Result<UndoResult, String> {
     let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (entry, gen_before) = {
+    let (scoped, global_gen_before, win_gen_before) = {
         let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-        let e = s.undo.pop().ok_or_else(|| tr("Нечего отменять").to_string())?;
+        let had_other = window_id != 0 && !s.undo.is_empty();
+        let e = pop_for_window(&mut s.undo, window_id).ok_or_else(|| {
+            if had_other {
+                tr("В этом окне нечего отменять").to_string()
+            } else {
+                tr("Нечего отменять").to_string()
+            }
+        })?;
+        let win_gen = s.window_gen(e.window_id);
         s.in_flight += 1;
-        (e, s.record_gen)
+        (e, s.record_gen, win_gen)
     };
+    let entry_id = scoped.id;
+    let owner_win = scoped.window_id;
+    let entry = scoped.entry;
     let mut fixed = None;
     // Consume this marker exactly once. Retrying cannot restore an overwritten file.
     if let UndoEntry::Partial { reversible: None, replacements } = &entry {
@@ -396,16 +688,18 @@ pub fn undo() -> Result<UndoResult, String> {
         }
         return Err(trf("Замены нельзя отменить ({}). Файлы оставлены в назначении.", &[replacements]));
     }
-    let outcome = apply_inverse(&entry, false, &mut fixed);
+    let outcome = apply_inverse_entry(entry_id, &entry, false, &mut fixed);
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
     let replaced_during = std::mem::take(&mut s.in_flight_replaced);
     s.in_flight = s.in_flight.saturating_sub(1);
     match outcome {
         Ok((inv, res)) => {
-            if let Some(inv) = inv {
-                // Only push to redo if no new operation was recorded while Undo ran.
-                if s.record_gen == gen_before {
-                    s.redo.push(inv);
+            if let Some(inv) = inv
+                && let Some(inv) = strip_replaced(inv, &replaced_during)
+            {
+                // Only push to redo if no new operation was recorded in THIS window while Undo ran.
+                if s.window_gen(owner_win) == win_gen_before {
+                    s.redo.push(ScopedEntry { id: next_entry_id(), window_id: owner_win, entry: inv });
                     trim_stack(&mut s.redo);
                 }
             }
@@ -415,9 +709,9 @@ pub fn undo() -> Result<UndoResult, String> {
             // Keep failed entry below any newer entries recorded during I/O,
             // stripped of any paths replaced while Undo was running.
             if let Some(reinsert) = strip_replaced(fixed.unwrap_or(entry), &replaced_during) {
-                let added = s.record_gen.wrapping_sub(gen_before) as usize;
+                let added = s.record_gen.wrapping_sub(global_gen_before) as usize;
                 let pos = s.undo.len().saturating_sub(added);
-                s.undo.insert(pos, reinsert);
+                s.undo.insert(pos, ScopedEntry { id: entry_id, window_id: owner_win, entry: reinsert });
                 trim_stack(&mut s.undo);
             }
             Err(e)
@@ -425,16 +719,32 @@ pub fn undo() -> Result<UndoResult, String> {
     }
 }
 
+#[cfg(test)]
 pub fn redo() -> Result<UndoResult, String> {
+    redo_for_window(0)
+}
+
+pub fn redo_for_window(window_id: u64) -> Result<UndoResult, String> {
     let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (entry, gen_before) = {
+    let (scoped, global_gen_before, win_gen_before) = {
         let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
-        let e = s.redo.pop().ok_or_else(|| tr("Нечего повторять").to_string())?;
+        let had_other = window_id != 0 && !s.redo.is_empty();
+        let e = pop_for_window(&mut s.redo, window_id).ok_or_else(|| {
+            if had_other {
+                tr("В этом окне нечего повторять").to_string()
+            } else {
+                tr("Нечего повторять").to_string()
+            }
+        })?;
+        let win_gen = s.window_gen(e.window_id);
         s.in_flight += 1;
-        (e, s.record_gen)
+        (e, s.record_gen, win_gen)
     };
+    let entry_id = scoped.id;
+    let owner_win = scoped.window_id;
+    let entry = scoped.entry;
     let mut fixed = None;
-    let outcome = apply_inverse(&entry, true, &mut fixed);
+    let outcome = apply_inverse_entry(entry_id, &entry, true, &mut fixed);
     let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
     let replaced_during = std::mem::take(&mut s.in_flight_replaced);
     s.in_flight = s.in_flight.saturating_sub(1);
@@ -443,17 +753,21 @@ pub fn redo() -> Result<UndoResult, String> {
             if let Some(inv) = inv
                 && let Some(inv) = strip_replaced(inv, &replaced_during)
             {
-                let added = s.record_gen.wrapping_sub(gen_before) as usize;
+                let added = s.record_gen.wrapping_sub(global_gen_before) as usize;
                 let pos = s.undo.len().saturating_sub(added);
-                s.undo.insert(pos, inv);
+                let new_id = next_entry_id();
+                remember_entry_stamp(new_id, &inv);
+                s.undo.insert(pos, ScopedEntry { id: new_id, window_id: owner_win, entry: inv });
                 trim_stack(&mut s.undo);
             }
             Ok(res)
         }
         Err(e) => {
-            // Do not resurrect cleared redo if a new operation was recorded.
-            if s.record_gen == gen_before {
-                s.redo.push(fixed.unwrap_or(entry));
+            // Do not resurrect cleared redo if a new operation was recorded in THIS window.
+            if s.window_gen(owner_win) == win_gen_before
+                && let Some(reinsert) = strip_replaced(fixed.unwrap_or(entry), &replaced_during)
+            {
+                s.redo.push(ScopedEntry { id: entry_id, window_id: owner_win, entry: reinsert });
                 trim_stack(&mut s.redo);
             }
             Err(e)
@@ -526,8 +840,18 @@ fn recreate_dir(path: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> 
 }
 
 /// On failure, fixed holds the retry entry if any items changed location.
+#[cfg(test)]
 fn apply_inverse(entry: &UndoEntry, is_redo: bool, fixed: &mut Option<UndoEntry>) -> Result<(Option<UndoEntry>, UndoResult), String> {
-    apply_inverse_with(entry, is_redo, fixed, &relocate)
+    apply_inverse_with(0, entry, is_redo, fixed, &relocate)
+}
+
+fn apply_inverse_entry(
+    entry_id: u64,
+    entry: &UndoEntry,
+    is_redo: bool,
+    fixed: &mut Option<UndoEntry>,
+) -> Result<(Option<UndoEntry>, UndoResult), String> {
+    apply_inverse_with(entry_id, entry, is_redo, fixed, &relocate)
 }
 
 /// [`apply_inverse`] with the way items are moved back (tests force the
@@ -535,6 +859,7 @@ fn apply_inverse(entry: &UndoEntry, is_redo: bool, fixed: &mut Option<UndoEntry>
 type Relocate<'a> = &'a dyn Fn(&Path, &Path) -> Result<(), crate::ops::Across>;
 
 fn apply_inverse_with(
+    entry_id: u64,
     entry: &UndoEntry,
     is_redo: bool,
     fixed: &mut Option<UndoEntry>,
@@ -545,7 +870,7 @@ fn apply_inverse_with(
             let Some(inner) = reversible else {
                 return Err(trf("Замены нельзя отменить ({}). Файлы оставлены в назначении.", &[replacements]));
             };
-            let result = apply_inverse_with(inner, is_redo, fixed, relocate);
+            let result = apply_inverse_with(entry_id, inner, is_redo, fixed, relocate);
             if let Some(retry) = fixed.take() {
                 *fixed = Some(UndoEntry::Partial {
                     reversible: Some(Box::new(retry)),
@@ -672,11 +997,16 @@ fn apply_inverse_with(
             ))
         }
         UndoEntry::ArchiveAdd { archive, entries } => {
-            // The archive may have been rewritten by another program since the
-            // add job: never delete entries from a file we no longer know.
-            check_archive_unchanged(archive)?;
-            crate::fs::archive::remove_observed(archive, entries, &folderfox_archive::NoObserver)?;
-            pop_archive_stamp(archive);
+            // Execute owner + stamp check, entry removal, and stamp pop inside
+            // the same per-archive lock so a concurrent add/rename in another
+            // window can never slip between validation and archive rewrite.
+            crate::fs::archive::remove_observed_checked(
+                archive,
+                entries,
+                &folderfox_archive::NoObserver,
+                &|arc| check_archive_unchanged(arc, entry_id),
+                &|arc| pop_archive_stamp(arc, entry_id),
+            )?;
             let dirs = archive_dirs(archive, entries.iter().map(String::as_str));
             crate::ops::note_changed_dirs(dirs.clone());
             let msg = trf("Удалено: {}", &[&entries.join(", ")]);
@@ -1134,7 +1464,7 @@ mod tests {
         // A rename within one disk does not go through the hidden folder:
         // force the way across.
         let mut fixed = None;
-        let r = super::apply_inverse_with(&entry, false, &mut fixed, &|from, to| crate::ops::move_across(from, to));
+        let r = super::apply_inverse_with(0, &entry, false, &mut fixed, &|from, to| crate::ops::move_across(from, to));
         crate::ops::FAIL_FINAL_RENAME.with(|f| f.set(false));
         let err = r.unwrap_err();
         let Some(UndoEntry::MoveBack(now)) = fixed else { panic!("the entry is fixed: {err}") };
@@ -1172,8 +1502,8 @@ mod tests {
             let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
             s.undo.clear();
             s.redo.clear();
-            s.undo.push(UndoEntry::Rename { from: a.clone(), to: b.clone() });
-            s.undo.push(UndoEntry::Rename { from: b.clone(), to: c.clone() });
+            s.undo.push(ScopedEntry { id: next_entry_id(), window_id: 0, entry: UndoEntry::Rename { from: a.clone(), to: b.clone() } });
+            s.undo.push(ScopedEntry { id: next_entry_id(), window_id: 0, entry: UndoEntry::Rename { from: b.clone(), to: c.clone() } });
         }
         drop(_test_lock);
 
@@ -1329,7 +1659,7 @@ mod tests {
         names.sort();
         assert!(names.contains(&"in/added.txt".to_string()), "entries must not be deleted: {names:?}");
         assert!(names.contains(&"external.txt".to_string()), "external edit must survive: {names:?}");
-        pop_archive_stamp(&zip);
+        pop_archive_stamp(&zip, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1343,15 +1673,240 @@ mod tests {
             let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
             s.undo.clear();
             s.redo.clear();
-            s.undo.push(UndoEntry::Move(vec![(a.clone(), dst.clone()), (keep_src.clone(), keep_dst.clone())]));
+            s.undo.push(ScopedEntry {
+                id: next_entry_id(),
+                window_id: 0,
+                entry: UndoEntry::Move(vec![(a.clone(), dst.clone()), (keep_src.clone(), keep_dst.clone())]),
+            });
         }
         invalidate_replaced(std::slice::from_ref(&dst));
         let s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(s.undo.len(), 1);
-        match &s.undo[0] {
+        match &s.undo[0].entry {
             UndoEntry::Move(pairs) => assert_eq!(pairs, &vec![(keep_src, keep_dst)]),
             other => panic!("unexpected entry: {other:?}"),
         }
+    }
+
+    #[test]
+    fn undo_for_window_isolates_entries_between_windows() {
+        let _serial = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&b, b"window-a").unwrap();
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+        }
+        record_for_window(101, UndoEntry::Rename { from: a.clone(), to: b.clone() });
+        // Window 202 must NOT undo Window 101's rename.
+        let err = undo_for_window(202).unwrap_err();
+        assert!(err.contains("этом окне") || err.contains("this window"), "unexpected err: {err}");
+        assert!(b.exists() && !a.exists());
+        // Window 101 undoes its own rename cleanly.
+        assert!(undo_for_window(101).is_ok());
+        assert!(a.exists() && !b.exists());
+        // Window 202 cannot redo Window 101's entry either.
+        assert!(redo_for_window(202).is_err());
+        assert!(redo_for_window(101).is_ok());
+        assert!(b.exists() && !a.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_file_detects_same_size_same_mtime_replacement_without_sha256() {
+        let dir = std::env::temp_dir().join(format!("ff-hist-ctime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("copy.txt");
+        std::fs::write(&file, b"hello!").unwrap();
+        let orig_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let snap = CopiedFile::from_disk(file.clone(), None);
+        assert!(snap.unchanged_on_disk());
+        // Atomic replace with identical length and restored mtime changes inode/ctime.
+        let tmp = dir.join("copy.tmp");
+        std::fs::write(&tmp, b"WORLD!").unwrap();
+        std::fs::File::options().write(true).open(&tmp).unwrap().set_modified(orig_mtime).unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        assert!(!snap.unchanged_on_disk(), "replaced file must not be treated as unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_add_undo_refuses_when_another_window_added_later() {
+        let _guard = TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("shared.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("docs/orig.txt", b"from-a")]).unwrap();
+
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+            archive_stamps().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        // Window A adds `docs`, then Window B adds `docs/new.txt` to the same archive.
+        record_for_window(
+            101,
+            UndoEntry::ArchiveAdd { archive: zip.clone(), entries: vec!["docs".into()] },
+        );
+        let new_file = dir.path().join("new.txt");
+        std::fs::write(&new_file, b"from-b").unwrap();
+        let added_b = crate::fs::archive::add_observed(&zip, "docs", &[new_file], &folderfox_archive::NoObserver).unwrap();
+        record_for_window(202, UndoEntry::ArchiveAdd { archive: zip.clone(), entries: added_b });
+
+        // Ctrl+Z in Window A must refuse instead of deleting `docs` together with Window B's `new.txt`.
+        let err = undo_for_window(101).unwrap_err();
+        assert!(err.contains("Архив изменён"), "expected refusal, got: {err}");
+        let names: Vec<String> = folderfox_archive::zip_arc::list(&zip)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("new.txt")), "Window B's file must remain: {names:?}");
+    }
+
+    #[test]
+    fn invalidate_replaced_strips_redo_stack_across_windows() {
+        let _guard = TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&b, b"original-a").unwrap();
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+        }
+        // Window A moved a -> b, then undid it (file is back at `a`, Redo holds `b -> a` inverse).
+        record_for_window(101, UndoEntry::Move(vec![(a.clone(), b.clone())]));
+        assert!(undo_for_window(101).is_ok());
+        assert!(a.exists() && !b.exists());
+
+        // Window B overwrites `a` with new content and notifies `invalidate_replaced(&[a])`.
+        std::fs::write(&a, b"replaced-by-b").unwrap();
+        invalidate_replaced(&[a.clone()]);
+
+        // Ctrl+Y in Window A must NOT move Window B's replacement file to `b`.
+        assert!(redo_for_window(101).is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"replaced-by-b");
+        assert!(!b.exists());
+    }
+
+    #[test]
+    fn per_window_record_gen_keeps_other_window_redo_independent() {
+        let _guard = TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let a1 = dir.path().join("a1.txt");
+        let a2 = dir.path().join("a2.txt");
+        let b1 = dir.path().join("b1.txt");
+        let b2 = dir.path().join("b2.txt");
+        std::fs::write(&a2, b"A").unwrap();
+        std::fs::write(&b2, b"B").unwrap();
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+        }
+        record_for_window(101, UndoEntry::Rename { from: a1.clone(), to: a2.clone() });
+        assert!(undo_for_window(101).is_ok());
+        // Window B records an unrelated op; Window A's Redo must remain intact.
+        record_for_window(202, UndoEntry::Rename { from: b1, to: b2 });
+        assert!(redo_for_window(101).is_ok());
+        assert!(a2.exists() && !a1.exists());
+    }
+
+    #[test]
+    fn archive_add_undo_does_not_restore_trust_across_external_edit() {
+        let _guard = TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("cont.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("base.txt", b"base")]).unwrap();
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+            archive_stamps().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        // Add #1 (records stamp under archive lock).
+        let f1 = dir.path().join("one.txt");
+        std::fs::write(&f1, b"1").unwrap();
+        let _ = crate::fs::archive::add_observed_and_record(
+            101,
+            &zip,
+            "docs",
+            &[f1],
+            &folderfox_archive::NoObserver,
+        )
+        .unwrap();
+
+        // External program modifies the archive (adds docs/external.txt) without history.
+        let ext = dir.path().join("external.txt");
+        std::fs::write(&ext, b"external-data-longer").unwrap();
+        let _ = crate::fs::archive::add_observed(&zip, "docs", &[ext], &folderfox_archive::NoObserver).unwrap();
+
+        // Add #2 observes changed before_stamp -> breaks continuity with Add #1.
+        let f2 = dir.path().join("two.txt");
+        std::fs::write(&f2, b"2").unwrap();
+        let _ = crate::fs::archive::add_observed_and_record(
+            101,
+            &zip,
+            "other",
+            &[f2],
+            &folderfox_archive::NoObserver,
+        )
+        .unwrap();
+
+        // Undoing Add #2 succeeds (its own stamp matches).
+        assert!(undo_for_window(101).is_ok());
+        // Undoing Add #1 MUST still refuse because an external edit happened after Add #1.
+        let err = undo_for_window(101).unwrap_err();
+        assert!(err.contains("Архив изменён"), "expected refusal for Add #1, got: {err}");
+        let names: Vec<String> = folderfox_archive::zip_arc::list(&zip)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("external.txt")), "external file must survive: {names:?}");
+    }
+
+    #[test]
+    fn archive_extract_replacement_invalidates_redo_stack() {
+        let _guard = TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&b, b"orig-a").unwrap();
+        {
+            let mut s = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            s.undo.clear();
+            s.redo.clear();
+        }
+        // Window A moves a -> b, then undoes so `a` is back and Redo holds move a -> b.
+        record_for_window(101, UndoEntry::Move(vec![(a.clone(), b.clone())]));
+        assert!(undo_for_window(101).is_ok());
+        assert!(a.exists() && !b.exists());
+
+        // Another window extracts an archive overwriting `a.txt` with Replace.
+        let zip = dir.path().join("pack.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("a.txt", b"extracted-replacement")]).unwrap();
+        let replace = |_: &str, _: &Path| crate::fs::archive::ExtractConflict::Replace;
+        crate::fs::archive::extract_all_interactive(
+            &zip,
+            dir.path(),
+            false,
+            None,
+            &folderfox_archive::NoObserver,
+            Some(&replace),
+        )
+        .unwrap();
+
+        // Window A's Redo must have been invalidated so Ctrl+Y cannot move the extracted file.
+        assert!(redo_for_window(101).is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"extracted-replacement");
+        assert!(!b.exists());
     }
 
 }

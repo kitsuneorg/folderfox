@@ -117,7 +117,9 @@ fn unquote(s: &str) -> Option<String> {
 
 fn absolute(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
-    if s.contains("://") || crate::fs::is_shell_path(&p) {
+    if s.contains("://")
+        || matches!(crate::location::Location::parse(&p), crate::location::Location::Shell(_))
+    {
         return p;
     }
     if s == "~" {

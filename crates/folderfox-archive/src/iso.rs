@@ -103,6 +103,7 @@ fn to_items(nodes: Vec<Node>) -> Vec<ArchiveItem> {
             path: n.path,
             is_dir: n.is_dir,
             size: n.size,
+            compressed_size: None,
             modified: n.mtime,
             encrypted: false,
         })
@@ -291,7 +292,7 @@ mod tests {
     }
 
     fn dir_record(id: &[u8], extent: u32, len: u32, is_dir: bool) -> Vec<u8> {
-        let mut rec = vec![0u8; 33 + id.len() + usize::from(id.len() % 2 == 0)];
+        let mut rec = vec![0u8; 33 + id.len() + usize::from(id.len().is_multiple_of(2))];
         rec[0] = rec.len() as u8;
         put_both32(&mut rec, 2, extent);
         put_both32(&mut rec, 10, len);

@@ -1,6 +1,7 @@
 //! Audio files: properties and tags through `lofty`, plus the cover picture.
 
 use crate::i18n::{tr, trf};
+use folderfox_preview_protocol::AudioMeta;
 use std::path::Path;
 
 use lofty::picture::PictureType;
@@ -19,7 +20,58 @@ fn hms(secs: u64) -> String {
     format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+/// Label/value rows for the preview details built from raw worker metadata.
+fn info_from_meta(meta: AudioMeta) -> Info {
+    let mut info = Info::new();
+    if let Some(secs) = meta.duration_secs {
+        info.push((tr("Длительность").into(), hms(secs)));
+    }
+    if let Some(b) = meta.bitrate_kbps {
+        info.push((tr("Битрейт").into(), trf("{} кбит/с", &[&b])));
+    }
+    if let Some(r) = meta.sample_rate_hz {
+        info.push((tr("Частота").into(), trf("{} Гц", &[&r])));
+    }
+    if let Some(c) = meta.channels {
+        let name = match c {
+            1 => tr("моно").to_string(),
+            2 => tr("стерео").to_string(),
+            n => format!("{n}"),
+        };
+        info.push((tr("Каналы").into(), name));
+    }
+    if let Some(d) = meta.bit_depth {
+        info.push((tr("Битность").into(), trf("{} бит", &[&d])));
+    }
+    let mut put = |label: &str, v: Option<String>| {
+        if let Some(v) = v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            info.push((label.into(), v));
+        }
+    };
+    put(tr("Название"), meta.title);
+    put(tr("Исполнитель"), meta.artist);
+    put(tr("Альбом"), meta.album);
+    put(tr("Год"), meta.year.map(|y| y.to_string()).filter(|y| y != "0"));
+    put(tr("Жанр"), meta.genre);
+    put(tr("Номер трека"), meta.track.map(|n| n.to_string()));
+    info
+}
+
 pub fn load(path: &Path) -> Result<(Info, Option<Bgra>), String> {
+    match crate::preview_client::inspect_audio(path, crate::viewers::FULL_SIDE) {
+        Ok((meta, cover)) => Ok((info_from_meta(meta), cover)),
+        Err(crate::preview_client::WorkerError::Unavailable) => load_in_process(path),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn load_in_process(path: &Path) -> Result<(Info, Option<Bgra>), String> {
+    const MAX_AUDIO_BYTES: u64 = 512 << 20;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| trf("Не удалось прочитать аудиофайл: {}", &[&crate::i18n::say(&e)]))?;
+    if meta.len() > MAX_AUDIO_BYTES {
+        return Err(tr("Файл слишком большой для предпросмотра").to_string());
+    }
     let file = lofty::read_from_path(path).map_err(|e| trf("Не удалось прочитать аудиофайл: {}", &[&crate::i18n::say(&e)]))?;
     let mut info = Info::new();
     let p = file.properties();

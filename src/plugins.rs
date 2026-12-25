@@ -395,7 +395,11 @@ fn install_into(
 ) -> Result<String, String> {
     let Package { manifest, files } = package;
     if !fits(manifest) {
-        return Err(tr("Плагин сделан для другой версии FolderFox").into());
+        return Err(if manifest.api == API && !manifest.min_app.is_empty() {
+            trf("Плагину нужна FolderFox {} или новее.", &[&manifest.min_app])
+        } else {
+            tr("Плагин сделан для другой версии FolderFox").into()
+        });
     }
     if expected.is_some_and(|id| id != manifest.id) || manifest.id == "data" {
         return Err(format!("unexpected plugin: {}", manifest.id));
@@ -896,6 +900,7 @@ fn start(plugin: &Installed) -> Result<(), String> {
         downloads: dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default(),
         settings: filled(&m.settings, prefs.values.get(&m.id)),
         ffmpeg: crate::convert::ffmpeg_path(&convert),
+        features: folderfox_plugin::HOST_FEATURES.iter().map(|s| (*s).to_string()).collect(),
     });
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
     let (jobs, sent): (Jobs, _) = (Arc::default(), Arc::new(AtomicU64::new(1)));
@@ -1005,7 +1010,9 @@ fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, 
                     let _ = tx.send(res);
                 }
             }
-            Err(_) => {}
+            Err(err) => {
+                eprintln!("[folderfox-plugin] ignoring unrecognized message from {id}: {err}");
+            }
         }
     }
 }

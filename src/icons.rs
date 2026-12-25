@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::*;
@@ -86,6 +86,9 @@ pub struct IconCache {
     pack_gen: u64,
 }
 
+/// Last published cache entry counts for diagnostics (`report.rs`).
+static ICON_STATS: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
 struct GlobalIcons(Entity<IconCache>);
 impl Global for GlobalIcons {}
 
@@ -140,6 +143,7 @@ impl IconCache {
                             cx.drop_image(img, None);
                         }
                     }
+                    cache.publish_stats();
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -185,6 +189,7 @@ impl IconCache {
                         }
                         cache.path_icons = 0;
                     }
+                    cache.publish_stats();
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -267,6 +272,7 @@ impl IconCache {
                 }
             }
             self.pack_pending.clear();
+            self.publish_stats();
         }
         let pk = (key.clone(), pack_bucket(px * crate::ui::dpi()));
         if let Some(found) = self.pack.get(&pk) {
@@ -305,6 +311,22 @@ impl IconCache {
         }
         self.pending.clear();
         self.path_icons = 0;
+        self.publish_stats();
+    }
+
+    /// Pure read-only snapshot of cached icons: `(shell_entries, pack_entries)`.
+    pub fn stats(&self) -> (usize, usize) {
+        (self.map.len(), self.pack.len())
+    }
+
+    /// Process-wide snapshot of the last known icon cache entry counts.
+    pub fn memory_stats() -> (usize, usize) {
+        *ICON_STATS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish_stats(&self) {
+        let stats = self.stats();
+        *ICON_STATS.lock().unwrap_or_else(|e| e.into_inner()) = stats;
     }
 }
 
@@ -427,7 +449,11 @@ mod imp {
                 IconKey::Ext(ext) => {
                     (format!("file.{ext}").into(), FILE_ATTRIBUTE_NORMAL, SHGFI_USEFILEATTRIBUTES)
                 }
-                IconKey::Path(path) if crate::fs::is_shell_path(path) => return load_shell(path),
+                IconKey::Path(path)
+                    if matches!(crate::location::Location::parse(path), crate::location::Location::Shell(_)) =>
+                {
+                    return load_shell(path);
+                }
                 IconKey::Path(path) => (path.as_os_str().into(), FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_FLAGS(0)),
             };
         let wide: Vec<u16> = name.encode_wide().chain(Some(0)).collect();

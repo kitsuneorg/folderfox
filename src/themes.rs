@@ -41,6 +41,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { key: "forest", name: "Лес", dark: true, colors: [0x15201b, 0x1b2a23, 0xdce8e0, 0x8aa396, 0x2a3d33, 0x24362d], community: false, accent: Some(0xe77f5b) },
     Preset { key: "coffee", name: "Кофе", dark: true, colors: [0x211b17, 0x2b231e, 0xece3da, 0xa3958a, 0x3d322b, 0x372d26], community: false, accent: Some(0xe67954) },
     Preset { key: "plum", name: "Слива", dark: true, colors: [0x1d1724, 0x261e30, 0xe9e1f2, 0x9d90ad, 0x382c46, 0x31263e], community: false, accent: Some(0xe5724b) },
+    Preset { key: "carbon-light", name: "Карбон светлая", dark: false, colors: crate::design::tokens::DesignTokens::CARBON_LIGHT.legacy_six(), community: false, accent: Some(crate::design::tokens::DesignTokens::CARBON_LIGHT.accent) },
     Preset { key: "paper", name: "Бумага", dark: false, colors: [0xfbf7ef, 0xf2ecdf, 0x2b2620, 0x6d6255, 0xe0d7c5, 0xe9e1d1], community: false, accent: Some(0xae3e19) },
     Preset { key: "frost", name: "Иней", dark: false, colors: [0xf7f9fc, 0xeef2f8, 0x1e2633, 0x5e687d, 0xd9e0ea, 0xe3e9f2], community: false, accent: Some(0xb5411a) },
     Preset { key: "mint", name: "Мята", dark: false, colors: [0xf5fbf8, 0xe9f5ef, 0x1d2a24, 0x546f62, 0xd3e6dc, 0xdeefe6], community: false, accent: Some(0xb7421a) },

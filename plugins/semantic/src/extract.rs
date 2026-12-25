@@ -52,7 +52,33 @@ pub fn classify_extension(ext: &str) -> Option<&'static str> {
     }
 }
 
+/// True when `path` is a Windows online-only Cloud Files placeholder (OneDrive,
+/// Proton Drive, etc.) whose contents must not be opened automatically.
+#[cfg(windows)]
+pub fn is_cloud_placeholder_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    fs::symlink_metadata(path)
+        .map(|m| {
+            m.file_attributes()
+                & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+                != 0
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn is_cloud_placeholder_path(_path: &Path) -> bool {
+    false
+}
+
 pub fn extract_file(path: &Path, size: u64, include_media: bool, ffmpeg: Option<&Path>) -> Option<ExtractedFile> {
+    #[cfg(windows)]
+    if is_cloud_placeholder_path(path) {
+        return None;
+    }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let kind = classify_extension(&ext)?;
     let title = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();

@@ -246,7 +246,11 @@ impl Workspace {
             self.crumbs_scroll.set_offset(point(px(0.), px(0.)));
         }
         // The start page has no path to type.
-        let text = if fs::is_home(&path) { String::new() } else { path.to_string_lossy().into_owned() };
+        let text = if crate::location::Location::parse(&path).is_home() {
+            String::new()
+        } else {
+            path.to_string_lossy().into_owned()
+        };
         if self.address.read(cx).value().as_str() != text {
             self.address.update(cx, |input, cx| input.set_value(text, window, cx));
         }
@@ -324,7 +328,16 @@ impl Workspace {
                 let expanded = if is_uri_input(&raw) { raw.clone() } else { expand_env_vars(&raw) };
                 // Virtual URIs resolve immediately without filesystem I/O.
                 let path = expand_home(&expanded);
-                if crate::gvfs::is_uri(&path) || crate::cloud_vfs::is_cloud(&path) {
+                if matches!(
+                    crate::location::Location::parse(&path),
+                    crate::location::Location::Trash
+                        | crate::location::Location::Recent
+                        | crate::location::Location::DiskUsage(_)
+                        | crate::location::Location::Downloads
+                        | crate::location::Location::Git(_)
+                        | crate::location::Location::Gvfs { .. }
+                        | crate::location::Location::Cloud { .. }
+                ) {
                     self.address_editing = false;
                     self.navigate(path, window, cx);
                     return;
@@ -576,7 +589,16 @@ impl Workspace {
         };
         // Virtual folders, cloud locations and GVfs URIs resolve themselves;
         // opening them works like the address bar's URI branch.
-        if crate::gvfs::is_uri(&path) || crate::cloud_vfs::is_cloud(&path) {
+        if matches!(
+            crate::location::Location::parse(&path),
+            crate::location::Location::Trash
+                | crate::location::Location::Recent
+                | crate::location::Location::DiskUsage(_)
+                | crate::location::Location::Downloads
+                | crate::location::Location::Git(_)
+                | crate::location::Location::Gvfs { .. }
+                | crate::location::Location::Cloud { .. }
+        ) {
             #[cfg(windows)]
             {
                 let raw_path = path.to_string_lossy();

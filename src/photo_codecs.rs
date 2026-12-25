@@ -4,6 +4,7 @@
 //! (viewer, thumbnails, conversion) gets them at once.
 
 use std::io::Read as _;
+use std::path::Path;
 
 use image::metadata::Orientation;
 use image::{ColorType, DynamicImage, ImageDecoder, ImageError, ImageResult};
@@ -58,6 +59,60 @@ pub fn register() {
             detect("heic".into(), brand, Some(MASK));
         }
     });
+}
+
+/// True when the leading bytes of a file are one of the modern photo formats
+/// hooked into `image` by [`register`]: JPEG XL, JPEG 2000, AVIF or HEIC/HEIF.
+pub(crate) fn is_modern_photo_magic(head: &[u8]) -> bool {
+    // JPEG XL bare codestream / boxed container.
+    if head.starts_with(&[0xFF, 0x0A]) || head.starts_with(JXL_BOX) {
+        return true;
+    }
+    // JPEG 2000 JP2 container (the decoder checks only the 8-byte signature)
+    // or raw J2K codestream.
+    if head.starts_with(b"\x00\x00\x00\x0CjP  ") || head.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) {
+        return true;
+    }
+    // ISO base media file format: an `ftyp` box whose major or compatible
+    // brand names AVIF, HEIC/HEIF or JPEG XL.
+    if head.len() < 12 || &head[4..8] != b"ftyp" {
+        return false;
+    }
+    const BRANDS: [&[u8; 4]; 13] = [
+        b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis", b"hevm", b"hevs",
+        b"jxl ",
+    ];
+    let known = |brand: &[u8]| BRANDS.iter().any(|b| b.as_slice() == brand);
+    if known(&head[8..12]) {
+        return true;
+    }
+    let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    let end = match size {
+        0 | 1 => head.len(),
+        n => n.min(head.len()),
+    };
+    head.get(16..end).is_some_and(|brands| brands.chunks_exact(4).any(known))
+}
+
+/// Sniffs the first bytes of `path` for a modern photo format regardless of
+/// its extension. Blocking file I/O: call from background threads only, and
+/// on Windows only after `folderfox_win::syncroots::is_placeholder_path`
+/// skipped cloud placeholders so reading never recalls the file.
+pub(crate) fn is_modern_photo_file(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 64];
+    let mut len = 0;
+    while len < head.len() {
+        match file.read(&mut head[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    is_modern_photo_magic(&head[..len])
 }
 
 /// Does the list of compatible brands name AVIF?
@@ -568,4 +623,87 @@ pub fn write_webp(img: &DynamicImage, quality: u8, icc: Option<&[u8]>, exif: Opt
     let mut out = Vec::new();
     put(&mut out, b"RIFF", &body);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ISO BMFF file-type box with `major`, a zero minor version and
+    /// `brands` as compatible brands.
+    fn ftyp(major: &[u8; 4], brands: &[&[u8; 4]]) -> Vec<u8> {
+        let size = 16 + brands.len() * 4;
+        let mut out = Vec::new();
+        out.extend((size as u32).to_be_bytes());
+        out.extend(b"ftyp");
+        out.extend(major);
+        out.extend([0u8; 4]);
+        for b in brands {
+            out.extend(*b);
+        }
+        out
+    }
+
+    #[test]
+    fn modern_photo_magic_detects_all_hooked_formats() {
+        assert!(is_modern_photo_magic(&[0xFF, 0x0A, 0, 1]));
+        assert!(is_modern_photo_magic(JXL_BOX));
+        assert!(is_modern_photo_magic(b"\x00\x00\x00\x0CjP  \r\n\x87\n\0\0"));
+        // The JPEG 2000 decoder recognizes the short 8-byte JP2 signature,
+        // even when the bytes after it are truncated or mutated.
+        assert!(is_modern_photo_magic(b"\x00\x00\x00\x0CjP  XXXX"));
+        assert!(is_modern_photo_magic(&[0xFF, 0x4F, 0xFF, 0x51, 0, 0]));
+        for major in [b"avif", b"avis", b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis", b"hevm", b"hevs", b"jxl "] {
+            assert!(is_modern_photo_magic(&ftyp(major, &[])), "major {:?}", String::from_utf8_lossy(major));
+        }
+        // Compatible brand only: e.g. major "mif1" with "avif" behind it.
+        assert!(is_modern_photo_magic(&ftyp(b"isom", &[b"avif"])));
+        assert!(is_modern_photo_magic(&ftyp(b"xxxx", &[b"iso2", b"heic"])));
+    }
+
+    #[test]
+    fn modern_photo_magic_ignores_ordinary_images() {
+        assert!(!is_modern_photo_magic(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"));
+        assert!(!is_modern_photo_magic(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F']));
+        assert!(!is_modern_photo_magic(b"GIF89a\x01\x00\x01\x00"));
+        assert!(!is_modern_photo_magic(b"RIFF\x24\x00\x00\x00WEBPVP8 "));
+        // Too short, unrelated ftyp brands, or brands past the box size.
+        assert!(!is_modern_photo_magic(b"\x00\x00\x00\x0CjP "));
+        assert!(!is_modern_photo_magic(&ftyp(b"isom", &[b"iso2", b"mp41"])));
+        let mut past_size = ftyp(b"isom", &[]);
+        past_size.extend(b"avif");
+        assert!(!is_modern_photo_magic(&past_size));
+    }
+
+    #[test]
+    fn modern_photo_file_sniffs_renamed_files_and_rejects_ordinary_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let modern: [(&str, Vec<u8>); 7] = [
+            ("renamed-jxl.png", vec![0xFF, 0x0A, 0, 1, 2, 3]),
+            ("renamed-jxl-box.jpg", JXL_BOX.to_vec()),
+            ("renamed-jp2.png", b"\x00\x00\x00\x0CjP  \r\n\x87\n".to_vec()),
+            ("renamed-j2k.png", vec![0xFF, 0x4F, 0xFF, 0x51, 0, 0]),
+            ("renamed-avif.png", ftyp(b"avif", &[])),
+            ("renamed-heic.jpg", ftyp(b"heic", &[])),
+            ("renamed-mif1.png", ftyp(b"mif1", &[])),
+        ];
+        for (name, bytes) in modern {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(is_modern_photo_file(&path), "{name} must route to the worker");
+        }
+        let ordinary: [(&str, &[u8]); 4] = [
+            ("real.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            ("real.jpg", &[0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F']),
+            ("real.gif", b"GIF89a\x01\x00\x01\x00"),
+            ("real.webp", b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+        ];
+        for (name, bytes) in ordinary {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!is_modern_photo_file(&path), "{name} must stay in the normal path");
+        }
+        // Missing files report false instead of panicking.
+        assert!(!is_modern_photo_file(&dir.path().join("missing.png")));
+    }
 }

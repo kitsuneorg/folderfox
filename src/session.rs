@@ -117,7 +117,7 @@ struct WorkspacesFile {
     workspaces: Vec<NamedWorkspace>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionTab {
     pub left: PathBuf,
     pub right: Option<PathBuf>,

@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::apps::DesktopApp;
+use crate::commands::{self, CommandCtx};
 use crate::i18n::{tr, trf};
 use crate::ops::LinkKind;
 use crate::settings::{General, UiConfig};
@@ -66,6 +67,13 @@ pub struct Spec {
     pub first_is_link: bool,
     /// Whether the first selected item is a regular file.
     pub first_is_file: bool,
+    /// Selection lives inside a Windows Cloud Files sync root (OneDrive, etc.).
+    pub cloud_sync: bool,
+}
+
+/// Whether command `id` is enabled in `ctx` according to the shared availability table.
+fn enabled(id: &str, ctx: &CommandCtx) -> bool {
+    commands::availability(id, ctx).is_enabled()
 }
 
 /// A menu row of an application: its icon and name.
@@ -184,22 +192,26 @@ fn action_strip(buttons: Vec<StripButton>, focus: FocusHandle) -> PopupMenuItem 
     })
 }
 
-/// Builds the popup for `spec`. `focus` is the pane's focus handle (target of
-/// the actions), `pane` receives the non-action commands.
+/// Builds the popup for `spec`. `ctx` is the live pane's command snapshot
+/// (computed by the caller from `&FilePane`, never via entity re-borrow),
+/// `focus` is the pane's focus handle (target of the actions), `pane` receives
+/// the non-action commands.
 pub fn build(
     spec: Spec,
+    ctx: CommandCtx,
     pane: WeakEntity<FilePane>,
     focus: FocusHandle,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<PopupMenu> {
-    build_filtered(spec, "", pane, focus, window, cx)
+    build_filtered(spec, "", ctx, pane, focus, window, cx)
 }
 
 /// Builds the popup for `spec`, optionally filtering rows by `filter` (type-to-search).
 pub fn build_filtered(
     spec: Spec,
     filter: &str,
+    ctx: CommandCtx,
     pane: WeakEntity<FilePane>,
     focus: FocusHandle,
     window: &mut Window,
@@ -231,11 +243,11 @@ pub fn build_filtered(
                 .separator();
         }
         if spec.trash {
-            trash_menu(menu, &spec, &pane)
+            trash_menu(menu, &spec, &pane, &ctx)
         } else if spec.selection.is_empty() {
-            background_menu(menu, &spec, &g, &pane, focus.clone(), &query, window, cx)
+            background_menu(menu, &spec, &g, &pane, focus.clone(), &query, window, cx, &ctx)
         } else {
-            selection_menu(menu, &spec, &g, &pane, focus.clone(), &query, window, cx)
+            selection_menu(menu, &spec, &g, &pane, focus.clone(), &query, window, cx, &ctx)
         }
     })
 }
@@ -258,17 +270,22 @@ pub(crate) fn row_matches_filter(id: &str, query: &str) -> bool {
 }
 
 /// The menu of the Recycle Bin: nothing but restoring and deleting works there.
-fn trash_menu(menu: PopupMenu, spec: &Spec, pane: &WeakEntity<FilePane>) -> PopupMenu {
+fn trash_menu(menu: PopupMenu, spec: &Spec, pane: &WeakEntity<FilePane>, ctx: &CommandCtx) -> PopupMenu {
     let menu = if spec.selection.is_empty() {
         menu.item(pane_item(tr("Восстановить всё"), Lucide::Undo2, pane, |p, w, cx| p.trash_restore(true, w, cx)))
             .item(pane_item(tr("Очистить корзину"), Lucide::Trash, pane, |p, w, cx| p.trash_empty(w, cx)))
     } else {
-        menu.item(pane_item(tr("Восстановить"), Lucide::Undo2, pane, |p, w, cx| p.trash_restore(false, w, cx)))
-            .item(pane_item(tr("Открыть"), Lucide::FolderOpen, pane, |p, w, cx| p.on_open(&Open, w, cx)))
-            .separator()
-            .item(pane_item(tr("Удалить навсегда"), Lucide::Trash, pane, |p, w, cx| {
+        let mut menu = menu
+            .item(pane_item(tr("Восстановить"), Lucide::Undo2, pane, |p, w, cx| p.trash_restore(false, w, cx)));
+        if enabled("Open", ctx) {
+            menu = menu.item(pane_item(tr("Открыть"), Lucide::FolderOpen, pane, |p, w, cx| p.on_open(&Open, w, cx)));
+        }
+        if enabled("DeletePermanently", ctx) {
+            menu = menu.separator().item(pane_item(tr("Удалить навсегда"), Lucide::Trash, pane, |p, w, cx| {
                 p.on_delete_permanently(&DeletePermanently, w, cx)
-            }))
+            }));
+        }
+        menu
     };
     menu.separator().menu_with_icon(tr("Обновить"), Lucide::RefreshCw, Box::new(Refresh))
 }
@@ -565,15 +582,15 @@ fn background_menu(
     filter: &str,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
+    ctx: &CommandCtx,
 ) -> PopupMenu {
-    let ui = &g.ui;
     let menu = if filter.is_empty() {
         menu.item(action_strip(
             vec![
-                strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
-                strip(Lucide::Undo2, "Отменить", Box::new(Undo), true),
-                strip(Lucide::Redo2, "Повторить", Box::new(Redo), true),
-                strip(Lucide::RefreshCw, "Обновить", Box::new(Refresh), true),
+                strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), enabled("PasteFiles", ctx)),
+                strip(Lucide::Undo2, "Отменить", Box::new(Undo), enabled("Undo", ctx)),
+                strip(Lucide::Redo2, "Повторить", Box::new(Redo), enabled("Redo", ctx)),
+                strip(Lucide::RefreshCw, "Обновить", Box::new(Refresh), enabled("Refresh", ctx)),
             ],
             focus,
         ))
@@ -581,10 +598,12 @@ fn background_menu(
         menu
     };
     let mut rows = Rows::default();
-    rows.pane("new-folder", tr("Новая папка"), Lucide::FolderPlus, &pane, |p, w, cx| {
-        p.on_new_folder(&NewFolder, w, cx);
-    });
-    if spec.new_files {
+    if enabled("NewFolder", ctx) {
+        rows.pane("new-folder", tr("Новая папка"), Lucide::FolderPlus, &pane, |p, w, cx| {
+            p.on_new_folder(&NewFolder, w, cx);
+        });
+    }
+    if spec.new_files && enabled("NewFolder", ctx) {
         let (templates, pane) = (spec.templates.clone(), pane.clone());
         rows.put("new-file", move |menu, window, cx| {
             let (templates, pane) = (templates.clone(), pane.clone());
@@ -610,25 +629,29 @@ fn background_menu(
         });
     }
     rows.group();
-    if ui.feat_terminal {
+    if enabled("OpenTerminal", ctx) {
         rows.action("terminal", "Терминал здесь", Lucide::SquareTerminal, OpenTerminal);
     }
     editor_row(&mut rows, g, spec.here.clone().into_iter().collect());
-    if ui.feat_disk_usage {
+    if enabled("OpenDiskUsage", ctx) {
         rows.action("disk-usage", "Анализ диска", Lucide::ChartPie, OpenDiskUsage);
     }
-    if ui.feat_dupes {
+    if enabled("FindDuplicates", ctx) {
         rows.action("dupes", "Найти дубликаты…", Lucide::CopyPlus, FindDuplicates);
     }
     if spec.here.is_some() {
         plugin_rows(&mut rows, g, folderfox_plugin::Place::Background, &spec.here, &[]);
     }
     rows.group();
-    let show_hidden = spec.show_hidden;
-    rows.put("hidden-files", move |m, _, _| {
-        m.menu_with_check(tr("Скрытые файлы"), show_hidden, Box::new(ToggleHidden))
-    });
-    rows.action("properties", "Свойства", Lucide::Info, ShowProperties);
+    if enabled("ToggleHidden", ctx) {
+        let show_hidden = spec.show_hidden;
+        rows.put("hidden-files", move |m, _, _| {
+            m.menu_with_check(tr("Скрытые файлы"), show_hidden, Box::new(ToggleHidden))
+        });
+    }
+    if enabled("ShowProperties", ctx) {
+        rows.action("properties", "Свойства", Lucide::Info, ShowProperties);
+    }
     system_row(&mut rows, pane, true);
     rows.show(menu, g, filter, window, cx)
 }
@@ -655,8 +678,8 @@ fn selection_menu(
     filter: &str,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
+    ctx: &CommandCtx,
 ) -> PopupMenu {
-    let ui = &g.ui;
     let files = spec.selection.clone();
     let single = files.len() == 1;
     let any_dir = spec.selection_dirs > 0;
@@ -665,11 +688,11 @@ fn selection_menu(
     let menu = if filter.is_empty() {
         menu.item(action_strip(
             vec![
-                strip(Lucide::Scissors, "Вырезать", Box::new(CutFiles), true),
-                strip(Lucide::Copy, "Копировать", Box::new(CopyFiles), true),
-                strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), true),
-                strip(Lucide::PencilLine, "Переименовать", Box::new(Rename), single),
-                strip(Lucide::Trash, "В корзину", Box::new(DeleteToTrash), true),
+                strip(Lucide::Scissors, "Вырезать", Box::new(CutFiles), enabled("CutFiles", ctx)),
+                strip(Lucide::Copy, "Копировать", Box::new(CopyFiles), enabled("CopyFiles", ctx)),
+                strip(Lucide::ClipboardPaste, "Вставить", Box::new(PasteFiles), enabled("PasteFiles", ctx)),
+                strip(Lucide::PencilLine, "Переименовать", Box::new(Rename), enabled("Rename", ctx)),
+                strip(Lucide::Trash, "В корзину", Box::new(DeleteToTrash), enabled("DeleteToTrash", ctx)),
             ],
             focus,
         ))
@@ -679,13 +702,19 @@ fn selection_menu(
     let mut rows = Rows::default();
 
     // Open.
-    rows.action("open", "Открыть", Lucide::FolderOpen, Open);
-    if any_dir {
+    if enabled("Open", ctx) {
+        rows.action("open", "Открыть", Lucide::FolderOpen, Open);
+    }
+    if any_dir && enabled("OpenInNewTab", ctx) {
         rows.action("new-tab", "Открыть в новой вкладке", Lucide::FolderPlus, crate::workspace::OpenInNewTab);
+    }
+    if any_dir && enabled("OpenInOtherPane", ctx) {
         rows.action("other-pane", "Открыть в другой панели", Lucide::Columns2, crate::workspace::OpenInOtherPane);
+    }
+    if any_dir && enabled("OpenInNewWindow", ctx) {
         rows.action("new-window", "Открыть в новом окне", Lucide::AppWindow, OpenInNewWindow);
     }
-    if ui.feat_quicklook {
+    if enabled("QuickLook", ctx) {
         rows.action("quick-look", "Быстрый просмотр", Lucide::Eye, QuickLook);
     }
     open_with_row(&mut rows, spec, pane);
@@ -710,19 +739,26 @@ fn selection_menu(
 
     if spec.git && single {
         rows.group();
-        for (id, label, icon, blame) in [
-            ("git-log", tr("История файла в Git"), Lucide::GitCommitHorizontal, false),
-            ("git-blame", tr("Авторы строк"), Lucide::UserPen, true),
-        ] {
-            let file = files[0].clone();
-            rows.pane(id, label, icon, pane, move |_, w, cx| crate::git_ui::open_file(&file, blame, w, cx));
+        let file = files[0].clone();
+        let log_file = file.clone();
+        rows.pane("git-log", tr("История файла в Git"), Lucide::GitCommitHorizontal, pane, move |_, w, cx| {
+            crate::git_ui::open_file(&log_file, false, w, cx)
+        });
+        if spec.selection_dirs == 0 && is_text_blame_candidate(&file) {
+            rows.pane("git-blame", tr("Авторы строк"), Lucide::UserPen, pane, move |_, w, cx| {
+                crate::git_ui::open_file(&file, true, w, cx)
+            });
         }
     }
 
     // Path, links, archives, conversions.
     rows.group();
-    rows.action("copy-path", "Копировать путь", Lucide::Clipboard, CopyPath);
-    rows.action("copy-names", "Копировать имена", Lucide::Clipboard, CopyNames);
+    if enabled("CopyPath", ctx) {
+        rows.action("copy-path", "Копировать путь", Lucide::Clipboard, CopyPath);
+    }
+    if enabled("CopyNames", ctx) {
+        rows.action("copy-names", "Копировать имена", Lucide::Clipboard, CopyNames);
+    }
     if !spec.links.is_empty() {
         let (links, files, pane) = (spec.links.clone(), files.clone(), pane.clone());
         rows.put("link", move |menu, window, cx| {
@@ -739,19 +775,23 @@ fn selection_menu(
         });
     }
     if spec.archives {
-        rows.action("extract", "Распаковать сюда", Lucide::PackageOpen, ExtractHere);
-        rows.action("extract", "Распаковать в папку", Lucide::FolderInput, ExtractToFolder);
+        if enabled("ExtractHere", ctx) {
+            rows.action("extract", "Распаковать сюда", Lucide::PackageOpen, ExtractHere);
+        }
+        if enabled("ExtractToFolder", ctx) {
+            rows.action("extract", "Распаковать в папку", Lucide::FolderInput, ExtractToFolder);
+        }
     }
-    if spec.pack || spec.archives {
+    if (spec.pack || spec.archives) && enabled("CreateArchive", ctx) {
         rows.action("pack", "Создать архив…", Lucide::Package, CreateArchive);
     }
-    if files.len() == 2 && !any_dir {
+    if enabled("CompareFiles", ctx) && files.len() == 2 && !any_dir {
         rows.action("compare-files", "Сравнить файлы", Lucide::Columns2, crate::workspace::CompareFiles);
     }
-    if ui.feat_convert {
+    if enabled("QuickConvert", ctx) {
         convert_row(&mut rows, g, &files, any_dir, pane);
     }
-    if files.iter().any(|p| is_rotatable_image(p)) {
+    if files.iter().any(|p| is_rotatable_image(p)) && enabled("RotateImageCw", ctx) {
         rows.put("rotate", |menu, window, cx| {
             menu.submenu_with_icon(Some(Lucide::RotateCw.into()), tr("Повернуть фото"), window, cx, |sub, _, _| {
                 sub.menu_with_icon(tr("Повернуть фото на 90° вправо"), Lucide::RotateCw, Box::new(RotateImageCw))
@@ -762,17 +802,19 @@ fn selection_menu(
 
     // Organize and share.
     rows.group();
-    if spec.pack && !spec.in_search {
+    if enabled("DuplicateFiles", ctx) {
         rows.action("duplicate", "Дублировать", Lucide::CopyPlus, DuplicateFiles);
+    }
+    if enabled("MoveToNewFolder", ctx) {
         rows.action("move-to-new-folder", "Новая папка из выделения…", Lucide::FolderInput, MoveToNewFolder);
     }
-    if ui.feat_tags {
+    if enabled("OpenTagPicker", ctx) {
         rows.action("tags", "Цветные теги…", Lucide::Tag, OpenTagPicker);
     }
-    if ui.feat_shelf {
+    if enabled("AddToShelf", ctx) {
         rows.action("shelf", "Добавить на Полку", Lucide::Layers, AddToShelf);
     }
-    if ui.feat_localsend {
+    if enabled("OpenLocalSend", ctx) {
         rows.action("localsend", "Отправить через LocalSend…", Lucide::Send, OpenLocalSend);
     }
     let pinnable = any_dir
@@ -783,7 +825,7 @@ fn selection_menu(
             p.shell_verb(file.clone(), "pintostartscreen", w, cx)
         });
     }
-    if ui.feat_disk_usage && any_dir {
+    if enabled("OpenDiskUsage", ctx) && any_dir {
         rows.action("disk-usage", "Анализ диска", Lucide::ChartPie, OpenDiskUsage);
     }
 
@@ -797,13 +839,21 @@ fn selection_menu(
     }
 
     rows.group();
-    rows.action("properties", "Свойства", Lucide::Info, ShowProperties);
+    if enabled("ShowProperties", ctx) {
+        rows.action("properties", "Свойства", Lucide::Info, ShowProperties);
+    }
     system_row(&mut rows, pane, false);
     // Last and on its own, with a warning sign: unlike "To the bin" above,
     // this cannot be undone.
-    rows.group();
-    rows.action("delete", "Удалить навсегда…", Lucide::TriangleAlert, DeletePermanently);
-    rows.show(menu, g, filter, window, cx)
+    if enabled("DeletePermanently", ctx) {
+        rows.group();
+        rows.action("delete", "Удалить навсегда…", Lucide::TriangleAlert, DeletePermanently);
+    }
+    let mut menu = rows.show(menu, g, filter, window, cx);
+    if spec.cloud_sync && spec.pack && filter.is_empty() {
+        menu = append_cloud_pin_items(menu, &spec.selection, pane.clone());
+    }
+    menu
 }
 
 /// "Open with": programs of the file type, editors, any other program.
@@ -929,11 +979,29 @@ fn open_with_row(rows: &mut Rows, spec: &Spec, pane: &WeakEntity<FilePane>) {
     });
 }
 
+/// True when `path` is a plausible line-oriented text file for `git blame`.
+/// Excludes known binary formats (archives, images, audio/video, office docs, executables).
+fn is_text_blame_candidate(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) else {
+        return true;
+    };
+    !matches!(
+        ext.as_str(),
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" | "dmg"
+            | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "avif"
+            | "heic" | "heif" | "jxl" | "jp2" | "psd" | "raw" | "cr2" | "nef" | "arw" | "dng"
+            | "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "wma"
+            | "mp4" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "flv"
+            | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "epub"
+            | "exe" | "dll" | "so" | "dylib" | "bin" | "o" | "a" | "lib" | "pdb" | "wasm" | "class" | "jar"
+            | "ttf" | "otf" | "woff" | "woff2" | "sqlite" | "db" | "stl" | "glb" | "fbx" | "fig"
+    )
+}
+
 /// "Convert to". Only plain local files: the result is written next to the
 /// source, which archives, cloud and shell (MTP) locations cannot take.
 fn convert_row(rows: &mut Rows, g: &General, files: &[PathBuf], any_dir: bool, pane: &WeakEntity<FilePane>) {
-    let local =
-        |p: &PathBuf| !crate::fs::archive::is_inside(p) && !crate::cloud_vfs::is_cloud(p) && !crate::fs::is_shell_path(p);
+    let local = |p: &PathBuf| crate::location::Location::parse(p).is_on_disk();
     if any_dir || files.is_empty() || !files.iter().all(local) {
         return;
     }
@@ -978,6 +1046,105 @@ fn convert_row(rows: &mut Rows, g: &General, files: &[PathBuf], any_dir: bool, p
             sub
         })
     });
+}
+
+/// Pins ("always keep on device") or unpins ("free up space") cloud
+/// placeholder files off the UI thread, then reloads the pane.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn run_cloud_pin(
+    paths: Vec<PathBuf>,
+    pin: bool,
+    pane: WeakEntity<FilePane>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, pin, pane, window, cx);
+    }
+    #[cfg(windows)]
+    {
+        window
+            .spawn(cx, async move |cx| {
+                let (succeeded, first_error) = cx
+                    .background_spawn(async move {
+                        use folderfox_win::syncroots::{PinState, set_pin_state};
+                        let state = if pin { PinState::Pinned } else { PinState::Unpinned };
+                        let mut succeeded = 0usize;
+                        let mut first_error = None;
+                        for path in &paths {
+                            match set_pin_state(path, state, true) {
+                                Ok(()) => succeeded += 1,
+                                Err(e) => {
+                                    if first_error.is_none() {
+                                        first_error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        (succeeded, first_error)
+                    })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    if let Some(e) = first_error {
+                        let note = gpui_kit::component::notification::Notification::error(trf(
+                            "Не удалось изменить облачное состояние: {}",
+                            &[&crate::i18n::say(&e)],
+                        ));
+                        gpui_kit::component::WindowExt::push_notification(window, note, cx);
+                    }
+                    if succeeded > 0 {
+                        let text = if pin {
+                            trf("Закреплено на устройстве: {}", &[&succeeded])
+                        } else {
+                            trf("Запрошено освобождение места: {}", &[&succeeded])
+                        };
+                        let note = gpui_kit::component::notification::Notification::success(text);
+                        gpui_kit::component::WindowExt::push_notification(window, note, cx);
+                    }
+                    let _ = pane.update(cx, |p, cx| p.reload(cx));
+                });
+            })
+            .detach();
+    }
+}
+
+/// Appends the cloud pin/unpin items to a context menu (Windows only).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn append_cloud_pin_items(
+    menu: PopupMenu,
+    paths: &[PathBuf],
+    pane: WeakEntity<FilePane>,
+) -> PopupMenu {
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, pane);
+        menu
+    }
+    #[cfg(windows)]
+    {
+        if paths.is_empty() {
+            return menu;
+        }
+        let pin_paths = paths.to_vec();
+        let pin_pane = pane.clone();
+        let free_paths = paths.to_vec();
+        let free_pane = pane;
+        menu.item(
+            PopupMenuItem::new(tr("Всегда хранить на устройстве"))
+                .icon(Lucide::HardDrive)
+                .on_click(move |_, window, cx| {
+                    run_cloud_pin(pin_paths.clone(), true, pin_pane.clone(), window, cx);
+                }),
+        )
+        .item(
+            PopupMenuItem::new(tr("Освободить место"))
+                .icon(Lucide::Cloud)
+                .on_click(move |_, window, cx| {
+                    run_cloud_pin(free_paths.clone(), false, free_pane.clone(), window, cx);
+                }),
+        )
+    }
 }
 
 #[cfg(test)]

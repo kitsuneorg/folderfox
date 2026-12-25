@@ -101,6 +101,7 @@ impl CachedEntry {
             link: self.link,
             broken: self.broken,
             encrypted: false,
+            sync_state: crate::fs::CloudSyncState::None,
             size: self.size,
             modified: self
                 .modified_unix
@@ -219,6 +220,7 @@ mod tests {
             link: false,
             broken: false,
             encrypted: false,
+            sync_state: crate::fs::CloudSyncState::None,
             size,
             modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             extra: None,

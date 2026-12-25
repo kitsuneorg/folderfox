@@ -65,6 +65,10 @@ pub(super) struct More {
     pub amend: bool,
     /// Height left for the lists and the changes under them.
     pub room: f32,
+    /// Current responsive layout tier, updated from measured panel width on render.
+    pub layout: LayoutMode,
+    /// Inner content width in window px (panel width minus horizontal padding).
+    pub inner_w: f32,
     /// The message of the last commit, put into the field when amending.
     pub old_message: Option<String>,
     /// The search field still shows words that no longer count.
@@ -98,6 +102,8 @@ impl More {
             name,
             amend: false,
             room: 400.,
+            layout: LayoutMode::Wide,
+            inner_w: 900.,
             old_message: None,
             old_search: false,
             _subs: vec![sub],
@@ -106,6 +112,14 @@ impl More {
 
     pub fn history_file(&self) -> Option<String> {
         self.log.query.file.clone()
+    }
+
+    pub fn has_confirm(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    pub fn clear_picked(&mut self) {
+        self.picked = None;
     }
 
     pub fn sync_search(&mut self, window: &mut Window, cx: &mut Context<GitModal>) {
@@ -132,9 +146,10 @@ fn lane_color(lane: usize) -> Hsla {
 }
 
 /// The lines and the dot of one commit.
-fn graph_cell(row: Row, lanes: usize, height: Pixels) -> impl IntoElement {
+fn graph_cell(row: Row, lanes: usize, max_lanes: usize, height: Pixels) -> impl IntoElement {
     let step = crate::ui::s(12.);
-    let width = step * (lanes.clamp(1, LANES) as f32);
+    let cap = max_lanes.clamp(1, LANES);
+    let width = step * (lanes.clamp(1, cap) as f32);
     canvas(|_, _, _| (), move |bounds, _, window, _| {
         let x = |lane: usize| bounds.left() + step * (lane as f32 + 0.5);
         let (top, mid, bottom) = (bounds.top(), bounds.center().y, bounds.bottom());
@@ -151,13 +166,13 @@ fn graph_cell(row: Row, lanes: usize, height: Pixels) -> impl IntoElement {
                 window.paint_path(path, lane_color(color));
             }
         };
-        for l in row.above.iter().filter(|l| l.from.max(l.to) < LANES) {
+        for l in row.above.iter().filter(|l| l.from.max(l.to) < cap) {
             line(point(x(l.from), top), point(x(l.to), mid), l.color);
         }
-        for l in row.below.iter().filter(|l| l.from.max(l.to) < LANES) {
+        for l in row.below.iter().filter(|l| l.from.max(l.to) < cap) {
             line(point(x(l.to), bottom), point(x(l.from), mid), l.color);
         }
-        if row.lane < LANES {
+        if row.lane < cap {
             let r = crate::ui::s(4.);
             let dot = Bounds::new(point(x(row.lane) - r, mid - r), size(r * 2., r * 2.));
             window.paint_quad(fill(dot, lane_color(row.lane)).corner_radii(r));
@@ -402,23 +417,34 @@ impl GitModal {
         let danger = cx.theme().danger;
         Some(
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .gap_2()
                 .p_2()
                 .rounded_md()
                 .border_1()
                 .border_color(danger)
                 .items_center()
-                .child(div().flex_1().min_w_0().text_sm().child(question))
-                .child(Button::new("git-ask-no").small().label(tr("Отмена")).on_click(cx.listener(|this, _, _, cx| {
-                    this.more.confirm = None;
-                    cx.notify();
-                })))
-                .child(Button::new("git-ask-yes").small().danger().label(tr("Подтвердить")).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.more.confirm = None;
-                        action(this, cx);
-                    },
-                )))
+                .child(div().flex_1().min_w(crate::ui::s(160.)).text_sm().child(question))
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Button::new("git-ask-no").small().label(tr("Отмена")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.more.confirm = None;
+                                cx.notify();
+                            },
+                        )))
+                        .child(Button::new("git-ask-yes").small().danger().label(tr("Подтвердить")).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.more.confirm = None;
+                                action(this, cx);
+                            },
+                        ))),
+                )
                 .into_any_element(),
         )
     }
@@ -429,6 +455,7 @@ impl GitModal {
         if lists.pending.is_none() && lists.conflicts.is_empty() {
             return None;
         }
+        let narrow = self.more.layout == LayoutMode::Narrow;
         let (warning, muted) = (cx.theme().warning, cx.theme().muted_foreground);
         let name = match lists.pending {
             Some(Pending::Merge) => tr("Слияние не закончено"),
@@ -454,58 +481,79 @@ impl GitModal {
                     this.act(path.clone(), move |root| git_data::take_side(root, &path, side).map(|_| String::new()), cx);
                 }
             };
-            rows.push(
+            let btn_open = Button::new(("git-cf-open", i))
+                .xsmall()
+                .primary()
+                .label(tr("Разобрать"))
+                .on_click(cx.listener(move |this, _, _, cx| this.open_conflict(open.clone(), cx)));
+            let btn_ours = Button::new(("git-cf-ours", i))
+                .xsmall()
+                .label(tr("Взять текущую"))
+                .tooltip(ours)
+                .on_click(cx.listener(take(Side::Ours)));
+            let btn_theirs = Button::new(("git-cf-theirs", i))
+                .xsmall()
+                .label(tr("Взять входящую"))
+                .tooltip(theirs)
+                .on_click(cx.listener(take(Side::Theirs)));
+            let row = if narrow {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().w_full().min_w_0().truncate().text_xs().child(path.clone()))
+                    .child(h_flex().w_full().flex_wrap().gap_1().items_center().child(btn_open).child(btn_ours).child(btn_theirs))
+            } else {
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap_1()
                     .items_center()
                     .child(div().flex_1().min_w_0().truncate().text_xs().child(path.clone()))
-                    .child(Button::new(("git-cf-open", i)).xsmall().primary().label(tr("Разобрать")).on_click(cx.listener(
-                        move |this, _, _, cx| this.open_conflict(open.clone(), cx),
-                    )))
-                    .child(
-                        Button::new(("git-cf-ours", i))
-                            .xsmall()
-                            .label(tr("Взять текущую"))
-                            .tooltip(ours)
-                            .on_click(cx.listener(take(Side::Ours))),
-                    )
-                    .child(
-                        Button::new(("git-cf-theirs", i))
-                            .xsmall()
-                            .label(tr("Взять входящую"))
-                            .tooltip(theirs)
-                            .on_click(cx.listener(take(Side::Theirs))),
-                    ),
-            );
+                    .child(btn_open)
+                    .child(btn_ours)
+                    .child(btn_theirs)
+            };
+            rows.push(row);
         }
         let mut head = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
             .gap_2()
             .items_center()
-            .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(name));
+            .child(div().flex_1().min_w(crate::ui::s(160.)).text_sm().font_weight(FontWeight::SEMIBOLD).child(name));
         if let Some(pending) = lists.pending {
-            head = head
-                .child(
-                    Button::new("git-pending-go")
-                        .xsmall()
-                        .primary()
-                        .disabled(!clear)
-                        .label(tr("Закончить"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.act(tr("Заканчиваю…").into(), move |root| pending.go_on(root), cx)
-                        })),
-                )
-                .child(Button::new("git-pending-stop").xsmall().label(tr("Прервать")).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.ask_first(
-                            tr("Прервать и вернуть всё, как было до начала?").into(),
-                            move |this, cx| this.act(tr("Прерываю…").into(), move |root| pending.abort(root), cx),
-                            cx,
-                        )
-                    },
-                )));
+            head = head.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Button::new("git-pending-go")
+                            .xsmall()
+                            .primary()
+                            .disabled(!clear)
+                            .label(tr("Закончить"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.act(tr("Заканчиваю…").into(), move |root| pending.go_on(root), cx)
+                            })),
+                    )
+                    .child(Button::new("git-pending-stop").xsmall().label(tr("Прервать")).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.ask_first(
+                                tr("Прервать и вернуть всё, как было до начала?").into(),
+                                move |this, cx| this.act(tr("Прерываю…").into(), move |root| pending.abort(root), cx),
+                                cx,
+                            )
+                        },
+                    ))),
+            );
         }
         Some(
             v_flex()
+                .w_full()
+                .min_w_0()
                 .gap_1()
                 .p_2()
                 .rounded_md()
@@ -532,10 +580,18 @@ impl GitModal {
         let theme = cx.theme();
         let (muted, hover, secondary, selected) =
             (theme.muted_foreground, theme.list_hover, theme.secondary, theme.list_active);
+        let layout = self.more.layout;
+        let has_diff = self.diff.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let log = &self.more.log;
         let (lanes, partial) = (log.graph.width, log.query.partial());
         let picked = self.more.picked.as_ref().map(|(c, _)| c.hash.as_str());
         let height = crate::ui::s(24.);
+        let (max_lanes, max_refs, ref_max_w, show_author, author_max_w) = match layout {
+            LayoutMode::Narrow => (6, 1, 84., false, 0.),
+            LayoutMode::Medium => (10, 2, 110., true, 100.),
+            LayoutMode::Wide if has_diff => (10, 2, 96., true, 90.),
+            LayoutMode::Wide => (LANES, 4, 160., true, 140.),
+        };
         range
             .filter_map(|i| {
                 let (commit, row) = log.commits.get(i)?;
@@ -553,12 +609,12 @@ impl GitModal {
                         .hover(move |s| s.bg(hover))
                         .when(picked == Some(commit.hash.as_str()), |d| d.bg(selected))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(chosen.clone(), cx)))
-                        .when(!partial, |d| d.child(graph_cell(row.clone(), lanes, height)))
+                        .when(!partial, |d| d.child(graph_cell(row.clone(), lanes, max_lanes, height)))
                         .child(div().flex_shrink_0().text_color(muted).child(commit.short().to_string()))
-                        .children(commit.refs.iter().take(4).map(|name| {
+                        .children(commit.refs.iter().take(max_refs).map(|name| {
                             div()
                                 .flex_shrink_0()
-                                .max_w(crate::ui::s(160.))
+                                .max_w(crate::ui::s(ref_max_w))
                                 .truncate()
                                 .px_1()
                                 .rounded_sm()
@@ -567,9 +623,16 @@ impl GitModal {
                                 .child(name.clone())
                         }))
                         .child(div().flex_1().min_w_0().truncate().child(commit.subject.clone()))
-                        .child(
-                            div().flex_shrink_0().max_w(crate::ui::s(140.)).truncate().text_color(muted).child(commit.author.clone()),
-                        )
+                        .when(show_author, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(crate::ui::s(author_max_w))
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(commit.author.clone()),
+                            )
+                        })
                         .child(div().flex_shrink_0().text_color(muted).child(when(commit.time)))
                         .into_any_element(),
                 )
@@ -577,8 +640,23 @@ impl GitModal {
             .collect()
     }
 
+    fn picked_height_est(&self, layout: LayoutMode) -> f32 {
+        let Some((_, message)) = &self.more.picked else {
+            return 0.;
+        };
+        let has_body = message.split_once('\n').is_some_and(|(_, rest)| !rest.trim().is_empty());
+        let actions_h = match layout {
+            LayoutMode::Wide => 42.,
+            LayoutMode::Medium => 48.,
+            LayoutMode::Narrow => 74.,
+        };
+        let body_h = if has_body { 74. } else { 0. };
+        crate::ui::sf(actions_h + body_h)
+    }
+
     pub(super) fn render_history(&self, diff: Option<&DiffView>, cx: &mut Context<Self>) -> AnyElement {
         let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+        let layout = self.more.layout;
         let log = &self.more.log;
         let field = |id: &'static str, label: &'static str, field: Field, cx: &mut Context<Self>| {
             Button::new(id).xsmall().ghost().selected(log.query.field == field).label(label).on_click(cx.listener(
@@ -594,10 +672,11 @@ impl GitModal {
             ))
         };
         let file = log.query.file.clone();
-        let bar = h_flex()
+        let chips = h_flex()
             .gap_1()
             .items_center()
-            .child(div().flex_1().min_w_0().child(Input::new(&self.more.search).small().cleanable(true)))
+            .when(layout == LayoutMode::Wide, |d| d.flex_shrink_0())
+            .when(layout != LayoutMode::Wide, |d| d.w_full().min_w_0().flex_wrap())
             .child(field("git-in-text", tr("Сообщение"), Field::Message, cx))
             .child(field("git-in-author", tr("Автор"), Field::Author, cx))
             .when(file.is_none(), |d| d.child(field("git-in-file", tr("Файл"), Field::File, cx)))
@@ -610,57 +689,126 @@ impl GitModal {
                     },
                 )))
             });
+        let bar = if layout == LayoutMode::Wide {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                .child(div().flex_1().min_w(crate::ui::s(180.)).child(Input::new(&self.more.search).small().cleanable(true)))
+                .child(chips)
+        } else {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .child(div().w_full().min_w(crate::ui::s(180.)).child(Input::new(&self.more.search).small().cleanable(true)))
+                .child(chips)
+        };
         let count = log.commits.len();
         let empty = match &log.error {
             Some(e) => e.lines().next().unwrap_or_default().to_string(),
             None if log.loading => tr("Загрузка…").to_string(),
             None => tr("Ничего не найдено").to_string(),
         };
-        let height = px(self.more.room);
-        let list = div()
-            .h(height)
-            .when(diff.is_some(), |d| d.w(relative(0.44)).flex_shrink_0())
-            .when(diff.is_none(), |d| d.w_full())
-            .border_1()
-            .border_color(border)
-            .rounded_md()
-            .overflow_hidden()
-            .map(|d| {
-                if count == 0 {
-                    d.child(div().p_3().text_xs().text_color(muted).child(empty))
-                } else {
-                    d.child(uniform_list("git-log", count, cx.processor(Self::log_rows)).size_full())
-                }
-            });
+        let file_h = if file.is_some() { crate::ui::sf(34.) } else { 0. };
+        let bar_h = match layout {
+            LayoutMode::Wide => crate::ui::sf(36.),
+            LayoutMode::Medium => crate::ui::sf(68.),
+            LayoutMode::Narrow => crate::ui::sf(76.),
+        };
+        let avail_h = (self.more.room - file_h - bar_h).max(crate::ui::sf(160.));
+        let picked_est = self.picked_height_est(layout);
+        let make_list = |height: f32, cx: &mut Context<Self>| {
+            div()
+                .h(px(height))
+                .border_1()
+                .border_color(border)
+                .rounded_md()
+                .overflow_hidden()
+                .map(|d| {
+                    if count == 0 {
+                        d.child(div().p_3().text_xs().text_color(muted).child(empty.clone()))
+                    } else {
+                        d.child(uniform_list("git-log", count, cx.processor(Self::log_rows)).size_full())
+                    }
+                })
+        };
         let main_area: AnyElement = if let Some(view) = diff {
-            let right_diff_h = (self.more.room - 84.).max(180.);
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_start()
-                .child(list)
-                .child(
-                    v_flex()
-                        .flex_1()
+            match layout {
+                LayoutMode::Wide => {
+                    let list_w = (self.more.inner_w * 0.42).clamp(crate::ui::sf(300.), crate::ui::sf(500.));
+                    let right_h = avail_h.max(picked_est + crate::ui::sf(150.));
+                    h_flex()
+                        .w_full()
                         .min_w_0()
+                        .gap_2()
+                        .items_start()
+                        .child(make_list(avail_h, cx).w(px(list_w)).flex_shrink_0())
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(right_h))
+                                .gap_1p5()
+                                .children(self.render_picked(cx))
+                                .child(self.render_diff_panel_fill(view, crate::ui::sf(140.), cx)),
+                        )
+                        .into_any_element()
+                }
+                LayoutMode::Medium => {
+                    let usable = (avail_h - crate::ui::sf(8.)).max(crate::ui::sf(240.));
+                    let list_h = (usable * 0.40).max(crate::ui::sf(110.));
+                    let bottom_h = (usable - list_h).max(picked_est + crate::ui::sf(140.));
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .child(make_list(list_h, cx).w_full())
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .h(px(bottom_h))
+                                .gap_1p5()
+                                .children(self.render_picked(cx))
+                                .child(self.render_diff_panel_fill(view, crate::ui::sf(130.), cx)),
+                        )
+                        .into_any_element()
+                }
+                LayoutMode::Narrow => {
+                    let detail_h = avail_h.max(crate::ui::sf(32.) + picked_est + crate::ui::sf(160.));
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .h(px(detail_h))
                         .gap_1p5()
+                        .child(self.render_diff_back_bar(cx))
                         .children(self.render_picked(cx))
-                        .child(self.render_diff_panel_sized(view, right_diff_h, cx)),
-                )
-                .into_any_element()
+                        .child(self.render_diff_panel_fill(view, crate::ui::sf(150.), cx))
+                        .into_any_element()
+                }
+            }
         } else {
+            let list_h = (avail_h - picked_est).max(crate::ui::sf(120.));
             v_flex()
                 .w_full()
+                .min_w_0()
                 .gap_2()
-                .child(list)
+                .child(make_list(list_h, cx).w_full())
                 .children(self.render_picked(cx))
                 .into_any_element()
         };
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap_2()
             .when_some(file, |d, file| {
                 d.child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .gap_2()
                         .items_center()
                         .child(div().flex_1().min_w_0().truncate().text_sm().child(trf("История файла {}", &[&file])))
@@ -678,6 +826,7 @@ impl GitModal {
     fn render_picked(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (commit, message) = self.more.picked.clone()?;
         let muted = cx.theme().muted_foreground;
+        let narrow = self.more.layout == LayoutMode::Narrow;
         let body = message.split_once('\n').map(|(_, rest)| rest.trim().to_string()).unwrap_or_default();
         // Of a merge, the changes against the branch it was made in.
         let parent = if commit.parents.len() > 1 { vec!["-m".to_string(), "1".to_string()] } else { Vec::new() };
@@ -690,14 +839,25 @@ impl GitModal {
         let (copied, branch_at, tag_at) = (commit.hash.clone(), commit.hash.clone(), commit.hash.clone());
         Some(
             v_flex()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .gap_1()
                 .when(!body.is_empty(), |d| {
                     d.child(
-                        div().id("git-message").max_h(crate::ui::s(70.)).overflow_y_scroll().text_xs().text_color(muted).child(body),
+                        div()
+                            .id("git-message")
+                            .max_h(crate::ui::s(70.))
+                            .overflow_y_scroll()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(body),
                     )
                 })
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .flex_wrap()
                         .gap_1()
                         .items_center()
@@ -718,7 +878,12 @@ impl GitModal {
                                 .tooltip("git cherry-pick")
                                 .on_click(cx.listener(run(&["cherry-pick"]))),
                         )
-                        .child(div().flex_1().min_w(crate::ui::s(140.)).child(Input::new(&self.more.name).small()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(crate::ui::s(if narrow { 120. } else { 140. }))
+                                .child(Input::new(&self.more.name).small()),
+                        )
                         .child(Button::new("git-branch-at").xsmall().label(tr("Создать ветку")).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 if let Some(name) = this.new_name(cx) {
@@ -742,6 +907,11 @@ impl GitModal {
         let theme = cx.theme();
         let (muted, hover, primary) = (theme.muted_foreground, theme.list_hover, theme.primary);
         let mono = theme.mono_font_family.clone();
+        let (hash_w, who_w, line_w) = match self.more.layout {
+            LayoutMode::Wide => (62., 210., 40.),
+            LayoutMode::Medium => (56., 140., 36.),
+            LayoutMode::Narrow => (52., 95., 32.),
+        };
         let Some((_, lines)) = &self.more.blame else { return Vec::new() };
         range
             .filter_map(|i| {
@@ -773,9 +943,9 @@ impl GitModal {
                         .when(!line.fresh, |d| {
                             d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.pick(commit.clone(), cx)))
                         })
-                        .child(div().w(crate::ui::s(62.)).flex_shrink_0().text_color(primary).child(short))
-                        .child(div().w(crate::ui::s(210.)).flex_shrink_0().truncate().text_color(muted).child(who))
-                        .child(div().w(crate::ui::s(40.)).flex_shrink_0().text_right().text_color(muted).child((i + 1).to_string()))
+                        .child(div().w(crate::ui::s(hash_w)).flex_shrink_0().text_color(primary).child(short))
+                        .child(div().w(crate::ui::s(who_w)).flex_shrink_0().truncate().text_color(muted).child(who))
+                        .child(div().w(crate::ui::s(line_w)).flex_shrink_0().text_right().text_color(muted).child((i + 1).to_string()))
                         .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).child(line.text.replace('\t', "    ")))
                         .into_any_element(),
                 )
@@ -786,12 +956,46 @@ impl GitModal {
     pub(super) fn render_blame(&self, diff: Option<&DiffView>, cx: &mut Context<Self>) -> AnyElement {
         let Some((path, lines)) = &self.more.blame else { return div().into_any_element() };
         let border = cx.theme().border;
+        let layout = self.more.layout;
         let (count, file) = (lines.len(), path.clone());
-        let height = px(if diff.is_some() { self.more.room * 0.45 } else { self.more.room });
+        let avail_h = (self.more.room - crate::ui::sf(34.)).max(crate::ui::sf(160.));
+        let blame_list = |h: f32, cx: &mut Context<Self>| {
+            div().w_full().h(px(h)).border_1().border_color(border).rounded_md().overflow_hidden().when(count > 0, |d| {
+                d.child(uniform_list("git-blame", count, cx.processor(Self::blame_rows)).size_full())
+            })
+        };
+        let content: AnyElement = match diff {
+            Some(view) if layout == LayoutMode::Narrow => v_flex()
+                .w_full()
+                .min_w_0()
+                .h(px(avail_h))
+                .gap_1p5()
+                .child(self.render_diff_back_bar(cx))
+                .child(self.render_diff_panel_fill(view, crate::ui::sf(150.), cx))
+                .into_any_element(),
+            Some(view) => {
+                let usable = (avail_h - crate::ui::sf(8.)).max(crate::ui::sf(220.));
+                let list_h = (usable * 0.44).max(crate::ui::sf(100.));
+                let diff_h = (usable - list_h).max(crate::ui::sf(120.));
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(blame_list(list_h, cx))
+                    .child(self.render_diff_panel_sized(view, diff_h, cx))
+                    .into_any_element()
+            }
+            None => blame_list(avail_h, cx).into_any_element(),
+        };
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap_2()
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .gap_2()
                     .items_center()
                     .child(div().flex_1().min_w_0().truncate().text_sm().child(trf("Авторы строк: {}", &[path])))
@@ -799,19 +1003,14 @@ impl GitModal {
                         move |this, _, _, cx| this.show_history(Some(file.clone()), cx),
                     ))),
             )
-            .child(
-                div().h(height).border_1().border_color(border).rounded_md().overflow_hidden().when(count > 0, |d| {
-                    d.child(uniform_list("git-blame", count, cx.processor(Self::blame_rows)).size_full())
-                }),
-            )
-            .when_some(diff, |d, view| d.child(self.render_diff_panel(view, cx)))
+            .child(content)
             .into_any_element()
     }
 
-    fn list_box(&self, id: &'static str, diff: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn list_box(&self, id: &'static str, height: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         v_flex()
             .id(id)
-            .h(px(if diff { self.more.room * 0.4 } else { self.more.room }))
+            .h(px(height.max(crate::ui::sf(100.))))
             .overflow_y_scroll()
             .border_1()
             .border_color(cx.theme().border)
@@ -823,6 +1022,8 @@ impl GitModal {
     fn line(&self, text: String, detail: String, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         h_flex()
+            .w_full()
+            .min_w_0()
             .gap_1()
             .items_center()
             .text_xs()
@@ -835,6 +1036,8 @@ impl GitModal {
     }
 
     pub(super) fn render_stashes(&self, diff: Option<&DiffView>, cx: &mut Context<Self>) -> AnyElement {
+        let layout = self.more.layout;
+        let narrow = layout == LayoutMode::Narrow;
         let stashes = &self.more.lists.stashes;
         let mut rows = Vec::new();
         for (i, stash) in stashes.iter().enumerate() {
@@ -846,97 +1049,183 @@ impl GitModal {
                     this.act(format!("git stash {what}…"), move |root| git_data::stash_do(root, what, &stash), cx);
                 }
             };
-            let row = self
-                .line(stash.subject.clone(), when(stash.time), cx)
-                .child(Button::new(("git-sh", i)).xsmall().label(tr("Показать")).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        let stash = show.clone();
-                        this.show(move |root| DiffView::new(stash.subject.clone(), git_data::stash_patch(root, &stash)), cx)
-                    },
-                )))
-                .child(
-                    Button::new(("git-sa", i))
-                        .xsmall()
-                        .label(tr("Применить"))
-                        .tooltip(tr("Вернуть изменения и оставить запись (git stash apply)"))
-                        .on_click(cx.listener(run("apply"))),
-                )
-                .child(
-                    Button::new(("git-sp", i))
-                        .xsmall()
-                        .label(tr("Вернуть изменения"))
-                        .tooltip(tr("Вернуть изменения и убрать запись (git stash pop)"))
-                        .on_click(cx.listener(run("pop"))),
-                )
-                .child(Button::new(("git-sd", i)).xsmall().ghost().label("×").tooltip(tr("Удалить")).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        let stash = gone.clone();
-                        this.ask_first(
-                            trf("Удалить отложенное «{}»? Вернуть его будет нельзя.", &[&stash.subject]),
-                            move |this, cx| {
-                                let stash = stash.clone();
-                                this.act("git stash drop…".into(), move |root| git_data::stash_do(root, "drop", &stash), cx)
-                            },
-                            cx,
-                        )
-                    },
-                )));
+            let btn_show = Button::new(("git-sh", i)).xsmall().label(tr("Показать")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let stash = show.clone();
+                    this.show(move |root| DiffView::new(stash.subject.clone(), git_data::stash_patch(root, &stash)), cx)
+                },
+            ));
+            let btn_apply = Button::new(("git-sa", i))
+                .xsmall()
+                .label(tr("Применить"))
+                .tooltip(tr("Вернуть изменения и оставить запись (git stash apply)"))
+                .on_click(cx.listener(run("apply")));
+            let btn_pop = Button::new(("git-sp", i))
+                .xsmall()
+                .label(tr("Вернуть изменения"))
+                .tooltip(tr("Вернуть изменения и убрать запись (git stash pop)"))
+                .on_click(cx.listener(run("pop")));
+            let btn_drop = Button::new(("git-sd", i)).xsmall().ghost().label("×").tooltip(tr("Удалить")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let stash = gone.clone();
+                    this.ask_first(
+                        trf("Удалить отложенное «{}»? Вернуть его будет нельзя.", &[&stash.subject]),
+                        move |this, cx| {
+                            let stash = stash.clone();
+                            this.act("git stash drop…".into(), move |root| git_data::stash_do(root, "drop", &stash), cx)
+                        },
+                        cx,
+                    )
+                },
+            ));
+            let row = if narrow {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .py_0p5()
+                    .child(self.line(stash.subject.clone(), when(stash.time), cx))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .gap_1()
+                            .items_center()
+                            .child(btn_show)
+                            .child(btn_apply)
+                            .child(btn_pop)
+                            .child(btn_drop),
+                    )
+            } else {
+                self.line(stash.subject.clone(), when(stash.time), cx)
+                    .child(btn_show)
+                    .child(btn_apply)
+                    .child(btn_pop)
+                    .child(btn_drop)
+            };
             rows.push(row);
         }
-        v_flex()
-            .gap_2()
-            .child(
-                self.list_box("git-stashes", diff.is_some(), cx)
-                    .when(stashes.is_empty(), |d| d.child(self.nothing(tr("Ничего не отложено"), cx)))
-                    .children(rows),
-            )
-            .when_some(diff, |d, view| d.child(self.render_diff_panel(view, cx)))
-            .into_any_element()
+        let room = self.more.room;
+        match diff {
+            Some(view) if layout == LayoutMode::Wide => {
+                let list_w = (self.more.inner_w * 0.42).clamp(crate::ui::sf(300.), crate::ui::sf(460.));
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        self.list_box("git-stashes", room, cx)
+                            .w(px(list_w))
+                            .flex_shrink_0()
+                            .when(stashes.is_empty(), |d| d.child(self.nothing(tr("Ничего не отложено"), cx)))
+                            .children(rows),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.render_diff_panel_sized(view, room, cx)))
+                    .into_any_element()
+            }
+            Some(view) if layout == LayoutMode::Medium => {
+                let usable = (room - crate::ui::sf(8.)).max(crate::ui::sf(220.));
+                let list_h = (usable * 0.42).max(crate::ui::sf(100.));
+                let diff_h = (usable - list_h).max(crate::ui::sf(120.));
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        self.list_box("git-stashes", list_h, cx)
+                            .w_full()
+                            .when(stashes.is_empty(), |d| d.child(self.nothing(tr("Ничего не отложено"), cx)))
+                            .children(rows),
+                    )
+                    .child(self.render_diff_panel_sized(view, diff_h, cx))
+                    .into_any_element()
+            }
+            Some(view) => v_flex()
+                .w_full()
+                .min_w_0()
+                .h(px(room))
+                .gap_1p5()
+                .child(self.render_diff_back_bar(cx))
+                .child(self.render_diff_panel_fill(view, crate::ui::sf(150.), cx))
+                .into_any_element(),
+            None => self
+                .list_box("git-stashes", room, cx)
+                .w_full()
+                .when(stashes.is_empty(), |d| d.child(self.nothing(tr("Ничего не отложено"), cx)))
+                .children(rows)
+                .into_any_element(),
+        }
     }
 
     pub(super) fn render_tags(&self, cx: &mut Context<Self>) -> AnyElement {
+        let narrow = self.more.layout == LayoutMode::Narrow;
         let tags = &self.more.lists.tags;
         let mut rows = Vec::new();
         for (i, tag) in tags.iter().enumerate() {
             let (show, name) = (tag.clone(), tag.name.clone());
             let short = tag.hash.get(..8).unwrap_or_default();
-            let row = self
-                .line(tag.name.clone(), format!("{short} · {}", when(tag.time)), cx)
-                .child(Button::new(("git-tg", i)).xsmall().label(tr("Показать коммит")).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.show_history(None, cx);
-                        let commit = Commit { hash: show.hash.clone(), subject: show.name.clone(), ..Default::default() };
-                        this.pick(commit, cx);
-                    },
-                )))
-                .child(Button::new(("git-td", i)).xsmall().ghost().label("×").tooltip(tr("Удалить")).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        let name = name.clone();
-                        this.ask_first(
-                            trf("Удалить тег «{}» на этом компьютере?", &[&name]),
-                            move |this, cx| this.act_git(vec!["tag".into(), "-d".into(), name.clone()], cx),
-                            cx,
-                        )
-                    },
-                )));
+            let btn_show = Button::new(("git-tg", i)).xsmall().label(tr("Показать коммит")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.show_history(None, cx);
+                    let commit = Commit { hash: show.hash.clone(), subject: show.name.clone(), ..Default::default() };
+                    this.pick(commit, cx);
+                },
+            ));
+            let btn_del = Button::new(("git-td", i)).xsmall().ghost().label("×").tooltip(tr("Удалить")).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let name = name.clone();
+                    this.ask_first(
+                        trf("Удалить тег «{}» на этом компьютере?", &[&name]),
+                        move |this, cx| this.act_git(vec!["tag".into(), "-d".into(), name.clone()], cx),
+                        cx,
+                    )
+                },
+            ));
+            let row = if narrow {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .py_0p5()
+                    .child(self.line(tag.name.clone(), format!("{short} · {}", when(tag.time)), cx))
+                    .child(h_flex().w_full().flex_wrap().gap_1().items_center().child(btn_show).child(btn_del))
+            } else {
+                self.line(tag.name.clone(), format!("{short} · {}", when(tag.time)), cx).child(btn_show).child(btn_del)
+            };
             rows.push(row);
         }
+        let create_btn = Button::new("git-tag-new").small().primary().flex_shrink_0().label(tr("Создать тег")).on_click(
+            cx.listener(|this, _, _, cx| {
+                if let Some(name) = this.new_name(cx) {
+                    this.act_git(vec!["tag".into(), name], cx);
+                }
+            }),
+        );
+        let top_bar = if narrow {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .child(div().w_full().min_w_0().child(Input::new(&self.more.name).small()))
+                .child(h_flex().w_full().child(create_btn))
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .child(div().flex_1().min_w(crate::ui::s(160.)).child(Input::new(&self.more.name).small()))
+                .child(create_btn)
+        };
+        let list_h = (self.more.room - if narrow { crate::ui::sf(74.) } else { crate::ui::sf(40.) }).max(crate::ui::sf(120.));
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap_2()
+            .child(top_bar)
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.more.name).small()))
-                    .child(Button::new("git-tag-new").small().primary().label(tr("Создать тег")).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            if let Some(name) = this.new_name(cx) {
-                                this.act_git(vec!["tag".into(), name], cx);
-                            }
-                        },
-                    ))),
-            )
-            .child(
-                self.list_box("git-tags", false, cx)
+                self.list_box("git-tags", list_h, cx)
+                    .w_full()
                     .when(tags.is_empty(), |d| d.child(self.nothing(tr("Тегов нет"), cx)))
                     .children(rows),
             )
@@ -958,46 +1247,69 @@ impl GitModal {
     }
 
     pub(super) fn render_trees(&self, cx: &mut Context<Self>) -> AnyElement {
+        let narrow = self.more.layout == LayoutMode::Narrow;
         let mut rows = Vec::new();
         for (i, tree) in self.more.lists.trees.iter().enumerate() {
             let (open, gone) = (tree.path.clone(), tree.path.to_string_lossy().into_owned());
             let branch = if tree.branch.is_empty() { tr("без ветки").to_string() } else { tree.branch.clone() };
-            let mut row = self.line(tree.path.to_string_lossy().into_owned(), branch, cx).child(
-                Button::new(("git-wo", i))
-                    .xsmall()
-                    .label(tr("Открыть"))
-                    .on_click(move |_, _, cx| crate::workspace::open_window(vec![open.clone()], cx)),
-            );
-            if !tree.main && !tree.locked {
-                row = row.child(Button::new(("git-wd", i)).xsmall().ghost().label("×").tooltip(tr("Удалить")).on_click(
-                    cx.listener(move |this, _, _, cx| {
+            let btn_open = Button::new(("git-wo", i))
+                .xsmall()
+                .label(tr("Открыть"))
+                .on_click(move |_, _, cx| crate::workspace::open_window(vec![open.clone()], cx));
+            let btn_del = (!tree.main && !tree.locked).then(|| {
+                Button::new(("git-wd", i)).xsmall().ghost().label("×").tooltip(tr("Удалить")).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         let path = gone.clone();
                         this.ask_first(
                             trf("Удалить рабочую копию {}? Папку с несохранёнными изменениями Git не удалит.", &[&path]),
                             move |this, cx| this.act_git(vec!["worktree".into(), "remove".into(), "--".into(), path.clone()], cx),
                             cx,
                         )
-                    }),
-                ));
-            }
+                    },
+                ))
+            });
+            let row = if narrow {
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .py_0p5()
+                    .child(self.line(tree.path.to_string_lossy().into_owned(), branch, cx))
+                    .child(h_flex().w_full().flex_wrap().gap_1().items_center().child(btn_open).children(btn_del))
+            } else {
+                self.line(tree.path.to_string_lossy().into_owned(), branch, cx).child(btn_open).children(btn_del)
+            };
             rows.push(row);
         }
+        let create_btn = Button::new("git-tree-new")
+            .small()
+            .primary()
+            .flex_shrink_0()
+            .label(tr("Создать рабочую копию"))
+            .tooltip(tr("Папка рядом с репозиторием, в которой открыта другая ветка"))
+            .on_click(cx.listener(|this, _, _, cx| this.add_worktree(cx)));
+        let top_bar = if narrow {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .child(div().w_full().min_w_0().child(Input::new(&self.more.name).small()))
+                .child(h_flex().w_full().child(create_btn))
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .child(div().flex_1().min_w(crate::ui::s(160.)).child(Input::new(&self.more.name).small()))
+                .child(create_btn)
+        };
+        let list_h = (self.more.room - if narrow { crate::ui::sf(74.) } else { crate::ui::sf(40.) }).max(crate::ui::sf(120.));
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap_2()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.more.name).small()))
-                    .child(
-                        Button::new("git-tree-new")
-                            .small()
-                            .primary()
-                            .label(tr("Создать рабочую копию"))
-                            .tooltip(tr("Папка рядом с репозиторием, в которой открыта другая ветка"))
-                            .on_click(cx.listener(|this, _, _, cx| this.add_worktree(cx))),
-                    ),
-            )
-            .child(self.list_box("git-trees", false, cx).children(rows))
+            .child(top_bar)
+            .child(self.list_box("git-trees", list_h, cx).w_full().children(rows))
             .into_any_element()
     }
 

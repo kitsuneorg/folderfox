@@ -152,11 +152,7 @@ pub fn serve(cx: &mut App, open: fn(&Path, &mut App)) {
     let _ = NOTES.set(tx);
     let _ = BEGAN.set(Instant::now());
     crate::download_list::load();
-    crate::download_list::switch(crate::settings::General::get(cx).ui.downloads_tab);
-    cx.observe_global::<crate::settings::General>(|cx| {
-        crate::download_list::switch(crate::settings::General::get(cx).ui.downloads_tab);
-    })
-    .detach();
+    crate::download_list::switch(crate::settings::General::get(cx).ui.record_downloads);
     cx.on_app_quit(|_| async { crate::download_list::save() }).detach();
     cx.spawn(async move |cx| {
         loop {

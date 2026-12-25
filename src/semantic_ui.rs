@@ -55,6 +55,16 @@ impl KindFilter {
 }
 
 pub fn open(root: PathBuf, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
+    open_with_query(root, None, workspace, window, cx);
+}
+
+pub fn open_with_query(
+    root: PathBuf,
+    initial_query: Option<String>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if crate::plugins::search_plugin_id().is_none() {
         window.push_notification(
             tr("Установите и включите плагин «Умный поиск» в Настройки → Плагины"),
@@ -62,7 +72,7 @@ pub fn open(root: PathBuf, workspace: WeakEntity<Workspace>, window: &mut Window
         );
         return;
     }
-    let view = cx.new(|cx| SemanticSearchView::new(root, workspace, window, cx));
+    let view = cx.new(|cx| SemanticSearchView::new(root, initial_query, workspace, window, cx));
     let input = view.read(cx).input.clone();
     let first = std::cell::Cell::new(true);
     window.open_resizable_centered(cx, ResizableSpec::design(980., 680., 600., 380.), move |dialog, window, cx| {
@@ -97,12 +107,18 @@ pub struct SemanticSearchView {
 impl SemanticSearchView {
     fn new(
         root: PathBuf,
+        initial_query: Option<String>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial = initial_query.map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr("Опишите файл, сцену, документ или смысл…"))
+            let s = InputState::new(window, cx).placeholder(tr("Опишите файл, сцену, документ или смысл…"));
+            match &initial {
+                Some(q) => s.default_value(q.clone()),
+                None => s,
+            }
         });
         let preview = cx.new(Preview::new);
         let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
@@ -124,7 +140,7 @@ impl SemanticSearchView {
             }
             _ => {}
         })];
-        Self {
+        let mut view = Self {
             input,
             root,
             scope_here: false,
@@ -140,7 +156,11 @@ impl SemanticSearchView {
             _preview_task: None,
             workspace,
             _subs: subs,
+        };
+        if initial.is_some() {
+            view.schedule_search(cx);
         }
+        view
     }
 
     fn visible_hits(&self) -> Vec<SearchHit> {

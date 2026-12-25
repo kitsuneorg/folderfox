@@ -282,7 +282,45 @@ fn system() -> String {
     for tool in crate::about::detect() {
         out.push(format!("{}: {}", tool.name, if tool.found { "found" } else { "missing" }));
     }
-    out.join("\n")
+    format!("{}\n{}", out.join("\n"), memory_section())
+}
+
+/// Parses the `VmRSS:` line of Linux `/proc/self/status`, returning kB.
+fn parse_vm_rss_kb(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.trim_start().strip_prefix("VmRSS:")?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
+
+fn rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        parse_vm_rss_kb(&status).map(|kb| kb.saturating_mul(1024))
+    }
+    #[cfg(windows)]
+    {
+        folderfox_win::memory::working_set_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+/// Compact numeric memory breakdown (no file names or paths).
+fn memory_section() -> String {
+    let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    let mut lines = vec!["[Memory]".to_string()];
+    if let Some(rss) = rss_bytes() {
+        lines.push(format!("RSS: {:.1} MiB", mib(rss)));
+    }
+    let (thumb_entries, thumb_bytes) = crate::preview::ThumbCache::memory_stats();
+    lines.push(format!("ThumbCache: {thumb_entries} entries, {:.1} MiB", mib(thumb_bytes as u64)));
+    let (shell, pack) = crate::icons::IconCache::memory_stats();
+    lines.push(format!("IconCache: shell {shell}, pack {pack}"));
+    lines.join("\n")
 }
 
 /// The files of a report: name in the zip and text.
@@ -371,6 +409,23 @@ mod tests {
                 "note": "<…>"
             })
         );
+    }
+
+    #[test]
+    fn parses_vm_rss_from_proc_status() {
+        assert_eq!(super::parse_vm_rss_kb("Name:\tfolderfox\nVmRSS:\t  123456 kB\nThreads: 8\n"), Some(123456));
+        assert_eq!(super::parse_vm_rss_kb("VmRSS: 42 kB"), Some(42));
+        assert_eq!(super::parse_vm_rss_kb("VmHWM: 99 kB\n"), None);
+        assert_eq!(super::parse_vm_rss_kb("VmRSS:\n"), None);
+        assert_eq!(super::parse_vm_rss_kb(""), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn memory_section_is_numeric_only() {
+        let text = super::memory_section();
+        assert!(text.starts_with("[Memory]\nRSS: ") && text.contains("ThumbCache: ") && text.contains("IconCache: shell "));
+        assert!(!text.contains('/'));
     }
 
     #[test]

@@ -291,18 +291,18 @@ pub fn diff_name(old: &str, new: &str) -> Vec<DiffSpan> {
         return if old.is_empty() { Vec::new() } else { vec![DiffSpan::Same(old.to_string())] };
     }
     let prefix = common_prefix_len(old, new);
-    let old_rest = &old[prefix..];
-    let new_rest = &new[prefix..];
+    let (old_head, old_rest) = old.split_at(prefix);
+    let (_new_head, new_rest) = new.split_at(prefix);
     let suffix = common_suffix_len(old_rest, new_rest);
-    let old_mid = &old_rest[..old_rest.len() - suffix];
-    let new_mid = &new_rest[..new_rest.len() - suffix];
+    let (old_mid, old_tail) = old_rest.split_at(old_rest.len() - suffix);
+    let (new_mid, _new_tail) = new_rest.split_at(new_rest.len() - suffix);
     let mut out = Vec::new();
     if prefix > 0 {
-        out.push(DiffSpan::Same(old[..prefix].to_string()));
+        out.push(DiffSpan::Same(old_head.to_string()));
     }
     push_middle_diff(&mut out, old_mid, new_mid);
     if suffix > 0 {
-        push_span(&mut out, DiffSpan::Same(old_rest[old_rest.len() - suffix..].to_string()));
+        push_span(&mut out, DiffSpan::Same(old_tail.to_string()));
     }
     out
 }
@@ -331,13 +331,12 @@ fn common_suffix_len(a: &str, b: &str) -> usize {
 
 fn diff_parts<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str, &'a str, &'a str) {
     let prefix = common_prefix_len(old, new);
-    let old_rest = &old[prefix..];
-    let new_rest = &new[prefix..];
+    let (prefix_str, old_rest) = old.split_at(prefix);
+    let (_new_head, new_rest) = new.split_at(prefix);
     let suffix = common_suffix_len(old_rest, new_rest);
-    let old_mid = &old_rest[..old_rest.len() - suffix];
-    let new_mid = &new_rest[..new_rest.len() - suffix];
-    let suffix_str = &old_rest[old_rest.len() - suffix..];
-    (&old[..prefix], old_mid, new_mid, suffix_str)
+    let (old_mid, suffix_str) = old_rest.split_at(old_rest.len() - suffix);
+    let (new_mid, _new_tail) = new_rest.split_at(new_rest.len() - suffix);
+    (prefix_str, old_mid, new_mid, suffix_str)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,19 +453,17 @@ fn text_map_from_pair(old: &str, new: &str) -> Option<TextMap> {
     if old == new {
         return Some(TextMap::Identity);
     }
-    if !old.is_empty() {
-        if let Some(suffix) = new.strip_prefix(old) {
-            if !suffix.is_empty() {
-                return Some(TextMap::Append(suffix.to_string()));
-            }
-        }
+    if !old.is_empty()
+        && let Some(suffix) = new.strip_prefix(old)
+        && !suffix.is_empty()
+    {
+        return Some(TextMap::Append(suffix.to_string()));
     }
-    if !old.is_empty() {
-        if let Some(prefix) = new.strip_suffix(old) {
-            if !prefix.is_empty() {
-                return Some(TextMap::Prepend(prefix.to_string()));
-            }
-        }
+    if !old.is_empty()
+        && let Some(prefix) = new.strip_suffix(old)
+        && !prefix.is_empty()
+    {
+        return Some(TextMap::Prepend(prefix.to_string()));
     }
     let (prefix, old_mid, new_mid, _suffix) = diff_parts(old, new);
     if !old_mid.is_empty() {
@@ -491,19 +488,17 @@ fn prefix_map_from_pairs(pairs: &[(&str, &str)]) -> Option<TextMap> {
     if pairs.iter().all(|(old, new)| old == new) {
         return Some(TextMap::Identity);
     }
-    if let Some((old, new)) = pairs.first() {
-        if let Some(map) = text_map_from_pair(old, new) {
-            if pairs.iter().all(|(old, new)| map.apply(old).0 == *new) {
-                return Some(map);
-            }
-        }
+    if let Some((old, new)) = pairs.first()
+        && let Some(map) = text_map_from_pair(old, new)
+        && pairs.iter().all(|(old, new)| map.apply(old).0 == *new)
+    {
+        return Some(map);
     }
-    if let Some((old, new)) = pairs.get(1) {
-        if let Some(map) = text_map_from_pair(old, new) {
-            if pairs.iter().all(|(old, new)| map.apply(old).0 == *new) {
-                return Some(map);
-            }
-        }
+    if let Some((old, new)) = pairs.get(1)
+        && let Some(map) = text_map_from_pair(old, new)
+        && pairs.iter().all(|(old, new)| map.apply(old).0 == *new)
+    {
+        return Some(map);
     }
     let first_new = pairs.first()?.1;
     if pairs.iter().all(|(_, new)| *new == first_new) {
@@ -641,17 +636,17 @@ fn detect_affix(old_stems: &[&str], new_stems: &[&str]) -> Option<(StemStrategy,
             break;
         }
         match new.strip_prefix(old) {
-            Some(rest) if !rest.is_empty() && suffix.map_or(true, |s| s == rest) => suffix = Some(rest),
+            Some(rest) if !rest.is_empty() && suffix.is_none_or(|s| s == rest) => suffix = Some(rest),
             _ => {
                 ok = false;
                 break;
             }
         }
     }
-    if ok {
-        if let Some(suffix) = suffix {
-            return Some((StemStrategy::Append(suffix.to_string()), numeric(suffix)));
-        }
+    if ok
+        && let Some(suffix) = suffix
+    {
+        return Some((StemStrategy::Append(suffix.to_string()), numeric(suffix)));
     }
     // Prefix addition: new = prefix + old.
     let mut prefix: Option<&str> = None;
@@ -662,17 +657,17 @@ fn detect_affix(old_stems: &[&str], new_stems: &[&str]) -> Option<(StemStrategy,
             break;
         }
         match new.strip_suffix(old) {
-            Some(rest) if !rest.is_empty() && prefix.map_or(true, |p| p == rest) => prefix = Some(rest),
+            Some(rest) if !rest.is_empty() && prefix.is_none_or(|p| p == rest) => prefix = Some(rest),
             _ => {
                 ok = false;
                 break;
             }
         }
     }
-    if ok {
-        if let Some(prefix) = prefix {
-            return Some((StemStrategy::Prepend(prefix.to_string()), numeric(prefix)));
-        }
+    if ok
+        && let Some(prefix) = prefix
+    {
+        return Some((StemStrategy::Prepend(prefix.to_string()), numeric(prefix)));
     }
     // Prefix removal: old = prefix + new.
     let mut prefix: Option<&str> = None;
@@ -683,17 +678,17 @@ fn detect_affix(old_stems: &[&str], new_stems: &[&str]) -> Option<(StemStrategy,
             break;
         }
         match old.strip_suffix(new) {
-            Some(rest) if !rest.is_empty() && prefix.map_or(true, |p| p == rest) => prefix = Some(rest),
+            Some(rest) if !rest.is_empty() && prefix.is_none_or(|p| p == rest) => prefix = Some(rest),
             _ => {
                 ok = false;
                 break;
             }
         }
     }
-    if ok {
-        if let Some(prefix) = prefix {
-            return Some((StemStrategy::RemovePrefix(prefix.to_string()), numeric(prefix)));
-        }
+    if ok
+        && let Some(prefix) = prefix
+    {
+        return Some((StemStrategy::RemovePrefix(prefix.to_string()), numeric(prefix)));
     }
     // Suffix removal: old = new + suffix.
     let mut suffix: Option<&str> = None;
@@ -704,17 +699,17 @@ fn detect_affix(old_stems: &[&str], new_stems: &[&str]) -> Option<(StemStrategy,
             break;
         }
         match old.strip_prefix(new) {
-            Some(rest) if !rest.is_empty() && suffix.map_or(true, |s| s == rest) => suffix = Some(rest),
+            Some(rest) if !rest.is_empty() && suffix.is_none_or(|s| s == rest) => suffix = Some(rest),
             _ => {
                 ok = false;
                 break;
             }
         }
     }
-    if ok {
-        if let Some(suffix) = suffix {
-            return Some((StemStrategy::RemoveSuffix(suffix.to_string()), numeric(suffix)));
-        }
+    if ok
+        && let Some(suffix) = suffix
+    {
+        return Some((StemStrategy::RemoveSuffix(suffix.to_string()), numeric(suffix)));
     }
     None
 }
@@ -783,22 +778,22 @@ fn detect_numbering(old_stems: &[&str], new_stems: &[&str]) -> Option<NumberMode
                 ok = false;
                 break;
             }
-            if !separator.map_or(true, |s| s == rest) {
+            if separator.is_some_and(|s| s != rest) {
                 ok = false;
                 break;
             }
             separator = Some(rest);
         }
-        if ok {
-            if let Some(separator) = separator {
-                return Some(NumberMode::PerStem {
-                    separator: separator.to_string(),
-                    start: values[0] as i128,
-                    step,
-                    width,
-                    confident,
-                });
-            }
+        if ok
+            && let Some(separator) = separator
+        {
+            return Some(NumberMode::PerStem {
+                separator: separator.to_string(),
+                start: values[0] as i128,
+                step,
+                width,
+                confident,
+            });
         }
     }
 
@@ -969,11 +964,11 @@ pub fn infer_from_example(
     let example_1 = example_1.filter(|text| !text.is_empty());
     let mut example_indices = vec![0usize];
     let mut example_targets = vec![example_0];
-    if originals.len() >= 2 {
-        if let Some(second) = example_1 {
-            example_indices.push(1);
-            example_targets.push(second);
-        }
+    if originals.len() >= 2
+        && let Some(second) = example_1
+    {
+        example_indices.push(1);
+        example_targets.push(second);
     }
     let mut old_stems: Vec<&str> = Vec::new();
     let mut new_stems: Vec<&str> = Vec::new();

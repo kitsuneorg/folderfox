@@ -109,4 +109,74 @@ mod tests {
         assert_eq!(cmd.program, "code");
         assert_eq!(cmd.args, vec!["my dir", "--reuse-window"]);
     }
+
+    #[test]
+    fn place_detection_covers_empty_schemes_and_drive_forms() {
+        for text in [
+            "",
+            "   ",
+            "/",
+            "/tmp",
+            "\\server",
+            "C:",
+            "C:\\x",
+            "c:relative",
+            "~",
+            "~/a",
+            ".",
+            "..",
+            "./x",
+            "@alias",
+            "::drv",
+            "SHELL:Apps",
+            "folderfox://open",
+            "https://example.com",
+            "foo/bar",
+        ] {
+            assert!(looks_like_place(text), "{text:?}");
+        }
+        for text in ["cmd", "  code .  ", "git status", "why shell:foo", "a-b_c"] {
+            assert!(!looks_like_place(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn split_command_handles_quotes_and_odd_whitespace() {
+        assert_eq!(split_command(""), None);
+        assert_eq!(split_command("   \t\n "), None);
+        assert_eq!(split_command("\"\""), None);
+
+        let cmd = split_command("  \tcode   \"my  file.rs\"\t--reuse-window  ").unwrap();
+        assert_eq!(cmd.program, "code");
+        assert_eq!(cmd.args, vec!["my  file.rs", "--reuse-window"]);
+
+        let unmatched = split_command("make \"unterminated arg").unwrap();
+        assert_eq!(unmatched.program, "make");
+        assert_eq!(unmatched.args, vec!["unterminated arg"]);
+
+        let empty_quoted = split_command("cmd \"\" --flag").unwrap();
+        assert_eq!(empty_quoted.program, "cmd");
+        assert_eq!(empty_quoted.args, vec!["--flag"]);
+    }
+
+    #[test]
+    fn parse_if_command_checks_existing_child_of_trimmed_input() {
+        let cwd = Path::new("/tmp/project");
+        assert!(parse_if_command("  \t ", cwd, |_| true).is_none());
+        assert!(parse_if_command("  sub/file.txt  ", cwd, |_| false).is_none());
+        assert!(parse_if_command("https://example.com", cwd, |_| false).is_none());
+        assert!(parse_if_command("cmd", cwd, |_| false).is_some());
+
+        let checked = std::cell::RefCell::new(None);
+        let cmd = parse_if_command("  make -j 4  ", cwd, |p| {
+            *checked.borrow_mut() = Some(p.to_path_buf());
+            false
+        })
+        .unwrap();
+        assert_eq!(checked.into_inner(), Some(cwd.join("make -j 4")));
+        assert_eq!(cmd.program, "make");
+        assert_eq!(cmd.args, vec!["-j", "4"]);
+
+        assert!(parse_if_command("  make -j 4  ", cwd, |_| true).is_none());
+    }
 }

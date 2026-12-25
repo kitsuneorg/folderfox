@@ -1,0 +1,14 @@
+# Anti-regression guard: prevent new scattered virtual-path predicate calls outside
+# `src/location.rs` and explicitly allowlisted legacy files.
+# Legacy files still carrying `#![allow(clippy::disallowed_methods)]` form the
+# shrinking migration debt counter.
+disallowed-methods = [
+    { path = "folderfox::fs::is_home", reason = "use crate::location::Location::parse() / LocationCaps instead" },
+    { path = "folderfox::fs::is_shell_path", reason = "use crate::location::Location::parse() / LocationCaps instead" },
+    { path = "folderfox::gvfs::is_uri", reason = "use crate::location::Location::parse() / LocationCaps instead" },
+    { path = "folderfox::trash::is_trash", reason = "use crate::location::Location::parse() / LocationCaps instead" },
+    { path = "folderfox::recent_files::is_recent", reason = "use crate::location::Location::parse() / LocationCaps instead" },
+    { path = "folderfox::disk_usage::is_page", reason = "use crate::location::Location::parse() / LocationCaps instead" },
+    { path = "folderfox::downloads_ui::is_page", reason = "use crate::location::Location::parse() / LocationCaps instead" },
+    { path = "folderfox::git_ui::is_page", reason = "use crate::location::Location::parse() / LocationCaps instead" },
+]

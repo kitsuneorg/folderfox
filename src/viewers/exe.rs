@@ -2,6 +2,7 @@
 //! .NET and signature presence. Pure parsing, works on every platform.
 
 use crate::i18n::{tr, trf};
+use folderfox_preview_protocol::{PeMeta, PeSubsystem};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -44,6 +45,49 @@ fn subsystem(s: u16) -> String {
     }
 }
 
+fn subsystem_label(s: PeSubsystem) -> String {
+    match s {
+        PeSubsystem::Unspecified => tr("не указана").into(),
+        PeSubsystem::NativeDriver => tr("драйвер / нативная").into(),
+        PeSubsystem::Gui => tr("графическая (GUI)").into(),
+        PeSubsystem::Console => tr("консоль").into(),
+        PeSubsystem::Os2Console => tr("OS/2 консоль").into(),
+        PeSubsystem::PosixConsole => tr("POSIX консоль").into(),
+        PeSubsystem::WindowsCe => "Windows CE".into(),
+        PeSubsystem::Efi => "EFI".into(),
+        PeSubsystem::Xbox => "Xbox".into(),
+        PeSubsystem::WindowsBoot => "Windows Boot".into(),
+        PeSubsystem::Other(n) => format!("{n}"),
+    }
+}
+
+fn info_from_meta(meta: PeMeta) -> Info {
+    let mut out = Info::new();
+    out.push((tr("Архитектура").into(), meta.arch));
+    out.push((tr("Подсистема").into(), subsystem_label(meta.subsystem)));
+    let version_fields = [
+        (tr("Описание"), meta.description),
+        (tr("Издатель"), meta.company),
+        (tr("Продукт"), meta.product),
+        (tr("Версия файла"), meta.file_version),
+        (tr("Версия продукта"), meta.product_version),
+        (tr("Авторские права"), meta.copyright),
+        (tr("Исходное имя файла"), meta.original_name),
+    ];
+    for (label, value) in version_fields {
+        if let Some(val) =
+            value.map(|s| s.trim().trim_end_matches('\0').trim().to_string()).filter(|s| !s.is_empty())
+        {
+            out.push((label.into(), val));
+        }
+    }
+    if meta.dotnet {
+        out.push((".NET".into(), tr("да").into()));
+    }
+    out.push((tr("Подпись").into(), if meta.signed { tr("есть") } else { tr("нет") }.into()));
+    out
+}
+
 /// Facts read through the format-specific `Pe` trait.
 struct Facts {
     machine: u16,
@@ -80,6 +124,20 @@ macro_rules! facts {
 }
 
 pub fn info(path: &Path) -> Result<Info, String> {
+    match crate::preview_client::inspect_pe(path) {
+        Ok(meta) => Ok(info_from_meta(meta)),
+        Err(crate::preview_client::WorkerError::Unavailable) => info_in_process(path),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn info_in_process(path: &Path) -> Result<Info, String> {
+    const MAX_PE_BYTES: u64 = 512 << 20;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| trf("Не удалось открыть файл: {}", &[&crate::i18n::say(&e)]))?;
+    if meta.len() > MAX_PE_BYTES {
+        return Err(tr("Файл слишком большой для предпросмотра").to_string());
+    }
     let map = FileMap::open(path).map_err(|e| trf("Не удалось открыть файл: {}", &[&crate::i18n::say(&e)]))?;
     let bytes: &[u8] = map.as_ref();
     let pe = PeFile::from_bytes(bytes).map_err(|_| tr("Это не исполняемый файл PE или он повреждён").to_string())?;

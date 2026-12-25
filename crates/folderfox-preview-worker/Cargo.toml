@@ -2,7 +2,7 @@
 
 [package]
 name = "folderfox-preview-worker"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -33,12 +33,32 @@ figcraft-doc = { git = "https://github.com/storytold/figcraft", package = "figcr
 figcraft-format = { git = "https://github.com/storytold/figcraft", package = "figcraft-format", rev = "8a5c462f8bdc80a5356182d29219079750101aa1" }
 figcraft-render = { git = "https://github.com/storytold/figcraft", package = "figcraft-render", rev = "8a5c462f8bdc80a5356182d29219079750101aa1" }
 figcraft-geom = { git = "https://github.com/storytold/figcraft", package = "figcraft-geom", rev = "8a5c462f8bdc80a5356182d29219079750101aa1" }
+# 3D models (STL/OBJ/PLY/3MF/glTF) and modern photos (JXL/AVIF/HEIF/JPEG 2000).
+stl_io = "0.11"
+tobj = "4"
+gltf = { version = "1", default-features = false, features = ["import", "utils"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
+jxl-oxide = { version = "0.12", features = ["image"] }
+hayro-jpeg2000 = "0.6"
+avif-parse = "2.1"
+craft-heif = { git = "https://github.com/storytold/craft-libs", package = "craft-heif", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["metadata"] }
+moxcms = "0.9"
+# Audio tags/cover art and PE metadata (isolated from the UI process).
+lofty = "0.26"
+pelite = "0.10"
+# Spreadsheet preview.
+craft-xlsx = { git = "https://github.com/storytold/craft-libs", package = "craft-xlsx", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["test-support"] }
+craft-ods = { git = "https://github.com/storytold/craft-libs", package = "craft-ods", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["test-support"] }
+craft-xls = { git = "https://github.com/storytold/craft-libs", package = "craft-xls", rev = "cea27a36aff25cb9f0c5b2ff9293ee84496ffeec", features = ["test-support"] }
+serde_json = "1.0.157"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+tempfile = "3"
+base64 = "0.22"
 
 [build-dependencies]
 embed-resource = "3"

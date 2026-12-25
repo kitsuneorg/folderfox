@@ -394,13 +394,23 @@ pub fn run(
     sources: Vec<PathBuf>,
     dest: Option<PathBuf>,
 ) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    run_for_window(crate::ui::active_window(), op, sources, dest)
+}
+
+/// Like [`run`], tagging the job and its resulting Undo record with an explicit
+/// `window_id` instead of reading the process-global active window fallback.
+pub fn run_for_window(
+    win: u64,
+    op: FileOp,
+    sources: Vec<PathBuf>,
+    dest: Option<PathBuf>,
+) -> futures::channel::oneshot::Receiver<Result<(), String>> {
     // Debug trace on stderr: the operation, its paths and the outcome.
     let desc = std::env::var_os("FOLDERFOX_DEBUG").map(|_| format!("{op:?} {sources:?} -> {dest:?}"));
     if let Some(desc) = &desc {
         crate::debug_log!("op start: {desc}");
     }
     let count = sources.len();
-    let win = crate::ui::active_window();
     let (tx, rx) = futures::channel::oneshot::channel();
     // Move routing (archive/FS checks) and Touched deduplication off the GPUI thread.
     std::thread::spawn(move || {
@@ -515,11 +525,19 @@ fn run_inner(
         }
         return rx;
     }
-    // The start page and browsed network locations are not folders: a file
-    // "copied" there would land relative to the working directory.
-    if dest.as_ref().is_some_and(|d| crate::fs::is_home(d) || crate::gvfs::is_uri(d))
-        || sources.iter().any(|s| crate::fs::is_home(s) || crate::gvfs::is_uri(s))
-    {
+    // Virtual app pages, Recent, Trash, and GVfs URIs are not real copy targets:
+    // writing there would land relative to the working directory.
+    let bad_endpoint = |p: &Path| {
+        let loc = crate::location::Location::parse(p);
+        loc.is_page()
+            || matches!(
+                loc,
+                crate::location::Location::Trash
+                    | crate::location::Location::Recent
+                    | crate::location::Location::Gvfs { .. }
+            )
+    };
+    if dest.as_ref().is_some_and(|d| bad_endpoint(d)) || sources.iter().any(|s| bad_endpoint(s)) {
         let _ = tx.send(Err(tr("сюда нельзя копировать: это не папка").into()));
         return rx;
     }
@@ -548,6 +566,12 @@ fn run_inner(
         return rx;
     }
     if from_archive {
+        // Archive entries have no Recycle Bin; only explicit DeletePermanently
+        // (confirmed by the user) may rewrite an archive to remove entries.
+        if op == FileOp::Recycle {
+            let _ = tx.send(Err(tr("Из архива нельзя удалить в корзину").into()));
+            return rx;
+        }
         // Deleting inside an archive rewrites it, which only zip and tar
         // allow; copying out works for every format.
         if op != FileOp::Copy
@@ -561,7 +585,10 @@ fn run_inner(
         start_archive_job(op, sources, dest.unwrap_or_default(), tx);
         return rx;
     }
-    let shell = sources.iter().chain(dest.as_ref()).any(|p| crate::fs::is_shell_path(p));
+    let shell = sources
+        .iter()
+        .chain(dest.as_ref())
+        .any(|p| matches!(crate::location::Location::parse(p), crate::location::Location::Shell(_)));
     if let (FileOp::Copy | FileOp::Move, Some(d)) = (op, &dest) {
         // A folder into itself or one of its subfolders would scramble it.
         if sources.iter().any(|s| crate::util::path_starts_with(d, s)) {
@@ -734,7 +761,7 @@ pub(crate) fn scan_local_source_totals(
     let mut visited = 0usize;
     let mut stack: Vec<(PathBuf, usize)> = sources
         .iter()
-        .filter(|p| !crate::fs::is_shell_path(p))
+        .filter(|p| !matches!(crate::location::Location::parse(p), crate::location::Location::Shell(_)))
         .map(|p| (p.clone(), 0))
         .collect();
     while let Some((path, depth)) = stack.pop() {
@@ -984,7 +1011,7 @@ pub enum LinkKind {
 /// filesystem that supports them; Windows: symbolic and hard only).
 pub fn link_kinds(sources: &[PathBuf], dest_dir: &Path) -> Vec<LinkKind> {
     let mut kinds = vec![LinkKind::Symbolic];
-    if sources.is_empty() || crate::fs::is_home(dest_dir) || crate::gvfs::is_uri(dest_dir) {
+    if sources.is_empty() || !crate::location::Location::parse(dest_dir).is_on_disk() {
         return Vec::new();
     }
     let all_files = sources
@@ -1067,7 +1094,7 @@ fn link_target(dest: &Path, name: &std::ffi::OsStr) -> PathBuf {
 }
 
 fn make_links_sync(kind: LinkKind, sources: &[PathBuf], dest_dir: &Path) -> Result<(), String> {
-    if crate::fs::is_home(dest_dir) || crate::gvfs::is_uri(dest_dir) || crate::fs::is_shell_path(dest_dir) {
+    if !crate::location::Location::parse(dest_dir).is_on_disk() {
         return Err(tr("сюда нельзя создать ссылку: это не папка").into());
     }
     for src in sources {
@@ -1163,53 +1190,30 @@ pub fn location_of(path: &Path) -> Option<(PathBuf, String)> {
 /// What a drop does, Explorer style: Shift moves, Ctrl copies, otherwise move
 /// within the same drive and copy across drives. None when nothing would
 /// happen (dropping into the folder the items are already in, or a folder
-/// into itself).
+/// into itself). Delegates to [`crate::location::transfer_plan`] so hints and
+/// execution can never disagree.
+#[allow(dead_code)]
 pub fn drop_op(sources: &[PathBuf], dest: &Path, shift: bool, ctrl: bool) -> Option<FileOp> {
-    if sources.is_empty() || sources.iter().any(|s| crate::util::path_starts_with(dest, s)) {
-        return None;
-    }
-    // Into an archive files are only added (copied).
-    if crate::fs::archive::split(dest).is_some() && !dest.is_dir() {
-        return Some(FileOp::Copy);
-    }
-    // Out of an archive a drop copies (extracts) unless Shift asks to move,
-    // which only zip and tar archives can do (see `run`).
-    if sources.iter().any(|s| crate::fs::archive::is_inside(s)) {
-        let movable = shift
-            && sources.iter().all(|s| crate::fs::archive::split(s).is_some_and(|(arc, _)| crate::fs::archive::writable(&arc)));
-        return Some(if movable { FileOp::Move } else { FileOp::Copy });
-    }
-    // A cloud follows Explorer's rules too: a move inside one account, a copy
-    // elsewhere unless Shift is held.
-    if crate::cloud_vfs::is_cloud(dest) || sources.iter().any(|s| crate::cloud_vfs::is_cloud(s)) {
-        let op = crate::cloud_vfs::drop_op(crate::cloud_vfs::drop_is_same_account(sources, dest), shift, ctrl);
-        // Dropping into the folder an item is already in is caught by the cloud precheck.
-        return Some(op);
-    }
-    // From or to a network location a drop always copies, never moves.
-    // One read of the mount table for the destination and all sources.
-    let mut all: Vec<&Path> = Vec::with_capacity(sources.len() + 1);
-    all.push(dest);
-    all.extend(sources.iter().map(PathBuf::as_path));
-    if crate::fs::any_network(&all) {
-        return Some(FileOp::Copy);
-    }
-    let op = if shift {
-        FileOp::Move
-    } else if ctrl {
-        FileOp::Copy
-    } else if same_volume(&sources[0], dest) {
-        FileOp::Move
-    } else {
-        FileOp::Copy
-    };
-    let all_here = sources.iter().all(|s| s.parent().is_some_and(|p| crate::util::path_eq(p, dest)));
-    (!(all_here && op == FileOp::Move)).then_some(op)
+    let dest_loc = crate::location::Location::parse(dest);
+    let dest_is_archive_row = matches!(dest_loc, crate::location::Location::Local(_))
+        && crate::fs::archive::is_archive_name(&crate::fs::display_name(dest).to_lowercase());
+    crate::location::transfer_plan(
+        None,
+        sources,
+        dest,
+        &dest_loc,
+        crate::location::TransferMods { shift, ctrl },
+        dest_is_archive_row,
+    )
+    .ok()
+    .map(crate::location::TransferPlan::to_file_op)
 }
 
-/// Unix: same st_dev (one stat each); an unreadable path counts as another volume.
+/// Unix: same `st_dev` (one stat each); an unreadable path counts as another volume.
+/// Drag-move planning uses cached mount lookups (`location::same_drive_fast`) instead.
 #[cfg(unix)]
-fn same_volume(a: &Path, b: &Path) -> bool {
+#[allow(dead_code)]
+pub(crate) fn same_volume(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (std::fs::symlink_metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev(),
@@ -1218,7 +1222,8 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn same_volume(a: &Path, b: &Path) -> bool {
+#[allow(dead_code)]
+pub(crate) fn same_volume(a: &Path, b: &Path) -> bool {
     let root = |p: &Path| {
         p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase())
     };
@@ -1242,14 +1247,37 @@ pub(crate) fn uri_encode(path: &Path) -> String {
     imp::uri_encode(path)
 }
 
+/// Test-only clipboard override so headless tests never depend on the host
+/// clipboard or its helper tools.
+#[cfg(test)]
+static TEST_CLIPBOARD: std::sync::Mutex<Option<(Vec<PathBuf>, bool)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_clipboard_for_test(paths: &[PathBuf], cut: bool) {
+    *TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = Some((paths.to_vec(), cut));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_clipboard_for_test() {
+    *TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Drops the in-process clipboard state (after a cut was pasted).
 pub fn clipboard_forget() {
+    #[cfg(test)]
+    {
+        *TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     crate::cloud_vfs::clip_clear();
     imp::clipboard_forget()
 }
 
 /// Reads files from the system clipboard; the flag is true for a cut.
 pub fn clipboard_get() -> Option<(Vec<PathBuf>, bool)> {
+    #[cfg(test)]
+    if let Some(entry) = TEST_CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(entry);
+    }
     imp::clipboard_get()
 }
 
@@ -1894,7 +1922,7 @@ use std::path::{Path, PathBuf};
         let mut known_total_bytes = 0u64;
         let mut known_total_files = 0u64;
 
-        if crate::fs::is_shell_path(dest) {
+        if matches!(crate::location::Location::parse(dest), crate::location::Location::Shell(_)) {
             check_mtp_writable(&dest_item)?;
             *job.current.lock().unwrap_or_else(|e| e.into_inner()) = tr("подсчёт…").to_string();
             let (local_bytes, local_files) = super::scan_local_source_totals(sources, &job.cancel);
@@ -1991,7 +2019,7 @@ use std::path::{Path, PathBuf};
         let dest_item = dest.map(shell_item).transpose()?;
         if matches!(op, FileOp::Copy | FileOp::Move)
             && let (Some(dest_path), Some(di)) = (dest, dest_item.as_ref())
-            && crate::fs::is_shell_path(dest_path)
+            && matches!(crate::location::Location::parse(dest_path), crate::location::Location::Shell(_))
         {
             check_mtp_writable(di)?;
             let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -2025,7 +2053,7 @@ use std::path::{Path, PathBuf};
     pub fn shell_new_folder(parent: &Path, name: &str) -> Result<(), String> {
         let _com = crate::winutil::ComGuard::sta();
         let dest = shell_item(parent)?;
-        if crate::fs::is_shell_path(parent) {
+        if matches!(crate::location::Location::parse(parent), crate::location::Location::Shell(_)) {
             check_mtp_writable(&dest)?;
         }
         let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
@@ -2099,7 +2127,7 @@ use std::path::{Path, PathBuf};
     fn open_here(path: &Path) -> Result<(), String> {
         // A file on a phone has no path to hand to its app: copy it out first.
         let copied;
-        let path = if crate::fs::is_shell_path(path) {
+        let path = if matches!(crate::location::Location::parse(path), crate::location::Location::Shell(_)) {
             copied = copy_out(path)?;
             copied.as_path()
         } else {

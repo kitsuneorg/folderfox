@@ -77,7 +77,7 @@ pub(crate) fn name_matches(query: &str, name: &str) -> bool {
 fn walk(root: std::path::PathBuf, mut visit: impl FnMut(&std::path::Path, &Entry) -> bool) {
     let mut stack = vec![root];
     while let Some(dir) = stack.pop() {
-        if crate::gvfs::is_uri(&dir)
+        if !crate::location::Location::parse(&dir).caps().has(crate::location::LocationCaps::WALK)
             || crate::fs::is_gvfs_mount(&dir)
             || crate::fs::is_network(&dir)
             || ["/proc", "/sys", "/dev", "/run/user"].iter().any(|p| dir == std::path::Path::new(p))
@@ -98,7 +98,7 @@ fn walk(root: std::path::PathBuf, mut visit: impl FnMut(&std::path::Path, &Entry
 }
 
 fn resolve_walk_root(root: std::path::PathBuf) -> std::path::PathBuf {
-    if crate::fs::is_home(&root) {
+    if crate::location::Location::parse(&root).is_home() {
         dirs::home_dir().unwrap_or(root)
     } else {
         root

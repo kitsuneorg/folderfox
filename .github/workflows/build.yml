@@ -223,6 +223,53 @@ jobs:
             if (-not $s) { throw "$f missing from the signed artifact" }
             Copy-Item $s.FullName "target\release\$f" -Force
           }
+      # No libmpv on ARM64: mpv's Windows release is x86_64 only, so the
+      # installer is built without the optional player task.
+      - name: Installer
+        shell: pwsh
+        run: |
+          $stage = "$PWD\payload"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          foreach ($f in 'folderfox.exe','folderfox-look.exe','folderfox-preview-worker.exe','folderfox_dialog.dll') {
+            Copy-Item "target\release\$f" $stage
+          }
+          Copy-Item README.md, LICENSE, CHANGELOG.md, CHANGELOG.ru.md $stage
+          7z a -tzip -mx=9 "$PWD\payload.zip" "$stage\*" | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:FOLDERFOX_SETUP_PAYLOAD = "$PWD\payload.zip"
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          $env:CARGO_TARGET_DIR = "$PWD\target-setup"
+          cargo build -p folderfox-setup --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target-setup\release\folderfox-setup.exe dist\folderfox-setup.exe
+      - uses: actions/upload-artifact@v7
+        id: unsigned-setup
+        with:
+          name: folderfox-windows-arm64-setup
+          path: dist/folderfox-setup.exe
+      - name: Sign installer (SignPath)
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: folderfox
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed-setup
+          parameters: |
+            version: ${{ toJSON(steps.ver.outputs.version) }}
+      - name: Use signed installer
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          $s = Get-ChildItem -Recurse -File signed-setup -Filter folderfox-setup.exe | Select-Object -First 1
+          if (-not $s) { throw "folderfox-setup.exe missing from the signed artifact" }
+          Copy-Item $s.FullName dist\folderfox-setup.exe -Force
       - name: Package
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -231,6 +278,7 @@ jobs:
           mkdir -p "dist/$name"
           cp target/release/folderfox.exe target/release/folderfox-look.exe target/release/folderfox-preview-worker.exe target/release/folderfox_dialog.dll README.md LICENSE CHANGELOG.md CHANGELOG.ru.md "dist/$name/"
           (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null && rm -r "$name")
+          mv dist/folderfox-setup.exe "dist/$name-setup.exe"
       - uses: actions/upload-artifact@v7
         if: startsWith(github.ref, 'refs/tags/v')
         with:
@@ -339,11 +387,33 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bash packaging/build-deb.sh "$version" target/release dist arm64
           bash packaging/build-rpm.sh "$version" target/release dist aarch64
+      - name: AppImage
+        run: |
+          # libmpv is not bundled: the player loads it at run time when present.
+          ref="${GITHUB_REF_NAME//\//-}"
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/metainfo AppDir/usr/share/icons/hicolor/256x256/apps
+          cp target/release/folderfox target/release/folderfox-look target/release/folderfox-preview-worker AppDir/usr/bin/
+          # AppStream wants the desktop file and the metadata named after the id.
+          id=io.github.kitsuneorg.FolderFox
+          sed 's/^Icon=.*/Icon=folderfox/' packaging/folderfox.desktop > "AppDir/usr/share/applications/$id.desktop"
+          cp "AppDir/usr/share/applications/$id.desktop" "AppDir/$id.desktop"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          sed "0,/<release version=/s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"$version\" date=\"$(date -u +%F)\"/>|" \
+            packaging/folderfox.appdata.xml > "AppDir/usr/share/metainfo/$id.appdata.xml"
+          cp packaging/folderfox.png AppDir/folderfox.png
+          cp packaging/folderfox.png AppDir/usr/share/icons/hicolor/256x256/apps/folderfox.png
+          ln -s usr/bin/folderfox AppDir/AppRun
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-aarch64.AppImage
+          echo "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158  appimagetool" | sha256sum -c
+          chmod +x appimagetool
+          # No FUSE on the runner: run the tool extracted.
+          ARCH=aarch64 ./appimagetool --appimage-extract-and-run AppDir "dist/folderfox-$ref-aarch64.AppImage"
       - uses: actions/upload-artifact@v7
         with:
           name: folderfox-linux-arm64
           path: |
             dist/*.tar.gz
+            dist/*.AppImage
             dist/*.deb
             dist/*.rpm
 
@@ -393,7 +463,7 @@ jobs:
           umask 077
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
           version="${GITHUB_REF_NAME#v}"
-          for f in artifacts/release-windows/*.zip artifacts/release-windows-arm64/*.zip artifacts/folderfox-linux-x64/*.tar.gz artifacts/folderfox-linux-x64/*.AppImage artifacts/folderfox-linux-x64/*.deb artifacts/folderfox-linux-x64/*.rpm artifacts/folderfox-linux-arm64/*.tar.gz artifacts/folderfox-linux-arm64/*.deb artifacts/folderfox-linux-arm64/*.rpm; do
+          for f in artifacts/release-windows/*.zip artifacts/release-windows-arm64/*.zip artifacts/folderfox-linux-x64/*.tar.gz artifacts/folderfox-linux-x64/*.AppImage artifacts/folderfox-linux-x64/*.deb artifacts/folderfox-linux-x64/*.rpm artifacts/folderfox-linux-arm64/*.tar.gz artifacts/folderfox-linux-arm64/*.AppImage artifacts/folderfox-linux-arm64/*.deb artifacts/folderfox-linux-arm64/*.rpm; do
             name=$(basename "$f")
             minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$f" -t "folderfox $version $name" < /dev/null
           done
@@ -409,6 +479,7 @@ jobs:
             artifacts/folderfox-linux-x64/*.deb
             artifacts/folderfox-linux-x64/*.rpm
             artifacts/folderfox-linux-arm64/*.tar.gz
+            artifacts/folderfox-linux-arm64/*.AppImage
             artifacts/folderfox-linux-arm64/*.deb
             artifacts/folderfox-linux-arm64/*.rpm
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
@@ -429,6 +500,8 @@ jobs:
             artifacts/folderfox-linux-x64/*.rpm.minisig
             artifacts/folderfox-linux-arm64/*.tar.gz
             artifacts/folderfox-linux-arm64/*.tar.gz.minisig
+            artifacts/folderfox-linux-arm64/*.AppImage
+            artifacts/folderfox-linux-arm64/*.AppImage.minisig
             artifacts/folderfox-linux-arm64/*.deb
             artifacts/folderfox-linux-arm64/*.deb.minisig
             artifacts/folderfox-linux-arm64/*.rpm

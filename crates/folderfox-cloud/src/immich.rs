@@ -121,10 +121,17 @@ enum Auth {
     Bearer(String),
 }
 
-static TOKEN_CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+static TOKEN_CACHE: OnceLock<Mutex<HashMap<(String, String), (String, String)>>> = OnceLock::new();
 
-fn token_cache() -> &'static Mutex<HashMap<(String, String), String>> {
+fn token_cache() -> &'static Mutex<HashMap<(String, String), (String, String)>> {
     TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drops any cached bearer token for `p` (called when an account is edited or removed).
+pub(crate) fn evict(p: &CloudProfile) {
+    let base = api_base(p);
+    let user = p.username.trim().to_string();
+    token_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&(base, user));
 }
 
 /// Builds the HTTP agent. Certificate verification is on unless the profile
@@ -205,12 +212,14 @@ fn resolve_auth(agent: &ureq::Agent, p: &CloudProfile, base: &str, force_refresh
     }
     let cache_key = (base.to_string(), user.to_string());
     if !force_refresh
-        && let Some(tok) = token_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned()
+        && let Some((cached_secret, tok)) =
+            token_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned()
+        && cached_secret == secret
     {
         return Ok(Auth::Bearer(tok));
     }
     let tok = login_bearer(agent, base, user, secret)?;
-    token_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, tok.clone());
+    token_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key, (secret.to_string(), tok.clone()));
     Ok(Auth::Bearer(tok))
 }
 
@@ -662,13 +671,13 @@ fn segments(rel: &str) -> Vec<&str> {
 /// What Immich lets each action do at a place (see [`crate::supports`]).
 pub fn supports(op: Op, rel_path: &str) -> bool {
     let seg = segments(rel_path);
-    match (op, seg.as_slice()) {
-        (Op::Upload, [ALL_PHOTOS | "Recent" | "Favorites"] | ["Albums", _]) => true,
-        (Op::Mkdir, ["Albums"]) => true,
-        (Op::Rename, ["Albums", _]) => true,
-        (Op::Delete, ["Albums", _] | ["Albums", _, _] | ["Favorites" | "Recent" | ALL_PHOTOS, _]) => true,
-        _ => false,
-    }
+    matches!(
+        (op, seg.as_slice()),
+        (Op::Upload, [ALL_PHOTOS | "Recent" | "Favorites"] | ["Albums", _])
+            | (Op::Mkdir, ["Albums"])
+            | (Op::Rename, ["Albums", _])
+            | (Op::Delete, ["Albums", _] | ["Albums", _, _] | ["Favorites" | "Recent" | ALL_PHOTOS, _])
+    )
 }
 
 /// Shows a photo in `dest_dir` too: adds it to the album or marks it a favorite.
@@ -921,6 +930,66 @@ mod tests {
         assert_eq!(dedupe("x/y", &mut seen), "x_y");
         assert_eq!(dedupe("Trip", &mut seen), "Trip");
         assert_eq!(dedupe("Trip", &mut seen), "Trip (2)");
+    }
+
+    #[test]
+    fn path_virtual_folders_and_names_edges() {
+        assert!(segments("").is_empty());
+        assert!(segments("///").is_empty());
+        assert_eq!(segments("/Albums//Trip/"), ["Albums", "Trip"]);
+        assert_eq!(segments("a/b/c"), ["a", "b", "c"]);
+        assert!(supports(Op::Upload, "/Albums//Trip/"));
+        assert!(!supports(Op::Upload, "Albums"));
+        assert!(supports(Op::Mkdir, "Albums/"));
+        assert!(supports(Op::Delete, "/Favorites/a.jpg/"));
+        assert!(!supports(Op::Rename, "Albums"));
+        assert!(!supports(Op::Delete, "Albums"));
+        assert_eq!(api_base(&prof("[::1]:2283")), "http://[::1]:2283/api");
+        assert_eq!(api_base(&prof("HTTP://Imm.Local:2283/")), "HTTP://Imm.Local:2283/api");
+    }
+
+    #[test]
+    fn media_and_duration_boundaries() {
+        let d = |v: serde_json::Value| duration_secs(&v);
+        assert_eq!(d(serde_json::json!(0)), None);
+        assert_eq!(d(serde_json::json!(-1000)), None);
+        assert_eq!(d(serde_json::json!(1)), Some(1));
+        assert_eq!(d(serde_json::json!(34000)), Some(34));
+        assert_eq!(d(serde_json::json!(10_000_000_000u64)), None);
+        assert_eq!(d(serde_json::json!("0:00:00.00000")), None);
+        assert_eq!(d(serde_json::json!("0:00:12.345678")), Some(12));
+        assert_eq!(d(serde_json::json!("0:01")), Some(1));
+        assert_eq!(d(serde_json::json!("1:2:3.5")), Some(3724));
+        for bad in [serde_json::json!(""), serde_json::json!("bad"), serde_json::json!("1:bad"), serde_json::json!(null), serde_json::json!(true)] {
+            assert_eq!(d(bad), None);
+        }
+        let media = |json: &str| serde_json::from_str::<Asset>(json).unwrap().media();
+        // Zero/negative/absurd EXIF sides are ignored, rotation still picks real side.
+        let m = media(r#"{"id":"x","exifInfo":{"exifImageWidth":0,"exifImageHeight":4096,"orientation":" 6 "}}"#);
+        assert_eq!((m.width, m.height), (4096, 0));
+        let m = media(r#"{"id":"x","exifInfo":{"exifImageWidth":1e8,"exifImageHeight":-5,"orientation":"1"}}"#);
+        assert_eq!((m.width, m.height), (0, 0));
+        // Explicit width/height override EXIF.
+        let m = media(r#"{"id":"x","width":640,"height":480,"exifInfo":{"exifImageWidth":4000,"exifImageHeight":3000}}"#);
+        assert_eq!((m.width, m.height), (640, 480));
+    }
+
+    #[test]
+    fn iso_time_upload_names_and_thumbnail_url_edges() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_utc(-1), "1969-12-31T23:59:59.000Z");
+        assert_eq!(iso_utc(1714566896), "2024-05-01T12:34:56.000Z");
+        let (_, head, _) = upload_frame("a\r\nb\"c.jpg", 1, 0);
+        let head = String::from_utf8_lossy(&head);
+        assert!(head.contains("filename=\"a__b_c.jpg\""), "{head}");
+        let (_, empty, _) = upload_frame("", 0, 0);
+        assert!(String::from_utf8_lossy(&empty).contains("deviceAssetId"));
+        assert!(thumbnail_url_ok("https://i.example.com/api", "https://i.example.com/api/assets/a/thumbnail?x=1"));
+        assert!(thumbnail_url_ok("https://i.example.com/api", "https://i.example.com/api/x"));
+        assert!(!thumbnail_url_ok("https://i.example.com/api", "https://i.example.com/api"));
+        assert!(!thumbnail_url_ok("https://i.example.com/api", "https://i.example.com/api-evil/x"));
+        assert!(!thumbnail_url_ok("https://i.example.com/api", "http://i.example.com/api/x"));
+        assert!(!thumbnail_url_ok("https://i.example.com/api", "//i.example.com/api/x"));
     }
 
     #[test]

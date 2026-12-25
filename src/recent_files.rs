@@ -294,6 +294,7 @@ mod tests {
 "#;
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn reads_newest_first() {
         let items = parse(DOC);
         let paths: Vec<_> = items.iter().map(|i| i.path.clone()).collect();

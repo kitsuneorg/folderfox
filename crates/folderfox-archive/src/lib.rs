@@ -80,6 +80,8 @@ pub struct ArchiveItem {
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Compressed byte size inside the archive when known (ZIP central directory).
+    pub compressed_size: Option<u64>,
     pub modified: Option<SystemTime>,
     pub encrypted: bool,
 }
@@ -795,5 +797,56 @@ mod tests {
             assert_eq!(safe_rel("..foo"), Some(PathBuf::from("..foo")));
         }
         assert_eq!(safe_rel("a/.hidden"), Some(PathBuf::from("a/.hidden")));
+    }
+
+    #[test]
+    fn traversal_names_are_confined_or_rejected() {
+        assert_eq!(safe_rel("../evil"), None);
+        assert_eq!(safe_rel("..\\evil"), None);
+        assert_eq!(safe_rel("a/../../evil"), None);
+        // An absolute path is reinterpreted as relative to the destination.
+        assert_eq!(safe_rel("/etc/passwd"), Some(PathBuf::from("etc/passwd")));
+        let drive = safe_rel("C:\\evil");
+        if cfg!(windows) {
+            assert_eq!(drive, None);
+        } else {
+            assert_eq!(drive, Some(PathBuf::from("C:/evil")));
+        }
+        for bad in ["", "/", "///", "./", ".", "..", "\0"] {
+            assert_eq!(safe_rel(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn extraction_byte_budget_is_shared_and_never_overshoots() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let used = AtomicU64::new(0);
+        // One chunk larger than the limit is rejected before anything is written.
+        let mut out = Vec::new();
+        let err = copy_observed_limited(&mut &[b'x'; 100][..], &mut out, &used, 64, "limit", &NoObserver)
+            .unwrap_err();
+        assert!(matches!(err, ArchiveError::LimitExceeded(ref m) if m == "limit"), "{err}");
+        assert_eq!((out.len(), used.load(Ordering::Relaxed)), (0, 0));
+        // An exact fit succeeds and fills the budget.
+        let n = copy_observed_limited(&mut &[b'y'; 64][..], &mut out, &used, 64, "limit", &NoObserver).unwrap();
+        assert_eq!((n, out.len(), used.load(Ordering::Relaxed)), (64, 64, 64));
+        // No more budget for a second entry.
+        let err = copy_observed_limited(&mut &b"z"[..], &mut Vec::new(), &used, 64, "full", &NoObserver)
+            .unwrap_err();
+        assert!(matches!(err, ArchiveError::LimitExceeded(ref m) if m == "full"), "{err}");
+        assert!(!reserve_budget(&used, 1, 64));
+        // A multi-chunk stream stops at the limit, not past it.
+        let used = AtomicU64::new(0);
+        let data = vec![b'a'; 200_000];
+        let mut out = Vec::new();
+        let err = copy_observed_limited(&mut &data[..], &mut out, &used, 100_000, "limit", &NoObserver)
+            .unwrap_err();
+        assert!(matches!(err, ArchiveError::LimitExceeded(_)), "{err}");
+        assert_eq!(out.len() as u64, used.load(Ordering::Relaxed));
+        assert!(out.len() <= 100_000);
+        // Unsigned limit means unlimited.
+        let free = AtomicU64::new(0);
+        assert!(reserve_budget(&free, 500, u64::MAX));
+        assert_eq!(free.load(Ordering::Relaxed), 500);
     }
 }

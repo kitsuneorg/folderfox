@@ -1,6 +1,7 @@
-//! Interface language. Russian strings in the code are the keys. English
-//! comes from `i18n/en.tsv` (`russian<TAB>english`, `#` comments), compiled
-//! in. Other languages are user files `<config>/FolderFox/i18n/<code>.json`:
+//! Interface language. Russian strings in the code are the keys. English,
+//! German and Simplified Chinese come from `i18n/en.tsv`, `i18n/de.tsv` and
+//! `i18n/zh.tsv` (`russian<TAB>translation`, `#` comments), compiled in.
+//! Other languages are user files `<config>/FolderFox/i18n/<code>.json`:
 //! `{"name": "Deutsch", "strings": {"<russian>": "<translation>"}}`. A missing
 //! key falls back to English, then to the Russian source.
 //!
@@ -12,20 +13,30 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex, RwLock};
 
 /// Built-in languages: code, name in that language.
-pub const LANGUAGES: &[(&str, &str)] = &[("ru", "Русский"), ("en", "English")];
+pub const LANGUAGES: &[(&str, &str)] = &[
+    ("ru", "Русский"),
+    ("en", "English"),
+    ("de", "Deutsch"),
+    ("zh", "中文 (简体)"),
+];
 
 /// Largest language file read, and limits on its content.
 const MAX_FILE: u64 = 4 << 20;
 const MAX_STRINGS: usize = 50_000;
 const MAX_STRING_LEN: usize = 8192;
 
-/// 0 = Russian, 1 = English, 2 = a user language in `USER`.
+/// 0 = Russian, 1 = English, 2 = German, 3 = Chinese, 4 = a user language in `USER`.
 static MODE: AtomicU8 = AtomicU8::new(0);
+const MODE_RU: u8 = 0;
+const MODE_EN: u8 = 1;
+const MODE_DE: u8 = 2;
+const MODE_ZH: u8 = 3;
+const MODE_USER: u8 = 4;
 
 type Table = HashMap<String, &'static str>;
 
@@ -38,7 +49,15 @@ static USER: RwLock<Option<&'static Table>> = RwLock::new(None);
 /// switching back to a language reuses its table instead of leaking another.
 static LEAKED: Mutex<Option<HashMap<String, (u64, &'static Table)>>> = Mutex::new(None);
 
+/// A user language preloaded off the UI thread for the next matching
+/// `set_language` call, so activation does not read disk on the UI thread.
+static PRELOADED: Mutex<Option<String>> = Mutex::new(None);
+
 static EN: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| parse(include_str!("../i18n/en.tsv")));
+static DE: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| parse(include_str!("../i18n/de.tsv")));
+static ZH: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| parse(include_str!("../i18n/zh.tsv")));
 
 fn parse(text: &'static str) -> HashMap<&'static str, &'static str> {
     text.lines()
@@ -50,7 +69,10 @@ fn parse(text: &'static str) -> HashMap<&'static str, &'static str> {
 
 /// Every text of the program, Russian and English, `{}` unfilled.
 pub fn templates() -> impl Iterator<Item = &'static str> {
-    EN.iter().flat_map(|(ru, en)| [*ru, *en])
+    EN.iter()
+        .flat_map(|(ru, en)| [*ru, *en])
+        .chain(DE.values().copied())
+        .chain(ZH.values().copied())
 }
 
 /// `<config>/FolderFox/i18n`.
@@ -87,11 +109,11 @@ fn valid_code(code: &str) -> bool {
 }
 
 /// The language file's text (regular files only, bounded read).
-fn read_lang_text(code: &str) -> Result<String, String> {
+fn read_lang_text_in(root: &Path, code: &str) -> Result<String, String> {
     if !valid_code(code) {
         return Err("bad code".into());
     }
-    let path = dir().ok_or("no config dir")?.join(format!("{code}.json"));
+    let path = root.join(format!("{code}.json"));
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a file".into());
@@ -108,25 +130,37 @@ fn read_lang_text(code: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn read_lang(code: &str) -> Result<UserLang, String> {
-    parse_lang(&read_lang_text(code)?)
+fn read_lang_text(code: &str) -> Result<String, String> {
+    read_lang_text_in(&dir().ok_or("no config dir")?, code)
+}
+
+fn read_lang_in(root: &Path, code: &str) -> Result<UserLang, String> {
+    parse_lang(&read_lang_text_in(root, code)?)
 }
 
 /// The user languages found: (code, name) of the valid files and a short
-/// line for each invalid one. Built-in codes and `template` are skipped.
+/// line for each invalid one. Built-in codes, `template` and dotfiles such as
+/// `.catalog-manifest.json` are skipped.
 pub fn user_languages() -> (Vec<(String, String)>, Vec<String>) {
+    let Some(root) = dir() else { return (Vec::new(), Vec::new()) };
+    user_languages_in(&root)
+}
+
+fn user_languages_in(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
     let (mut found, mut errors) = (Vec::new(), Vec::new());
-    let Some(entries) = dir().and_then(|d| std::fs::read_dir(d).ok()) else { return (found, errors) };
+    let Ok(entries) = std::fs::read_dir(root) else { return (found, errors) };
     for e in entries.flatten().take(200) {
         let path = e.path();
-        if path.extension().is_none_or(|x| x != "json") {
+        if path.file_name().and_then(|n| n.to_str()).is_none_or(|n| n.starts_with('.'))
+            || path.extension().is_none_or(|x| x != "json")
+        {
             continue;
         }
         let Some(code) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
-        if code == "template" || LANGUAGES.iter().any(|(c, _)| *c == code) {
+        if code.starts_with('.') || code == "template" || LANGUAGES.iter().any(|(c, _)| *c == code) {
             continue;
         }
-        match read_lang(&code) {
+        match read_lang_in(root, &code) {
             Ok(l) => found.push((code, l.name)),
             Err(why) => errors.push(format!("{code}.json: {why}")),
         }
@@ -142,13 +176,19 @@ fn hash_of(text: &str) -> u64 {
 }
 
 /// The built-in language matching the system: Russian for a Russian system,
-/// English otherwise. Used as the default until the user picks one.
+/// German for a German system, Chinese for a Chinese system, English otherwise.
+/// Used as the default until the user picks one.
 pub fn system_language() -> &'static str {
     #[cfg(windows)]
     {
         // SAFETY: no arguments, returns the user's UI language id.
         let lang = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-        if lang & 0x3ff == 0x19 { "ru" } else { "en" }
+        match lang & 0x3ff {
+            0x19 => "ru",
+            0x07 => "de",
+            0x04 => "zh",
+            _ => "en",
+        }
     }
     #[cfg(not(windows))]
     {
@@ -164,11 +204,20 @@ pub fn system_language() -> &'static str {
     }
 }
 
-/// `ru_RU.UTF-8`, `ru`, `ru-RU` -> "ru"; anything else (incl. C/POSIX) -> "en".
+/// `ru_RU.UTF-8`, `ru`, `ru-RU` -> "ru"; `de_DE.UTF-8` -> "de";
+/// `zh_CN.UTF-8` -> "zh"; anything else (incl. C/POSIX) -> "en".
 #[cfg_attr(windows, allow(dead_code))]
 fn lang_of_locale(locale: &str) -> &'static str {
     let code = locale.split(['_', '-', '.', '@']).next().unwrap_or("");
-    if code.eq_ignore_ascii_case("ru") { "ru" } else { "en" }
+    if code.eq_ignore_ascii_case("ru") {
+        "ru"
+    } else if code.eq_ignore_ascii_case("de") {
+        "de"
+    } else if code.eq_ignore_ascii_case("zh") {
+        "zh"
+    } else {
+        "en"
+    }
 }
 
 #[cfg(test)]
@@ -180,47 +229,97 @@ mod system_language_tests {
         for ru in ["ru_RU.UTF-8", "ru", "ru-RU", "RU_ru", "ru_UA.UTF-8@euro"] {
             assert_eq!(lang_of_locale(ru), "ru", "{ru}");
         }
-        for en in ["en_US.UTF-8", "C.UTF-8", "POSIX", "", "de_DE", "rue_UA"] {
+        for de in ["de_DE.UTF-8", "de", "de-AT", "DE_de", "de_CH.UTF-8"] {
+            assert_eq!(lang_of_locale(de), "de", "{de}");
+        }
+        for zh in ["zh_CN.UTF-8", "zh", "zh-CN", "zh_TW.UTF-8", "ZH_hk"] {
+            assert_eq!(lang_of_locale(zh), "zh", "{zh}");
+        }
+        for en in ["en_US.UTF-8", "C.UTF-8", "POSIX", "", "fr_FR.UTF-8", "rue_UA"] {
             assert_eq!(lang_of_locale(en), "en", "{en}");
         }
     }
+
+    #[test]
+    fn system_language_detects_german_and_chinese_locales() {
+        assert_eq!(lang_of_locale("de_DE.UTF-8"), "de");
+        assert_eq!(lang_of_locale("zh_CN.UTF-8"), "zh");
+    }
+}
+
+/// Reads and parses a user language file off the UI thread and caches its
+/// table so the next matching `set_language(code)` activates it without disk I/O.
+pub fn preload_user_language(code: &str) {
+    let loaded = load_user_from_disk(code).is_some();
+    *PRELOADED.lock().unwrap_or_else(|e| e.into_inner()) =
+        loaded.then(|| code.to_string());
+}
+
+fn load_user_from_disk(name: &str) -> Option<&'static Table> {
+    let text = read_lang_text(name).ok()?;
+    let h = hash_of(&text);
+    let parsed = parse_lang(&text).ok()?;
+    let mut cache = LEAKED.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some((old, table)) = cache.get(name)
+        && *old == h
+    {
+        return Some(*table);
+    }
+    let table: Table =
+        parsed.strings.into_iter().map(|(k, v)| (k, &*Box::leak(v.into_boxed_str()))).collect();
+    let table: &'static Table = Box::leak(Box::new(table));
+    cache.insert(name.to_string(), (h, table));
+    Some(table)
 }
 
 /// Switches the language; an unknown or broken user language means Russian.
+/// User-provided `<code >.json` files take precedence over built-in `de`/`zh`
+/// so custom overrides stay active after an upgrade.
 pub fn set_language(code: &str) {
+    let preloaded = {
+        let mut guard = PRELOADED.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    let load_user = |name: &str| -> Option<u8> {
+        let table = if preloaded.as_deref() == Some(name) {
+            LEAKED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|cache| cache.get(name))
+                .map(|(_, table)| *table)
+        } else {
+            None
+        };
+        let table = match table {
+            Some(table) => table,
+            None => load_user_from_disk(name)?,
+        };
+        if let Ok(mut u) = USER.write() {
+            *u = Some(table);
+        }
+        Some(MODE_USER)
+    };
     let mode = match code {
-        "en" => 1,
-        "ru" => 0,
-        other => match read_lang_text(other).and_then(|t| Ok((hash_of(&t), parse_lang(&t)?))) {
-            Ok((h, l)) => {
-                let mut cache = LEAKED.lock().unwrap_or_else(|e| e.into_inner());
-                let cache = cache.get_or_insert_with(HashMap::new);
-                let table: &'static Table = match cache.get(other) {
-                    Some((old, t)) if *old == h => t,
-                    _ => {
-                        let table: Table =
-                            l.strings.into_iter().map(|(k, v)| (k, &*Box::leak(v.into_boxed_str()))).collect();
-                        let t: &'static Table = Box::leak(Box::new(table));
-                        cache.insert(other.to_string(), (h, t));
-                        t
-                    }
-                };
-                if let Ok(mut u) = USER.write() {
-                    *u = Some(table);
-                }
-                2
-            }
-            Err(_) => 0,
-        },
+        "ru" => MODE_RU,
+        "en" => MODE_EN,
+        "de" => load_user("de").unwrap_or(MODE_DE),
+        "zh" => load_user("zh").unwrap_or(MODE_ZH),
+        other => load_user(other).unwrap_or(MODE_RU),
     };
     MODE.store(mode, Ordering::Relaxed);
     // The ready-made components have their own words.
-    gpui_kit::component::set_locale(if mode == 0 { "ru" } else { "en" });
+    gpui_kit::component::set_locale(match mode {
+        MODE_RU => "ru",
+        MODE_ZH => "zh-CN",
+        _ => "en",
+    });
     #[cfg(windows)]
     folderfox_win::tray::set_labels(tr("Открыть FolderFox"), tr("Выход"));
 }
 
-/// 0 Russian, 1 English, 2 a language of the user.
+/// 0 Russian, 1 English, 2 German, 3 Chinese, 4 a user language.
 pub fn language() -> u8 {
     MODE.load(Ordering::Relaxed)
 }
@@ -230,11 +329,21 @@ fn resolve(user: Option<&Table>, ru: &'static str) -> &'static str {
     user.and_then(|t| t.get(ru).copied()).or_else(|| EN.get(ru).copied()).unwrap_or(ru)
 }
 
+/// A compiled-in table first, then English, then the Russian source.
+fn resolve_builtin(
+    table: &'static HashMap<&'static str, &'static str>,
+    ru: &'static str,
+) -> &'static str {
+    table.get(ru).copied().or_else(|| EN.get(ru).copied()).unwrap_or(ru)
+}
+
 /// The text in the current language.
 pub fn tr(ru: &'static str) -> &'static str {
     match MODE.load(Ordering::Relaxed) {
-        1 => EN.get(ru).copied().unwrap_or(ru),
-        2 => resolve(USER.read().ok().and_then(|u| *u), ru),
+        MODE_EN => EN.get(ru).copied().unwrap_or(ru),
+        MODE_DE => resolve_builtin(&DE, ru),
+        MODE_ZH => resolve_builtin(&ZH, ru),
+        MODE_USER => resolve(USER.read().ok().and_then(|u| *u), ru),
         _ => ru,
     }
 }
@@ -456,6 +565,36 @@ mod tests {
     }
 
     #[test]
+    fn user_languages_ignores_catalog_manifest_dotfile() {
+        let root = std::env::temp_dir().join(format!(
+            "folderfox-i18n-user-langs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".catalog-manifest.json"),
+            r#"{"name":"Catalog","strings":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("xx.json"),
+            r#"{"name":"Custom","strings":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("broken.json"), "{not json").unwrap();
+        let (found, errors) = user_languages_in(&root);
+        assert_eq!(found, vec![("xx".to_string(), "Custom".to_string())]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("broken.json:"), "{errors:?}");
+        assert!(!errors.iter().any(|e| e.contains("catalog-manifest")), "{errors:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn falls_back_to_english_then_russian() {
         let ru_en = EN.iter().next().map(|(k, v)| (*k, *v)).unwrap();
         let mut t: Table = HashMap::new();
@@ -473,6 +612,34 @@ mod tests {
         assert_eq!(fill("{1} of {0}", &[&"a", &"b"]), "b of a");
         assert_eq!(fill("{{x}} {}", &[&1]), "{x} 1");
         assert_eq!(fill("no {} value", &[]), "no {} value");
+    }
+
+    /// German and Simplified Chinese entries that are present must be valid
+    /// and preserve placeholders; missing keys fall back to English at runtime
+    /// so adding a new UI string never blocks CI on every language table.
+    #[test]
+    fn builtin_languages_entries_are_valid_and_keep_placeholders() {
+        let en = parse(include_str!("../i18n/en.tsv"));
+        for (code, text) in [("de", include_str!("../i18n/de.tsv")), ("zh", include_str!("../i18n/zh.tsv"))] {
+            let table = parse(text);
+            assert!(!table.is_empty(), "{code}: translation table is empty");
+            for (ru, translated) in table.iter() {
+                assert!(en.contains_key(ru), "{code}: unknown key not in en.tsv: {ru:?}");
+                assert!(!translated.trim().is_empty(), "{code}: empty translation for {ru:?}");
+                assert_eq!(
+                    translated.matches("{}").count(),
+                    ru.matches("{}").count(),
+                    "{code}: {{}} placeholder count differs for {ru:?} => {translated:?}"
+                );
+                let braces = |s: &str| s.matches('{').count();
+                assert_eq!(
+                    braces(translated),
+                    braces(ru),
+                    "{code}: placeholder count differs for {ru:?} => {translated:?}"
+                );
+                assert!(!translated.contains('\t') && !translated.contains('\n'), "{code}: bad character in {ru:?}");
+            }
+        }
     }
 
     /// Every `tr("…")` / `trf("…")` in the sources has an English line, and

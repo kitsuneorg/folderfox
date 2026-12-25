@@ -2,6 +2,7 @@
 //! `folderfox_core::compare::compare_sets`, clearly separating metadata-only
 //! matches (`UnverifiedSameSizeMtime`) from SHA-256 `VerifiedEqual`.
 
+use crate::design::{empty_state, inline_error_banner, modal_footer, modal_header};
 use crate::ui::{CenteredDialog as _, ResizableSpec};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use folderfox_core::compare::{CompareRow, CompareStatus, FileFingerprint, compare_sets};
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -74,11 +78,29 @@ impl Drop for QuickCompareModal {
 }
 
 pub fn open(left_dir: PathBuf, right_dir: PathBuf, window: &mut Window, cx: &mut App) {
+    let subtitle: SharedString = trf(
+        "Слева: {}  |  Справа: {}",
+        &[&left_dir.display(), &right_dir.display()],
+    )
+    .into();
     let view = cx.new(|cx| QuickCompareModal::new(left_dir, right_dir, cx));
-    window.open_resizable_centered(cx, ResizableSpec::design(720., 600., 480., 320.), move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(720., 600., 480., 320.), move |dialog, _, cx| {
         dialog
-            .title(tr("Быстрое сравнение папок"))
+            .title(modal_header(
+                Lucide::GitCompare,
+                tr("Быстрое сравнение папок"),
+                Some(subtitle.clone()),
+                cx,
+            ))
             .child(view.clone())
+            .footer(
+                modal_footer(cx).child(div().flex_1()).child(
+                    Button::new("qc-close")
+                        .small()
+                        .label(tr("Закрыть"))
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
     });
 }
 
@@ -508,13 +530,7 @@ impl QuickCompareModal {
 impl Render for QuickCompareModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, border, warning, danger, primary) = (
-            theme.muted_foreground,
-            theme.border,
-            theme.warning,
-            theme.danger,
-            theme.primary,
-        );
+        let (muted, border, primary) = (theme.muted_foreground, theme.border, theme.primary);
 
         let busy = self.work.clone();
         let progress = busy.as_ref().map(|w| (w.done.load(Ordering::Relaxed), w.total.load(Ordering::Relaxed)));
@@ -533,7 +549,10 @@ impl Render for QuickCompareModal {
             warnings.push(trf("Не удалось прочитать при проверке SHA-256: {}", &[&self.hash_errors]));
         }
         let has_errors = !warnings.is_empty();
-        let banner_color = if self.left_err.is_some() || self.right_err.is_some() { danger } else { warning };
+        let error_banners: Vec<AnyElement> = warnings
+            .into_iter()
+            .map(|msg| inline_error_banner(msg, cx).into_any_element())
+            .collect();
 
         let visible_count = self.visible_indices.len();
         let total_count = self.rows.len();
@@ -543,27 +562,18 @@ impl Render for QuickCompareModal {
             .min_h_0()
             .gap_2()
             .p_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(trf("Слева: {}  |  Справа: {}", &[&self.left_dir.display(), &self.right_dir.display()])),
-            )
             .when(has_errors, |d| {
                 d.child(
                     h_flex()
+                        .w_full()
                         .gap_2()
-                        .p_2()
-                        .items_center()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(banner_color.opacity(0.5))
-                        .bg(banner_color.opacity(0.1))
+                        .items_start()
                         .child(
                             v_flex()
                                 .flex_1()
-                                .gap_0p5()
-                                .children(warnings.into_iter().map(|msg| div().text_xs().text_color(banner_color).child(msg))),
+                                .min_w_0()
+                                .gap_1()
+                                .children(error_banners),
                         )
                         .child(
                             Button::new("qc-retry")
@@ -654,9 +664,12 @@ impl Render for QuickCompareModal {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(tr("Нет элементов для отображения"))
+                            .child(empty_state(
+                                Lucide::FolderOpen,
+                                tr("Нет элементов для отображения"),
+                                None,
+                                cx,
+                            ))
                             .into_any_element()
                     } else {
                         uniform_list("qc-list", visible_count, cx.processor(Self::render_rows))

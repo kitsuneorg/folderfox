@@ -190,7 +190,7 @@ fn profile(key: &str) -> Result<CloudProfile, String> {
 
 /// Refuses a profile whose secret could not be read from the keychain (the
 /// stored blob must never be sent as a password).
-fn usable(p: CloudProfile) -> Result<CloudProfile, String> {
+pub(crate) fn usable(p: CloudProfile) -> Result<CloudProfile, String> {
     if p.secret.is_empty() && crate::cloud_ui::is_locked(&p.id) {
         return Err(trf("Пароль облака «{}» недоступен: хранилище секретов заблокировано", &[&p.name]));
     }
@@ -1316,7 +1316,12 @@ pub fn precheck(op: FileOp, sources: &[PathBuf], dest: Option<&Path>) -> Result<
     if !matches!(op, FileOp::Copy | FileOp::Move) {
         return Err(tr("для облака это действие недоступно").into());
     }
-    let bad = |p: &Path| crate::fs::is_home(p) || crate::gvfs::is_uri(p) || crate::fs::is_shell_path(p);
+    let bad = |p: &Path| {
+        !matches!(
+            crate::location::Location::parse(p),
+            crate::location::Location::Local(_) | crate::location::Location::Cloud { .. }
+        )
+    };
     if bad(dest) || sources.iter().any(|s| bad(s)) {
         return Err(tr("сюда нельзя копировать: это не папка").into());
     }

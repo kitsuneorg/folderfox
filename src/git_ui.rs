@@ -587,12 +587,18 @@ pub fn open_file(path: &Path, blame: bool, window: &mut Window, cx: &mut App) {
 /// Debug builds: opens one tab with something picked in it, for screenshots.
 #[cfg(debug_assertions)]
 pub fn debug_open(dir: PathBuf, tab: String, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| GitModal::new(dir, window, cx));
+    let dialog_size = std::rc::Rc::new(Cell::new((0., 0.)));
+    let view = cx.new(|cx| {
+        let mut v = GitModal::new(dir, window, cx);
+        v.dialog_size = Some(dialog_size.clone());
+        v
+    });
     let shown = view.clone();
     let initial_h = (window.viewport_size().height - crate::ui::s(110.)).max(crate::ui::s(420.));
-    window.open_resizable_centered(
+    window.open_resizable_centered_with_size(
         cx,
         ResizableSpec::new(size(crate::ui::s(960.), initial_h), size(crate::ui::s(640.), crate::ui::s(420.))),
+        dialog_size,
         move |dialog, _, _| dialog.title(tr("Git-репозиторий")).child(shown.clone()),
     );
     cx.spawn(async move |cx| {
@@ -605,8 +611,10 @@ pub fn debug_open(dir: PathBuf, tab: String, window: &mut Window, cx: &mut App) 
 }
 
 fn open_at(dir: PathBuf, file: Option<(String, bool)>, window: &mut Window, cx: &mut App) {
+    let dialog_size = std::rc::Rc::new(Cell::new((0., 0.)));
     let view = cx.new(|cx| {
         let mut view = GitModal::new(dir, window, cx);
+        view.dialog_size = Some(dialog_size.clone());
         match file {
             Some((path, true)) => view.show_blame(path, cx),
             Some((path, false)) => view.show_history(Some(path), cx),
@@ -615,9 +623,10 @@ fn open_at(dir: PathBuf, file: Option<(String, bool)>, window: &mut Window, cx: 
         view
     });
     let initial_h = (window.viewport_size().height - crate::ui::s(110.)).max(crate::ui::s(420.));
-    window.open_resizable_centered(
+    window.open_resizable_centered_with_size(
         cx,
         ResizableSpec::new(size(crate::ui::s(960.), initial_h), size(crate::ui::s(640.), crate::ui::s(420.))),
+        dialog_size,
         move |dialog, _, _| dialog.title(tr("Git-репозиторий")).child(view.clone()),
     );
 }
@@ -667,10 +676,37 @@ impl DiffHighlighter {
     }
 }
 
+/// Responsive layout tier driven by actual logical panel width (`panel_w / scale`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LayoutMode {
+    /// >= 820 logical px: side-by-side list + diff and full inline toolbars.
+    Wide,
+    /// 520..819 logical px: stacked vertical split and wrapped filter chips.
+    Medium,
+    /// < 520 logical px: single-column compact mode with diff back-navigation.
+    Narrow,
+}
+
+impl LayoutMode {
+    pub(super) fn from_logical_width(w: f32) -> Self {
+        if w >= 820. {
+            Self::Wide
+        } else if w >= 520. {
+            Self::Medium
+        } else {
+            Self::Narrow
+        }
+    }
+}
+
 pub struct GitModal {
     dir: PathBuf,
     embedded: bool,
     tab: Tab,
+    /// Actual measured `(width, height)` in window px from the last paint pass.
+    panel_size: std::rc::Rc<Cell<(f32, f32)>>,
+    /// Live resized `(width, height)` of the host modal dialog surface, when opened via `open_at`.
+    dialog_size: Option<std::rc::Rc<Cell<(f32, f32)>>>,
     summary: Arc<Mutex<Option<Arc<RepoSummary>>>>,
     load_error: Arc<Mutex<Option<String>>>,
     diff: Arc<Mutex<Option<Arc<DiffView>>>>,
@@ -722,6 +758,8 @@ impl GitModal {
             dir,
             embedded: false,
             tab: Tab::Changes,
+            panel_size: std::rc::Rc::new(Cell::new((0., 0.))),
+            dialog_size: None,
             summary,
             load_error,
             diff,
@@ -1041,6 +1079,21 @@ impl GitModal {
     }
 
     fn render_diff_panel_sized(&self, view: &DiffView, diff_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.render_diff_panel_inner(view, Some(diff_h), 0., cx)
+    }
+
+    /// Flexible-height diff panel used inside fixed-height responsive History/Blame/Stash containers.
+    fn render_diff_panel_fill(&self, view: &DiffView, min_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        self.render_diff_panel_inner(view, None, min_h, cx)
+    }
+
+    fn render_diff_panel_inner(
+        &self,
+        view: &DiffView,
+        fixed_h: Option<f32>,
+        min_h: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let (border, muted, bg) = (theme.border, theme.muted_foreground, theme.secondary);
         let split = self.diff_state.read(cx).mode() == DiffMode::Split;
@@ -1065,12 +1118,14 @@ impl GitModal {
                 ))
             });
         v_flex()
+            .when(fixed_h.is_none(), |d| d.flex_1().min_h(px(min_h)))
             .border_1()
             .border_color(border)
             .rounded_md()
             .overflow_hidden()
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .px_2()
                     .py_1()
                     .gap_1()
@@ -1116,8 +1171,36 @@ impl GitModal {
                         )),
                     ),
             )
-            .when_some(view.note.clone(), |d, note| d.child(div().p_2().text_xs().text_color(muted).child(note)))
-            .when(!view.files.is_empty(), |d| d.child(div().h(px(diff_h)).text_xs().child(body)))
+            .when_some(view.note.clone(), |d, note| {
+                d.child(div().flex_shrink_0().p_2().text_xs().text_color(muted).child(note))
+            })
+            .when(!view.files.is_empty(), |d| {
+                d.child(match fixed_h {
+                    Some(diff_h) => div().h(px(diff_h)).text_xs().child(body),
+                    None => div().flex_1().min_h_0().text_xs().child(body),
+                })
+            })
+            .into_any_element()
+    }
+
+    /// Compact back-to-list header shown above a diff in narrow (`< 520 px`) mode.
+    fn render_diff_back_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                Button::new("git-diff-back")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ArrowLeft)
+                    .label(tr("Назад к списку"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hide();
+                        this.more.clear_picked();
+                        cx.notify();
+                    })),
+            )
             .into_any_element()
     }
 }
@@ -1143,14 +1226,38 @@ impl Render for GitModal {
                 state.update(cx, |state, cx| state.set_syntax_highlighter(hl, cx));
             });
         }
-        let taken = if self.embedded {
-            if self.more.lists.pending.is_some() { 405. } else { 295. }
-        } else if self.more.lists.pending.is_some() {
-            440.
+        let scale = crate::ui::scale();
+        let (measured_w, measured_h) = self.panel_size.get();
+        let (dialog_w, dialog_h) = self.dialog_size.as_ref().map(|c| c.get()).unwrap_or((0., 0.));
+        let viewport = window.viewport_size();
+        let panel_w = if measured_w >= 100. {
+            measured_w
+        } else if dialog_w >= 100. {
+            dialog_w
+        } else if self.embedded {
+            f32::from(viewport.width)
         } else {
-            330.
+            f32::from(viewport.width).min(crate::ui::sf(980.))
         };
-        self.more.room = f32::from(window.viewport_size().height - crate::ui::s(taken)).max(crate::ui::sf(240.));
+        // Embedded panes read their parent-constrained height from `measured_h`;
+        // resizable modal dialogs read the live surface height directly from the
+        // dialog's `ResizeState` so manual vertical resize updates `room` immediately
+        // without any content-to-height feedback loop.
+        let (panel_h, base_taken) = if self.embedded && measured_h >= 120. {
+            (measured_h, 220.)
+        } else if !self.embedded && dialog_h >= 240. {
+            (dialog_h, 225.)
+        } else {
+            (f32::from(viewport.height), if self.embedded { 220. } else { 310. })
+        };
+        let layout = LayoutMode::from_logical_width(panel_w / scale);
+        self.more.layout = layout;
+        self.more.inner_w = (panel_w - crate::ui::sf(24.)).max(crate::ui::sf(240.));
+        let chrome_extra = if self.more.lists.pending.is_some() { 96. } else { 0. }
+            + if self.more.has_confirm() { 44. } else { 0. }
+            + if layout == LayoutMode::Narrow { 52. } else { 0. };
+        let taken = base_taken + chrome_extra;
+        self.more.room = (panel_h - crate::ui::sf(taken)).max(crate::ui::sf(180.));
         let room = self.more.room;
         let theme = cx.theme();
         let (fg, muted, border, hover, secondary, primary, danger, warning) = (
@@ -1717,11 +1824,10 @@ impl Render for GitModal {
                 let amend = self.more.amend;
                 // Its replacement would differ from what others already have.
                 let sent = amend && repo.ahead == 0 && repo.branches.iter().any(|b| b.current && !b.upstream.is_empty());
-                let commit_bar = h_flex()
+                let amend_and_commit_btns = h_flex()
                     .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w(crate::ui::s(180.)).child(Input::new(&self.commit_input)))
                     .child(
                         Button::new("git-amend")
                             .small()
@@ -1758,11 +1864,38 @@ impl Render for GitModal {
                                 })),
                         )
                     });
+                let commit_bar: AnyElement = if layout == LayoutMode::Narrow {
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(div().w_full().min_w_0().child(Input::new(&self.commit_input)))
+                        .child(amend_and_commit_btns)
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .child(div().flex_1().min_w(crate::ui::s(180.)).child(Input::new(&self.commit_input)))
+                        .child(amend_and_commit_btns)
+                        .into_any_element()
+                };
 
+                let narrow_diff_only = layout == LayoutMode::Narrow && diff.is_some();
                 v_flex()
                     .gap_2()
-                    .when(!resolving, |d| d.child(files_box))
-                    .when_some(diff.as_deref(), |d, dv| d.child(self.render_diff_panel(dv, cx)))
+                    .when(!resolving && !narrow_diff_only, |d| d.child(files_box))
+                    .when(narrow_diff_only && !resolving, |d| d.child(self.render_diff_back_bar(cx)))
+                    .when_some(diff.as_deref(), |d, dv| {
+                        let panel = if narrow_diff_only {
+                            let h = (self.more.room - crate::ui::sf(36.)).max(crate::ui::sf(200.));
+                            self.render_diff_panel_sized(dv, h, cx)
+                        } else {
+                            self.render_diff_panel(dv, cx)
+                        };
+                        d.child(panel)
+                    })
                     .when(no_conflicts, |d| d.child(commit_bar))
                     .when(sent, |d| {
                         d.child(div().text_xs().text_color(danger).child(tr(
@@ -1990,10 +2123,36 @@ impl Render for GitModal {
                         .into_any_element()]
                 },
             ));
+        let size_cell = self.panel_size.clone();
+        let weak_self = cx.entity().downgrade();
+        let track_height = self.embedded;
+        let measurer = canvas(
+            move |bounds, window, cx| {
+                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let (pw, ph) = size_cell.get();
+                let changed = (pw - w).abs() >= 1.0 || (track_height && (ph - h).abs() >= 1.0);
+                if changed {
+                    size_cell.set((w, if track_height { h } else { ph }));
+                    let weak = weak_self.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
         if self.embedded {
-            div().id("git-page-scroll").size_full().p_3().overflow_y_scroll().child(root).into_any_element()
+            div()
+                .relative()
+                .size_full()
+                .child(measurer)
+                .child(div().id("git-page-scroll").size_full().p_3().overflow_y_scroll().child(root))
+                .into_any_element()
         } else {
-            root.into_any_element()
+            div().relative().w_full().child(measurer).child(root).into_any_element()
         }
     }
 }
@@ -2006,6 +2165,7 @@ mod tests {
     };
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn git_page_uri_roundtrip() {
         let dir = if cfg!(windows) {
             std::path::PathBuf::from(r"C:\work\folderfox")

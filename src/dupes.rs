@@ -148,10 +148,21 @@ fn short_hex(bytes: &[u8; 32]) -> String {
     bytes[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-type RevealCallback = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
-type ChangedCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type RevealCallback = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+pub type ChangedCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Builds an embeddable duplicate finder view for `dir`.
+pub fn open_view(
+    dir: PathBuf,
+    reveal: RevealCallback,
+    on_changed: ChangedCallback,
+    cx: &mut App,
+) -> Entity<DupesView> {
+    cx.new(|cx| DupesView::new(dir, reveal, on_changed, cx))
+}
 
 /// Opens the duplicate finder modal for `dir`.
+#[allow(dead_code)]
 pub fn open(
     dir: PathBuf,
     reveal: RevealCallback,
@@ -325,6 +336,7 @@ impl Render for DupesView {
 
         v_flex()
             .size_full()
+            .flex_1()
             .min_h_0()
             .gap_3()
             .w_full()

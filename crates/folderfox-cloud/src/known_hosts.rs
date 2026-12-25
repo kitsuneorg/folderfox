@@ -282,6 +282,28 @@ mod tests {
     }
 
     #[test]
+    fn malformed_lines_and_host_pattern_edges() {
+        assert_eq!(host_pattern("Host.Example", 22), "host.example");
+        assert_eq!(host_pattern("", 22), "");
+        assert_eq!(host_pattern("H", 0), "[h]:0");
+        let f = format!(
+            "@revoked\r\n@cert-authority * ssh-ed25519 {K1}\r\n|1|???|??? ssh-ed25519 {K1}\r\n\
+             |222|a|b ssh-ed25519 {K1}\r\nexample.org ssh-ed25519\r\n  # comment\r\nnot-a-host-only\r\n"
+        );
+        assert_eq!(check(&f, "example.org", 22, "ssh-ed25519", K1), HostKeyState::Unknown);
+        assert!(recorded_types(&f, "example.org", 22).is_empty());
+        let f2 = format!("h?st.lan,*.LAN ssh-ed25519 {K1}\n");
+        assert_eq!(check(&f2, "host.lan", 22, "ssh-ed25519", K1), HostKeyState::Known);
+        assert_eq!(check(&f2, "HOST.LAN", 22, "ssh-ed25519", K1), HostKeyState::Known);
+        assert_eq!(check(&f2, "host.lanx", 22, "ssh-ed25519", K1), HostKeyState::Unknown);
+        let tmp = std::env::temp_dir().join(format!("ff-kh-tokens-{}", std::process::id()));
+        assert!(append(&tmp, "host", 22, "ssh ed25519", K1).is_err());
+        assert!(append(&tmp, "host", 22, "ssh-ed25519", "").is_err());
+        assert!(append(&tmp, "host name", 22, "ssh-ed25519", K1).is_err());
+        assert!(!tmp.exists());
+    }
+
+    #[test]
     fn recording_formats_and_appends() {
         assert_eq!(record_line("Host.Example", 22, "ssh-ed25519", K1), format!("host.example ssh-ed25519 {K1}\n"));
         assert_eq!(record_line("h", 2200, "ssh-rsa", "X"), "[h]:2200 ssh-rsa X\n");

@@ -70,7 +70,27 @@ pub fn freedesktop_active() -> bool {
 /// Re-reads installed themes and the desktop setting.
 pub fn rescan() {
     *THEMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    let current = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let retired = {
+        let mut g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|cache| cache.dir.is_dir()) {
+            let cache = g.as_mut().unwrap();
+            let old_gen = cache.generation;
+            cache.generation = current;
+            let images = std::mem::take(&mut cache.images);
+            cache.loading.clear();
+            Some(PackCache {
+                name: cache.name.clone(),
+                dir: cache.dir.clone(),
+                images,
+                loading: std::collections::HashSet::new(),
+                generation: old_gen,
+            })
+        } else {
+            g.take()
+        }
+    };
+    retire_pack(retired);
 }
 
 static THEMES: Mutex<Option<Vec<icon_fd::ThemeInfo>>> = Mutex::new(None);
@@ -300,6 +320,8 @@ static ACTIVE_PACK: Mutex<Option<PackCache>> = Mutex::new(None);
 struct PackCache {
     name: String,
     dir: PathBuf,
+    /// Generation of the active cache this entry was created/reset at.
+    generation: u64,
     /// lowercase stem ("folder", "pdf", "file") -> decoded BGRA GPUI RenderImage
     images: HashMap<String, Option<Arc<RenderImage>>>,
     loading: std::collections::HashSet<String>,
@@ -387,6 +409,7 @@ fn set_active_folder(pack_name: &str) {
     retire_pack(g.replace(PackCache {
         name: pack_name.to_string(),
         dir,
+        generation: generation(),
         images: HashMap::new(),
         loading: std::collections::HashSet::new(),
     }));
@@ -436,10 +459,10 @@ pub fn lookup_nonblocking(is_dir: bool, ext: &str) -> PackLookup {
 /// Decodes the custom pack icon for `(is_dir, ext)` off the UI thread and stores it in `ACTIVE_PACK`.
 pub fn load_custom_key(is_dir: bool, ext: &str) -> bool {
     let key = pack_stem(is_dir, ext);
-    let (pack_name, dir) = {
+    let (pack_name, pack_gen, dir) = {
         let g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(c) = g.as_ref() else { return false };
-        (c.name.clone(), c.dir.clone())
+        (c.name.clone(), c.generation, c.dir.clone())
     };
     let loaded = load_icon_from_dir(&dir, &key);
     let fallback = if loaded.is_none() && !is_dir && key != "file" {
@@ -448,7 +471,7 @@ pub fn load_custom_key(is_dir: bool, ext: &str) -> bool {
         None
     };
     let mut g = ACTIVE_PACK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(cache) = g.as_mut().filter(|c| c.name == pack_name) else {
+    let Some(cache) = g.as_mut().filter(|c| c.name == pack_name && c.generation == pack_gen) else {
         return false;
     };
     cache.loading.remove(&key);

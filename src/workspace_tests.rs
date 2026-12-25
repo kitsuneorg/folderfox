@@ -696,6 +696,1092 @@ mod split_active_tests {
         let back = ws.read_with(vcx, |ws, _| ws.tabs[ws.active].layout.active_id());
         assert_eq!(back, before, "Shift+Tab in split Workspace must switch back");
     }
+
+    fn open_ws(
+        cx: &mut gpui_kit::TestAppContext,
+        tabs: Vec<TabSpec>,
+    ) -> (Entity<Workspace>, &mut gpui_kit::VisualTestContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let ws_slot = slot.clone();
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::build(Some(tabs), window, cx));
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1400.), px(900.)));
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        (ws, vcx)
+    }
+
+    #[gpui_kit::test]
+    fn every_enabled_command_is_reachable_across_all_locations(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "hello").unwrap();
+        let locations = [
+            ("Local", root.path().to_path_buf()),
+            ("Home", PathBuf::from(fs::HOME)),
+            ("Git", crate::git_ui::page(root.path())),
+            ("Disk", crate::disk_usage::page_of_root(root.path())),
+            ("Downloads", PathBuf::from(crate::downloads_ui::URI)),
+            ("Trash", PathBuf::from(crate::trash::URI)),
+            ("Recent", PathBuf::from(crate::recent_files::URI)),
+        ];
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        let defs = crate::keymap::actions();
+
+        for (name, path) in locations {
+            vcx.update(|window, cx| {
+                ws.update(cx, |ws, cx| {
+                    ws.navigate(path.clone(), window, cx);
+                    ws.focus_active(window, cx);
+                });
+            });
+            vcx.run_until_parked();
+
+            let ctx = ws.read_with(vcx, |ws, cx| ws.command_ctx(cx));
+            for def in &defs {
+                if crate::commands::availability(def.id, &ctx).is_enabled() {
+                    let reachable = vcx.update(|window, cx| window.is_action_available(&*(def.make)(), cx));
+                    assert!(
+                        reachable,
+                        "enabled command `{}` is NOT reachable on location `{name}` ({path:?})",
+                        def.id
+                    );
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn root_focus_bounces_back_to_active_pane(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.root_focus.focus(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        let pane_focused = vcx.update(|window, cx| {
+            ws.read(cx).pane().read(cx).focus_handle().is_focused(window)
+        });
+        assert!(pane_focused, "focus on Workspace root must immediately return to active FilePane");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_f6_skips_hidden_preview_on_embedded_pages(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+
+        // Open Preview, then navigate to Git/Disk/Downloads where Preview is hidden.
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_toggle_preview(&TogglePreview, window, cx);
+                assert!(ws.preview.is_some());
+            });
+        });
+        vcx.run_until_parked();
+
+        for page in [
+            crate::git_ui::page(root.path()),
+            crate::disk_usage::page_of_root(root.path()),
+            PathBuf::from(crate::downloads_ui::URI),
+        ] {
+            vcx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.navigate(page.clone(), window, cx));
+            });
+            vcx.run_until_parked();
+
+            for _ in 0..6 {
+                vcx.update(|window, cx| {
+                    ws.update(cx, |ws, cx| ws.cycle_focus_region(true, window, cx));
+                });
+                vcx.run_until_parked();
+                let preview_focused = vcx.update(|window, cx| {
+                    ws.read(cx)
+                        .preview
+                        .as_ref()
+                        .is_some_and(|p| p.read(cx).focus_handle().is_focused(window))
+                });
+                assert!(!preview_focused, "Ctrl+F6 must never focus hidden Preview on {page:?}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn embedded_pages_block_new_folder_compare_and_recent_leak(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file.txt"), "data").unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+
+        // Visit every virtual page and check that none leaks into ws.recent or opens NewFolder dialog.
+        for page in [
+            crate::git_ui::page(root.path()),
+            crate::disk_usage::page_of_root(root.path()),
+            PathBuf::from(crate::downloads_ui::URI),
+            PathBuf::from(crate::trash::URI),
+            PathBuf::from(crate::recent_files::URI),
+        ] {
+            vcx.update(|window, cx| {
+                ws.update(cx, |ws, cx| {
+                    ws.navigate(page.clone(), window, cx);
+                });
+            });
+            vcx.run_until_parked();
+
+            vcx.update(|window, cx| {
+                let pane = ws.read(cx).pane().clone();
+                pane.update(cx, |p, cx| p.on_new_folder(&pane::NewFolder, window, cx));
+                assert!(
+                    !window.has_active_dialog(cx),
+                    "NewFolder must NOT open dialog on {page:?}"
+                );
+            });
+        }
+
+        ws.read_with(vcx, |ws, _| {
+            for p in &ws.recent {
+                assert!(
+                    crate::location::Location::parse(p).caps().has(crate::location::LocationCaps::CAN_RECENT),
+                    "virtual page leaked into ws.recent: {p:?}"
+                );
+            }
+        });
+
+        // Dual pane with Local + Git: ComparePanes must refuse without mutating selection.
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.navigate(root.path().to_path_buf(), window, cx);
+                ws.on_toggle_dual(&ToggleDual, window, cx);
+                if let Some(right) = ws.tabs[ws.active].right.clone() {
+                    right.update(cx, |p, cx| p.navigate(crate::git_ui::page(root.path()), window, cx));
+                }
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_compare(&ComparePanes, window, cx);
+                let left_sel = ws.tabs[ws.active].left.read(cx).selection_count();
+                assert_eq!(left_sel, 0, "incompatible ComparePanes must not mutate left selection");
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn named_workspace_preserves_archive_and_shell_tabs(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("demo.zip");
+        std::fs::write(&zip_path, b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+        let archive_sub = zip_path.join("sub");
+        let shell_path = PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\Phone");
+
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        let saved = NamedWorkspace {
+            name: "ArchiveAndPhone".into(),
+            color: None,
+            tabs: vec![
+                session::SessionTab { left: archive_sub.clone(), ..Default::default() },
+                session::SessionTab { left: shell_path.clone(), ..Default::default() },
+            ],
+            active: 0,
+            split: Some(0.5),
+            preview: false,
+            per_pane: false,
+            side_tabs: [Vec::new(), Vec::new()],
+            side_active: [0, 0],
+        };
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.apply_named_workspace(&saved, window, cx));
+        });
+        vcx.run_until_parked();
+
+        ws.read_with(vcx, |ws, cx| {
+            assert_eq!(ws.tabs.len(), 2);
+            assert_eq!(ws.tabs[0].left.read(cx).path, archive_sub, "archive tab must survive named workspace restore");
+            assert_eq!(ws.tabs[1].left.read(cx).path, shell_path, "Shell/MTP tab must survive named workspace restore");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reset_ui_layout_restores_hidden_chrome(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+
+        vcx.update(|window, cx| {
+            let mut g = crate::settings::General::get(cx);
+            g.ui.show_sidebar = false;
+            g.ui.show_status_bar = false;
+            g.ui.command_bar = false;
+            crate::settings::set_general(g, cx);
+            ws.update(cx, |ws, cx| {
+                ws.focus_mode = true;
+                ws.rail_collapsed = true;
+                ws.on_reset_ui_layout(&ResetUiLayout, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        ws.read_with(vcx, |ws, cx| {
+            let ui = crate::settings::General::get(cx).ui;
+            assert!(!ws.focus_mode);
+            assert!(!ws.rail_collapsed);
+            assert!(ui.show_sidebar && ui.show_status_bar && ui.command_bar);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn back_forward_across_pages_preserves_page_views_and_focus(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        let git_page = crate::git_ui::page(root.path());
+        let disk_page = crate::disk_usage::page_of_root(root.path());
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.navigate(git_page.clone(), window, cx);
+                ws.navigate(disk_page.clone(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        ws.read_with(vcx, |ws, cx| {
+            assert!(ws.pane().read(cx).disk_view().is_some());
+            assert!(ws.pane().read(cx).git_view().is_none());
+        });
+
+        // Back to Git: git_view must be restored and disk_view dropped.
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.pane().update(cx, |p, cx| p.go_back(window, cx)));
+        });
+        vcx.run_until_parked();
+
+        ws.read_with(vcx, |ws, cx| {
+            assert!(ws.pane().read(cx).git_view().is_some(), "Back to Git must recreate git_view");
+            assert!(ws.pane().read(cx).disk_view().is_none());
+        });
+
+        // Back to Local, then Forward to Git.
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.pane().update(cx, |p, cx| p.go_back(window, cx)));
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            assert_eq!(ws.pane().read(cx).path, root.path());
+            assert!(ws.pane().read(cx).git_view().is_none());
+        });
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.pane().update(cx, |p, cx| p.go_forward(window, cx)));
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            assert!(ws.pane().read(cx).git_view().is_some(), "Forward to Git must recreate git_view");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn open_palette_and_empty_trash_execute_without_double_lease_panic(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+
+        // Actually dispatch OpenPalette through Workspace::on_palette (regression test for double_lease_panic).
+        vcx.update(|window, cx| {
+            ws.read(cx).pane().read(cx).focus_handle().focus(window, cx);
+            window.dispatch_action(Box::new(OpenPalette), cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(
+                gpui_kit::component::WindowExt::has_active_dialog(window, cx),
+                "OpenPalette must open the palette dialog without panicking"
+            );
+            window.close_dialog(cx);
+        });
+        vcx.run_until_parked();
+
+        // Actually invoke FilePane::trash_empty inside a FilePane::update (regression test for double_lease_panic).
+        vcx.update(|window, cx| {
+            let pane = ws.read(cx).pane().clone();
+            pane.update(cx, |p, cx| p.trash_empty(window, cx));
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_f6_uses_same_sidebar_collapse_as_render_when_git_hides_preview(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        let git_uri = crate::git_ui::page(root.path());
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_toggle_preview(&TogglePreview, window, cx);
+                ws.navigate(git_uri.clone(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // At 750 logical px with Preview toggled on (but hidden on Git),
+        // `chrome_layout` must agree that preview does NOT steal width and
+        // collapse the sidebar (so sidebar visibility matches render and Ctrl+F6).
+        ws.read_with(vcx, |ws, cx| {
+            let ui = crate::settings::General::get(cx).ui;
+            let chrome = ws.chrome_layout(750., &ui, cx);
+            assert!(!chrome.preview_visible, "preview must be hidden on Git page");
+            assert!(chrome.sidebar && !chrome.effective_rail, "hidden preview must not collapse sidebar at 750px");
+        });
+    }
+
+    /// First visible row selection helper for the headless smoke matrix.
+    fn select_first_row(ws: &Entity<Workspace>, vcx: &mut gpui_kit::VisualTestContext, expect: &std::path::Path) {
+        let pane = ws.read_with(vcx, |ws, _| ws.pane().clone());
+        pane.update(vcx, |p, cx| p.show_table(cx));
+        vcx.run_until_parked();
+        let at = pane.read_with(vcx, |p, _| p.row_point(0));
+        vcx.simulate_click(at, Modifiers::default());
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            assert_eq!(ws.pane().read(cx).selected_paths(), vec![expect.to_path_buf()]);
+        });
+    }
+
+    #[test]
+    fn command_availability_matrix_covers_every_location_and_search_overlay() {
+        use crate::commands::{CommandCtx, availability};
+        use crate::location::{Location, LocationCaps, ViewCtx};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let samples = Location::samples(tmp.path());
+        assert!(samples.len() >= 11, "samples must cover all Location variants");
+
+        for loc in samples {
+            for searching in [false, true] {
+                for selection in [0usize, 1] {
+                    let mut ctx = CommandCtx::for_location(loc.clone());
+                    ctx.caps = ViewCtx { loc: &loc, searching }.caps();
+                    ctx.searching = searching;
+                    ctx.selection_count = selection;
+                    let on_disk = ctx.caps.has(LocationCaps::ON_DISK);
+                    ctx.selected_local_file_count = if on_disk { selection } else { 0 };
+                    ctx.in_trash = loc.is_trash() && !searching;
+                    let caps = ctx.caps;
+                    let label = format!("{loc:?} searching={searching} selection={selection}");
+                    let av = |id: &str| availability(id, &ctx).is_enabled();
+
+                    assert_eq!(av("NewFolder"), caps.has(LocationCaps::MKDIR), "{label}: NewFolder");
+                    assert_eq!(av("PasteFiles"), caps.has(LocationCaps::PASTE), "{label}: PasteFiles");
+                    assert_eq!(av("ShowProperties"), caps.has(LocationCaps::ON_DISK), "{label}: ShowProperties");
+
+                    let row_selection = caps.has(LocationCaps::ROWS) && selection > 0;
+                    assert_eq!(av("Open"), row_selection, "{label}: Open");
+                    assert_eq!(av("QuickLook"), ctx.ui.feat_quicklook && row_selection, "{label}: QuickLook");
+                    assert_eq!(av("CopyPath"), row_selection, "{label}: CopyPath");
+                    assert_eq!(av("CopyNames"), row_selection, "{label}: CopyNames");
+                    assert_eq!(av("OpenInNewTab"), row_selection, "{label}: OpenInNewTab");
+                    assert_eq!(av("OpenInNewWindow"), row_selection, "{label}: OpenInNewWindow");
+                    assert_eq!(av("OpenInOtherPane"), caps.has(LocationCaps::ROWS), "{label}: OpenInOtherPane");
+                    assert_eq!(av("SelectNext"), caps.has(LocationCaps::ROWS), "{label}: SelectNext");
+                    assert_eq!(av("ToggleHidden"), caps.has(LocationCaps::ROWS), "{label}: ToggleHidden");
+
+                    let local_dir = caps.has(LocationCaps::ON_DISK) && !searching;
+                    let local_action = local_dir && row_selection;
+                    for id in [
+                        "ExtractHere",
+                        "ExtractToFolder",
+                        "DuplicateFiles",
+                        "MoveToNewFolder",
+                        "RotateImageCw",
+                        "RotateImageCcw",
+                        "QuickConvert",
+                        "OpenTagPicker",
+                    ] {
+                        assert_eq!(av(id), local_action, "{label}: {id}");
+                    }
+                    assert_eq!(av("BatchRenameOpen"), !ctx.in_trash && local_action, "{label}: BatchRenameOpen");
+                    assert_eq!(
+                        av("FindDuplicates"),
+                        ctx.ui.feat_dupes && caps.has(LocationCaps::WALK) && !searching,
+                        "{label}: FindDuplicates"
+                    );
+                    assert_eq!(
+                        av("OpenTerminal"),
+                        ctx.ui.feat_terminal
+                            && !matches!(&loc, Location::Shell(_) | Location::Gvfs { .. } | Location::Cloud { .. }),
+                        "{label}: OpenTerminal"
+                    );
+
+                    // Trash keeps rows for restore/permanent delete but blocks clipboard and rename.
+                    if ctx.in_trash {
+                        assert!(!av("CopyFiles") && !av("CutFiles"), "{label}: trash blocks clipboard");
+                        assert!(!av("Rename"), "{label}: trash blocks rename");
+                        assert!(!av("CreateArchive"), "{label}: trash blocks archive creation");
+                    } else {
+                        assert_eq!(av("CopyFiles"), row_selection, "{label}: CopyFiles");
+                        assert_eq!(av("CutFiles"), row_selection, "{label}: CutFiles");
+                        assert_eq!(av("Rename"), row_selection, "{label}: Rename");
+                        assert_eq!(av("CreateArchive"), row_selection, "{label}: CreateArchive");
+                    }
+                    let delete = matches!(&loc, Location::DiskUsage(_)) || row_selection;
+                    assert_eq!(av("DeleteToTrash"), delete, "{label}: DeleteToTrash");
+                    assert_eq!(av("DeletePermanently"), delete, "{label}: DeletePermanently");
+
+                    assert_eq!(av("OpenDiskUsage"), ctx.ui.feat_disk_usage, "{label}: OpenDiskUsage");
+                    assert_eq!(av("OpenLocalSend"), ctx.ui.feat_localsend, "{label}: OpenLocalSend");
+                    assert_eq!(av("AddToShelf"), ctx.ui.feat_shelf && row_selection, "{label}: AddToShelf");
+                    assert_eq!(av("PinFolder"), !loc.is_home(), "{label}: PinFolder");
+                    assert!(!av("CompareFiles"), "{label}: CompareFiles needs two files");
+                    assert!(!av("MoveToOther"), "{label}: single pane MoveToOther");
+                    assert!(!av("ComparePanes"), "{label}: single pane ComparePanes");
+                    assert!(!av("SwapPanes"), "{label}: single pane SwapPanes");
+                    assert!(!av("CloseSplitPane"), "{label}: single pane CloseSplitPane");
+                    assert!(
+                        av("SyncOtherPane") && av("Refresh") && av("CopyOrRefresh") && av("Undo") && av("Redo"),
+                        "{label}: always-available commands must stay enabled"
+                    );
+
+                    if searching {
+                        assert!(caps.has(LocationCaps::ROWS), "{label}: search overlay presents rows");
+                        assert!(
+                            !caps.has(LocationCaps::MKDIR) && !caps.has(LocationCaps::PASTE),
+                            "{label}: search overlay strips folder mutations"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn esc_closes_dialog_before_embedded_settings(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        let folder = root.path().to_path_buf();
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.on_open_settings(&OpenSettings, window, cx));
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, _| assert!(ws.settings_view.is_some(), "embedded Settings must open"));
+
+        // A modal over Settings: Esc must close only the modal, keeping Settings open.
+        vcx.update(|window, cx| {
+            crate::ui::CenteredDialog::open_centered(window, cx, |dialog, _, _| {
+                dialog.title("Smoke dialog").child("over settings")
+            });
+        });
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|window, cx| gpui_kit::component::WindowExt::has_active_dialog(window, cx)),
+            "modal must be open above Settings"
+        );
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(
+            !vcx.update(|window, cx| gpui_kit::component::WindowExt::has_active_dialog(window, cx)),
+            "Esc must close the active dialog first"
+        );
+        ws.read_with(vcx, |ws, cx| {
+            assert!(ws.settings_view.is_some(), "dialog Esc must not close embedded Settings");
+            assert_eq!(ws.pane().read(cx).path, folder, "dialog Esc must not navigate away");
+        });
+
+        // With no dialog left, the next Esc closes Settings itself.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, _| assert!(ws.settings_view.is_none(), "Esc with no dialog closes Settings"));
+    }
+
+    #[gpui_kit::test]
+    fn esc_layers_filter_before_selection(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("keep.txt");
+        std::fs::write(&file, "keep").unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        select_first_row(&ws, vcx, &file);
+
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| assert!(ws.pane().read(cx).filter_open, "Ctrl+F opens the filter field"));
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            let p = ws.pane().read(cx);
+            assert!(!p.filter_open, "first Esc collapses the filter input layer");
+            assert_eq!(p.selection_count(), 1, "Esc on the filter layer must keep file selection");
+        });
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            assert_eq!(ws.pane().read(cx).selection_count(), 0, "next Esc clears selection");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delete_and_backspace_in_inputs_never_delete_selected_files(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("keep.txt");
+        std::fs::write(&file, "keep").unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        select_first_row(&ws, vcx, &file);
+
+        // Address bar input focused: Delete/Backspace edit text, never files.
+        vcx.simulate_keystrokes("ctrl-l");
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, _| assert!(ws.address_editing, "Ctrl+L focuses the address bar input"));
+        vcx.simulate_keystrokes("backspace delete");
+        vcx.run_until_parked();
+        assert!(file.is_file(), "Delete/Backspace in address bar must not delete selected files");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        ws.read_with(vcx, |ws, cx| assert_eq!(ws.pane().read(cx).selection_count(), 1));
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+
+        // Filter input focused: same protection.
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("delete backspace");
+        vcx.run_until_parked();
+        assert!(file.is_file(), "Delete/Backspace in filter input must not delete selected files");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        assert!(
+            !vcx.update(|window, cx| gpui_kit::component::WindowExt::has_active_dialog(window, cx)),
+            "no delete confirmation dialog should open while typing in an input"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn chrome_focus_bounces_to_active_pane_for_rename(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("rename-me.txt");
+        std::fs::write(&file, "data").unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        select_first_row(&ws, vcx, &file);
+
+        // Focusing non-input chrome (root focus handle) must redirect to the active pane.
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.root_focus.focus(window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let pane = ws.read(cx).pane();
+            assert!(
+                pane.read(cx).focus_handle().is_focused(window),
+                "chrome focus must bounce back to the active pane"
+            );
+        });
+
+        // F2 after chrome focus still reaches the active pane Rename action.
+        vcx.simulate_keystrokes("f2");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|window, cx| gpui_kit::component::WindowExt::has_active_dialog(window, cx)),
+            "F2 after chrome focus must open the Rename dialog on the active pane"
+        );
+        vcx.update(|window, cx| gpui_kit::component::WindowExt::close_dialog(window, cx));
+        vcx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn refused_virtual_paste_keeps_cut_marks_and_source(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("cut.txt");
+        std::fs::write(&source, "keep").unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        select_first_row(&ws, vcx, &source);
+
+        vcx.update(|_, cx| {
+            crate::ops::set_clipboard_for_test(std::slice::from_ref(&source), true);
+            cx.set_global(crate::pane::CutMarks(std::collections::HashSet::from([source.clone()])));
+        });
+        let targets = [
+            PathBuf::from(fs::HOME),
+            PathBuf::from(crate::recent_files::URI),
+            PathBuf::from(crate::trash::URI),
+        ];
+        for target in targets {
+            vcx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.navigate(target.clone(), window, cx));
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                let pane = ws.read(cx).pane().clone();
+                pane.update(cx, |p, cx| p.on_paste(&crate::pane::PasteFiles, window, cx));
+            });
+            vcx.run_until_parked();
+
+            assert!(source.is_file(), "source file must remain after refused paste into {target:?}");
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), "keep");
+            let marked = vcx.update(|_, cx| {
+                cx.try_global::<crate::pane::CutMarks>().is_some_and(|marks| marks.0.contains(&source))
+            });
+            assert!(marked, "cut marks must remain after refused paste into {target:?}");
+            assert_eq!(
+                crate::ops::clipboard_get(),
+                Some((vec![source.clone()], true)),
+                "cut clipboard must remain intact after refused paste into {target:?}"
+            );
+        }
+        vcx.update(|_, _| crate::ops::clear_clipboard_for_test());
+    }
+
+    #[gpui_kit::test]
+    fn archive_entry_drop_on_trash_is_refused_and_archive_stays_intact(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("drop.zip");
+        let bytes = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        std::fs::write(&zip_path, bytes).unwrap();
+        let entry = zip_path.join("secret.txt");
+        let trash = PathBuf::from(crate::trash::URI);
+
+        let probed = crate::location::Location::probe(&entry);
+        assert!(matches!(probed, crate::location::Location::ArchiveEntry { .. }), "probe must classify archive entry");
+        let trash_loc = crate::location::Location::parse(&trash);
+        assert!(trash_loc.is_trash(), "trash URI must parse as Trash");
+        assert_eq!(
+            crate::location::transfer_plan(
+                None,
+                std::slice::from_ref(&entry),
+                &trash,
+                &trash_loc,
+                crate::location::TransferMods::default(),
+                false
+            ),
+            Err(crate::location::TransferRefusal::TrashRequiresLocal),
+            "archive entry must never be recycled"
+        );
+
+        let (_ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+        let before = std::fs::read(&zip_path).unwrap();
+        vcx.update(|window, cx| {
+            crate::pane::drop_files(vec![entry.clone()], trash.clone(), window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(std::fs::read(&zip_path).unwrap(), before, "refused drop must not rewrite the archive");
+        assert!(zip_path.is_file());
+    }
+
+    #[gpui_kit::test]
+    fn f5_refresh_on_embedded_pages_keeps_page_views(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "data").unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(root.path().to_path_buf())]);
+
+        for (kind, page) in [
+            ("git", crate::git_ui::page(root.path())),
+            ("disk", crate::disk_usage::page_of_root(root.path())),
+        ] {
+            vcx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.navigate(page.clone(), window, cx));
+            });
+            vcx.run_until_parked();
+            ws.read_with(vcx, |ws, cx| {
+                let p = ws.pane().read(cx);
+                assert_eq!(p.path, page, "{kind}: navigated to page");
+                if kind == "git" {
+                    assert!(p.git_view().is_some(), "git: Git view exists");
+                } else {
+                    assert!(p.disk_view().is_some(), "disk: Disk view exists");
+                }
+            });
+
+            let before_refresh = ws.read_with(vcx, |ws, cx| {
+                let p = ws.pane().read(cx);
+                if kind == "disk" {
+                    p.disk_view().expect("disk view").read(cx).test_rescan_count()
+                } else {
+                    p.test_refresh_count()
+                }
+            });
+            vcx.update(|window, cx| {
+                ws.update(cx, |ws, cx| ws.focus_active(window, cx));
+            });
+            vcx.simulate_keystrokes("f5");
+            vcx.run_until_parked();
+
+            ws.read_with(vcx, |ws, cx| {
+                let p = ws.pane().read(cx);
+                let after_refresh = if kind == "disk" {
+                    p.disk_view().expect("disk view").read(cx).test_rescan_count()
+                } else {
+                    p.test_refresh_count()
+                };
+                assert_eq!(
+                    after_refresh,
+                    before_refresh + 1,
+                    "{kind}: F5 must actually refresh the embedded page view"
+                );
+                assert_eq!(p.path, page, "{kind}: F5 must not navigate away from the embedded page");
+                if kind == "git" {
+                    assert!(p.git_view().is_some(), "{kind}: F5 must keep the Git page view");
+                } else {
+                    assert!(p.disk_view().is_some(), "{kind}: F5 must keep the Disk page view");
+                }
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn closing_active_tab_restores_focus_to_surviving_tab(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(first), TabSpec::folder(second)]);
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.activate(1, window, cx);
+                assert_eq!(ws.active, 1);
+            });
+        });
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.on_close_tab(&CloseTab, window, cx));
+        });
+        vcx.run_until_parked();
+
+        let focused = vcx.update(|window, cx| {
+            let ws_ref = ws.read(cx);
+            assert_eq!(ws_ref.active, 0, "closing the active second tab must activate the surviving first tab");
+            assert_eq!(ws_ref.tabs.len(), 1);
+            ws_ref.pane().read(cx).focus_handle().is_focused(window)
+        });
+        assert!(focused, "focus must land on the surviving tab's pane");
+    }
+
+    #[gpui_kit::test]
+    fn exiting_search_preserves_base_directory(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().to_path_buf();
+        let file = base.join("kept.txt");
+        std::fs::write(&file, "keep").unwrap();
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(base.clone())]);
+
+        vcx.update(|window, cx| {
+            let pane = ws.read(cx).pane().clone();
+            pane.update(cx, |pane, cx| {
+                pane.search("kept".to_string(), window, cx);
+                assert!(pane.is_search());
+                assert_eq!(pane.path, base);
+            });
+        });
+
+        vcx.update(|_, cx| {
+            let pane = ws.read(cx).pane().clone();
+            pane.update(cx, |pane, cx| pane.leave_search(cx));
+        });
+        vcx.run_until_parked();
+
+        ws.read_with(vcx, |ws, cx| {
+            let pane = ws.pane().read(cx);
+            assert_eq!(pane.path, base, "exiting search must keep the base directory");
+            assert!(!pane.is_search());
+            assert!(
+                pane.visible_entries().iter().any(|e| e.name == "kept.txt"),
+                "the base directory files must be listed again after search"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn f5_copy_from_local_to_git_pane_is_refused_without_mutating_files(cx: &mut gpui_kit::TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().to_path_buf();
+        let source = base.join("source.txt");
+        std::fs::write(&source, "payload").unwrap();
+        let git_page = crate::git_ui::page(&base);
+        let (ws, vcx) = open_ws(cx, vec![TabSpec::folder(base.clone())]);
+        select_first_row(&ws, vcx, &source);
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.on_toggle_dual(&ToggleDual, window, cx);
+                if let Some(right) = ws.tabs[ws.active].right.clone() {
+                    right.update(cx, |pane, cx| pane.navigate(git_page.clone(), window, cx));
+                }
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                if ws.pane().read(cx).path != base {
+                    ws.on_switch_side(&SwitchSide, window, cx);
+                }
+            });
+        });
+        vcx.run_until_parked();
+
+        ws.read_with(vcx, |ws, cx| {
+            let tab = &ws.tabs[ws.active];
+            assert!(tab.layout.is_split());
+            assert_eq!(ws.pane().read(cx).path, base, "the local left pane stays active");
+            assert_eq!(tab.right.as_ref().unwrap().read(cx).path, git_page);
+        });
+
+        let jobs_before = crate::ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.on_copy_or_refresh(&CopyOrRefresh, window, cx));
+        });
+        vcx.run_until_parked();
+
+        let jobs_after = crate::ops::JOBS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert_eq!(jobs_after, jobs_before, "F5 into a Git page must be refused before enqueueing any ops job");
+        assert!(source.is_file(), "F5 copy into a Git page must not delete the source");
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "payload");
+        let names: Vec<String> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["source.txt".to_string()], "no files may be copied into the Git page");
+    }
+}
+
+#[cfg(test)]
+mod split_drop_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn tab_drop_edge_finds_center_edges_and_outside() {
+        let bounds = Bounds::new(point(px(100.), px(50.)), size(px(1000.), px(600.)));
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        assert_eq!(tab_drop_edge(at(600., 350.), bounds), None, "center 56% has no edge");
+        assert_eq!(tab_drop_edge(at(150., 350.), bounds), Some(TabDropEdge::Left));
+        assert_eq!(tab_drop_edge(at(1050., 350.), bounds), Some(TabDropEdge::Right));
+        assert_eq!(tab_drop_edge(at(600., 70.), bounds), Some(TabDropEdge::Top));
+        assert_eq!(tab_drop_edge(at(600., 620.), bounds), Some(TabDropEdge::Bottom));
+        // Corners choose the closest edge (normalized thresholds differ: 220 px vs 132 px).
+        assert_eq!(tab_drop_edge(at(150., 60.), bounds), Some(TabDropEdge::Top));
+        assert_eq!(tab_drop_edge(at(1050., 620.), bounds), Some(TabDropEdge::Bottom));
+        // Outside the bounds is never a drop edge.
+        assert_eq!(tab_drop_edge(at(99., 350.), bounds), None);
+        assert_eq!(tab_drop_edge(at(600., 651.), bounds), None);
+        assert_eq!(tab_drop_edge(at(50., 10.), bounds), None);
+        assert_eq!(tab_drop_edge(at(1300., 900.), bounds), None);
+    }
+
+    #[gpui_kit::test]
+    fn dropping_a_tab_on_an_edge_splits_and_closes_the_source_tab(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let (ws_slot, first_path, second_path) = (slot.clone(), first.clone(), second.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| {
+                Workspace::build(
+                    Some(vec![TabSpec::folder(first_path.clone()), TabSpec::folder(second_path.clone())]),
+                    window,
+                    cx,
+                )
+            });
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1400.), px(900.)));
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        vcx.update(|window, cx| ws.update(cx, |ws, cx| ws.activate(0, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(ws.read_with(vcx, |ws, _| ws.tabs.len()), 2);
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.drop_tab_to_split(1, 0, TabDropEdge::Right, window, cx));
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            assert_eq!(ws.tabs.len(), 1, "the dragged source tab closes after moving into the split");
+            let tab = &ws.tabs[ws.active];
+            assert!(tab.layout.is_split(), "dropping on an edge splits the active tab");
+            let paths: Vec<PathBuf> = tab.layout.all_panes().iter().map(|p| p.read(cx).path.clone()).collect();
+            assert_eq!(paths, vec![first.clone(), second.clone()], "left keeps the active tab, right shows the dragged one");
+            assert_eq!(ws.closed_tabs.last().map(|t| t.left.clone()), Some(second.clone()));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dropping_the_only_tab_on_an_edge_splits_without_closing_it(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        let root = tempfile::tempdir().unwrap();
+        let only = root.path().join("only");
+        std::fs::create_dir(&only).unwrap();
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let (ws_slot, only_path) = (slot.clone(), only.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::build(Some(vec![TabSpec::folder(only_path.clone())]), window, cx));
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1400.), px(900.)));
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| ws.drop_tab_to_split(0, 0, TabDropEdge::Bottom, window, cx));
+        });
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            assert_eq!(ws.tabs.len(), 1);
+            let tab = &ws.tabs[ws.active];
+            assert!(tab.layout.is_split());
+            let paths: Vec<PathBuf> = tab.layout.all_panes().iter().map(|p| p.read(cx).path.clone()).collect();
+            assert_eq!(paths, vec![only.clone(), only.clone()]);
+            assert!(ws.closed_tabs.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dragging_an_inactive_tab_to_an_edge_splits_the_previously_active_tab(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let (ws_slot, first_path, second_path) = (slot.clone(), first.clone(), second.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| {
+                Workspace::build(
+                    Some(vec![TabSpec::folder(first_path.clone()), TabSpec::folder(second_path.clone())]),
+                    window,
+                    cx,
+                )
+            });
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        vcx.simulate_resize(size(px(1400.), px(900.)));
+        vcx.update(|window, cx| {
+            window.activate_window();
+            ws.update(cx, |ws, cx| ws.activate(0, window, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(ws.read_with(vcx, |ws, _| ws.active), 0, "tab 0 starts active before dragging inactive tab 1");
+        let tab = vcx.debug_bounds("tab-1").expect("second tab is drawn");
+        let area = vcx.debug_bounds("tab-split-area").expect("pane area is drawn");
+        let none = Modifiers::default();
+        let start = tab.center();
+        // A real press activates tab 2 before the drag starts; the split must
+        // still use tab 1 (previously active) and tab 2 (dragged) without
+        // duplicating tab 2.
+        vcx.simulate_mouse_down(start, MouseButton::Left, none);
+        vcx.simulate_mouse_move(point(start.x + px(24.), start.y + px(28.)), MouseButton::Left, none);
+        assert!(vcx.update(|_, cx| cx.has_active_drag()), "the tab drag must start");
+        let edge = point(area.origin.x + area.size.width - px(18.), area.origin.y + area.size.height * 0.5);
+        vcx.simulate_mouse_move(edge, MouseButton::Left, none);
+        vcx.simulate_mouse_up(edge, MouseButton::Left, none);
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, cx| {
+            assert_eq!(ws.tabs.len(), 1, "the dragged source tab closes after moving into the split");
+            let tab = &ws.tabs[ws.active];
+            assert!(tab.layout.is_split(), "dropping on an edge splits the previously active tab");
+            let paths: Vec<PathBuf> = tab.layout.all_panes().iter().map(|p| p.read(cx).path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![first.clone(), second.clone()],
+                "the previously active tab stays on the left and the dragged tab opens on the right"
+            );
+            assert_eq!(ws.closed_tabs.last().map(|t| t.left.clone()), Some(second.clone()));
+        });
+    }
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use super::{latest_changelog_section, parse_semver, should_prompt_default_fm, should_show_whats_new};
+    use core::prelude::v1::test;
+
+    #[test]
+    fn changelog_parser_reads_top_release_and_caps_bullets() {
+        let markdown = "# Changelog\n\nIntro.\n\n## [1.2.3] - 2026-01-02\n\n### Fixed\n\n- **First** `item`\n- Second item\n\n## [1.2.2] - 2026-01-01\n\n- Old item\n";
+        let (heading, bullets) = latest_changelog_section(markdown).unwrap();
+        assert_eq!(heading, "[1.2.3] - 2026-01-02");
+        assert_eq!(bullets, vec!["First item".to_string(), "Second item".to_string()]);
+
+        let mut many = String::from("## [9.0.0] - 2026-01-01\n\n");
+        for i in 0..20 {
+            many.push_str(&format!("- item {i}\n"));
+        }
+        let (_, bullets) = latest_changelog_section(&many).unwrap();
+        assert_eq!(bullets.len(), 12, "release highlights are capped");
+        assert_eq!(bullets[0], "item 0");
+        assert_eq!(bullets[11], "item 11");
+        assert!(latest_changelog_section("# No release heading\n- bullet").is_none());
+
+        let (ru_heading, ru_bullets) = latest_changelog_section(include_str!("../CHANGELOG.ru.md")).unwrap();
+        assert!(!ru_heading.is_empty());
+        assert!(!ru_bullets.is_empty());
+        let (en_heading, en_bullets) = latest_changelog_section(include_str!("../CHANGELOG.md")).unwrap();
+        assert!(!en_heading.is_empty());
+        assert!(!en_bullets.is_empty());
+    }
+
+    #[test]
+    fn whats_new_only_shows_after_upgrade_when_enabled() {
+        assert_eq!(parse_semver("0.8.0"), Some((0, 8, 0)));
+        assert_eq!(parse_semver("v1.2.3-beta.1"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("2.3.4+build"), Some((2, 3, 4)));
+        assert_eq!(parse_semver("bad"), None);
+        assert_eq!(parse_semver("1.2"), None);
+
+        // Brand-new install: empty last_seen and no existing config stays quiet.
+        assert!(!should_show_whats_new("", "0.8.0", true, false), "a brand-new install stays quiet");
+        // Legacy existing profile upgrading from a version without last_seen_version.
+        assert!(should_show_whats_new("", "0.8.0", true, true));
+        assert!(!should_show_whats_new("", "0.8.0", false, true), "the setting can turn it off");
+        // Upgrades, same version and downgrades.
+        assert!(should_show_whats_new("0.7.2", "0.8.0", true, false));
+        assert!(should_show_whats_new("0.7.2", "0.8.0", true, true));
+        assert!(!should_show_whats_new("0.8.0", "0.8.0", true, true));
+        assert!(!should_show_whats_new("0.8.0", "0.7.2", true, true), "a downgrade never shows What's New");
+        assert!(!should_show_whats_new("0.7.2", "0.8.0", false, true), "the setting can turn it off");
+        assert!(!should_show_whats_new("not-a-version", "0.8.0", true, true));
+    }
+
+    #[test]
+    fn default_fm_prompt_only_for_new_windows_profiles() {
+        assert!(should_prompt_default_fm(false, false, true));
+        assert!(!should_prompt_default_fm(true, false, true), "already prompted once");
+        assert!(!should_prompt_default_fm(false, true, true), "already the default");
+        assert!(!should_prompt_default_fm(false, false, false), "Windows-only opt-in");
+    }
 }
 
 #[cfg(test)]
@@ -763,5 +1849,58 @@ mod input_history_tests {
         assert_eq!(h.next(), None);
         h.push("");
         assert!(h.entries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod embedded_tool_tests {
+    use super::{Entity, NewTab, OpenOrganizer, Rc, TabSpec, Workspace};
+    use gpui_kit::AppContext as _;
+
+    #[gpui_kit::test]
+    fn esc_and_tab_shortcuts_close_embedded_tool_opened_from_keyboard(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        cx.update(crate::shelf::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let slot: Rc<std::cell::RefCell<Option<Entity<Workspace>>>> = Default::default();
+        let (ws_slot, opened) = (slot.clone(), path.clone());
+        let (_root, vcx) = cx.add_window_view(move |window, cx| {
+            let ws = cx.new(|cx| Workspace::build(Some(vec![TabSpec::folder(opened)]), window, cx));
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = slot.borrow().clone().unwrap();
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+
+        // Focus starts on the file pane; opening Organizer from keyboard must move
+        // focus onto Workspace so the very first Escape closes it without a click.
+        ws.update_in(vcx, |ws, window, cx| ws.on_open_organizer(&OpenOrganizer, window, cx));
+        vcx.run_until_parked();
+        assert!(ws.read_with(vcx, |ws, _| ws.tool_view.is_some()), "organizer opened embedded");
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, _| {
+            assert!(ws.tool_view.is_none(), "first Escape must close the embedded tool");
+        });
+        let pane_focused = vcx.update(|window, cx| {
+            let pane_fh = ws.read(cx).pane().read(cx).focus_handle();
+            pane_fh.is_focused(window)
+        });
+        assert!(pane_focused, "closing embedded tool must restore focus to the active pane");
+
+        // Opening a new tab via keyboard (`Ctrl+T` / `NewTab`) while an embedded
+        // tool is active must close the overlay so the new tab is visible.
+        ws.update_in(vcx, |ws, window, cx| ws.on_open_organizer(&OpenOrganizer, window, cx));
+        vcx.run_until_parked();
+        assert!(ws.read_with(vcx, |ws, _| ws.tool_view.is_some()));
+        ws.update_in(vcx, |ws, window, cx| ws.on_new_tab(&NewTab, window, cx));
+        vcx.run_until_parked();
+        ws.read_with(vcx, |ws, _| {
+            assert!(ws.tool_view.is_none(), "NewTab must close embedded tool overlay");
+            assert_eq!(ws.tabs.len(), 2);
+        });
     }
 }

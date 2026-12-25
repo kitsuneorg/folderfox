@@ -137,6 +137,8 @@ struct Item {
     size: u64,
     modified: Option<SystemTime>,
     encrypted: bool,
+    /// Compressed byte size when the archive format reports it (zip, streams).
+    compressed: Option<u64>,
 }
 
 type Index = Arc<Vec<Item>>;
@@ -353,12 +355,12 @@ fn index(arc: &Path) -> Result<Index, String> {
         Kind::Rar => folderfox_archive::rar::list(arc, None)
             .map_err(archive_err_plain)?
             .into_iter()
-            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified, encrypted: i.encrypted })
+            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified, encrypted: i.encrypted, compressed: None })
             .collect(),
         Kind::Iso => folderfox_archive::iso::list(arc)
             .map_err(archive_err_plain)?
             .into_iter()
-            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified, encrypted: false })
+            .map(|i| Item { path: i.path, is_dir: i.is_dir, size: i.size, modified: i.modified, encrypted: false, compressed: None })
             .collect(),
         Kind::Tar(comp) => read_tar(arc, comp)?,
         Kind::Single(comp) => vec![Item {
@@ -367,6 +369,7 @@ fn index(arc: &Path) -> Result<Index, String> {
             size: single_size(arc, comp),
             modified: mtime,
             encrypted: false,
+            compressed: (arc_len > 0).then_some(arc_len),
         }],
     };
     for it in &mut items {
@@ -381,7 +384,7 @@ fn index(arc: &Path) -> Result<Index, String> {
         while let Some(i) = p.rfind('/') {
             p = &p[..i];
             if dirs.insert(p.to_string()) {
-                implied.push(Item { path: p.to_string(), is_dir: true, size: 0, modified: None, encrypted: false });
+                implied.push(Item { path: p.to_string(), is_dir: true, size: 0, modified: None, encrypted: false, compressed: None });
             }
         }
     }
@@ -401,7 +404,14 @@ fn read_zip(arc: &Path) -> Result<Vec<Item>, String> {
     folderfox_archive::zip_arc::list(arc).map(|items| {
         items
             .into_iter()
-            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: f.encrypted })
+            .map(|f| Item {
+                path: f.path,
+                is_dir: f.is_dir,
+                size: f.size,
+                modified: f.modified,
+                encrypted: f.encrypted,
+                compressed: f.compressed_size.filter(|_| !f.is_dir),
+            })
             .collect()
     })
 }
@@ -410,7 +420,7 @@ fn read_7z(arc: &Path) -> Result<Vec<Item>, String> {
     let items = folderfox_archive::sevenz::list(arc).map_err(archive_err_plain)?;
     Ok(items
         .into_iter()
-        .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: f.encrypted })
+        .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: f.encrypted, compressed: None })
         .collect())
 }
 
@@ -418,7 +428,7 @@ fn read_tar(arc: &Path, comp: Comp) -> Result<Vec<Item>, String> {
     folderfox_archive::tar_arc::list(arc, comp).map(|items| {
         items
             .into_iter()
-            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: false })
+            .map(|f| Item { path: f.path, is_dir: f.is_dir, size: f.size, modified: f.modified, encrypted: false, compressed: None })
             .collect()
     })
 }
@@ -459,6 +469,9 @@ pub fn list(arc: &Path, inner: &str) -> io::Result<Vec<Entry>> {
             let mut entry =
                 Entry::new(rest.to_string(), it.is_dir, rest.starts_with('.'), if it.is_dir { 0 } else { it.size }, it.modified);
             entry.encrypted = it.encrypted;
+            if !it.is_dir {
+                entry.set_compressed_size(it.compressed);
+            }
             entry
         });
     }
@@ -886,6 +899,9 @@ impl<'a> ExtractResolver<'a> {
                 }
                 return Err(ArchiveError::Other(e));
             }
+            // Any Undo/Redo entry pointing at the replaced file must be
+            // invalidated so Ctrl+Z / Ctrl+Y cannot move the newly extracted file.
+            crate::history::invalidate_replaced(std::slice::from_ref(&target_now));
             if let Some(data) = motw {
                 folderfox_archive::write_motw(&target_now, data);
             }
@@ -1350,6 +1366,7 @@ pub fn writable_name(lower: &str) -> bool {
 
 /// True when `path` is an existing archive file that files can be dropped onto
 /// to add them (zip, 7z or tar).
+#[cfg(test)]
 pub fn accepts_file_drop(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -1371,13 +1388,32 @@ pub fn add(arc: &Path, inner_dir: &str, sources: &[PathBuf]) -> Result<(), Strin
 /// `tree_totals` for the expected totals) and stops with
 /// `folderfox_archive::CANCELLED` when it asks to; the archive stays untouched then.
 /// Returns the top-level inner paths that were added (free names included).
+/// Canonical key for archive history stamps (follows symlinks like `add_with` / `rewrite`).
+pub(crate) fn canonical_archive_key(arc: &Path) -> PathBuf {
+    resolve_archive(arc)
+}
+
+#[cfg(test)]
 pub fn add_observed(
     arc: &Path,
     inner_dir: &str,
     sources: &[PathBuf],
     obs: &dyn Observer,
 ) -> Result<Vec<String>, String> {
-    add_with(arc, inner_dir, sources, Level::Normal, None, obs)
+    add_with(arc, inner_dir, sources, Level::Normal, None, obs, None)
+}
+
+/// Like [`add_observed`], capturing the pre-write archive stamp and recording the
+/// resulting `ArchiveAdd` history entry while still holding the per-archive lock
+/// so a concurrent Undo in another window can never race with this add.
+pub fn add_observed_and_record(
+    window_id: u64,
+    arc: &Path,
+    inner_dir: &str,
+    sources: &[PathBuf],
+    obs: &dyn Observer,
+) -> Result<Vec<String>, String> {
+    add_with(arc, inner_dir, sources, Level::Normal, None, obs, Some(window_id))
 }
 
 /// (bytes, files) that adding `sources` (files and folders on disk) writes.
@@ -1473,6 +1509,7 @@ fn add_with(
     level: Level,
     password: Option<&str>,
     obs: &dyn Observer,
+    record_window: Option<u64>,
 ) -> Result<Vec<String>, String> {
     let kind = kind_of(arc);
     if !writable(arc) {
@@ -1481,6 +1518,7 @@ fn add_with(
     // A link to the archive is followed: the real file is rewritten, the link stays.
     let arc = &resolve_archive(arc);
     let _lock = lock_archive(arc, obs)?;
+    let before_stamp = record_window.and_then(|_| crate::history::archive_stamp_of(arc));
     if kind == Kind::Zip
         && password.is_none()
         && arc.exists()
@@ -1491,20 +1529,27 @@ fn add_with(
     if sources.iter().any(|s| crate::util::path_starts_with(arc, s)) {
         return Err(tr("нельзя добавить архив в самого себя").into());
     }
-    if kind == Kind::SevenZ {
-        return add_sevenz(arc, inner_dir, sources, level, password, obs);
-    }
-    // A missing archive is a new, empty one (see `create`).
-    let mut taken: BTreeSet<String> =
-        if arc.exists() { index(arc)?.iter().map(|i| i.path.clone()).collect() } else { BTreeSet::new() };
-    let (plan, tops) = plan_of(&mut taken, &clean(inner_dir), sources)?;
-    let tmp = part_of(arc, "part");
-    let result = match kind {
-        Kind::Zip => add_zip(arc, &tmp, &plan, level, password, obs),
-        Kind::Tar(comp) => add_tar(arc, &tmp, comp, &plan, level, obs),
-        _ => unreachable!(),
+    let tops = if kind == Kind::SevenZ {
+        add_sevenz(arc, inner_dir, sources, level, password, obs)?
+    } else {
+        // A missing archive is a new, empty one (see `create`).
+        let mut taken: BTreeSet<String> =
+            if arc.exists() { index(arc)?.iter().map(|i| i.path.clone()).collect() } else { BTreeSet::new() };
+        let (plan, tops) = plan_of(&mut taken, &clean(inner_dir), sources)?;
+        let tmp = part_of(arc, "part");
+        let result = match kind {
+            Kind::Zip => add_zip(arc, &tmp, &plan, level, password, obs),
+            Kind::Tar(comp) => add_tar(arc, &tmp, comp, &plan, level, obs),
+            _ => unreachable!(),
+        };
+        replace_archive(arc, result)?;
+        tops
     };
-    replace_archive(arc, result)?;
+    if let Some(win_id) = record_window
+        && !tops.is_empty()
+    {
+        crate::history::record_archive_add(win_id, arc, before_stamp, tops.clone());
+    }
     Ok(tops)
 }
 
@@ -1919,6 +1964,16 @@ fn rewrite_sevenz(
 /// the original only when that is complete. Cancel or failure leaves the
 /// archive untouched and removes the temp file.
 fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn Observer) -> Result<(), String> {
+    rewrite_with_hooks(arc, edit, obs, None, None)
+}
+
+fn rewrite_with_hooks(
+    arc: &Path,
+    edit: &dyn Fn(&str) -> folderfox_archive::Edit,
+    obs: &dyn Observer,
+    before_write: Option<&dyn Fn(&Path) -> Result<(), String>>,
+    after_replace: Option<&dyn Fn(&Path)>,
+) -> Result<(), String> {
     let kind = kind_of(arc);
     if !rewritable(arc) {
         return Err(read_only_error());
@@ -1928,6 +1983,9 @@ fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn
     }
     let arc = &resolve_archive(arc);
     let _lock = lock_archive(arc, obs)?;
+    if let Some(check) = before_write {
+        check(arc)?;
+    }
     let tmp = part_of(arc, "part");
     let result = match kind {
         Kind::Zip => folderfox_archive::zip_arc::rewrite_observed(arc, &tmp, edit, obs),
@@ -1938,7 +1996,11 @@ fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn
         Kind::SevenZ => rewrite_sevenz(arc, &tmp, edit, obs),
         _ => unreachable!(),
     };
-    replace_archive(arc, result)
+    replace_archive(arc, result)?;
+    if let Some(on_done) = after_replace {
+        on_done(arc);
+    }
+    Ok(())
 }
 
 /// Removes the entries `inners` (files, and folders with everything in them)
@@ -1946,6 +2008,37 @@ fn rewrite(arc: &Path, edit: &dyn Fn(&str) -> folderfox_archive::Edit, obs: &dyn
 /// expected progress totals. Nothing to remove changes nothing.
 pub fn remove_observed(arc: &Path, inners: &[String], obs: &dyn Observer) -> Result<(), String> {
     remove_with(arc, inners, obs, folderfox_archive::Edit::Drop)
+}
+
+/// Like [`remove_observed`], executing `before_write` and `after_replace`
+/// inside the same per-archive lock so Undo stamp verification and removal
+/// cannot race with a concurrent add/rename in another window.
+pub(crate) fn remove_observed_checked(
+    arc: &Path,
+    inners: &[String],
+    obs: &dyn Observer,
+    before_write: &dyn Fn(&Path) -> Result<(), String>,
+    after_replace: &dyn Fn(&Path),
+) -> Result<(), String> {
+    if !rewritable(arc) {
+        return Err(read_only_error());
+    }
+    let inners = clean_inners(inners)?;
+    let drop = folderfox_archive::Edit::Drop;
+    rewrite_with_hooks(
+        arc,
+        &|raw| {
+            let c = clean(raw);
+            if safe_archive_rel(&c).is_some() && inners.iter().any(|n| is_under(&c, n)) {
+                drop.clone()
+            } else {
+                folderfox_archive::Edit::Keep
+            }
+        },
+        obs,
+        Some(before_write),
+        Some(after_replace),
+    )
 }
 
 fn remove_with(arc: &Path, inners: &[String], obs: &dyn Observer, drop: folderfox_archive::Edit) -> Result<(), String> {
@@ -1974,19 +2067,21 @@ fn remove_with(arc: &Path, inners: &[String], obs: &dyn Observer, drop: folderfo
 /// Renames the entry `inner` (a file, or a folder with everything in it) to
 /// `new_name` within its folder. Returns the new path inside the archive.
 /// Records an undo entry; use [`rename_inner_no_record`] for undo/redo itself.
+#[cfg(test)]
 pub fn rename_inner(arc: &Path, inner: &str, new_name: &str, obs: &dyn Observer) -> Result<String, String> {
-    let from = clean(inner);
-    let new_path = rename_inner_no_record(arc, inner, new_name, obs)?;
-    if from != new_path && !from.is_empty() {
-        #[cfg(test)]
-        let _history_guard = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-        crate::history::record(crate::history::UndoEntry::ArchiveRename {
-            archive: arc.to_path_buf(),
-            from,
-            to: new_path.clone(),
-        });
-    }
-    Ok(new_path)
+    rename_inner_for_window(crate::ui::active_window(), arc, inner, new_name, obs)
+}
+
+/// Like [`rename_inner`], attributing the undo entry to an explicit `window_id`
+/// captured before spawning background work and recording it under the archive lock.
+pub fn rename_inner_for_window(
+    window_id: u64,
+    arc: &Path,
+    inner: &str,
+    new_name: &str,
+    obs: &dyn Observer,
+) -> Result<String, String> {
+    rename_inner_impl(arc, inner, new_name, obs, Some(window_id))
 }
 
 /// [`rename_inner`] without recording history (for undo/redo itself).
@@ -1995,6 +2090,16 @@ pub(crate) fn rename_inner_no_record(
     inner: &str,
     new_name: &str,
     obs: &dyn Observer,
+) -> Result<String, String> {
+    rename_inner_impl(arc, inner, new_name, obs, None)
+}
+
+fn rename_inner_impl(
+    arc: &Path,
+    inner: &str,
+    new_name: &str,
+    obs: &dyn Observer,
+    record_window: Option<u64>,
 ) -> Result<String, String> {
     if !rewritable(arc) {
         return Err(read_only_error());
@@ -2015,7 +2120,23 @@ pub(crate) fn rename_inner_no_record(
     if items.iter().any(|i| key(&i.path) == key(&to)) && key(&from) != key(&to) {
         return Err(trf("«{}» уже существует", &[&new_name]));
     }
-    rewrite(
+    let from_rec = from.clone();
+    let to_rec = to.clone();
+    let after = |resolved: &Path| {
+        if let Some(win_id) = record_window {
+            #[cfg(test)]
+            let _history_guard = crate::history::TEST_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+            crate::history::record_for_window(
+                win_id,
+                crate::history::UndoEntry::ArchiveRename {
+                    archive: resolved.to_path_buf(),
+                    from: from_rec.clone(),
+                    to: to_rec.clone(),
+                },
+            );
+        }
+    };
+    rewrite_with_hooks(
         arc,
         &|raw| {
             let c = clean(raw);
@@ -2029,6 +2150,8 @@ pub(crate) fn rename_inner_no_record(
             folderfox_archive::Edit::Rename(name)
         },
         obs,
+        None,
+        record_window.map(|_| &after as &dyn Fn(&Path)),
     )?;
     Ok(to)
 }
@@ -2264,7 +2387,7 @@ pub fn create_with(arc: &Path, sources: &[PathBuf], how: &Packing, obs: &dyn Obs
         let result = folderfox_archive::sevenz::create_observed(&tmp, &plan, packing, obs);
         replace_archive(arc, result)?;
     } else {
-        add_with(arc, "", sources, how.level, how.password(), obs)?;
+        add_with(arc, "", sources, how.level, how.password(), obs, None)?;
     }
     match how.volume {
         Some(size) => folderfox_archive::volume::split_file(arc, size, obs),
@@ -3229,6 +3352,15 @@ mod tests {
             assert_eq!(first, dir.join(format!("a.{ext}.001")));
             assert!(!arc.exists() && dir.join(format!("a.{ext}.003")).is_file());
             assert!(!writable(&first) && is_archive_name(&format!("a.{ext}.001")));
+            if ext == "zip" {
+                let items = index(&first).unwrap();
+                let files: Vec<_> = items.iter().filter(|i| !i.is_dir).collect();
+                assert!(!files.is_empty());
+                assert!(
+                    files.iter().all(|i| i.compressed.is_some()),
+                    "multi-part zip must report compressed sizes for every file"
+                );
+            }
             let out = dir.join(format!("out-{ext}"));
             std::fs::create_dir_all(&out).unwrap();
             extract_all(&first, &out, false).unwrap();
@@ -3766,6 +3898,7 @@ mod tests {
                     size: 0,
                     modified: None,
                     encrypted: false,
+                    compressed: None,
                 })
                 .collect();
             (PathBuf::from(path), None, 0, Arc::new(items))

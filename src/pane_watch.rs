@@ -283,7 +283,10 @@ impl FilePane {
     /// Reads the git status now; one that was put off is not needed any more.
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
         self.git_later = None;
-        if self.search.is_some() || fs::is_shell_path(&self.path) || fs::is_network(&self.path) {
+        if self.search.is_some()
+            || !self.loc.caps().has(crate::location::LocationCaps::ON_DISK)
+            || fs::is_network(&self.path)
+        {
             self.git.clear();
             self.git_branch = None;
             return;
@@ -330,7 +333,7 @@ impl FilePane {
     /// setting, which is for local folders only.
     fn sizes_shown(&self) -> bool {
         // Cloud folders would have to be listed whole over the network.
-        if !on_disk(&self.path) || fs::is_home(&self.path) {
+        if !self.loc.caps().has(crate::location::LocationCaps::ON_DISK) {
             return false;
         }
         self.sizes_manual.unwrap_or(self.sizes_auto && self.sizes_local && self.search.is_none())
@@ -464,7 +467,7 @@ impl FilePane {
     /// events (inotify IN_OPEN: our own list_dir, previews, thumbnails) are
     /// ignored: they used to trigger a reload that opened the folder again.
     fn watch(&mut self, cx: &mut Context<Self>) {
-        if crate::trash::is_trash(&self.path) {
+        if self.loc.is_trash() {
             // The Recycle Bin has no usable watcher; `watch_trash` polls a
             // lightweight signature instead.
             self._watcher = None;
@@ -599,7 +602,7 @@ impl FilePane {
     /// Watches the Recycle Bin while it is shown: a cheap background signature
     /// every few seconds, reloading only when items changed outside FolderFox.
     fn watch_trash(&mut self, cx: &mut Context<Self>) {
-        if !crate::trash::is_trash(&self.path) || self.search.is_some() {
+        if !self.in_trash() {
             self._trash_task = None;
             self.trash_sig = None;
             return;
@@ -611,13 +614,11 @@ impl FilePane {
             loop {
                 cx.background_executor().timer(TRASH_POLL).await;
                 let should_poll = this
-                    .read_with(cx, |this, _| {
-                        crate::trash::is_trash(&this.path) && this.search.is_none() && !this.loading
-                    })
+                    .read_with(cx, |this, _| this.in_trash() && !this.loading)
                     .unwrap_or(false);
                 if !should_poll {
                     let alive = this
-                        .read_with(cx, |this, _| crate::trash::is_trash(&this.path) && this.search.is_none())
+                        .read_with(cx, |this, _| this.in_trash())
                         .unwrap_or(false);
                     if !alive {
                         return;
@@ -627,7 +628,7 @@ impl FilePane {
                 let sig = cx.background_spawn(async move { crate::trash::signature() }).await;
                 let Some(sig) = sig else { continue };
                 let keep_going = this.update(cx, |this, cx| {
-                    if !crate::trash::is_trash(&this.path) || this.search.is_some() {
+                    if !this.in_trash() {
                         return false;
                     }
                     match this.trash_sig {

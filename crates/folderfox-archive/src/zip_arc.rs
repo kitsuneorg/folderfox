@@ -32,6 +32,7 @@ pub fn list(arc: &Path) -> Result<Vec<ArchiveItem>, String> {
             path: entry_name(&e),
             is_dir: e.is_dir(),
             size: e.size(),
+            compressed_size: (!e.is_dir()).then_some(e.compressed_size()),
             modified,
             encrypted: e.encrypted(),
         });
@@ -253,7 +254,7 @@ pub fn unpack(
                                 break;
                             }
                         };
-                        let res = write_entry(&mut entry, out_path, &written_total, limit, limit_err, motw, obs).map(|_| ());
+                        let res = write_entry(&mut entry, out_path, written_total, limit, limit_err, motw, obs).map(|_| ());
                         if let Err(err) = res {
                             let mut g = first_err.lock().unwrap_or_else(|e| e.into_inner());
                             if g.is_none() {
@@ -915,6 +916,110 @@ mod tests {
         assert!(zip_entry_time(dt).is_some());
         let bad = zip::DateTime::from_date_and_time(2024, 2, 30, 12, 0, 0).unwrap_or_default();
         let _ = zip_entry_time(bad);
+    }
+
+    #[test]
+    fn truncated_and_corrupt_zip_fail_cleanly() {
+        let d = tmp("corrupt");
+        for (name, body) in [("empty.zip", &b""[..]), ("garbage.zip", b"not a zip file")] {
+            let arc = d.join(name);
+            std::fs::write(&arc, body).unwrap();
+            assert!(list(&arc).is_err(), "{name}: list must fail");
+            let out = d.join(format!("out-{name}"));
+            std::fs::create_dir_all(&out).unwrap();
+            assert!(unpack_all(&arc, &out).is_err(), "{name}: unpack must fail");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "{name}: no partial output");
+        }
+        let good = d.join("good.zip");
+        write_memory_entries(&good, &[("a.txt", b"hello"), ("b.txt", b"world")]).unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        for (i, cut) in [4usize, bytes.len() / 2, bytes.len() - 1].into_iter().enumerate() {
+            let arc = d.join(format!("cut{i}.zip"));
+            std::fs::write(&arc, &bytes[..cut]).unwrap();
+            assert!(list(&arc).is_err(), "cut {cut}: list must fail");
+            let out = d.join(format!("out-cut{i}"));
+            std::fs::create_dir_all(&out).unwrap();
+            assert!(unpack_all(&arc, &out).is_err(), "cut {cut}: unpack must fail");
+            let names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert!(names.is_empty(), "cut {cut}: partial entries {names:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn traversal_entries_are_confined_to_destination() {
+        let d = tmp("traversal");
+        let arc = d.join("t.zip");
+        write_memory_entries(
+            &arc,
+            &[
+                ("../evil.txt", b"evil"),
+                ("/etc/passwd", b"passwd"),
+                ("C:\\evil.txt", b"drive"),
+                ("ok.txt", b"ok"),
+            ],
+        )
+        .unwrap();
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let place = |p: &str| crate::safe_rel(p).map(|rel| out.join(rel));
+        unpack(&arc, &out, &|p| Some(p.to_string()), &place, u64::MAX, None, "limit", None, &crate::NoObserver)
+            .unwrap();
+        assert!(!d.join("evil.txt").exists(), "parent traversal escaped");
+        assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok");
+        // Absolute names are rooted under the destination, never at `/`.
+        assert_eq!(std::fs::read(out.join("etc/passwd")).unwrap(), b"passwd");
+        if cfg!(windows) {
+            assert!(crate::safe_rel("C:\\evil.txt").is_none(), "Windows drive path must be rejected");
+        } else {
+            assert_eq!(std::fs::read(out.join("C:/evil.txt")).unwrap(), b"drive");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn symlink_zip_entries_are_written_as_regular_files() {
+        let d = tmp("symlink");
+        let arc = d.join("link.zip");
+        {
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&arc).unwrap());
+            let link = zip::write::SimpleFileOptions::default().unix_permissions(0o120777);
+            z.start_file("link", link).unwrap();
+            z.write_all(b"../outside.txt").unwrap();
+            z.start_file("ok.txt", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(b"ok").unwrap();
+            z.finish().unwrap();
+        }
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        unpack_all(&arc, &out).unwrap();
+        let meta = std::fs::symlink_metadata(out.join("link")).unwrap();
+        assert!(!meta.file_type().is_symlink(), "ZIP symlink must not become a symlink");
+        assert!(meta.is_file());
+        assert_eq!(std::fs::read(out.join("link")).unwrap(), b"../outside.txt");
+        assert!(!d.join("outside.txt").exists(), "symlink target must not be created");
+        assert_eq!(std::fs::read(out.join("ok.txt")).unwrap(), b"ok");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extraction_limit_allows_exact_size_and_rejects_one_byte_over() {
+        let d = tmp("exact-limit");
+        let arc = d.join("t.zip");
+        write_memory_entries(&arc, &[("a.txt", b"12345")]).unwrap();
+        for (limit, ok) in [(5u64, true), (4, false)] {
+            let out = d.join(format!("out-{limit}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let res = unpack(&arc, &out, &|p| Some(p.to_string()), &|p| Some(out.join(p)), limit, None, "limit", None, &crate::NoObserver);
+            if ok {
+                res.unwrap();
+                assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"12345");
+            } else {
+                assert!(matches!(res, Err(ArchiveError::LimitExceeded(_))));
+                assert!(!out.join("a.txt").exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

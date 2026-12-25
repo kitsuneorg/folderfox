@@ -7,12 +7,17 @@
 
 use crate::pane::{COL_LINK_TARGET, COL_MODIFIED, COL_NAME, COL_SIZE, COL_TYPE};
 
+/// Optional cloud-status column (Windows Cloud Files).
+pub const COL_CLOUD_STATUS: usize = 5;
+
 /// Least width of any column (design px).
 const MIN_W: f32 = 50.;
 /// Least width of the name column.
 const NAME_MIN: f32 = 160.;
 /// Default width of the optional link-target column.
 const LINK_DEFAULT: f32 = 160.;
+/// Default width of the optional cloud-status column.
+const CLOUD_DEFAULT: f32 = 128.;
 const DEFAULT: [f32; 4] = [0., 156., 130., 96.];
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -30,6 +35,12 @@ pub struct Columns {
     /// The optional "Link target" column is shown (off by default).
     #[serde(default)]
     pub show_link_target: bool,
+    /// Width of the cloud-status column in design px; 0 = default.
+    #[serde(default)]
+    pub cloud_width: f32,
+    /// The optional "Cloud status" column is shown (off by default).
+    #[serde(default)]
+    pub show_cloud_status: bool,
     /// Least width of the type column where it shows a folder (search
     /// results, the Recycle Bin). Set by the pane, never saved.
     #[serde(skip)]
@@ -44,9 +55,11 @@ impl Default for Columns {
         Self {
             compact: true,
             widths: DEFAULT,
-            order: vec![COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET],
+            order: vec![COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET, COL_CLOUD_STATUS],
             link_width: 0.,
             show_link_target: false,
+            cloud_width: 0.,
+            show_cloud_status: false,
             type_min: 0.,
             date_width: 0.,
         }
@@ -55,24 +68,48 @@ impl Default for Columns {
 
 impl Columns {
     /// Whether `col` is part of the Details view. All built-in columns are
-    /// always on except the optional link-target column.
+    /// always on except the optional link-target and cloud-status columns.
+    #[cfg(test)]
     pub fn shown(&self, col: usize) -> bool {
-        col != COL_LINK_TARGET || self.show_link_target
+        match col {
+            COL_LINK_TARGET => self.show_link_target,
+            COL_CLOUD_STATUS => self.show_cloud_status,
+            _ => true,
+        }
     }
 
     /// Columns after the name, each exactly once whatever the file says.
     /// Older files with only the three standard columns keep their order and
-    /// get the link-target column at the end.
+    /// get newer optional columns at the end.
+    #[cfg(test)]
     pub fn order(&self) -> [usize; 4] {
-        const ALL: [usize; 4] = [COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET];
-        const OLD: [usize; 3] = [COL_MODIFIED, COL_TYPE, COL_SIZE];
+        let all = self.order_all();
+        let mut out = [0; 4];
+        let mut n = 0;
+        for col in all {
+            if col != COL_CLOUD_STATUS {
+                out[n] = col;
+                n += 1;
+            }
+        }
+        out
+    }
+
+    /// All columns after the name, including the optional cloud-status column,
+    /// preserving the order from 3-, 4- or 5-column saved settings.
+    pub fn order_all(&self) -> [usize; 5] {
+        const ALL: [usize; 5] = [COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET, COL_CLOUD_STATUS];
+        const OLD4: [usize; 4] = [COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET];
+        const OLD3: [usize; 3] = [COL_MODIFIED, COL_TYPE, COL_SIZE];
         let mut out = ALL;
         let mut sorted = self.order.clone();
         sorted.sort_unstable();
-        if sorted == OLD {
+        if sorted == OLD3 {
             out[..3].copy_from_slice(&self.order[..3]);
+        } else if sorted == OLD4 {
+            out[..4].copy_from_slice(&self.order[..4]);
         } else if sorted == ALL {
-            out.copy_from_slice(&self.order[..4]);
+            out.copy_from_slice(&self.order[..5]);
         }
         out
     }
@@ -81,6 +118,10 @@ impl Columns {
         if col == COL_LINK_TARGET {
             let w = self.link_width;
             return if w.is_finite() && w >= MIN_W { w } else { LINK_DEFAULT };
+        }
+        if col == COL_CLOUD_STATUS {
+            let w = self.cloud_width;
+            return if w.is_finite() && w >= MIN_W { w } else { CLOUD_DEFAULT };
         }
         let w = self.widths[col];
         if col == COL_NAME {
@@ -111,6 +152,8 @@ impl Columns {
     pub fn resize(&mut self, col: usize, w: f32) {
         if col == COL_LINK_TARGET {
             self.link_width = w.max(MIN_W);
+        } else if col == COL_CLOUD_STATUS {
+            self.cloud_width = w.max(MIN_W);
         } else {
             self.widths[col] = w.max(if col == COL_NAME { NAME_MIN } else { MIN_W });
         }
@@ -120,6 +163,8 @@ impl Columns {
     pub fn reset_width(&mut self, col: usize) {
         if col == COL_LINK_TARGET {
             self.link_width = 0.;
+        } else if col == COL_CLOUD_STATUS {
+            self.cloud_width = 0.;
         } else {
             self.widths[col] = DEFAULT[col];
         }
@@ -130,7 +175,7 @@ impl Columns {
         if col == COL_NAME || col == target {
             return;
         }
-        let mut order = self.order().to_vec();
+        let mut order = self.order_all().to_vec();
         let Some(from) = order.iter().position(|c| *c == col) else { return };
         let to = order.iter().position(|c| *c == target);
         order.remove(from);
@@ -227,6 +272,58 @@ mod tests {
         // A settings file from before the column existed still loads.
         let old: Columns = serde_json::from_str(r#"{"widths":[0,120,140,90],"order":[3,1,2]}"#).unwrap();
         assert!(!old.show_link_target);
+        assert!(!old.show_cloud_status);
         assert_eq!(old.order(), [COL_SIZE, COL_MODIFIED, COL_TYPE, COL_LINK_TARGET]);
+        assert_eq!(
+            old.order_all(),
+            [COL_SIZE, COL_MODIFIED, COL_TYPE, COL_LINK_TARGET, COL_CLOUD_STATUS]
+        );
+    }
+
+    #[test]
+    fn cloud_status_column_is_opt_in_and_keeps_old_settings() {
+        let mut c = Columns::default();
+        assert!(!c.show_cloud_status && !c.shown(COL_CLOUD_STATUS));
+        assert_eq!(c.width(COL_CLOUD_STATUS), CLOUD_DEFAULT);
+        c.show_cloud_status = true;
+        assert!(c.shown(COL_CLOUD_STATUS));
+        c.resize(COL_CLOUD_STATUS, 10.);
+        assert_eq!(c.width(COL_CLOUD_STATUS), MIN_W);
+        c.resize(COL_CLOUD_STATUS, 220.);
+        assert_eq!(c.width(COL_CLOUD_STATUS), 220.);
+        c.reset_width(COL_CLOUD_STATUS);
+        assert_eq!(c.width(COL_CLOUD_STATUS), CLOUD_DEFAULT);
+
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Columns = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, c);
+
+        c.move_to(COL_CLOUD_STATUS, COL_MODIFIED);
+        assert_eq!(
+            c.order_all(),
+            [COL_CLOUD_STATUS, COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET]
+        );
+        assert_eq!(c.order(), [COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET]);
+        c.move_to(COL_CLOUD_STATUS, COL_LINK_TARGET);
+        assert_eq!(
+            c.order_all(),
+            [COL_MODIFIED, COL_TYPE, COL_SIZE, COL_LINK_TARGET, COL_CLOUD_STATUS]
+        );
+
+        // A 4-column order saved before the cloud-status column existed keeps
+        // its order and appends cloud status at the end.
+        let old4: Columns =
+            serde_json::from_str(r#"{"widths":[0,120,140,90],"order":[4,3,1,2]}"#).unwrap();
+        assert_eq!(
+            old4.order_all(),
+            [COL_LINK_TARGET, COL_SIZE, COL_MODIFIED, COL_TYPE, COL_CLOUD_STATUS]
+        );
+        assert_eq!(old4.order(), [COL_LINK_TARGET, COL_SIZE, COL_MODIFIED, COL_TYPE]);
+
+        // A 5-column order round-trips as saved.
+        let old5: Columns =
+            serde_json::from_str(r#"{"widths":[0,120,140,90],"order":[5,2,4,1,3]}"#).unwrap();
+        assert_eq!(old5.order_all(), [COL_CLOUD_STATUS, COL_TYPE, COL_LINK_TARGET, COL_MODIFIED, COL_SIZE]);
+        assert_eq!(old5.order(), [COL_TYPE, COL_LINK_TARGET, COL_MODIFIED, COL_SIZE]);
     }
 }

@@ -329,7 +329,7 @@ impl ServerView {
             return;
         };
         let uri = PathBuf::from(&text);
-        if !gvfs::is_uri(&uri) {
+        if !matches!(crate::location::Location::parse(&uri), crate::location::Location::Gvfs { .. }) {
             window.push_notification(trf("Не адрес сервера: {}", &[&text]), cx);
             return;
         }

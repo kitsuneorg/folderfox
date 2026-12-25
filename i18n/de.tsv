@@ -1,0 +1,2753 @@
+# Russian<TAB>English. Keys are the Russian strings of the code (tr / trf).
+не удалось запустить поток поиска	konnte den Suchthread nicht starten
+не удалось отправить запрос	konnte die Anfrage nicht senden
+Everything не запущен	Everything läuft nicht
+Everything не принял запрос	Everything hat die Anfrage nicht angenommen
+Everything не ответил	Everything hat nicht reagiert
+неожиданный ответ Everything	unerwartete Antwort von Everything
+нет plocate/locate (пакет plocate, затем sudo updatedb)	plocate/locate nicht gefunden (plocate installieren, dann sudo updatedb ausführen)
+Папки	Ordner
+Изображения	Bilder
+Видео	Video
+Аудио	Audio
+Документы	Dokumente
+Архивы	Archive
+Код	Code
+3D-модели	3D-Modelle
+Программы	Programme
+Прочее	Sonstiges
+Папка	Ordner
+Файл	Datei
+{}-файл	{} Datei
+не архив	kein Archiv
+Диск ({})	Laufwerk ({})
+элемент не найден на устройстве	Artikel wurde auf dem Gerät nicht gefunden
+MTP-устройство	MTP-Gerät
+Камера {}	Kamera {}
+{} на {}	{} auf {}
+Система	System
+только в Windows	Nur Windows
+Б	B
+КБ	KB
+МБ	MB
+ГБ	GB
+ТБ	TB
+Главная	Starten
+Устройство	Gerät
+в файле нет треугольников	Die Datei enthält keine Dreiecke
+слишком большая модель: {} треугольников	Modell zu groß: {} Dreiecke
+формат не поддерживается	Format wird nicht unterstützt
+нет заголовка PLY	kein PLY-Header
+PLY: поддерживается ascii и binary_little_endian	PLY: Nur ASCII und binary_little_endian werden unterstützt
+PLY обрывается	PLY wird unerwartet beendet
+в 3MF нет модели	Kein Modell im 3MF
+нет сцены	keine Szene
+архив этого формата открыт только для чтения: из него можно лишь копировать	Dieses Archivformat ist schreibgeschützt: Sie können nur daraus kopieren
+архив этого формата открыт только для чтения: изменять его можно только в zip и tar	Dieses Archivformat ist schreibgeschützt: Es können nur ZIP- und TAR-Archive geändert werden
+Удаление	Löschen
+нельзя копировать или перемещать папку в саму себя	Es ist nicht möglich, einen Ordner in sich selbst zu kopieren oder zu verschieben
+не найден терминал (задайте $TERMINAL)	Kein Terminal gefunden ($TERMINAL festlegen)
+плохое имя	ungültiger Name
+файл не скопировался	Die Datei wurde nicht kopiert
+ShellExecute вернул {}	ShellExecute hat {} zurückgegeben
+SHFileOperation: код {}	SHFileOperation: Code {}
+не удалось переместить в корзину: {}	konnte nicht in den Papierkorb verschoben werden: {}
+корзина недоступна: нет команды gio (пакет glib2/libglib2.0-bin)	Papierkorb nicht verfügbar: kein gio-Befehl (Paket glib2/libglib2.0-bin)
+Не удалось создать окно предпросмотра	Das Vorschaufenster konnte nicht erstellt werden
+Обработчик предпросмотра не запустился: {}	Der Vorschau-Handler konnte nicht gestartet werden: {}
+Обработчик предпросмотра не поддерживает файлы	Der Vorschau-Handler unterstützt keine Dateien
+Подключено, но папка GVfs не найдена	Verbunden, aber der GVfs-Ordner wurde nicht gefunden
+Нужен логин и пароль	Login und Passwort erforderlich
+Не удалось подключиться: {}	Verbindung konnte nicht hergestellt werden: {}
+Нет программы gio (пакет libglib2.0-bin / glib2): без неё GVfs недоступен	gio nicht gefunden (Paket libglib2.0-bin / glib2): GVfs ist ohne es nicht verfügbar
+Неверный логин или пароль	Falscher Login oder Passwort
+Сервер не ответил за минуту	Der Server hat nicht innerhalb einer Minute geantwortet
+Не удалось подключиться	Es konnte keine Verbindung hergestellt werden
+Не удалось открыть	Konnte nicht geöffnet werden
+GVfs есть только в Linux	GVfs ist nur für Linux verfügbar
+3D-вид для этого STEP не получился: {}	Es konnte keine 3D-Ansicht dieses STEP erstellt werden: {}
+3D-вид для этого STEP не получился: неподдерживаемая геометрия	Es konnte keine 3D-Ansicht dieses STEP erstellt werden: nicht unterstützte Geometrie
+3D-вид для этого STEP не получился: файл слишком большой	Es konnte keine 3D-Ansicht dieses STEP erstellt werden: Die Datei ist zu groß
+3D-вид для этого STEP не получился: это не STEP-файл	Es konnte keine 3D-Ansicht dieses STEP erstellt werden: keine STEP-Datei
+OS/2 консоль	OS/2-Konsole
+PDF защищён паролем	Das PDF ist passwortgeschützt
+PDF из	PDF-Ersteller
+POSIX консоль	POSIX-Konsole
+SVG не прочитан: {}	SVG konnte nicht gelesen werden: {}
+SVGZ не распаковался: {}	SVGZ konnte nicht dekomprimiert werden: {}
+{} × {} мм	{} × {} mm
+{} Гц	{} Hz
+{} бит	{} Bit
+{} кбит/с	{} kbit/s
+Автор	Autor
+Авторские права	Urheberrecht
+Альбом	Album
+Архитектура	Architektur
+Битность	Bittiefe
+Битовая карта	Bitmap
+Битрейт	Bitrate
+В документе нет страниц	Das Dokument hat keine Seiten
+В книге нет листов	Die Arbeitsmappe enthält keine Blätter
+В презентации нет слайдов	Die Präsentation enthält keine Folien
+В файле не найдено встроенного превью	In der Datei wurde keine eingebettete Vorschau gefunden
+В файле нет content.xml	Die Datei hat keine content.xml
+В файле нет word/document.xml	Die Datei enthält kein word/document.xml
+В файле нет xl/workbook.xml	Die Datei hat keine xl/workbook.xml
+В файле нет итогового изображения	Die Datei enthält kein zusammengeführtes Bild
+В файле нет страниц	Die Datei hat keine Seiten
+Версия	Version
+Версия продукта	Produktversion
+Версия файла	Dateiversion
+Встроенное превью не удалось декодировать	Die eingebettete Vorschau konnte nicht dekodiert werden
+Глифов	Glyphen
+Глубина (бит на канал)	Tiefe (Bits pro Kanal)
+Год	Jahr
+Градации серого	Graustufen
+Дата	Datum
+Длительность	Dauer
+Дуплекс	Duotone
+Жанр	Genre
+Заголовок	Titel
+Издатель	Herausgeber
+Изделия	Produkte
+Изменил	Geändert von
+Изменён	Geändert
+Имя в файле	Name in der Datei
+Индексированные цвета	Indizierte Farbe
+Исполнитель	Künstler
+Исходное имя файла	Ursprünglicher Dateiname
+Камера	Kamera
+Каналы	Kanäle
+Листов	Blätter
+Многоканальный	Mehrkanal
+Название	Titel
+Начертание	Stil
+Не PDF или файл повреждён	Kein PDF oder die Datei ist beschädigt
+Не удалось декодировать PSD: {}	PSD konnte nicht dekodiert werden: {}
+Не удалось открыть .fig: {}	Die .fig konnte nicht geöffnet werden: {}
+Не удалось открыть документ: {}	Das Dokument konnte nicht geöffnet werden: {}
+Не удалось открыть презентацию: {}	Die Präsentation konnte nicht geöffnet werden: {}
+Не удалось открыть файл: {}	Die Datei konnte nicht geöffnet werden: {}
+Не удалось отрисовать холст	Die Leinwand konnte nicht gerendert werden
+Не удалось прочитать аудиофайл: {}	Die Audiodatei konnte nicht gelesen werden: {}
+Не удалось прочитать слои	Die Ebenen konnten nicht gelesen werden
+Не удалось прочитать таблицы шрифта	Die Schriftartentabellen konnten nicht gelesen werden
+Не удалось разобрать документ	Das Dokument konnte nicht analysiert werden
+Не удалось разобрать файл	Die Datei konnte nicht analysiert werden
+Неподдерживаемый формат	Nicht unterstütztes Format
+Неподдерживаемый формат документа	Nicht unterstütztes Dokumentformat
+Нет такого слайда	Keine solche Folie
+Нет такой страницы	Keine solche Seite
+Номер трека	Titelnummer
+Описание	Beschreibung
+Организация	Organisation
+Ошибка при отрисовке документа	Fehler beim Rendern des Dokuments
+Ошибка при отрисовке файла	Fehler beim Rendern der Datei
+Ошибка чтения: {}	Lesefehler: {}
+Повреждённые данные PSD	Beschädigte PSD-Daten
+Подпись	Signatur
+Подсистема	Subsystem
+Превью	Vorschau
+Препроцессор	Präprozessor
+Продукт	Produkt
+Пустая страница	Leere Seite
+Пустой рисунок	Leeres Bild
+Пустой слайд	Leere Folie
+Размер превью	Vorschaugröße
+Размер холста	Leinwandgröße
+Режим {}	Modus {}
+Семейство	Schriftfamilie
+Система-источник	Quellsystem
+Слайдов	Folien
+Слоёв	Ebenen
+Создан в	Erstellt in
+Страниц	Seiten
+Сущностей	Entitäten
+Схема	Schema
+Тема	Betreff
+От	Von
+Кому	An
+Копия	Cc
+Вложения	Anhänge
+Показать в Hex	In Hex anzeigen
+Показаны первые {} из {}	Zeigt die ersten {} von {} an
+Файл повреждён или это не документ Office	Die Datei ist beschädigt oder kein Office-Dokument
+Файл слишком большой для предпросмотра	Die Datei ist zu groß für die Vorschau
+Файл слишком большой для просмотра	Die Datei ist zu groß zum Anzeigen
+Формат	Format
+Формат страницы	Seitengröße
+Фреймов	Frames
+Холст пуст	Die Leinwand ist leer
+Цветовой режим	Farbmodus
+Частота	Abtastrate
+Это не PSD-файл или он повреждён: {}	Keine PSD-Datei oder beschädigt: {}
+Это не исполняемый файл PE или он повреждён	Keine ausführbare PE-Datei oder beschädigt
+Это не шрифт или файл повреждён	Keine Schriftart oder die Datei ist beschädigt
+битая сетка	kaputtes Netz
+в файле нет оболочек (shell)	Die Datei hat keine Shells
+в файле нет секции DATA	Die Datei hat keinen DATA-Abschnitt
+встроенная миниатюра	eingebettete Miniaturansicht
+графическая (GUI)	grafisch (GUI)
+да	ja
+драйвер / нативная	Treiber / nativ
+есть	ja
+коллекция, шрифтов: {}	Sammlung, {} Schriftarten
+консоль	Konsole
+моно	mono
+не удалось разобрать STEP: {}	STEP konnte nicht analysiert werden: {}
+не указана	nicht angegeben
+неподдерживаемая геометрия	nicht unterstützte Geometrie
+нет	Nein
+стерео	Stereo
+Навигация	Navigation
+Файлы	Dateien
+Выделение	Auswahl
+Вкладки и панели	Registerkarten und Fenster
+Вид и поиск	Anzeigen und Suchen
+Открыть	Öffnen
+Вверх	Nach oben
+Назад	Zurück
+Вперёд	Vorwärts
+Обновить	Aktualisieren
+Адресная строка	Adressleiste
+Ввести путь (с /)	Geben Sie einen Pfad ein (mit /)
+Копировать в другую панель (в одной панели: обновить)	In den anderen Bereich kopieren (einzelner Bereich: Aktualisieren)
+Переместить в другую панель	In den anderen Bereich verschieben
+Вырезать	Ausschneiden
+Вставить	Einfügen
+Переименовать	Umbenennen
+Переименовать несколько	Stapelumbenennung
+Новая папка	Neuer Ordner
+Удалить в корзину	In den Papierkorb verschieben
+Удалить навсегда	Dauerhaft löschen
+Контекстное меню	Kontextmenü
+Курсор вверх	Cursor nach oben
+Курсор вниз	Cursor nach unten
+В начало	Zum Anfang
+В конец	Zum Ende
+Страница вверх	Seite nach oben
+Страница вниз	Seite nach unten
+Расширить вверх	Nach oben erweitern
+Расширить вниз	Nach unten erweitern
+Расширить до начала	Bis zum Anfang erweitern
+Расширить до конца	Bis zum Ende verlängern
+Расширить на страницу вверх	Eine Seite nach oben erweitern
+Расширить на страницу вниз	Eine Seite nach unten erweitern
+Выделить всё	Alle auswählen
+Влево (значки)	Links (Symbole)
+Вправо (значки)	Rechts (Symbole)
+Крупнее интерфейс	Größere Oberfläche
+Мельче интерфейс	Kleinere Oberfläche
+Перейти к папке	Gehe zum Ordner
+Терминал здесь	Terminal hier
+Размеры папок	Ordnergrößen
+Сравнить панели	Fenster vergleichen
+Снять выделение	Auswahl löschen
+{} шт.	{} insgesamt
+Новая вкладка	Neuer Tab
+Закрыть вкладку	Registerkarte schließen
+Следующая вкладка	Nächste Registerkarte
+Предыдущая вкладка	Vorherige Registerkarte
+Две панели	Zwei Bereiche
+Другая панель	Anderer Bereich
+Фильтр	Filter
+Предпросмотр	Vorschau
+Скрытые файлы	Versteckte Dateien
+Настройки	Einstellungen
+Закрепить папку	Ordner anpinnen
+Фильтры и группы	Filter und Gruppen
+Путь	Pfad
+Поиск Everything  Ctrl+E	Everything-Suche  Strg+E
+Поиск по диску (locate)  Ctrl+E	Festplattensuche (locate)  Strg+E
+Терминал: {}	Terminal: {}
+Сравнение работает в двух панелях (Ctrl+\)	Für den Vergleich sind zwei Bereiche erforderlich (Strg+\)
+Папки одинаковые	Die Ordner sind identisch
+Отличий: {}. Выделено то, чего нет или что старее в другой панели: F5 скопирует	Unterschiede: {}. Ausgewählt: Elemente fehlen oder sind im anderen Bereich älter. F5 kopiert sie
+Путь не найден: {}	Pfad nicht gefunden: {}
+Две панели  {}	Zwei Bereiche {}
+Вкладки у каждой панели — сделать общими	Registerkarten pro Bereich: Machen Sie sie gemeinsam
+Общие вкладки — сделать у каждой панели свои	Geteilte Registerkarten: Geben Sie jedem Bereich einen eigenen
+Предпросмотр  {}	Vorschau {}
+Предпросмотр снизу — переставить вправо	Vorschau unten: nach rechts verschieben
+Предпросмотр справа — переставить вниз	Vorschau rechts: nach unten verschieben
+Фильтры и группы  {}  (в поле фильтра: *.jpg; *.png или /regex/)	Filter und Gruppen {} (im Filterfeld: *.jpg; *.png oder /regex/)
+Клавиши  {}	Tasten {}
+Tab — дополнить · ↑↓ — выбрать	Tab: vervollständigen · ↑↓: auswählen
+Файл уже существует	Datei existiert bereits
+«{}» уже есть в папке назначения.	„{}“ existiert bereits im Zielordner.
+Заменить	Ersetzen
+Пропустить	Überspringen
+Оставить оба	Beide behalten
+Заменять все	Alle ersetzen
+Пропускать все	Alle überspringen
+Оставлять оба для всех	Für alle beide behalten
+Перемещение	Umzug
+Копирование	Kopieren
+{} → {}: готово	{} → {}: fertig
+{} → {} · {}/{} · {} из {} · {}/с · ~{}:{}{}	{} → {} · {}/{} · {} von {} · {}/s · ~{}:{}{}
+ · пауза	 · pausiert
+{} свободно из {}	Frei {} von {}
+Диски	Laufwerke
+Места	Orte
+Закреплённые	Angepinnt
+Недавние папки	Zuletzt verwendete Ordner
+Сбросить	Zurücksetzen
+Дерево	Baum
+Быстрый доступ	Schnellzugriff
+Ctrl+D или перетащите папку сюда	Strg+D oder ziehen Sie einen Ordner hierher
+Открепить	Lösen
+Устройства	Geräte
+Сеть	Netzwerk
+Масштаб интерфейса: Ctrl+= / Ctrl+-, клик — 100%	Schnittstellenzoom: Strg+= / Strg+-, klicken für 100 %
+Папка: часть пути или имени	Ordner: Teil eines Pfads oder Namens
+↑↓ — выбор, Enter — перейти	↑↓: wählen, Enter: öffnen
+Домашняя	Startseite
+Рабочий стол	Desktop
+Загрузки	Downloads
+Музыка	Musik
+Найти команду	Suchen Sie einen Befehl
+{} больше не делает: {}	{} bewirkt nicht mehr: {}
+Клавиши	Tasten
+Вид	Ansicht
+Как в системе	Identisch mit System
+Светлая	Hell
+Тёмная	Dunkel
+Как в теме	Theme-Standard
+Акцентный цвет	Akzentfarbe
+Язык / Language	Sprache / Language
+Поиск по диску (Ctrl+E)	Festplattensuche (Strg+E)
+Обход текущей папки	Aktuellen Ordner durchsuchen
+Масштаб	Zoom
+Интерфейс: Ctrl+= / Ctrl+- / Ctrl+0 или процент справа внизу. Размер значков: Ctrl+колесо мыши или ползунок справа внизу.	Schnittstelle: Strg+= / Strg+- / Strg+0 oder der Prozentsatz unten rechts. Symbolgröße: Strg+Mausrad oder der Schieberegler unten rechts.
+50 МБ	50 MB
+300 МБ	300 MB
+1 ГБ	1 GB
+Без ограничения	Keine Begrenzung
+Что показывать	Was angezeigt werden soll
+Тяжёлые файлы	Große Dateien
+3D, STEP, PSD, PDF, RAW и архивы больше этого размера не открываются в предпросмотре.	3D, STEP, PSD, PDF, RAW und größere Archive werden in der Vorschau nicht geöffnet.
+Документы через Windows	Dokumente über Windows
+Word, Excel, PowerPoint, письма и другие файлы показывает тот же обработчик, что и Проводник, если он установлен. Иначе — текст и таблицы FolderFox.	Word, Excel, PowerPoint, E-Mails und andere Dateien werden vom gleichen Handler wie der Explorer angezeigt, sofern dieser installiert ist. Ansonsten zeigt FolderFox Text und Tabellen an.
+Нажмите…	Eine Taste drücken…
+Вернуть по умолчанию	Standard wiederherstellen
+изменено	geändert
+Клик по клавише или «+», затем нужное сочетание. Esc — отмена.	Klicken Sie auf eine Taste oder „+“ und drücken Sie dann die Kombination. Esc bricht ab.
+Сбросить все	Alles zurücksetzen
+Все клавиши по умолчанию	Alle Schlüssel auf Standardwerte zurückgesetzt
+Найти	Suchen
+Заменить на	Ersetzen durch
+недопустимое имя: «{}»	ungültiger Name: „{}“
+повторяется имя «{}»	doppelter Name „{}“
+«{}» уже существует	„{}“ existiert bereits
+Не переименовано: {}	Nicht umbenannt: {}
+Шаблон: {name} имя, {ext} расширение, {n} или {n:3} номер, {date} дата, {parent} папка	Vorlage: {name} Name, {ext} Erweiterung, {n} oder {n:3} Nummer, {date} Datum, {parent} Ordner
+Как есть	Wie es ist
+строчные	Kleinbuchstaben
+ПРОПИСНЫЕ	GROSSBUCHSTABEN
+Отмена	Abbrechen
+Переименовать ({})	Umbenennen ({})
+Любой размер	Beliebige Größe
+< 1 МБ	< 1 MB
+1–100 МБ	1–100 MB
+> 100 МБ	> 100 MB
+Любая дата	Beliebiges Datum
+Сегодня	Heute
+7 дней	7 Tage
+30 дней	30 Tage
+Без групп	Keine Gruppierung
+По типу	Nach Typ
+По дате	Nach Datum
+По размеру	Nach Größe
+По букве	Nach Buchstabe
+Вчера	Gestern
+На этой неделе	Diese Woche
+В этом месяце	Diesen Monat
+В этом году	Dieses Jahr
+Давно	Vor langer Zeit
+Без даты	Kein Datum
+Пустые	Leer
+Крошечные (< 16 КБ)	Winzig (< 16 KB)
+Маленькие (< 1 МБ)	Klein (< 1 MB)
+Средние (< 128 МБ)	Mittel (< 128 MB)
+Большие (< 1 ГБ)	Groß (< 1 GB)
+Огромные (≥ 1 ГБ)	Riesig (≥ 1 GB)
+Найдено	Gefunden
+Элементов	Elemente
+ из {}	 von {}
+  ·  выбрано: {} ({})	  ·  ausgewählt: {} ({})
+Поиск: {}	Suche: {}
+поиск прерван	Suche unterbrochen
+Не удалось открыть {}: {}	{} konnte nicht geöffnet werden: {}
+Буфер обмена: {}	Zwischenablage: {}
+Удалить навсегда?	Dauerhaft löschen?
+Объектов: {} в папке «{}». Корзина не используется, отменить нельзя.	Elemente: {} im Ordner „{}“. Der Papierkorb wird nicht verwendet; dies kann nicht rückgängig gemacht werden.
+Удалить	Löschen
+Недопустимое имя	Ungültiger Name
+Ошибка: {}	Fehler: {}
+Файлов: {}	Dateien: {}
+Файл не удалось прочитать	Die Datei konnte nicht gelesen werden
+Треугольников: {} · {} × {} × {}	Dreiecke: {} · {} × {} × {}
+Страница не отрисовалась	Die Seite wurde nicht gerendert
+Файл больше {} — предпросмотр пропущен (Настройки → Предпросмотр)	Die Datei ist größer als {}: Vorschau übersprungen (Einstellungen → Vorschau)
+Модель не открылась: {}	Das Modell konnte nicht geöffnet werden: {}
+Картинка не открылась: {}	Das Bild konnte nicht geöffnet werden: {}
+Архив не открылся: {}	Das Archiv konnte nicht geöffnet werden: {}
+Программа	Programm
+Документ	Dokument
+Обработчик предпросмотра не ответил	Der Vorschau-Handler hat nicht reagiert
+Кадр	Frame
+Частота кадров	Bildrate
+{} к/с	{} fps
+Кодек	Codec
+Выберите файл	Wählen Sie eine Datei aus
+Загрузка…	Wird geladen…
+… показано начало файла	… zeigt den Anfang der Datei an
+Папок: {} · файлов: {}	Ordner: {} · Dateien: {}
+Вес: {}{}	Größe: {}{}
+  (считаю…)	  (zählt…)
+Всего внутри: файлов {}, папок {}{}	Insgesamt enthalten: Dateien {}, Ordner {}{}
+, без доступа: {}	, kein Zugriff: {}
+Файлов: {} · папок: {}	Dateien: {} · Ordner: {}
+Распаковано: {}{}	Entpackt: {}{}
+ · сжато до {}%	 · gepackt auf {}%
+Двойной клик — открыть, перетащите в панель — распаковать	Zum Öffnen doppelklicken und zum Extrahieren in einen Bereich ziehen
+… и ещё {}	… und {} mehr
+Рендер…	Rendern…
+Мышь — вращать, колесо — масштаб	Maus: drehen, Rad: zoomen
+Увеличение ×{} · двойной клик — вписать	Zoom ×{} · Zum Anpassen doppelklicken
+Колесо — лупа · двойной клик — 1:1	Rad: Lupe · Doppelklick: 1:1
+Слайд {}	Folie {}
+Пустая книга	Leere Arbeitsmappe
+Имя	Name
+Картинки	Bilder
+векторные рисунки	Vektorzeichnungen
+макеты .fig и .figcraft	.fig- und .figcraft-Designs
+RAW-фото	RAW-Fotos
+встроенное в снимок превью камеры	Die in die Aufnahme eingebettete Kameravorschau
+PSD и PSB: итоговое изображение, слои	PSD und PSB: zusammengeführtes Bild, Ebenen
+страницы с листанием; также .ai	Seiten, die Sie durchblättern können; auch .ai
+Word, Excel, PowerPoint, OpenDocument, письма	Word, Excel, PowerPoint, OpenDocument, E-Mails
+Текст	Text
+начало текстовых файлов	Der Anfang von Textdateien
+Подсветка кода	Code-Hervorhebung
+цвета синтаксиса для исходников	Syntaxfarben für Quelldateien
+как оформленная страница	als formatierte Seite
+STL, OBJ, PLY, 3MF, glTF — вращать мышью	STL, OBJ, PLY, 3MF, glTF: Mit der Maus drehen
+сведения о детали и 3D-вид	Teiledetails und eine 3D-Ansicht
+содержимое zip, 7z, tar	Inhalt von zip, 7z, tar
+состав по типам и общий вес	Aufschlüsselung nach Typ und Gesamtgröße
+длительность, теги, обложка	Dauer, Tags, Cover
+кадр, длительность, разрешение	Frame, Dauer, Auflösung
+Шрифты	Schriftarten
+образец текста	Textprobe
+версия, издатель, разрядность exe и dll	Version, Herausgeber, Bitanzahl von EXE und DLL
+Остальное	Alles andere
+миниатюры Windows для прочих файлов	Windows-Miniaturansichten für andere Dateien
+Синий	Blau
+Фиолетовый	Lila
+Розовый	Pink
+Красный	Rot
+Оранжевый	Orange
+Зелёный	Grün
+Бирюзовый	Blaugrün
+Обзор сети	Netzwerk durchsuchen
+Подключиться к серверу…	Mit Server verbinden…
+Отключить	Verbindung trennen
+Не удалось отключить: {}	Die Verbindung konnte nicht getrennt werden: {}
+Корзина	Papierkorb
+Недавние	Zuletzt
+Компьютер	Computer
+Вход на сервер	Serveranmeldung
+Подключиться к серверу	Mit Server verbinden
+Пользователь	Benutzer
+Домен	Domäne
+Пароль	Passwort
+{} просит логин и пароль	{} fragt nach einem Benutzernamen und Passwort
+Подключить	Verbinden
+Не адрес сервера: {}	Keine Serveradresse: {}
+Например: smb://nas/media, sftp://user@host/home, ftp://host, davs://host/dav, nfs://host/export	Zum Beispiel: smb://nas/media, sftp://user@host/home, ftp://host, davs://host/dav, nfs://host/export
+сюда нельзя копировать: это не папка	kann hier nicht kopieren: Dies ist kein Ordner
+Сервер задал вопрос, подключитесь один раз в терминале (gio mount): {}	Der Server hat eine Frage gestellt; Einmal in einem Terminal verbinden (gio mount): {}
+Вокруг предпросмотра	Rund um die Vorschau
+Не удалось распаковать: {}	Konnte nicht extrahieren: {}
+Свойства	Eigenschaften
+страницы, теги, размер картинки и другие сведения о формате	Seiten, Tags, Bildgröße und andere Formatdetails
+Сведения о файле	Dateidetails
+имя, тип, размер и дата изменения внизу	Name, Typ, Größe und Änderungsdatum unten
+Подсказки	Hinweise
+«колесо — лупа» и другие строки об управлении	„Rad zum Zoomen“ und andere Steuerhinweise
+Файлы в архивах	Dateien in Archiven
+показывать как обычные: файл распаковывается во временную папку	wird wie normale Dateien angezeigt: Die Datei wird in einen temporären Ordner extrahiert
+распакованный файл больше допустимого	Die extrahierte Datei ist größer als zulässig
+Нет папки для временных файлов	Kein Ordner für temporäre Dateien
+Фон	Hintergrund
+Панели и меню	Bereiche und Menüs
+Приглушённый текст	Abgeblendeter Text
+Рамки	Ränder
+Наведение	Hover
+Графит	Graphit
+Полночь	Mitternacht
+Чёрная	Schwarz
+Лес	Wald
+Кофе	Kaffee
+Слива	Pflaume
+Бумага	Papier
+Иней	Frost
+Мята	Minze
+Контрастная	Hoher Kontrast
+свой	benutzerdefiniert
+любой цвет	jede Farbe
+Без	Keine
+Палитра	Palette
+Свои цвета	Eigene Farben
+для тёмной темы	für das dunkle Thema
+для светлой темы	für das helle Design
+Скругление углов	Eckenradius
+Стандартная	Standard
+Поле поиска по диску	Festplattensuchfeld
+Без него на панели остаётся только фильтр; Ctrl+E всё равно открывает поиск.	Ohne ihn bleibt nur der Filter in der Symbolleiste; Strg+E öffnet weiterhin die Suche.
+Видео не воспроизводится: {}	Das Video wird nicht abgespielt: {}
+Плеер	Player
+для воспроизведения установите mpv (libmpv)	mpv (libmpv) installieren, um Videos abzuspielen
+Клик — предпросмотр, двойной клик — открыть, перетащите в панель — распаковать	Zur Vorschau klicken, zum Öffnen doppelklicken und zum Extrahieren in einen Bereich ziehen
+Клик по кадру — пауза · колесо над громкостью — громче/тише	Klicken Sie zum Anhalten auf das Bild. Bewegen Sie den Mauszeiger über die Lautstärke, um sie zu ändern
+Видеоплеер	Videoplayer
+Масштаб меняет интерфейс: меню, панели, вкладки, предпросмотр. «Авто» подбирает его по размеру экрана. Также Ctrl+= / Ctrl+- / Ctrl+0 (авто). Размер файлов в списке — отдельно: Ctrl+колесо мыши или ползунок справа внизу.	Die Skala ändert die Benutzeroberfläche: Menüs, Bedienfelder, Registerkarten, Vorschau. „Auto“ wählt die Bildschirmgröße aus. Auch Strg+= / Strg+- / Strg+0 (automatisch). Die Größe der Dateien in der Liste ist separat: Strg+Mausrad oder der Schieberegler unten rechts.
+Авто	Auto
+Клик по обложке — пауза · колесо над громкостью — громче/тише	Klicken Sie zum Anhalten auf das Cover. Bewegen Sie den Mauszeiger über die Lautstärke, um sie zu ändern
+Создать тестовые данные	Testdaten erstellen
+Тестовые данные созданы	Testdaten erstellt
+Тестовые данные: {}	Testdaten: {}
+Палитра команд	Befehlspalette
+пустая команда терминала	leerer Terminalbefehl
+не удалось запустить: {}	konnte nicht gestartet werden: {}
+не удалось запустить терминал	konnte das Terminal nicht starten
+не найден терминал (задайте его в настройках или $TERMINAL)	Kein Terminal gefunden (einen in den Einstellungen oder $TERMINAL festlegen)
+сюда нельзя создать ссылку: это не папка	Hier kann kein Link erstellt werden: kein Ordner
+неверное имя	ungültiger Name
+Терминал (пусто — автоматически)	Terminal (leer: automatisch)
+Команда запуска; {dir} заменяется папкой, без {dir} папка добавляется в конец.	Befehl starten; {dir} wird durch den Ordner ersetzt; ohne {dir} wird der Ordner angehängt.
+Показывать цель ссылок	Linkziele anzeigen
+не подключён	nicht verbunden
+Флешка {}	Flash-Laufwerk {}
+Извлечь	Auswerfen
+Можно извлечь	Sicher zu entfernen
+нужен пакет udisks2	Das Paket udisks2 ist erforderlich
+Неверное устройство	Ungültiges Gerät
+Не удалось определить точку монтирования	Der Einhängepunkt konnte nicht ermittelt werden
+Команда не ответила вовремя	Der Befehl hat nicht rechtzeitig reagiert
+Не удалось подключить: {}	Konnte nicht gemountet werden: {}
+Не удалось извлечь: {}	Konnte nicht ausgeworfen werden: {}
+Название темы	Theme-Name
+Экспорт темы…	Theme exportieren…
+Открыть папку тем	Themenordner öffnen
+Открыть папку языков	Sprachenordner öffnen
+Экспорт шаблона перевода	Übersetzungsvorlage exportieren
+Не удалось сохранить: {}	Konnte nicht gespeichert werden: {}
+Не удалось открыть: {}	Konnte nicht geöffnet werden: {}
+Пропущен файл {}	Übersprungene Datei {}
+Моя тема	Mein Thema
+Команда: часть названия	Befehl: Teil des Namens
+↑↓ — выбор, Enter — выполнить, Esc — закрыть	↑↓: auswählen, Enter: ausführen, Esc: schließen
+Протокол	Protokoll
+Хост из ~/.ssh/config	Host von ~/.ssh/config
+Сервер	Server
+Порт	Port
+Папка или общий ресурс	Ordner oder Freigabe
+Укажите сервер	Geben Sie einen Server ein
+Укажите сервер и корректный порт	Geben Sie einen Server und einen gültigen Port ein
+Имя файла	Dateiname
+Выбор файла	Wählen Sie eine Datei
+Выбрать папку	Ordner auswählen
+Выбрать	Wählen
+Сохранить	Speichern
+Выберите папку	Wählen Sie einen Ordner aus
+Введите имя файла	Geben Sie einen Dateinamen ein
+Откройте папку для сохранения	Öffnen Sie einen Ordner zum Speichern
+«{}» не подходит под фильтр	„{}“ entspricht nicht dem Filter
+«{}» — это папка	„{}“ ist ein Ordner
+«{}» уже есть. Заменить?	„{}“ existiert bereits. Ersetzen?
+Символическая ссылка	Symbolischer Link
+Жёсткая ссылка	Fester Link
+Reflink (копия-клон)	Reflink (Klonkopie)
+Открыть с помощью	Öffnen mit
+Копировать путь	Pfad kopieren
+Создать ссылку	Link erstellen
+Путь скопирован	Pfad kopiert
+Строк: {}	Zeilen: {}
+индексация… {} строк ({}%)	Indizierung… {} Zeilen ({}%)
+Удалено в корзину: {}	In den Papierkorb verschoben: {}
+Удалено: {}	Gelöscht: {}
+Недопустимое имя файла	Ungültiger Dateiname
+ссылка	Link
+Отключено, но питание не снято	Nicht gemountet, aber der Strom konnte nicht ausgeschaltet werden
+панели переведены на главную	Bereiche wurden auf die Startseite verschoben
+Не удалось отмонтировать	Die Bereitstellung konnte nicht aufgehoben werden
+Не удалось подключить устройство	Das Gerät konnte nicht gemountet werden
+Раздел {} не отмонтирован: {}	Partition {} wurde nicht ausgehängt: {}
+Строк: {} · ошибка чтения файла	Zeilen: {} · Fehler beim Lesen der Datei
+нет XDG_RUNTIME_DIR	XDG_RUNTIME_DIR ist nicht festgelegt
+ключ сервера ещё не известен: подключитесь один раз в терминале (ssh {})	Unbekannter Serverschlüssel: Einmal in einem Terminal verbinden (ssh {})
+время ожидания истекло	Zeitüberschreitung
+sshfs завершился с ошибкой	sshfs fehlgeschlagen
+в архив этого формата добавлять нельзя: только zip и tar	Dateien können nicht zu diesem Archivformat hinzugefügt werden: nur ZIP und TAR
+нельзя добавить архив в самого себя	Ein Archiv kann nicht in sich selbst eingefügt werden
+О программе	Über
+видео и музыка в предпросмотре	Video und Musik in der Vorschau
+кадры видео, если система не даёт миниатюру	Videobilder, wenn das System keine Miniaturansicht hat
+состояние файлов в репозиториях	Dateistatus in Repositorys
+мгновенный поиск по диску (должен быть запущен)	sofortige Festplattensuche (muss ausgeführt werden)
+сведения о видео	Videodetails
+сеть, телефоны, корзина через gio	Netzwerk, Telefone, Papierkorb über gio
+подключение и извлечение флешек	Einhängen und Auswerfen von USB-Sticks
+общий с другими программами буфер обмена	Zwischenablage für andere Apps freigegeben
+sftp:// с ключами ssh-agent и ~/.ssh/config	sftp:// mit SSH-Agent-Schlüsseln und ~/.ssh/config
+поиск по диску через индекс	Festplattensuche über einen Index
+открытие файлов и «Открыть с помощью»	Dateien öffnen und „Öffnen mit“
+найдено	gefunden
+не найдено	nicht gefunden
+Что нового	Was ist neu?
+Файловый менеджер на Rust и GPUI. Лицензия MIT.	Dateimanager in Rust und GPUI. MIT-Lizenz.
+Внешние программы	Externe Programme
+Необязательны: без них отключается только то, для чего они нужны.	Optional: Ohne eines wird nur der jeweilige Zweck deaktiviert.
+Библиотеки: {} напрямую, {} в Cargo.lock	Bibliotheken: {} direkt, {} in Cargo.lock
+Файловый менеджер по умолчанию	Standard-Dateimanager
+проверяю…	überprüft…
+Папки открываются в FolderFox.	Ordner werden in FolderFox geöffnet.
+Папки открываются другой программой.	Ordner werden in einem anderen Programm geöffnet.
+подождите…	bitte warten…
+Прежняя программа возвращена.	Das vorherige Programm ist zurück.
+Готово: папки будут открываться в FolderFox.	Fertig: Ordner werden in FolderFox geöffnet.
+Не получилось: {}	Fehler: {}
+Сделать по умолчанию	Als Standard festlegen
+Вернуть как было	Vorheriges wiederherstellen
+Только для вашей учётной записи; Win+E по-прежнему открывает Проводник.	Nur für Ihr Konto; Win+E öffnet weiterhin den Explorer.
+Через xdg-mime (inode/directory); браузеры и другие программы откроют папки в FolderFox.	Über xdg-mime (Inode/Verzeichnis); Browser und andere Apps öffnen Ordner in FolderFox.
+Папки из других программ открывать	Ordner aus anderen Programmen öffnen
+в новой вкладке	in einem neuen Tab
+в новом окне	in einem neuen Fenster
+В новом окне	In neuem Fenster
+Вкладку в новое окно	Tab in neues Fenster verschieben
+Создать архив	Archiv erstellen
+Создать архив…	Archiv erstellen…
+Архив создаётся только из файлов на диске	Archive können nur aus Dateien auf der Festplatte erstellt werden
+Создаётся архив {}…	Archiv erstellen {}…
+Архив создан: {}	Archiv erstellt: {}
+Не удалось создать архив: {}	Archiv konnte nicht erstellt werden: {}
+Индекс, иначе fzf или обход	Index, sonst fzf oder Ordnerdurchlauf
+fzf не запустился: {}	fzf wurde nicht gestartet: {}
+нечёткий поиск по папке (Ctrl+E)	Fuzzy-Suche im Ordner (Strg+E)
+Выделите архивы на диске	Archive auf der Festplatte auswählen
+архивов: {}	Archive: {}
+Распаковывается {}…	{} wird extrahiert…
+Распаковано: {}	Extrahiert: {}
+Распаковать сюда	Hier extrahieren
+Распаковать в папку	In Ordner extrahieren
+Свойства: {}	Eigenschaften: {}
+Свойства: объектов {}	Eigenschaften: {} Elemente
+байт	Bytes
+считается…	zählt…
+Содержит	Enthält
+файлов: {}, папок: {}	Dateien: {}, Ordner: {}
+ (нет доступа к папкам: {})	 (Ordner ohne Zugriff: {})
+Читается…	Lesen…
+Закрыть	Schließen
+Расположение	Speicherort
+Ссылается на	Zeigt auf
+не существует	existiert nicht
+Создан	Erstellt
+Открывался	Zugriff
+Выделено	Ausgewählt
+Объектов: {} (файлов {}, папок {})	{} Elemente (Dateien: {}, Ordner: {})
+разные папки	verschiedene Ordner
+Диск	Datenträger
+свободно {} из {}	{} frei von {}
+Ссылка: {}	Link: {}
+На диске	Auf der Festplatte
+Права	Berechtigungen
+Владелец	Besitzer
+Атрибуты	Attribute
+только чтение	schreibgeschützt
+скрытый	ausgeblendet
+системный	System
+архивный	Archiv
+сжатый	komprimiert
+зашифрованный	verschlüsselt
+Свойства есть только у файлов на диске	Eigenschaften sind nur für Dateien auf der Festplatte verfügbar
+Прямо внутри	Direkt darin
+По типам	Nach Art
+Скрытых и ссылок	Versteckt und Links
+скрытых: {}, ссылок: {}	versteckt: {}, Links: {}
+Файловая система	Dateisystem
+{}, жёстких ссылок: {}	{}, Hardlinks: {}
+{}, {} смонтирована в {}	{}, {} gemountet unter {}
+ветка {}	Zweig {}
+коммит {}	Commit {}
+репозиторий {}, {}	Repository {}, {}
+Inode	Inode
+FolderFox запущен от администратора: Windows не даёт перетаскивать из него в обычные программы	FolderFox läuft als Administrator: Windows blockiert das Ziehen daraus in normale Programme
+Без сжатия	Keine Komprimierung
+Быстро	Schnell
+Обычно	Normal
+Максимум	Maximum
+Сжатие	Komprimierung
+zstd здесь только с быстрым уровнем	zstd ist hier nur in seiner Schnellstufe verfügbar
+Показывать скрытые файлы (Ctrl+H)	Versteckte Dateien anzeigen (Strg+H)
+Индекс FolderFox	FolderFox-Index
+Строится… найдено путей: {}	Index wird erstellt… Pfade gefunden: {}
+Путей: {} · на диске {} · построен {}	Pfade: {} · {} auf der Festplatte · erstellt {}
+Индекс не построен	Der Index ist nicht erstellt
+Вернуть	Wieder einbeziehen
+Обновить индекс	Index aktualisieren
+Построить индекс	Index erstellen
+Сбросить индекс	Index zurücksetzen
+Как plocate: пути, сжатые блоками, и списки триграмм. Обновляется сам раз в сутки при запуске. Папку можно переиндексировать или исключить в её «Свойствах» (Alt+Enter).	Wie plocate: in Blöcken komprimierte Pfade plus Trigrammlisten. Aktualisiert sich beim Start einmal täglich. Ein Ordner kann in seinen Eigenschaften erneut indiziert oder ausgelassen werden (Alt+Enter).
+Не индексируются:	Nicht indiziert:
+Индекс находит файлы на всём диске мгновенно: свой индекс FolderFox (строится здесь), Everything (Windows) или plocate (Linux). «Авто» берёт индекс FolderFox, если он построен. fzf и обход ищут в открытой папке и во всех вложенных; fzf ищет нечётко по всему пути.	Ein Index findet Dateien auf der ganzen Festplatte sofort: der eigene FolderFox-Index (hier erstellt), Everything (Windows) oder plocate (Linux). „Auto“ nutzt den FolderFox-Index, wenn er erstellt ist. fzf und der Ordnerdurchlauf durchsuchen den geöffneten Ordner und alles darunter; fzf gleicht den gesamten Pfad unscharf ab.
+Индекс обновляется в фоне	Der Index wird im Hintergrund aktualisiert
+Не индексируется: исключена папка выше	Nicht indiziert: Ein darüber liegender Ordner wird weggelassen
+Не индексируется	Nicht indiziert
+Индексируется	Indiziert
+Индекс FolderFox не построен	Der FolderFox-Index ist nicht erstellt
+Индексировать	Index
+Не индексировать	Nicht indizieren
+Переиндексировать	Index erneut
+индекс повреждён или другой версии	Der Index ist beschädigt oder von einer anderen Version
+индекс FolderFox ещё не построен (Настройки → Вид → Индекс)	Der FolderFox-Index ist noch nicht erstellt (Einstellungen → Ansicht → Index)
+индекс уже строится	Der Index wird bereits erstellt
+путь не в UTF-8	Der Pfad ist nicht UTF-8
+Нечего отменять	Nichts zum Rückgängigmachen
+Нечего повторять	Nichts zum Wiederholen
+Повторено переименование: {}	Erneut umbenennen: {}
+Отменено переименование: {}	Umbenennung rückgängig gemacht: {}
+Повторено переименование ({})	Erneut umbenennen ({})
+Отменено переименование ({})	Umbenennung rückgängig gemacht ({})
+Папка уже существует	Ordner existiert bereits
+Создана папка: {}	Erstellter Ordner: {}
+Папка не найдена	Ordner nicht gefunden
+Папка не пуста или занята	Der Ordner ist nicht leer oder wird verwendet
+Удалена новая папка: {}	Neuer Ordner entfernt: {}
+Не найден файл: {}	Datei nicht gefunden: {}
+Уже существует: {}	Existiert bereits: {}
+Не удалось вернуть {}	Konnte {} nicht zurückschieben
+Повторено перемещение ({})	Verschiebung wiederholt ({})
+Отменено перемещение ({})	Verschiebung rückgängig gemacht ({})
+Скопированные файлы не найдены	Kopierte Dateien nicht gefunden
+Замены нельзя отменить ({}). Файлы оставлены в назначении.	Ersetzungen können nicht rückgängig gemacht werden ({}). Die Dateien wurden am Zielort aufbewahrt.
+Отменено частично. Замены оставлены в назначении ({}). {}	Teilweise rückgängig gemacht. Ersatz wird am Zielort ({}) aufbewahrt. {}
+Пустые папки на сервере оставлены (WebDAV не поддерживает безопасное удаление только пустой папки)	Leere Ordner auf dem Server wurden beibehalten (WebDAV kann nicht nur leere Ordner sicher löschen)
+«{}» изменился после сохранения: исходник в облаке сохранён	„{}“ nach dem Speichern geändert: Remote-Quelle beibehalten
+{} (ссылка пропущена)	{} (Symlink übersprungen)
+{} (спецфайл пропущен)	{} (spezielle Datei übersprungen)
+не удалось открыть временный файл для синхронизации	konnte die temporäre Datei zur Synchronisierung nicht öffnen
+S3: папка не пуста	S3: Ordner ist nicht leer
+Не удалось перезапустить обновлённый FolderFox	Das aktualisierte FolderFox konnte nicht neu gestartet werden
+Обновление не установлено, откат выполнен не полностью: {}	Update wurde nicht installiert; Rollback war unvollständig: {}
+Уже есть подготовленный импорт настроек — перезапустите приложение	Ein Einstellungsimport ist bereits vorgemerkt – starten Sie zuerst die App neu
+Ошибка удаления пустой папки FTP: {}	FTP-RMDIR-Fehler: {}
+S3: пустой корень XML <{}/>	S3: leerer XML-Stamm <{}/>
+S3: неполный XML-ответ	S3: unvollständige XML-Antwort
+S3: некорректный UTF-8: {}	S3: ungültiges UTF-8: {}
+S3: несовпадение закрывающего тега XML	S3: Nicht übereinstimmendes XML-End-Tag
+S3: слишком большой ответ	S3: Antwort zu groß
+S3: обрезанный XML	S3: abgeschnittenes XML
+S3: неожиданный корень XML <{}>	S3: unerwarteter XML-Stamm <{}>
+S3: лишний корневой элемент XML	S3: unerwarteter zusätzlicher XML-Root
+SFTP RMDIR: символическая ссылка	SFTP RMDIR: Symlink
+Не удалось запустить таймер предпросмотра: {}	Vorschau-Watchdog konnte nicht gestartet werden: {}
+Некорректный каталог импорта	ungültiges Importverzeichnis
+Неизвестный файл настроек: {}	unbekannte Einstellungsdatei: {}
+Неполный откат: {}; {}	rollback_incomplete: {}; {}
+Удалить «{}» навсегда? Отменить нельзя.	„{}“ dauerhaft löschen? Dies kann nicht rückgängig gemacht werden.
+Удалить «{}» навсегда? Корзина не используется, отменить нельзя.	„{}“ dauerhaft löschen? Der Papierkorb wird nicht verwendet und dies kann nicht rückgängig gemacht werden.
+и ещё {}	und {} weitere
+Разрешение	Abmessungen
+Свернуть/развернуть боковую панель	Seitenleiste ein-/ausblenden
+Колонки свойств	Eigenschaftsspalten
+Тест скорости	Geschwindigkeitstest
+Полка: {}	Regal: {}
+Закрыть настройки (Esc)	Einstellungen schließen (Esc)
+Текст на основном фоне: {}:1 ({})	Text im Haupthintergrund: {}:1 ({})
+Дисков: {}	Laufwerke: {}
+Закрыть просмотр	Vorschau schließen
+Отправить	Push
+Репозиторий не доверен: хуки и автостатус отключены	Repository ist nicht vertrauenswürdig: Hooks und automatischer Status sind deaktiviert
+Доверять	Vertrauen
+Палитра команд ({})	Befehlspalette ({})
+Инструменты	Tools
+Корзина  {}	Papierkorb {}
+фильтр активен	Filter aktiv
+Развернуть панель  {}	Seitenleiste erweitern {}
+Копии отправлены в корзину ({})	Kopien in den Papierkorb verschoben ({})
+отменено	abgebrochen
+недопустимое имя в архиве	Ungültiger Name im Archiv
+Сравнить с хешем…	Mit Hash vergleichen…
+Контрольные суммы	Prüfsummen
+Посчитать хеши	Hashes berechnen
+Считается… {}%	Berechnung… {}%
+Пересчитать	Neu berechnen
+Копировать	Kopieren
+Хеш скопирован	Hash kopiert
+Совпадает ({})	Übereinstimmungen ({})
+Не совпадает	Stimmt nicht überein
+Аудио не воспроизводится: {}	Audio kann nicht abgespielt werden: {}
+Пустой документ PDF	Leeres PDF-Dokument
+Поиск или :строка…	Suchen oder :line…
+Строка {}	Zeile {}
+Поиск…	Suche...
+Не найдено	Nicht gefunden
+Поворот EXIF	EXIF-Ausrichtung
+повреждённый STL	STL beschädigt
+Поиск дубликатов	Duplikatfinder
+Этап 2/3 · быстрая проверка ({}/{})	Stufe 2/3 · schneller Hash ({}/{})
+Этап 3/3 · SHA-256 ({}/{})	Stufe 3/3 · SHA-256 ({}/{})
+Этап 1/3 · обход папок (папок {}, файлов {})	Stufe 1/3 · Ordner scannen (Ordner: {}, Dateien: {})
+Дубликаты не найдены	Keine Duplikate gefunden
+Групп: {} · можно освободить {}	Gruppen: {} · zurückgewinnbar {}
+Выбрать копии	Kopien auswählen
+Снять выбор	Auswahl löschen
+В корзину ({})	In den Papierkorb ({})
+Сканирование…	Scannen…
+{} × {} (потери: {}) · {}	{} × {} (verschwendet: {}) · {}
+Поиск по индексу	Indexsuche
+Поиск fzf	FZF-Suche
+Поиск по диску	Festplattensuche
+Поиск Everything	Everything-Suche
+Поиск по диску (locate)	Festplattensuche (locate)
+Настройки  {}	Einstellungen {}
+Поиск дубликатов работает только в обычных папках	Der Duplikat-Finder funktioniert nur in regulären Ordnern
+В обеих панелях открыта одна папка	In beiden Fenstern wird derselbe Ordner angezeigt
+Отменить	Rückgängig machen
+Повторить	Wiederholen
+Найти дубликаты…	Duplikate finden…
+Расширить влево (значки)	Nach links erweitern (Symbole)
+Расширить вправо (значки)	Nach rechts erweitern (Symbole)
+Вернуть закрытую вкладку	Geschlossenen Tab erneut öffnen
+Оставьте хотя бы один файл в каждой группе	Behalten Sie mindestens eine Datei in jeder Gruppe
+
+# FolderFox v0.12 additions (DirectLook, WinDirStat Treemap, Clouds/FTP, LocalSend v2, Windows Shell UX)
+Быстрый просмотр (DirectLook)	Quick Look (DirectLook)
+Полка (накопитель файлов)	Dateiregal
+Добавить на Полку	Zum Regal hinzufügen
+Цветные теги	Farbtags
+Автоорганизатор папки	Ordnerorganisator
+Колонки свойств Windows	Windows-Eigenschaftsspalten
+Git-панель (ветка, Pull/Push)	Git-Panel (Zweig, Pull/Push)
+Облака и FTP (Nextcloud/Immich/Cloudreve)	Clouds & FTP (Nextcloud/Immich/Cloudreve)
+LocalSend — передача по сети	LocalSend – LAN-Dateiübertragung
+Тест скорости FolderFox	FolderFox-Geschwindigkeitstest
+Повернуть фото на 90° вправо	Bild um 90° im Uhrzeigersinn drehen
+Повернуть фото на 90° влево	Bild um 90° gegen den Uhrzeigersinn drehen
+Облака и серверы	Clouds und Server
+Из ~/.ssh/config:	Von ~/.ssh/config:
+S3 (Amazon, MinIO, Cloudflare R2, Backblaze B2 и другие): адрес сервера, за ним можно указать бакет и папку — https://s3.example.com/bucket/folder. Логин — это Access key, пароль — Secret key. Без бакета откроется их список.	S3 (Amazon, MinIO, Cloudflare R2, Backblaze B2 und andere): die Serveradresse, optional gefolgt von einem Bucket und einem Ordner: https://s3.example.com/bucket/folder. Der Benutzername ist der Zugangsschlüssel, das Passwort ist der geheime Schlüssel. Ohne Bucket erhalten Sie die Liste der Buckets.
+Название (напр. Мой Immich)	Name (z. B. Mein Immich)
+Логин (для WebDAV/Nextcloud/FTP)	Benutzername (für WebDAV/Nextcloud/FTP)
+Пароль / API-ключ	Passwort/API-Schlüssel
+Загрузка {}…	Lade {}…
+Элементов: {}	Elemente: {}
+Скачать	Herunterladen
+Скачивание {}…	{} wird heruntergeladen…
+Добавить	Hinzufügen
+Загрузить выделенное ({})	Hochladen ausgewählt ({})
+Загрузка в облако…	Hochladen in die Cloud…
+В корзину	In den Papierkorb verschieben
+Сетевой сервер не отвечает	Netzwerkserver antwortet nicht
+Git-репозиторий	Git-Repository
+Готово.	Fertig.
+Ветка: {} · ↑{} ↓{} · изменений: {}	Zweig: {} · ↑{} ↓{} · Änderungen: {}
+Папка не является Git-репозиторием	Der Ordner ist kein Git-Repository
+Выберите действие выше.	Wählen Sie oben eine Aktion aus.
+LocalSend — обмен файлами в локальной сети	LocalSend – LAN-Dateifreigabe
+PIN (если требуется)	PIN (falls erforderlich)
+Сначала выделите файлы для отправки.	Wählen Sie zuerst die zu sendenden Dateien aus.
+Отправка на {}…	Senden an {}…
+Отправлено на {}!	Gesendet an {}!
+Это устройство: {} (порт {}, протокол LocalSend v2)	Dieses Gerät: {} (Port {}, LocalSend v2-Protokoll)
+Поиск устройств LocalSend в локальной сети… Откройте LocalSend на телефоне или другом ПК.	Suche nach LocalSend-Geräten im LAN… Öffnen Sie LocalSend auf Ihrem Telefon oder einem anderen PC.
+Отправить ({})	Senden ({})
+Быстрый просмотр (Space)	Quick Look (Leertaste)
+Цветные теги…	Farbtags…
+Отправить через LocalSend…	Über LocalSend senden…
+Автоорганизатор папки (правила)	Ordnerorganisator (Regeln)
+Расширения через запятую (напр. jpg, png, webp)	Durch Kommas getrennte Erweiterungen (z. B. jpg, png, webp)
+Папка назначения (напр. Изображения/{year})	Zielordner (z. B. Bilder/{year})
+Системные папки защищены от автоорганизации	Systemordner sind vor der automatischen Organisation geschützt
+Запланировано шагов: {}	Geplante Schritte: {}
+Выполнено: {}, ошибок: {}	Abgeschlossen: {}, Fehler: {}
+Для этой папки пока нет правил.	Für diesen Ordner sind noch keine Regeln konfiguriert.
+Папка: {}	Ordner: {}
+Добавить правило	Regel hinzufügen
+Предпросмотр (Dry-run)	Vorschau (Probelauf)
+Применить	Übernehmen
+Вставлено из буфера: {}	Aus der Zwischenablage eingefügt: {}
+Добавлено на Полку: {}	Zum Regal hinzugefügt: {}
+Повёрнуто изображений: {}	Gedrehte Bilder: {}
+Закрепить папку для программы	Ordner für diese App anpinnen
+Папка закреплена для этой программы	Ordner für diese App angeheftet
+Файл хранится только в облаке (плейсхолдер) — предпросмотр пропущен без скачивания	Nur-in-der-Cloud-Datei (Platzhalter) – Vorschau übersprungen, um Herunterladen zu vermeiden
+Поиск свойства…	Eigenschaft durchsuchen…
+Готово	Fertig
+Загрузка корзины…	Papierkorb wird geladen…
+Элементов: {} · общий размер: {}	Elemente: {} · Gesamtgröße: {}
+На Linux используйте trash:/// в адресной строке	Unter Linux verwenden Sie trash:/// in der Adressleiste
+Корзина пуста.	Der Papierkorb ist leer.
+Восстановить	Wiederherstellen
+Восстановлено	Wiederhergestellt
+Очистить корзину	Papierkorb leeren
+Корзина очищена	Papierkorb geleert
+Показывать панель производительности (FPS, кадр, ОЗУ)	Leistungsleiste anzeigen (FPS, Frametime, RAM)
+Набор иконок	Icon-Paket
+Системные	System
+Папка иконок	Icons-Ordner
+Интеграция с Windows	Windows-Integration
+Фоновый режим в трее (быстрый старт)	Hintergrund-Tray-Modus (sofortiger Start)
+При закрытии окна освобождает кэши и рабочий набор ОЗУ.	Gibt Caches frei und kürzt den RAM-Arbeitssatz, wenn Windows geschlossen wird.
+Перехватывать новые окна Проводника	Neue Explorer-Fenster abfangen
+Диалоги Открыть/Сохранить: FolderFox активен	Öffnen/Speichern-Dialoge: FolderFox aktiv
+Диалоги Открыть/Сохранить: стандартные Windows	Öffnen/Speichern-Dialoge: Windows-Standard
+Отключить диалоги FolderFox	FolderFox-Dialoge deaktivieren
+Заменить диалоги Открыть/Сохранить	Ersetzt die Dialoge „Öffnen/Speichern“.
+Настройка системных диалогов обновлена.	Systemdialogeinstellung aktualisiert.
+Тест скорости диска/сети…	Festplatten-/Netzwerkgeschwindigkeitstest…
+Папка настроек	Einstellungsordner
+Полка пуста. Добавляйте сюда файлы из любых папок, чтобы скопировать или переместить их разом.	Das Regal ist leer. Fügen Sie Dateien aus beliebigen Ordnern hinzu, um sie alle auf einmal zu kopieren oder zu verschieben.
+Текущая папка назначения: {}	Aktueller Zielordner: {}
+Очистить	Löschen
+Копировать сюда	Hier kopieren
+Переместить сюда	Hierher verschieben
+Подготовка тестовой папки (2 000 файлов)…	Testordner wird vorbereitet (2.000 Dateien)…
+Замер чтения папки (2 000 файлов)…	Verzeichnisliste messen (2.000 Dateien)…
+Замер копирования (2 000 файлов)…	Messung des Dateikopierens (2.000 Dateien)…
+Замер параллельного удаления…	Paralleles Löschen messen…
+Нажмите «Запустить», чтобы измерить скорость чтения папок, параллельного копирования и удаления на вашем диске.	Klicken Sie auf „Ausführen“, um die Ordnerliste, das parallele Kopieren und das Löschen auf Ihrer Festplatte zu vergleichen.
+Выполняется…	Läuft…
+Запустить	Ausführen
+Не удалось выполнить «{}»: {}	Fehler beim Ausführen von „{}“: {}
+Открыть Полку	Regal öffnen
+Облачные диски	Cloud-Laufwerke
+Инструменты	Tools
+Облака и FTP	Clouds & FTP
+LocalSend (LAN)	LocalSend (LAN)
+Кто держит файл	Gesperrt von
+Цифровая подпись	Digitale Signatur
+Подписано (действительная цифровая подпись)	Signiert (gültige digitale Signatur)
+Нет цифровой подписи	Nicht digital signiert
+Подпись не прошла проверку	Signaturüberprüfung fehlgeschlagen
+LocalSend — передача файлов по сети	LocalSend – LAN-Dateiübertragung
+Закреплено	Angepinnt
+Поверх окон	Immer im Vordergrund
+Системное меню Windows…	Windows-Systemmenü…
+Открыть с помощью…	Öffnen mit…
+Открыть в редакторе	Im Editor öffnen
+Контекстное меню (ПКМ):	Kontextmenü (Rechtsklick):
+Меню FolderFox	FolderFox-Menü
+Системное Windows	Windows-System
+Пункт «Открыть в FolderFox» в ПКМ Проводника	„In FolderFox öffnen“ im Explorer-Kontextmenü
+Пункт меню Проводника обновлён.	Explorer-Kontextmenü aktualisiert.
+(нет текстовых различий)	(kein Textunterschied)
+(бинарный файл)	(Binärdatei)
+Сообщение коммита…	Commit-Nachricht…
+Имя новой ветки…	Neuer Zweigname…
+Введите сообщение коммита.	Geben Sie eine Commit-Nachricht ein.
+Выполняется коммит…	Wird committet…
+Введите корректное имя ветки без пробелов.	Geben Sie einen gültigen Zweignamen ohne Leerzeichen ein.
+… diff усечён до 350 строк	… Diff auf 350 Zeilen gekürzt
+Инициализировать (git init)	Initialisieren (git init)
+изменений	Änderungen
+Изменения	Änderungen
+История	Verlauf
+Ветки	Zweige
+Вывод	Ausgabe
+Рабочее дерево чистое — нет локальных изменений	Arbeitsbaum bereinigt – keine lokalen Änderungen
+Индексировано	Bereitgestellt
+Снять все	Staging für alle aufheben
+Не индексировано	Nicht bereitgestellt
+Добавить все	Alle bereitstellen
+Коммит	Commit
+Добавить все и коммит	Alles bereitstellen und festschreiben
+Создать ветку	Zweig erstellen
+Локальные ветки	Lokale Zweige
+Переключить	Wechseln
+Удалённые ветки	Remote-Zweige
+Отслеживать	Verfolgen
+Здесь отображается вывод выполненных Git-команд.	Hier erscheint die Ausgabe der ausgeführten Git-Befehle.
+Корень: {}	Root: {}
+Сланцевая	Slate
+Карбон	Carbon
+Режим фокуса	Fokusmodus
+Полка: {} ссылок	Regal: {} Referenzen
+Галерея компонентов FolderFox	FolderFox-Komponentengalerie
+Выполняются файловые операции…	Dateivorgänge werden ausgeführt…
+Свернуть/развернуть Rail	Seitenleiste umschalten
+Студия тем FolderFox	FolderFox Theme Studio
+Развернуть панель	Seitenleiste erweitern
+Тема «{}» применена	Design „{}“ angewendet
+Сохранено: {}	Gespeichert: {}
+Сброшено к Carbon	Auf Carbon zurücksetzen
+Экспорт JSON	JSON exportieren
+Свернуть в Rail (Alt+Shift+R)	Zur Seitenleiste einklappen (Alt+Umschalt+R)
+Команда или путь (C:\..., /...)	Befehl oder Pfad (C:\..., /...)
+Перейти к пути: {}	Gehe zu Pfad: {}
+Быстрое сравнение папок	Schneller Ordnervergleich
+Только слева	Nur links
+Только справа	Nur rechts
+Разный размер	Unterschiedliche Größe
+Разные даты	Verschiedene Daten
+Совпадает размер/дата (не проверено)	Gleiche Größe/Datum (nicht bestätigt)
+Идентичны (SHA-256)	Identisch (SHA-256)
+Разное содержимое (SHA-256)	Unterschiedlicher Inhalt (SHA-256)
+Слева: {}  |  Справа: {}	Links: {}  |  Rechts: {}
+Проверить содержимое (SHA-256)	Inhalt überprüfen (SHA-256)
+Умные коллекции	Intelligente Sammlungen
+Название коллекции	Sammlungsname
+Расширения (png, pdf, rs)	Erweiterungen (png, pdf, rs)
+Найдено в папке: {}	Gefunden im Ordner: {}
+Пользовательские действия	Benutzerdefinierte Aktionen
+Название действия	Aktionsbezeichnung
+Программа (например, code)	Programm (z. B. Code)
+Нет выбранного файла	Keine Datei ausgewählt
+Запущено: {}	Gestartet: {}
+Режим: Canvas First	Modus: Leinwand zuerst
+Режим: Precision Workspace	Modus: Präzisionsarbeitsbereich
+Режим: Spatial Gallery	Modus: Räumliche Galerie
+Поиск по диску  {}	Festplattensuche {}
+Создать	Neu
+Новая папка  {}	Neuer Ordner {}
+Копировать  {}	Kopieren {}
+Вырезать  {}	Ausschneiden {}
+Вставить  {}	Einfügen {}
+Переименовать  {}	Umbenennen {}
+В корзину  {}	In den Papierkorb verschieben {}
+Свойства  {}	Eigenschaften {}
+Отменить  {}	Rückgängig machen {}
+Повторить  {}	Wiederholen {}
+Быстрый просмотр DirectLook (Space)	Quick Look DirectLook (Leertaste)
+Цветные теги  {}	Farbtags {}
+Повернуть фото на 90° вправо (Ctrl+Alt+→)	Bild um 90° im Uhrzeigersinn drehen (Strg+Alt+→)
+Колонки свойств (Ctrl+Alt+C)	Eigenschaftsspalten (Strg+Alt+C)
+Закрепить папку  {}	Ordner anpinnen {}
+Git-репозиторий (Ctrl+Shift+G)	Git-Repository (Strg+Umschalt+G)
+Полка (накопитель файлов)  Ctrl+Shift+S	Dateiregal Strg+Umschalt+S
+Автоорганизатор папки  Ctrl+Shift+O	Ordnerorganisator Strg+Umschalt+O
+LocalSend — передача файлов по сети (Ctrl+Shift+L)	LocalSend – LAN-Dateiübertragung (Strg+Umschalt+L)
+Терминал здесь  {}	Terminal hier öffnen {}
+Палитра команд  {}	Befehlspalette {}
+Анализ диска	Festplattenanalyse
+Полка	Regal
+Автоорганизатор	Organizer
+Тест скорости	Geschwindigkeitstest
+Таблица	Tabelle
+Плитка	Kacheln
+Репозиторий	Repository
+Новая вкладка  {}	Neuer Tab {}
+Повернуть 90°	Um 90° drehen
+Распаковать	Extrahieren
+Облака и сеть	Clouds & Netzwerk
+только что	gerade eben
+{} мин назад	vor {} min
+{} ч назад	vor {} Std.
+{} дн назад	vor {} Tagen
+Тип	Typ
+Размер	Größe
+Изменено	Geändert
+Создано	Erstellt
+Назад к файлам	Zurück zu den Dateien
+Общие	Allgemein
+Внешний вид	Aussehen
+Интерфейс и модули	Schnittstelle & Module
+Система и интеграция	System & Integration
+Поиск и индекс	Suche & Index
+Горячие клавиши	Tastaturkürzel
+Тема и палитра	Thema und Palette
+Цвета и скругление	Farben & Ecken
+Свои цвета для тёмной темы	Benutzerdefinierte Farben für dunkles Design
+Свои цвета для светлой темы	Benutzerdefinierte Farben für das helle Design
+Масштаб и набор иконок	Skalierung & Symbolpaket
+Файлы и поведение	Dateien und Verhalten
+Всплывающие карточки файлов у курсора	Infoboxen in der Nähe des Mauszeigers anzeigen
+При наведении показывает тип, размер, дату изменения/создания и расположение.	Zeigt beim Hovern Typ, Größe, Änderungs-/Erstellungsdatum und Speicherort an.
+Пресеты интерфейса	Schnittstellenvoreinstellungen
+Минимальный	Minimal
+Стандартный	Standard
+Всё включено	Alles aktiviert
+Скрывайте любые панели, кнопки и модули — горячие клавиши и Палитра команд (Ctrl+K) продолжают работать.	Alle Bedienfelder, Schaltflächen oder Module ausblenden – Hotkeys und Befehlspalette (Strg+K) funktionieren weiterhin.
+Панели и элементы окна	Fensterbereiche & Rahmen
+Панель действий и инструментов	Aktions- & Werkzeugleiste
+Вторая строка кнопок под адресной строкой.	Sekundäre Schaltflächenreihe unter der Adressleiste.
+Боковая панель (Места / Дерево)	Seitenleiste (Orte / Baum)
+Раздел «Инструменты» в боковой панели	Abschnitt „Werkzeuge“ in der Seitenleiste
+Строка состояния снизу	Untere Statusleiste
+Индикатор ветки Git в строке состояния	Git-Zweig-Abzeichen in der Statusleiste
+Видимость модулей и кнопок	Sichtbarkeit von Modulen & Schaltflächen
+Терминал	Terminal
+Колонки свойств	Eigenschaftsspalten
+Корзина в боковой панели	Papierkorb in der Seitenleiste
+Фоновый режим	Hintergrundmodus
+Диагностика	Diagnose
+Загрузка для просмотра: {}…	Wird zur Vorschau geladen: {}…
+Открыто в быстром просмотре	Wird im Quick Look geöffnet
+Для Immich укажите URL сервера (http://host:2283) и API-ключ в поле справа; логин не нужен.	Geben Sie für Immich rechts die Server-URL (http://host:2283) und den API-Schlüssel ein; Benutzername ist nicht erforderlich.
+Immich: URL (https://imm.example.com) + API-ключ (логин пусто) ИЛИ Email + Пароль.	Immich: URL (https://imm.example.com) + API-Schlüssel (leerer Benutzername) ODER E-Mail + Passwort.
+Выбрать программу…	Wählen Sie eine andere App…
+Архив	Archiv
+Повернуть фото	Foto drehen
+Для FTP укажите ftp://host:21, логин и пароль.	Geben Sie für FTP ftp://host:21, Benutzernamen und Passwort ein.
+Укажите URL сервера, логин и пароль (или пароль приложения / токен).	Geben Sie Server-URL, Benutzernamen und Passwort (oder App-Passwort/Token) ein.
+Добавьте облако или FTP выше — оно появится здесь, в сайдбаре и на Главной.	Fügen Sie oben eine Cloud oder ein FTP hinzu – es wird hier, in der Seitenleiste und auf der Startseite angezeigt.
+Папка пуста.	Ordner ist leer.
+Просмотр	Vorschau
+Скачано: {}	Heruntergeladen: {}
+Укажите название и URL сервера.	Geben Sie einen Namen und eine Server-URL ein.
+Загружено.	Hochgeladen.
+
+# FolderFox v0.12-dev.11 additions (Fast Recycle Bin, Per-Disk Queue, Archive Passwords, Offline Netcache, Aliases, Auto-Updater)
+неверный пароль	falsches Passwort
+архив защищён паролем	Das Archiv ist passwortgeschützt
+Оффлайн (кэш от {}) — сетевая папка недоступна	Offline (zwischengespeichert {}) – Netzwerkfreigabe nicht verfügbar
+Пароль архива	Archivpasswort
+Неверный пароль. Попробуйте ещё раз.	Falsches Passwort. Bitte versuchen Sie es erneut.
+Архив зашифрован. Введите пароль для распаковки:	Archiv ist verschlüsselt. Passwort zum Extrahieren eingeben:
+Пароль: {}	Passwort: {}
+Псевдоним отображения	Alias anzeigen
+Путь: {}	Pfad: {}
+Меняет только имя в боковой панели и на главной; сама папка на диске не переименовывается.	Nur die Beschriftung in der Seitenleiste und auf der Startseite ändern; der tatsächliche Ordner auf der Festplatte wird nicht umbenannt.
+Зеркало / прокси URL (необязательно)	Spiegel-/Proxy-URL (optional)
+Одновременных операций на один диск:	Gleichzeitige Vorgänge pro Festplatte:
+Проверка…	Überprüft…
+Проверить обновления	Nach Updates suchen
+Проверка обновлений…	Suche nach Updates…
+Установлена актуальная версия (v{}).	Sie verwenden die neueste Version (v{}).
+Обновление v{} загружено и проверено — применится при следующем запуске	Update v{} heruntergeladen und überprüft – wird beim nächsten Neustart angewendet
+Доступна v{}, но без подписи minisign (автоустановка пропущена).	v{} ist verfügbar, es fehlt jedoch eine Minisign-Signatur (automatische Installation übersprungen).
+Отложено: выполняется копирование файлов.	Zurückgestellt: Dateiübertragung läuft.
+Отложено: лимитное подключение к интернету.	Zurückgestellt: getaktete Internetverbindung.
+Ошибка проверки обновлений: {}	Aktualisierungsprüfung fehlgeschlagen: {}
+FolderFox обновлён до v{}	FolderFox aktualisiert auf v{}
+Новый файл обновления был заблокирован антивирусом или не запустился — выполнен автоматический откат.	Die neue Update-Binärdatei wurde vom Antivirenprogramm blockiert oder konnte nicht gestartet werden – automatisch zurückgesetzt.
+{} → {}: в очереди диска…	{} → {}: wartet in der Festplattenwarteschlange…
+Файловые операции и очередь дисков	Dateivorgänge und Festplattenwarteschlange
+Быстрое удаление в корзину ($Recycle.Bin)	Schneller Papierkorb ($Recycle.Bin)
+Мгновенное перемещение локальных файлов напрямую в $Recycle.Bin с автооткатом на системный Shell для сети и OneDrive.	Verschiebt lokale Dateien sofort direkt in $Recycle.Bin mit automatischem Fallback auf Windows Shell für Netzwerkfreigaben und OneDrive.
+Очередь операций по дискам	Vorgangswarteschlange pro Datenträger
+Выстраивает параллельные копирования на один физический диск в очередь, а на разные диски запускает одновременно.	Serialisiert gleichzeitige Übertragungen, die auf dasselbe physische Laufwerk abzielen, während verschiedene Laufwerke parallel ausgeführt werden können.
+Обновления	Updates
+Тихие фоновые обновления	Stille Hintergrundaktualisierungen
+Проверка цифровой подписи, автооткат, если новая версия не запустилась; пауза во время копирования и на лимитном интернете. Работает в Windows, для tar.gz и AppImage в доступной для записи папке.	Überprüft Minisign-Signaturen mit automatischem Rollback, wenn die neue Version nicht startet; Pausen während Dateiübertragungen und bei getakteten Verbindungen. Funktioniert unter Windows und für die Installation von tar.gz und AppImage in einem beschreibbaren Ordner.
+Выйти из поиска	Suche beenden
+Команды	Befehle
+Развернуть панель (Alt+Shift+R)	Bedienfeld erweitern (Alt+Umschalt+R)
+Палитра команд (Ctrl+K)	Befehlspalette (Strg+K)
+Полка (Ctrl+Shift+S)	Regal (Strg+Umschalt+S)
+Рабочее пространство	Arbeitsbereich
+Хранилище	Speicher
+Нет закреплённых папок — нажмите Ctrl+D	Keine angehefteten Ordner – drücken Sie Strg+D
+Нет недавних папок	Keine aktuellen Ordner
+Найдено: {}	Gefunden: {}
+Новая папка (Ctrl+Shift+N)	Neuer Ordner (Strg+Umschalt+N)
+Выбрано: {}	Ausgewählt: {}
+индекс FolderFox ещё не построен (Настройки → Поиск)	FolderFox-Index ist noch nicht erstellt (Einstellungen → Suche)
+Не удалось запустить с правами администратора (UAC отменён)	Konnte mit erhöhten Rechten nicht gestartet werden (UAC abgebrochen)
+Индекс FolderFox (встроенный аналог Everything)	FolderFox-Index (integrierte Everything-Alternative)
+Доверять этому репозиторию	Diesem Repository vertrauen
+Разрешить хуки и фильтры репозитория и автоматический статус git в списке файлов	Repository-Hooks und Filter sowie automatischen Git-Status in der Dateiliste zulassen
+Применение…	Anwenden…
+; пропущено (файл уже существует): {}	; übersprungen (Datei existiert bereits): {}
+Распакованный размер архива ({}) превышает допустимый предел ({})	Die Größe des entpackten Archivs ({}) überschreitet den zulässigen Grenzwert ({})
+Недостаточно места: нужно {}, свободно {}	Nicht genügend freier Speicherplatz: benötigt {}, verfügbar {}
+Автозапуск недоступен: FolderFox установлен для одного пользователя, папка с exe доступна этому пользователю на запись, а задача запускается с правами администратора. Установите FolderFox в Program Files, чтобы включить автозапуск.	Autostart ist nicht verfügbar: FolderFox wird pro Benutzer installiert, der Exe-Ordner ist für diesen Benutzer beschreibbar und die Aufgabe wird mit Administratorrechten ausgeführt. Installieren Sie FolderFox unter „Programme“, um den Autostart zu aktivieren.
+Доступна v{}. Эта установка не может обновиться сама (папка только для чтения или установка из пакета) — скачайте: {}	v{} ist verfügbar. Diese Installation kann sich nicht selbst aktualisieren (schreibgeschützter Ordner oder Systempaket) – laden Sie sie herunter: {}
+Обновление не установлено, выполнен откат: {}	Das Update wurde nicht installiert und wurde zurückgesetzt: {}
+новая версия не запустилась (антивирус?)	Die neue Version wurde nicht gestartet (Antivirus?)
+FTP (небезопасно)	FTP (unsicher)
+Для FTP укажите ftp://host:21 или ftps://host:21 (шифрование), логин и пароль.	Geben Sie für FTP ftp://host:21 oder ftps://host:21 (verschlüsselt), Benutzernamen und Passwort ein.
+Внимание: обычный FTP передаёт логин и пароль без шифрования. Используйте ftps:// или другой протокол.	Warnung: Einfaches FTP sendet den Benutzernamen und das Passwort unverschlüsselt. Verwenden Sie ftps:// oder ein anderes Protokoll.
+Не проверять сертификат (небезопасно)	Zertifikat nicht überprüfen (unsicher)
+Подлинность сервера не проверяется: возможен перехват ключа/пароля. Включайте только для своего сервера с самоподписанным сертификатом.	Die Serveridentität wird nicht überprüft: Der Schlüssel/das Passwort kann abgefangen werden. Nur für Ihren eigenen Server mit einem selbstsignierten Zertifikat aktivieren.
+Пароль/ключ не сохранён: системное хранилище секретов недоступно. Он действует только до закрытия FolderFox.	Das Passwort/der Schlüssel wurde nicht gespeichert: Der Systemgeheimnisspeicher ist nicht verfügbar. Es bleibt nur so lange erhalten, bis FolderFox geschlossen wird.
+{} хочет отправить вам файлов: {} ({}). Принять в папку Загрузки?	{} möchte Ihnen {} Datei(en) ({}) senden. In den Download-Ordner annehmen?
+Входящая передача LocalSend	Eingehende LocalSend-Übertragung
+Отклонить	Ablehnen
+Принять	Akzeptieren
+PIN для приёма: {}	Empfangs-PIN: {}
+Отправитель должен ввести этот PIN. Каждую входящую передачу нужно подтвердить.	Der Absender muss diese PIN eingeben. Jede eingehende Übertragung benötigt Ihre Bestätigung.
+Репозиторий не доверенный: его настройки могут запускать программы. Нажмите «Доверять этому репозиторию».	Nicht vertrauenswürdiges Repository: Seine Einstellungen können Programme ausführen. Klicken Sie auf „Diesem Repository vertrauen“.
+Предпросмотр недоступен для этого файла	Vorschau für diese Datei nicht verfügbar
+Поиск	Suchen
+Полка  {}	Regal {}
+Git-репозиторий  {}	Git-Repository {}
+Анализ диска  {}	Festplattenanalyse {}
+Автоорганизатор  {}	Auto-Organizer {}
+Сравнить панели  {}	Bereiche vergleichen {}
+Панель инструментов внизу боковой панели	Tool-Dock unten in der Seitenleiste
+Cloudreve v4: URL сервера + Email и пароль аккаунта (или токен доступа без логина). Для v3 и WebDAV: URL/dav + логин и пароль WebDAV.	Cloudreve v4: Server-URL + Konto-E-Mail-Adresse und Passwort (oder ein Zugriffstoken mit leerem Benutzernamen). Für v3 und WebDAV: URL/dav + WebDAV-Login und Passwort.
+Открыть в новом окне	In neuem Fenster öffnen
+Новое окно	Neues Fenster
+Быстрый просмотр	Kurzübersicht
+Группировать «Загрузки» по дате	Downloads nach Datum gruppieren
+Разделы «Сегодня», «Вчера», «На прошлой неделе». Выключение убирает группировку по дате во всех папках.	Abschnitte wie „Heute“, „Gestern“, „Letzte Woche“. Durch Deaktivieren wird die Datumsgruppierung in jedem Ordner entfernt.
+Удалить в корзину?	In den Papierkorb verschieben?
+Объектов: {}. Их можно будет восстановить из корзины.	Elemente: {}. Sie können aus dem Papierkorb wiederhergestellt werden.
+Переместить?	Verschieben?
+Объектов: {} → {}	Elemente: {} → {}
+Переместить	Verschieben
+Логин или email	Anmeldung oder E-Mail
+Распаковка	Extrahieren
+Архивация	Archivierung
+{} → {}: отменено	{} → {}: abgebrochen
+{} → {} · {}/{} · {} из {} · {}{}	{} → {} · {}/{} · {} von {} · {}{}
+Распаковка отменена: {}	Extraktion abgebrochen: {}
+Создание архива отменено: {}	Archiverstellung abgebrochen: {}
+Пароль (необязательно)	Passwort (optional)
+Этот формат не поддерживает пароль	Dieses Format unterstützt kein Passwort
+не найден rar: установите WinRAR или rar	rar nicht gefunden: Installieren Sie WinRAR oder rar
+rar завершился с кодом {}	rar wurde mit Code {} beendet
+прервано	unterbrochen
+Встроенные	Integriert
+Системная тема	Systemthema
+Открыть папку пакетов	Packs-Ordner öffnen
+Обновить список	Erneut scannen
+Книга слишком большая для просмотра	Die Arbeitsmappe ist zu groß für die Vorschau
+перемещено как	verschoben als
+Облако «{}» не найдено	Cloud „{}“ nicht gefunden
+Облако не поддерживает это действие здесь	Der Cloud-Dienst unterstützt diese Aktion hier nicht
+Не найдено: {}	Nicht gefunden: {}
+Некорректный адрес облака	Ungültige Cloud-Adresse
+Это папка	Dies ist ein Ordner
+нельзя удалить вместе облачные и обычные файлы	Cloud- und lokale Elemente können nicht zusammen gelöscht werden
+для облака это действие недоступно	Diese Aktion ist für eine Cloud nicht verfügbar
+«{}» уже существует и это не папка	„{}“ existiert bereits und ist kein Ordner
+Открыть в панели	Im Bereich öffnen
+Добавьте облако или FTP выше — оно появится в боковой панели и на Главной и откроется как обычный диск.	Fügen Sie oben eine Cloud oder ein FTP hinzu – es erscheint in der Seitenleiste und auf der Startseite und wird wie ein normales Laufwerk geöffnet.
+Нажмите на облако, чтобы открыть его в панели.	Klicken Sie auf eine Wolke, um sie im Bereich zu öffnen.
+Пароль облака «{}» недоступен: хранилище секретов заблокировано	Das Passwort der Cloud „{}“ ist nicht verfügbar: Der Geheimnisspeicher ist gesperrt
+получено {} байт из {}	hat {} von {} Bytes empfangen
+«{}» — это папка: заменить её файлом нельзя	„{}“ ist ein Ordner: Er kann nicht durch eine Datei ersetzt werden
+«{}»: на сервере {} байт вместо {}	„{}“: Der Server hat {} Bytes statt {}
+«{}»: загруженный файл не найден на сервере	„{}“: Die hochgeladene Datei wurde nicht auf dem Server gefunden
+{} (пропущено)	{} (übersprungen)
+Папка «{}» не пуста и оставлена	Ordner „{}“ ist nicht leer und wurde nicht geändert
+Готово, но: {}{}	Fertig, aber: {}{}
+Не удалось сохранить список облаков: {}	Die Liste der Clouds konnte nicht gespeichert werden: {}
+нет папки настроек	kein Einstellungsordner
+Вставлять скопированные файлы как файлы	Kopierte Dateien als Dateien einfügen
+Как в Thunar: скопированные в буфер обмена файлы мессенджеры, браузер и другие программы вставят как файлы, а текстовые поля — как путь. Выключите, если какая-то программа вставляет file:// вместо пути.	Wie Thunar: In die Zwischenablage kopierte Dateien werden als Dateien in Messenger, den Browser und andere Apps, die Dateien annehmen, und als Pfad in Textfelder eingefügt. Deaktivieren Sie diese Option, wenn eine App „file://“ anstelle des Pfads einfügt.
+«{}»: элемент не найден в списке, обновите папку	„{}“: Das Element ist nicht in der Liste, aktualisieren Sie den Ordner
+«{}» изменился на сервере, обновите папку	„{}“ wurde auf dem Server geändert, aktualisieren Sie den Ordner
+SFTP: файл приватного ключа (необязательно)	SFTP: private Schlüsseldatei (optional)
+SFTP: сервер (host, host:порт или алиас из ~/.ssh/config) и логин; пароль ИЛИ файл ключа (тогда пароль — это фраза ключа). Без них используются ssh-agent и ключи из ~/.ssh. Ключ сервера проверяется по ~/.ssh/known_hosts. ProxyJump из ~/.ssh/config учитывается.	SFTP: Server (Host, Host:Port oder ein ~/.ssh/config-Alias) und Benutzer; ein Passwort ODER eine Schlüsseldatei (das Passwort ist dann die Schlüsselpassphrase). Ohne sie werden der SSH-Agent und die Schlüssel in ~/.ssh verwendet. Der Serverschlüssel wird gegen ~/.ssh/known_hosts geprüft. ProxyJump in ~/.ssh/config wird befolgt.
+Сервер {} (порт {}) подключается впервые. Тип ключа: {}. Отпечаток: {}. Сверьте отпечаток с тем, что показывает администратор сервера. Если доверять, ключ будет записан в ~/.ssh/known_hosts.	Server {} (Port {}) wird zum ersten Mal verbunden. Schlüsseltyp: {}. Fingerabdruck: {}. Vergleichen Sie den Fingerabdruck mit dem, was der Serveradministrator anzeigt. Wenn Sie ihm vertrauen, wird der Schlüssel unter ~/.ssh/known_hosts gespeichert.
+Доверять ключу SFTP-сервера?	Dem SFTP-Serverschlüssel vertrauen?
+Доверять и подключиться	Vertrauen und verbinden
+Для хоста «{}» нужен ProxyCommand — не поддерживается	Host „{}“ benötigt ProxyCommand, was nicht unterstützt wird
+подсчёт…	zählt…
+завершение…	wird beendet…
+Очистка корзины	Leeren des Papierkorbs
+Восстановление	Wird wiederhergestellt
+Поворот	Wird gedreht
+Перенос в корзину	Wird in den Papierkorb verschoben
+{} · {}/{} · {}{}	{} · {}/{} · {}{}
+Корзина очищается, ход — в панели задач	Papierkorb wird geleert, Fortschritt im Aufgabenbereich
+Проверка: {} из {}	Überprüfung: {} von {}
+Сканирование папок…	Ordner scannen…
+Сканирование папки…	Ordner scannen…
+Полоса прокрутки в списке файлов	Bildlaufleiste in der Dateiliste
+Автопрокрутка средней кнопкой мыши	Automatisches Scrollen mit der mittleren Maustaste
+Плавный масштаб файлов	Reibungsloser Dateizoom
+Жесты мыши (правая кнопка)	Mausgesten (rechte Taste)
+Зажмите правую кнопку и ведите мышью:	Halten Sie die rechte Taste gedrückt und bewegen Sie die Maus:
+новая версия не запустилась	Die neue Version wurde nicht gestartet
+Свёрнутая панель раскрывается при наведении	Die eingeklappte Seitenleiste öffnet sich beim Überfahren mit der Maus
+Свёрнутая панель — полоса значков мест; при наведении полная панель выезжает поверх файлов. Булавка в панели закрепляет её. Выключено — свёрнутая панель показывает инструменты.	Die eingeklappte Seitenleiste ist ein Streifen mit Ortssymbolen; beim Überfahren mit der Maus gleitet das ganze Panel über die Dateien. Die Nadel im Panel hält es offen. Aus: Die eingeklappte Seitenleiste zeigt Werkzeuge.
+Вид вкладок	Tab-Stil
+Вкладки	Registerkarten
+Как в браузере	Wie im Browser
+Капсулы	Pillen
+Вертикальные	Vertikal
+Закрепить панель (Alt+Shift+R)	Seitenleiste anheften (Alt+Umschalt+R)
+Открепить панель (Alt+Shift+R)	Seitenleiste lösen (Alt+Umschalt+R)
+Шрифт интерфейса	Schnittstellenschrift
+Моноширинный шрифт	Monospace-Schrift
+Системный	System
+система не сообщает цвет	Das System meldet keine Farbe
+Поиск шрифта	Schriftarten suchen
+Поля фильтра и поиска всегда раскрыты	Filter- und Suchfelder sind immer geöffnet
+Выключено — на панели значки; поле раскрывается по клику, Ctrl+F или Ctrl+E и сворачивается, когда пустое.	Aus: Die Symbolleiste zeigt Symbole; ein Feld öffnet sich per Klick, Strg+F oder Strg+E und klappt wieder ein, wenn es leer ist.
+Фильтр  {}	Filter {}
+Linux (WSL)	Linux (WSL)
+Дистрибутивы WSL в боковой панели	WSL-Verteilungen in der Seitenleiste
+Конвертация файлов (контекстное меню)	Dateikonvertierung (Kontextmenü)
+Конвертировать в	Konvertieren in
+{} (с потерями)	{} (verlustbehaftet)
+Конвертация	Konvertierung
+Сконвертировано файлов: {}	Konvertierte Dateien: {}
+ffmpeg не найден — укажите путь в Настройках → Конвертация	ffmpeg nicht gefunden – legen Sie den Pfad unter Einstellungen → Konvertierung fest
+ffmpeg не найден	ffmpeg nicht gefunden
+MKV (без перекодирования)	MKV (keine Neukodierung)
+MP3 (только звук)	MP3 (nur Audio)
+M4A (только звук)	M4A (nur Audio)
+Файл с таким именем уже есть	Eine Datei mit diesem Namen existiert bereits
+Не удалось запустить ffmpeg	ffmpeg konnte nicht gestartet werden
+ffmpeg завершился с ошибкой	ffmpeg fehlgeschlagen
+Путь к ffmpeg (пусто — найти в PATH)	Pfad zu ffmpeg (leer = im PATH finden)
+ffmpeg: {}	ffmpeg: {}
+Качество видео	Videoqualität
+Высокое	Hoch
+Среднее	Mittel
+Компактное	Kompakt
+Макс. высота видео	Maximale Videohöhe
+Как в оригинале	Identisch mit Quelle
+Битрейт звука	Audio-Bitrate
+Ширина GIF	GIF-Breite
+Кадров в секунду GIF	GIF-Bilder pro Sekunde
+Документы, таблицы и изображения конвертируются встроенными библиотеками. Результат сохраняется рядом с исходником; существующие файлы не перезаписываются.	Dokumente, Tabellenkalkulationen und Bilder werden durch integrierte Bibliotheken konvertiert. Das Ergebnis wird neben der Quelle gespeichert; Vorhandene Dateien werden niemals überschrieben.
+Не удалось сконвертировать: {} — {}	Konvertierung fehlgeschlagen: {} – {}
+Отменено	Abgebrochen
+Файл назначения уже существует	Die Zieldatei existiert bereits
+Формат «{}» не поддерживается для конвертации	Das Konvertieren von „{}“-Dateien wird nicht unterstützt
+Конвертация «{}» → «{}» не поддерживается	Das Konvertieren von „{}“ → „{}“ wird nicht unterstützt
+Внутренняя ошибка: файл повреждён или не поддерживается	Interner Fehler: Die Datei ist beschädigt oder wird nicht unterstützt
+Не удалось сохранить файл	Die Datei konnte nicht gespeichert werden
+Не удалось прочитать файл	Die Datei konnte nicht gelesen werden
+Не удалось прочитать файл: это не обычный файл	Die Datei konnte nicht gelesen werden: keine reguläre Datei
+Файл слишком большой (больше 512 МБ)	Die Datei ist zu groß (über 512 MB)
+Не удалось записать файл	Die Datei konnte nicht geschrieben werden
+Не удалось создать DOCX	DOCX konnte nicht erstellt werden
+Не удалось создать ODT	ODT konnte nicht erstellt werden
+Неподдерживаемый формат назначения	Nicht unterstütztes Zielformat
+Документ защищён паролем	Das Dokument ist passwortgeschützt
+Неподдерживаемый формат источника	Nicht unterstütztes Quellformat
+Книга слишком большая для конвертации	Das Buch ist zu groß zum Konvertieren
+В книге нет текста	Das Buch enthält keinen Text
+Не удалось создать XLSX	XLSX konnte nicht erstellt werden
+Не удалось создать ODS	ODS konnte nicht erstellt werden
+Изображение слишком большое (больше 100 мегапикселей)	Das Bild ist zu groß (über 100 Megapixel)
+Не удалось прочитать файл: неверные данные изображения	Die Datei konnte nicht gelesen werden: ungültige Bilddaten
+Формат изображения не распознан	Unbekanntes Bildformat
+Не удалось сохранить изображение	Das Bild konnte nicht gespeichert werden
+Расширенные…	Erweitert…
+Качество	Qualität
+Почти без потерь (18)	Nahezu verlustfrei (18)
+Среднее (23)	Mittel (23)
+Компактное (28)	Kompakt (28)
+Скорость	Geschwindigkeit
+Быстрее (файл больше)	Schneller (größere Datei)
+Средняя	Mittel
+Медленнее (файл меньше)	Langsamer (kleinere Datei)
+Исходный	Original
+Кадров в секунду	Bilder pro Sekunde
+Исходная	Original
+Звук	Audio
+Исходные	Original
+Стерео	Stereo
+Моно	Mono
+Сохранить субтитры и все дорожки	Untertitel und alle Titel behalten
+Обрезать	Trimmen
+ч:мм:сс, пусто = целиком	h:mm:ss, leer = ganze Datei
+до конца	bis zum Ende
+Конвертировать	Konvertieren
+Конвертировать файлы: {}	Dateien konvertieren: {}
+Без перекодирования	Keine Neukodierung
+Без звука	Kein Ton
+Неверное время: {}	Ungültige Zeit: {}
+Конец обрезки раньше начала	Das Ende des Zuschnitts liegt vor dem Anfang
+Рядом с исходными файлами	Neben den Quelldateien
+Сохранить в	Speichern in
+Папка…	Ordner…
+Рядом с исходными	Neben Quellen
+Поиск по настройкам	Sucheinstellungen
+Ничего не найдено	Nichts gefunden
+Команд найдено: {}	Befehle gefunden: {}
+Изменения отслеживаются: дисков {}	Änderungen werden verfolgt: {} Laufwerke
+Изменения отслеживаются: папок {}	Änderungen werden verfolgt: {} Ordner
+Изменения не отслеживаются	Änderungen werden nicht nachverfolgt
+С момента постройки изменилось папок: {} (записей в них: {})	Seit dem Build geänderte Ordner: {} ({} Einträge darin)
+Достигнут лимит inotify: часть папок не отслеживается сразу, их изменения подхватываются раз в 30 минут. Лимит поднимается через sysctl fs.inotify.max_user_watches или переменную FOLDERFOX_MAX_INOTIFY_WATCHES.	Das Inotify-Limit ist erreicht: Einige Ordner werden nicht live verfolgt, ihre Änderungen werden alle 30 Minuten abgerufen. Erhöhen Sie das Limit mit sysctl fs.inotify.max_user_watches oder der Variablen FOLDERFOX_MAX_INOTIFY_WATCHES.
+Индекс строится через MFT…	Erstellen des Index aus dem MFT…
+Постройка через MFT не удалась: {}	MFT-Build fehlgeschlagen: {}
+Быстро через MFT (UAC)	Schnell über MFT (UAC)
+Индекс лежит на диске и почти не занимает память. Пока FolderFox запущен, новые, удалённые и переименованные файлы попадают в поиск за долю секунды; то, что изменилось, пока он был закрыт, подхватывается при запуске (на Windows — из журнала NTFS). «Быстро через MFT» один раз строит индекс за секунды с правами администратора и сразу завершается. Папку можно исключить в её «Свойствах» (Alt+Enter).	Der Index befindet sich auf der Festplatte und benötigt fast keinen Speicher. Während FolderFox ausgeführt wird, werden neue, gelöschte und umbenannte Dateien innerhalb eines Sekundenbruchteils in der Suche angezeigt. Was sich beim Schließen geändert hat, wird beim Start übernommen (unter Windows aus dem NTFS-Journal). „Schnell über MFT“ erstellt den Index einmal in Sekunden mit Administratorrechten und beendet ihn sofort. Ein Ordner kann in seinen Eigenschaften ausgeschlossen werden (Alt+Enter).
+«Авто»: сначала индекс FolderFox (если построен), затем Everything (Windows) или locate (Linux), иначе fzf или обход папки.	„Auto“: Zuerst der FolderFox-Index (falls erstellt), dann Everything (Windows) oder locate (Linux), sonst fzf oder Ordnerdurchlauf.
+Новый файл	Neue Datei
+Создан файл: {}	Erstellte Datei: {}
+Файл уже изменён	Die Datei wurde bereits geändert
+Файл не найден	Datei nicht gefunden
+Удалён новый файл: {}	Neue Datei entfernt: {}
+Здесь нельзя создать файл	Dateien können hier nicht erstellt werden
+Создание файлов (контекстное меню)	Neue Dateien (Kontextmenü)
+Текстовый документ	Textdokument
+HTML-страница	HTML-Seite
+Python-скрипт	Python-Skript
+Скрипт PowerShell	PowerShell-Skript
+Командный файл	Batch-Datei
+Shell-скрипт	Shell-Skript
+Пустой файл	Leere Datei
+Новый текстовый документ.txt	Neues Textdokument.txt
+Новый документ.md	Neues Dokument.md
+Новый файл.json	Neue Datei.json
+Новая страница.html	Neue Seite.html
+Новый скрипт.py	Neues script.py
+Новый скрипт.ps1	Neues script.ps1
+Новый скрипт.bat	Neue script.bat
+Новый скрипт.sh	Neues script.sh
+Показать дополнительные параметры	Weitere Optionen anzeigen
+Запуск от имени администратора	Als Administrator ausführen
+Расположение файла	Dateispeicherort öffnen
+Закрепить в меню «Пуск»	An Start anheften
+Объект, на который указывает ярлык, не найден	Das Element, auf das diese Verknüpfung verweist, wurde nicht gefunden
+«Расположение файла» в контекстном меню	„Dateispeicherort öffnen“ im Kontextmenü
+«Запуск от имени администратора» в контекстном меню	„Als Administrator ausführen“ im Kontextmenü
+«Закрепить в меню «Пуск»» в контекстном меню	„An Start anheften“ im Kontextmenü
+Переим.	Umbenennen
+Копир.	Kopieren
+Колонки таблицы рядом с именем	Tabellenspalten neben dem Namen
+На широком окне дата, тип и размер стоят сразу после имени. Края колонок можно тянуть мышью, двойной щелчок по краю возвращает обычную ширину, а перетаскивание заголовка меняет порядок.	In einem breiten Fenster stehen Datum, Typ und Größe direkt hinter dem Namen. Ziehen Sie den Rand einer Spalte, um die Größe zu ändern. Doppelklicken Sie auf den Rand, um die normale Breite zu erhalten, und ziehen Sie eine Kopfzeile, um die Reihenfolge zu ändern.
+Размеры папок в списке	Ordnergrößen in der Liste
+Считаются в фоне и запоминаются, дальше обновляются только изменившиеся папки. На сетевых дисках сами не считаются: там размеры включает Ctrl+Shift+S.	Im Hintergrund gezählt und gespeichert; Danach werden nur noch geänderte Ordner gezählt. Netzlaufwerke werden weggelassen: Drücken Sie dort Strg+Umschalt+S.
+Восстановить всё	Alle wiederherstellen
+Окно Windows принимает один файл за раз	Das Windows-Freigabefenster nimmt jeweils eine Datei auf
+Список	Liste
+Карточки	Karten
+Сетка	Raster
+Колонки	Spalten
+Удалено	Gelöscht
+Очистить корзину?	Den Papierkorb leeren?
+Объектов: {}. Они удалятся навсегда, отменить нельзя.	Elemente: {}. Sie werden endgültig gelöscht, dies kann nicht rückgängig gemacht werden.
+Откуда	Gelöscht aus
+Удалён	Gelöscht am
+Новая папка или файл	Neuer Ordner oder neue Datei
+Поделиться	Teilen
+Окно «Поделиться» Windows	Windows-Freigabefenster
+Добавить на полку	Zum Regal hinzufügen
+Сортировка	Sortieren
+Порядок и группы	Reihenfolge und Gruppen
+По возрастанию	Aufsteigend
+По убыванию	Absteigend
+Группы	Gruppen
+Вид, размер и панели	Ansicht, Größe und Fenster
+Расширения имён файлов	Dateinamenerweiterungen
+Сетка для папок с фото и видео	Raster für Ordner mit Fotos und Videos
+Ещё	Mehr
+Свои вкладки у каждой панели	Separate Registerkarten für jeden Bereich
+Предпросмотр снизу	Vorschau unten
+Файловые операции	Dateioperationen
+Убрать завершённые	Abgeschlossene entfernen
+Сейчас ничего не выполняется	Nichts läuft
+Не всё удалось удалить: файл занят или нет прав	Es konnte nicht alles gelöscht werden: Eine Datei wird verwendet oder der Zugriff ist verweigert
+Показывать системные файлы Windows	Windows-Systemdateien anzeigen
+Файлы вроде desktop.ini видны вместе со скрытыми, только если включить этот пункт.	Dateien wie „desktop.ini“ werden nur dann zusammen mit versteckten Dateien angezeigt, wenn diese Option aktiviert ist.
+Имена папок как в Windows	Ordnernamen wie in Windows
+«Загрузки» вместо Downloads: имя берётся из desktop.ini, сама папка не меняется.	Der lokalisierte Name aus der Datei „desktop.ini“ wird angezeigt; Der Ordner selbst wird nicht geändert.
+Папка, где больше двух третей файлов — снимки или видео, открывается сеткой, остальные — как обычно.	Ein Ordner, in dem mehr als zwei Drittel der Dateien Bilder oder Videos sind, wird als Raster geöffnet, die anderen wie gewohnt.
+Предпросмотр на сверхшироком окне	Vorschau in einem ultrabreiten Fenster
+На окне 21:9 и шире панель справа открывается сама. Закрытая вручную, она не возвращается.	Bei einem Fenster mit 21:9 oder mehr öffnet sich das rechte Fenster von selbst. Einmal von Hand geschlossen, bleibt es geschlossen.
+Вторая панель на сверхшироком окне	Zweiter Bereich in einem ultrabreiten Fenster
+Панель команд над файлами	Befehlsleiste über den Dateien
+Создать, вырезать, сортировка, вид и остальное одной строкой. Выключено — заголовок папки и прежние кнопки.	Neu, Ausschneiden, Sortieren, Anzeigen und der Rest in einer Zeile. Aus: der Ordnertitel und die vorherigen Schaltflächen.
+Файловые операции по кнопке	Dateioperationen hinter einer Schaltfläche
+Ход копирования — за кнопкой на панели адреса. Выключено — строка под файлами.	Der Kopierfortschritt wird hinter einer Schaltfläche neben der Adresse angezeigt. Aus: eine Zeile unter den Dateien.
+Предыдущий файл	Vorherige Datei
+Следующий файл	Nächste Datei
+Быстрый просмотр: автозапуск	Kurzer Blick: Autoplay
+видео и музыка в окне по пробелу начинают играть сами	Videos und Musik im Space-Fenster starten von selbst
+Быстрый просмотр: окно по размеру файла	Kurzer Blick: Fenster passt zur Datei
+без полей вокруг фото и видео; выключено — окно одного размера	keine Balken um Fotos und Videos; aus: Das Fenster behält eine Größe
+Другая программа	Eine andere Anwendung
+Программы для типа файла в «Открыть с помощью»	Anwendungen des Dateityps in „Öffnen mit“
+формат архива: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst или .tar.bz2	Archivformat: .zip, .7z, .tar, .tar.gz, .tar.xz, .tar.zst oder .tar.bz2
+Этот формат не делится на части	Dieses Format kann nicht in Teile aufgeteilt werden
+Пароль поддерживают только zip, 7z и rar	Nur zip, 7z und rar unterstützen ein Passwort
+Размер части: число от 1 МБ	Teilgröße: eine Zahl ab 1 MB
+Без пароля	Kein Passwort
+Одним файлом	Eine Datei
+Файл будет называться «{}»	Die Datei erhält den Namen „{}“
+Словарь	Wörterbuch
+Нужно до {} памяти	Benötigt bis zu {} Speicher
+Части по	Teile von
+Имена файлов внутри останутся видны без пароля	Dateinamen bleiben auch ohne Passwort sichtbar
+Пароль и деление на части есть у zip, 7z и rar	zip, 7z und rar haben ein Passwort und Teile
+Лента	Zeitleiste
+{} год назад	vor {} Jahr
+{} года назад	vor {} Jahren
+{} лет назад	vor {} Jahren
+Остальные файлы	Andere Dateien
+Фото из Immich открывать лентой по дням	Immich-Fotos als Zeitleiste nach Tagen öffnen
+Анализ: {}	Analyse: {}
+Месяц	Ein Monat
+Полгода	Ein halbes Jahr
+Два года	Zwei Jahre
+Дольше	Länger
+Игры	Spiele
+Фото	Fotos
+Резервные копии	Backups
+Проекты	Projekte
+Папки node_modules	node_modules-Ordner
+Кэши программ	Programm-Caches
+Временные файлы	Temporäre Dateien
+Прошлая версия Windows	Vorherige Version von Windows
+Файлы больше 1 ГБ	Dateien über 1 GB
+Не менялись два года	Seit zwei Jahren unverändert
+Архивы и образы дисков	Archive und Datenträgerabbilder
+Одинаковые файлы	Identische Dateien
+Эту папку целиком удалить нельзя	Dieser Ordner kann nicht als Ganzes gelöscht werden
+Фильтр: *.mp4 >1GB	Filter: *.mp4 >1GB
+Фильтр: *.mp4 >1GB >2y :duplicates	Filter: *.mp4 >1GB >2y :Duplikate
+Карта	Karte
+Кольца	Ringe
+Цвет по содержимому	Farbe nach Inhalt
+Цвет по возрасту	Farbe nach Alter
+Сравниваю файлы…	Dateien vergleichen…
+Мелкие файлы: {}	Kleine Dateien: {}
+найти	finden
+Найдено: {}, {}	Gefunden: {}, {}
+{} в файлах: {}	{}, Dateien: {}
+Показать всё	Alles anzeigen
+Содержимое	Inhalt
+Последнее изменение	Letzte Änderung
+Что можно удалить	Freigebbaren Speicherplatz
+В корзину перемещено: {}, {}	In den Papierkorb verschoben: {}, {}
+файлов: {}	Dateien: {}
+нет доступа	kein Zugriff
+Выбрано: {}, {}	Ausgewählt: {}, {}
+Показать в папке	Im Ordner anzeigen
+занято {} из {}	{} von {} verwendet
+Что занимает место	Was nimmt den Platz ein?
+WSL и диски виртуальных машин	WSL und Festplatten virtueller Maschinen
+Папку не удалось прочитать	Der Ordner konnte nicht gelesen werden
+Просмотрено файлов: {}	Gesehene Dateien: {}
+Файлы заняты: {}	Verwendet von: {}
+Стекло и металл	Glas und Metall
+Движение	Bewegung
+Материал окна	Fenstermaterial
+Окно становится стеклянным или металлическим. Меню и диалоги остаются непрозрачными.	Das Fenster verwandelt sich in Glas oder Metall. Menüs und Dialoge bleiben undurchsichtig.
+Прозрачное	Klar
+Матовое	Mattiert
+Жидкое	Flüssig
+Сатин	Satin
+Дымчатое	Rauchglas
+Янтарь	Bernstein
+Жемчуг	Perlmut
+Обсидиан	Obsidian
+Хром	Chrom
+Алюминий	Aluminium
+Mica	Mica
+Своё	Benutzerdefiniert
+Непрозрачность	Deckkraft
+Для читаемости текста непрозрачность повышена до {}%.	Die Deckkraft wurde auf {} % erhöht, um den Text lesbar zu halten.
+План.md	Plan.md
+Цвет	Farbe
+Блик	Glanz
+Размывать то, что за окном	Verwischt, was sich hinter dem Fenster befindet
+Список файлов на сплошном фоне	Einfarbiger Hintergrund unter der Dateiliste
+Размытие делает рабочий стол: оно есть в KDE Plasma. Там, где его нет, стекло просто прозрачное.	Der Desktop sorgt für die Unschärfe: KDE Plasma hat es. Wo es fehlt, ist das Glas einfach durchsichtig.
+Анимации	Animationen
+Включены	An
+Выключены	Aus
+Плавная прокрутка колесом	Reibungsloses Scrollen mit dem Rad
+Тачпад прокручивает плавно всегда.	Ein Touchpad scrollt immer reibungslos.
+Перенос настроек	Einstellungen umziehen
+Сообщить о проблеме	Ein Problem melden
+Экспорт в файл…	In eine Datei exportieren…
+Импорт из файла…	Aus einer Datei importieren…
+Портативный режим	Tragbarer Modus
+Настройки лежат рядом с программой и переезжают вместе с ней, например на флешке. Пароли облаков на другом компьютере придётся ввести снова.	Die Einstellungen liegen neben dem Programm und wandern mit ihm, zum Beispiel auf einem USB-Stick. Cloud-Passwörter müssen auf einem anderen Computer erneut eingegeben werden.
+Папка настроек задана снаружи: переменной FOLDERFOX_CONFIG_DIR или папкой рядом с программой.	Der Einstellungsordner wird von außen festgelegt: durch die Variable FOLDERFOX_CONFIG_DIR oder einen Ordner neben dem Programm.
+Недоступно: в папку программы нельзя записывать.	Nicht verfügbar: In den Programmordner kann nicht geschrieben werden.
+В файл входят настройки, темы, клавиши, метки и свои действия. Облака, серверы, пароли и открытые вкладки не входят.	Die Datei enthält Einstellungen, Themen, Schlüssel, Tags und eigene Aktionen. Clouds, Server, Passwörter und geöffnete Tabs bleiben außen vor.
+Перезапустить сейчас	Jetzt neu starten
+Заменить настройки?	Einstellungen ersetzen?
+Настройки из файла вступят в силу при следующем запуске. Нынешние сохранятся в папке настроек.	Die Einstellungen aus der Datei werden beim nächsten Start wirksam. Die aktuellen werden im Einstellungsordner gespeichert.
+В файле есть команды, которые запускают программы: {} (свои действия, кнопки панели инструментов, терминал, редактор). Берите такой файл только у тех, кому доверяете.	Die Datei enthält Befehle, die Programme ausführen: {} (eigene Aktionen, Symbolleistenschaltflächen, Terminal, Editor). Nehmen Sie eine solche Datei nur von Personen entgegen, denen Sie vertrauen.
+Не всё нашлось в корзине, ничего не возвращено	Nicht alles wurde im Papierkorb gefunden, nichts wurde zurückgelegt
+Готово: применится при следующем запуске.	Fertig: Es wird beim nächsten Start angewendet.
+Это не файл настроек FolderFox.	Dies ist keine FolderFox-Einstellungsdatei.
+Отчёт — архив в «Загрузках»: версия, система, короткий журнал и настройки. Имена файлов, адреса и логины из него убраны. Сам он никуда не отправляется: посмотрите, что внутри, и приложите к описанию на GitHub.	Der Bericht ist eine ZIP-Datei in Downloads: Version, System, ein kurzes Protokoll und die Einstellungen. Dateinamen, Adressen und Logins werden herausgenommen. Es wird nirgendwohin gesendet: Schauen Sie hinein und hängen Sie es an Ihre Beschreibung auf GitHub an.
+Собрать отчёт	Erstellen Sie einen Bericht
+Описать проблему на GitHub	Beschreiben Sie das Problem auf GitHub
+Вести журнал для отчётов	Führen Sie ein Protokoll für Berichte
+Последние операции и ошибки хранятся в памяти, сбои — в файле на этом компьютере.	Die letzten Vorgänge und Fehler bleiben im Speicher, Abstürze in einer Datei auf diesem Computer.
+Архивы и конвертация	Archive und Konvertierung
+Разработчику	Entwickler
+Связанные настройки	Verwandte Einstellungen
+Язык интерфейса	Schnittstellensprache
+Без них «фото.jpg» показывается как «фото»; тип виден в своей колонке.	Ohne sie wird „photo.jpg“ als „photo“ angezeigt; Der Typ hat eine eigene Spalte.
+Файлы с точкой в начале имени и с атрибутом «скрытый».	Dateien, deren Name mit einem Punkt beginnt und Dateien mit dem Attribut „versteckt“.
+После имени ссылки пишется, куда она ведёт.	Zeigt an, wohin ein Link nach seinem Namen führt.
+У правого края списка; без неё остаются колесо и клавиши.	Am rechten Rand der Liste; ohne es das Mausrad und Tasten verwenden.
+Нажмите колесо и ведите мышь: список едет тем быстрее, чем дальше курсор.	Drücken Sie das Rad und bewegen Sie die Maus: Je weiter der Zeiger, desto schneller bewegt sich die Liste.
+Ctrl+колесо меняет размер понемногу, а не ступенями.	Strg+Rad ändert die Größe schrittweise statt in Schritten.
+Когда браузер, мессенджер или Проводник передаёт папку уже запущенному FolderFox.	Wenn ein Browser, ein Messenger oder Explorer einen Ordner an FolderFox übergibt, der bereits ausgeführt wird.
+Список файлов	Dateiliste
+Мышь и прокрутка	Maus und Scrollen
+Обмен с другими программами	Arbeiten mit anderen Programmen
+анимации, плавная прокрутка, масштаб	Animationen, flüssiges Scrollen, Zoom
+панели, широкие окна, модули	Panels, breite Fenster, Module
+файловый менеджер по умолчанию	Standard-Dateimanager
+Набор панелей и модулей	Satz von Panels und Modulen
+Быстрый доступ, диски, сеть и дерево папок слева.	Schnellzugriff, Laufwerke, Netzwerk und der Ordnerbaum auf der linken Seite.
+Значки включённых модулей: полка, Git, анализ диска и другие.	Symbole der aktivierten Module: Regal, Git, Festplattenanalyse und andere.
+Число объектов, выделение и масштаб файлов.	Anzahl der Elemente, Auswahl und Dateizoom.
+Открывает рядом вторую папку, как Ctrl+\.	Öffnet einen zweiten Ordner neben dem ersten, z. B. Strg+\.
+Пробел открывает файл в отдельном окне без запуска программы.	Space öffnet eine Datei in einem eigenen Fenster, ohne ein Programm zu starten.
+Карта того, что занимает место, с подсказками по очистке.	Eine Karte des Speicherplatzbedarfs mit Bereinigungsvorschlägen.
+Находит одинаковые файлы по содержимому.	Findet identische Dateien nach Inhalt.
+Метки на файлах и отбор по ним; переезжают вместе с файлом.	Etiketten für Dateien und Filtern nach ihnen; sie bewegen sich mit der Datei.
+Соберите файлы из разных папок и перенесите одним действием.	Sammeln Sie Dateien aus verschiedenen Ordnern und verschieben Sie sie auf einmal.
+Раскладывает файлы по папкам по вашим правилам, с показом до применения.	Sortiert Dateien nach Ihren Regeln in Ordnern, mit einer Vorschau, bevor etwas verschoben wird.
+Длительность, размеры снимка, автор и другие свойства в таблице.	Dauer, Bildabmessungen, Autor und andere Eigenschaften in der Tabelle.
+Скорость чтения и записи диска или сетевой папки.	Lese- und Schreibgeschwindigkeit eines Laufwerks oder eines Netzwerkordners.
+Открывается как обычная папка.	Öffnet sich wie ein normaler Ordner.
+Файлы установленных Linux рядом с дисками.	Dateien der installierten Linux-Distributionen neben den Laufwerken.
+Облака	Cloud-Speicher
+WebDAV, Nextcloud, Immich, Cloudreve и SFTP как обычные папки.	WebDAV, Nextcloud, Immich, Cloudreve und SFTP als reguläre Ordner.
+Пароль и файлы по обычному FTP идут по сети открыто. Включайте для старых серверов в своей сети.	Einfaches FTP sendet das Passwort und die Dateien unverschlüsselt. Schalten Sie es für alte Server in Ihrem eigenen Netzwerk ein.
+Выключено — альбомы и библиотека открываются списком или сеткой.	Wenn diese Option deaktiviert ist, werden Alben und die Bibliothek als Liste oder Raster geöffnet.
+Обмен файлами с телефоном и компьютерами в одной сети. Пока включено, FolderFox принимает подключения.	Tauschen Sie Dateien mit einem Telefon und Computern im selben Netzwerk aus. Während es eingeschaltet ist, akzeptiert FolderFox Verbindungen.
+Сверхширокие окна	Ultraweite Fenster
+Места и сеть	Orte und Netzwerk
+какие команды видны по правой кнопке	Welche Befehle die rechte Maustaste anzeigt
+Git, терминал, редактор	Git, Terminal, Editor
+клавиши для скрытых кнопок	Tasten für versteckte Schaltflächen
+Меню по правой кнопке	Rechtsklick-Menü
+Меню FolderFox открывается сразу. Системное — с пунктами других программ; при нём всё ниже не действует. Shift+правая кнопка всегда открывает системное.	Das FolderFox-Menü öffnet sich sofort. Das Systemmenü enthält die Elemente anderer Programme; Damit gilt Folgendes nicht. Umschalt+Rechtstaste öffnet immer das Systemmenü.
+Какое меню показывать	Welches Menü angezeigt werden soll
+В меню	Im Menü
+В «Ещё»	Unter „Mehr“
+Скрыть	Ausblenden
+Редкие команды можно убрать в подменю «Ещё» в конце меню или скрыть совсем. Пункт виден, только когда подходит к выделенному и его модуль включён.	Selten verwendete Befehle können in das Untermenü „Mehr“ am Ende des Menüs verschoben oder ausgeblendet werden. Ein Element wird nur angezeigt, wenn es zur Auswahl passt und sein Modul aktiviert ist.
+Выключено — остаются найденные редакторы и выбор программы.	Wenn diese Option deaktiviert ist, bleiben nur die gefundenen Editoren und die Programmauswahl übrig.
+Команды меню	Menübefehle
+редактор для пункта «Открыть в редакторе»	Editor für den Eintrag „Im Editor öffnen“.
+модули, которые добавляют пункты	Module, die Elemente hinzufügen
+FolderFox в меню Проводника	FolderFox im Explorer-Menü
+Формат нового архива	Format eines neuen Archivs
+Предлагается в окне «Создать архив»; там же запоминается последний выбор.	Wird im Fenster „Archiv erstellen“ angeboten, das sich auch die letzte Auswahl merkt.
+Сильное сжатие медленнее. Фото, видео и музыка почти не сжимаются.	Stärkere Komprimierung ist langsamer. Fotos, Videos und Musik werden kaum kleiner.
+Складывать россыпь файлов в папку	Legen Sie lose Dateien in einem Ordner ab
+«Распаковать сюда» создаёт папку, если в архиве на верхнем уровне больше одного объекта.	„Hier extrahieren“ erstellt einen Ordner, wenn das Archiv mehr als ein Element auf der obersten Ebene hat.
+Открывать распакованную папку	Öffnen Sie den extrahierten Ordner
+После распаковки вкладка переходит в новую папку.	Die Registerkarte wechselt nach dem Extrahieren in den neuen Ordner.
+Убирать архив в корзину после распаковки	Verschieben Sie das Archiv nach dem Extrahieren in den Papierkorb
+Только если всё распаковалось без ошибок.	Nur wenn alles fehlerfrei extrahiert wurde.
+Создание архивов	Archive erstellen
+пункты «Распаковать», «Создать архив», «Конвертировать»	die Elemente „Extrahieren“, „Archiv erstellen“ und „Konvertieren“.
+просмотр архивов без распаковки	zeigt Archive an, ohne sie zu extrahieren
+Нет	Keine
+Добавляет в контекстное меню файлов и папок пункт «Открыть в …». {path} заменяется выделенными файлами, без него они добавляются в конец.	Fügt dem Kontextmenü von Dateien und Ordnern den Eintrag „Öffnen in …“ hinzu. {path} wird durch die ausgewählten Dateien ersetzt; ohne sie werden sie am Ende hinzugefügt.
+Кнопка и пункт меню «Терминал здесь».	Die Schaltfläche und der Menüpunkt „Terminal hier“.
+Автоматически	Automatisch
+Состояние файлов в списке, панель с изменениями, коммитами и ветками.	Dateistatus in der Liste und ein Panel mit Änderungen, Commits und Verzweigungen.
+Нажатие открывает панель Git.	Ein Klick öffnet das Git-Panel.
+В строке состояния; пригодится, если что-то тормозит.	In der Statusleiste; nützlich, wenn etwas langsam ist.
+Редактор кода	Code-Editor
+Отладка	Debuggen
+место пунктов в меню	, wo sich die Elemente im Menü befinden
+Открыть в {}	Öffnen in {}
+Редактор не задан	Es ist kein Editor eingestellt
+Команда редактора (пусто — нет пункта в меню)	Editor-Befehl (leer: kein Menüpunkt)
+своё или системное меню	eigenes oder Systemmenü
+версия и отчёт о проблеме	Version und Problembericht
+Диски в индексе	Laufwerke im Index
+Выключите диски, на которых не нужен поиск: индекс станет меньше и обновляться будет быстрее.	Schalten Sie Laufwerke aus, die Sie nicht durchsuchen: Der Index wird kleiner und aktualisiert sich schneller.
+Плагины	Plugins
+Использовать плагины	Plugins verwenden
+место пунктов плагинов в меню	, wo die Plugin-Elemente im Menü angezeigt werden
+Плагин сделан для другой версии FolderFox	Das Plugin wurde für eine andere Version von FolderFox erstellt
+Плагин не установлен	Das Plugin ist nicht installiert
+Плагин выключен	Das Plugin ist ausgeschaltet
+Плагин не отвечает	Das Plugin antwortet nicht
+Не удалось запустить плагин: {}	Das Plugin konnte nicht gestartet werden: {}
+плагин неожиданно завершился	Das Plugin wurde unerwartet beendet
+ошибка	Fehler
+Начать	Starten
+Выбрать папку…	Wählen Sie einen Ordner…
+папка загрузок	der Download-Ordner
+выходит в интернет	stellt eine Verbindung zum Internet her
+сохраняет файлы в выбранные вами папки	speichert Dateien in den von Ihnen ausgewählten Ordnern
+скачивает и запускает свои программы	lädt seine eigenen Programme herunter und führt sie aus
+принимает ссылки из браузера, а cookies — если разрешите	akzeptiert Links von einem Browser und Cookies, wenn Sie dies zulassen
+Установить	Installieren
+Плагин установлен	Das Plugin ist installiert
+Плагин {}.	Das Plugin {}.
+Плагин обновлён	Das Plugin ist aktualisiert
+Удалятся сам плагин, его списки и скачанные им программы. Ваши загруженные файлы останутся.	Dadurch werden das Plugin, seine Listen und die heruntergeladenen Programme entfernt. Ihre heruntergeladenen Dateien bleiben erhalten.
+Удалить плагин?	Plugin entfernen?
+Плагин удалён	Das Plugin wird entfernt
+Включён	Ein
+Выключен	Aus
+Установка…	Wird installiert…
+Установить из файла…	Von einer Datei installieren…
+{}: в очереди	{}: in der Warteschlange
+{} из {}	{} von {}
+Загрузчик	Downloader
+Скачивает файлы в несколько потоков с докачкой, торренты, видео и галереи с сайтов. Принимает ссылки из браузера.	Lädt Dateien über mehrere Verbindungen mit Fortsetzen-Funktion, Torrents, Videos und Galerien von Websites. Nimmt Links von einem Browser an.
+# Labels kept or worded outside the program's own code.
+Ранее на этой неделе	Anfang dieser Woche
+На прошлой неделе	Letzte Woche
+Ранее в этом месяце	Anfang dieses Monats
+В прошлом месяце	Letzten Monat
+Ранее в этом году	Anfang dieses Jahres
+Важное	Wichtig
+В работе	In Bearbeitung
+Позже	Später
+Личное	Persönlich
+Размеры (изображение)	Abmessungen (Bild)
+Дата съёмки	Aufnahmedatum
+Модель камеры	Kameramodell
+Продолжительность	Länge
+Битрейт аудио	Audio-Bitrate
+Ширина кадра	Bildbreite
+Высота кадра	Bildhöhe
+Авторы	Autoren
+Открыть FolderFox	FolderFox öffnen
+Выход	Beenden
+Открыть в FolderFox	In FolderFox öffnen
+Изображение из буфера	Zwischenablagebild
+Текст из буфера	Zwischenablagetext
+копия	kopieren
+Ошибка	Fehler
+Выбрано: {} / {}	Ausgewählt: {} / {}
+{} мс	{} ms
+{} мс ({} ф/с)	{} ms ({} Dateien/s)
+Чтение папки (файлов: {})	Einen Ordner lesen (Dateien: {})
+Копирование (файлов: {})	Kopieren (Dateien: {})
+Удаление (файлов: {})	Löschen (Dateien: {})
+{} к/с · кадр {} мс (макс {}) · дерево {} мс · list_dir {}/с	{} fps · Frame {} ms (max. {}) · Baum {} ms · list_dir {}/s
+ · лаги {} ({} мс)	 · Stockungen {} ({} ms)
+{} → Корзина	{} → Papierkorb
+← {} ({} ф.)	← {} (Dateien: {})
+Принято (в Загрузки): {}	Erhalten (in Downloads): {}
+{} (новый)	{} (neu)
+Коммит создан.	Commit erstellt.
+Ошибка коммита	Commit fehlgeschlagen
+# System errors.
+файл или папка не найдены	Datei oder Ordner nicht gefunden
+такое имя уже есть	Dieser Name existiert bereits
+на диске не осталось места	Auf der Festplatte ist kein Speicherplatz mehr vorhanden
+превышена квота диска	Festplattenkontingent überschritten
+диск только для чтения	Die Festplatte ist schreibgeschützt
+папка не пуста	Der Ordner ist nicht leer
+это папка, а не файл	Dies ist ein Ordner, keine Datei
+это не папка	Dies ist kein Ordner
+недопустимое имя	Dieser Name ist nicht zulässig
+файл слишком большой для этого диска	Die Datei ist zu groß für diese Festplatte
+занято другой программой	wird von einem anderen Programm verwendet
+это другой диск	Dies ist eine andere Festplatte
+слишком много ссылок на файл	zu viele Links zur Datei
+сервер отклонил подключение	Der Server hat die Verbindung abgelehnt
+соединение оборвалось	Die Verbindung wurde unterbrochen
+нет сети	kein Netzwerk
+сервер недоступен	Der Server ist nicht erreichbar
+порт занят другой программой	Der Port wird von einem anderen Programm verwendet
+файл оборван	unerwartetes Ende der Datei
+файл не в UTF-8	Der Stream enthielt kein gültiges UTF-8
+сервер не найден: {}	konnte die Adressinformationen nicht suchen: {}
+# Errors of the library crates and of the system parts (shown through `say`).
+Архив нельзя переписать: имя записи не в UTF-8 ({})	Das Archiv kann nicht neu geschrieben werden: Ein Eintragsname ist nicht UTF-8 ({})
+Архив нельзя переписать: «{}» — разреженный файл GNU tar	Das Archiv kann nicht neu geschrieben werden: „{}“ ist eine GNU-TAR-Sparse-Datei
+Не удалось прочитать RAR: {}	RAR konnte nicht gelesen werden: {}
+Файл не является архивом RAR или повреждён	Kein RAR-Archiv, oder es ist beschädigt
+Слишком старый формат RAR 1.3/1.4	Das RAR 1.3/1.4-Format ist zu alt
+Архив защищён паролем	Das Archiv ist passwortgeschützt
+Неверный пароль архива	Falsches Archivpasswort
+Контрольная сумма не совпадает: {}	Prüfsummenkonflikt: {}
+Повреждённый RAR-архив: {}	Beschädigtes RAR-Archiv: {}
+Неподдерживаемая функция RAR: {}	Nicht unterstützte RAR-Funktion: {}
+Запись не найдена в RAR: {}	Kein solcher Eintrag im RAR: {}
+поток распаковки остановлен	Der Extraktionsthread wurde gestoppt
+ошибка записи при распаковке	konnte beim Extrahieren nicht schreiben
+Не удалось открыть ISO: {}	ISO konnte nicht geöffnet werden: {}
+Ошибка чтения ISO: {}	ISO konnte nicht gelesen werden: {}
+Слишком глубокое дерево каталогов ISO	Der Ordnerbaum der ISO ist zu tief
+Ошибка ISO: {}	ISO-Fehler: {}
+Слишком много записей в ISO	Zu viele Einträge im ISO
+Не удалось смонтировать ISO: {}	ISO konnte nicht gemountet werden: {}
+Запись не найдена в ISO: {}	Kein solcher Eintrag in der ISO: {}
+Ошибка открытия файла ISO: {}	Die ISO-Datei konnte nicht geöffnet werden: {}
+{}: такой файл уже есть	{}: existiert bereits
+файл слишком большой	Die Datei ist zu groß
+это не STEP-файл	keine STEP-Datei
+корень облака не является элементом	Das Stammverzeichnis einer Cloud ist kein Element
+не найдено: {}	nicht gefunden: {}
+Некорректное имя файла	Ungültiger Dateiname
+код {}	Code {}
+Cloudreve не вернул access_token	Cloudreve hat kein access_token zurückgegeben
+Cloudreve не вернул ссылку скачивания	Cloudreve hat keinen Download-Link zurückgegeben
+Cloudreve не создал сессию загрузки	Cloudreve hat keine Upload-Sitzung erstellt
+Cloudreve {}: ответ не JSON ({}); это точно Cloudreve v4?	Cloudreve {}: Die Antwort ist nicht JSON ({}); ist das wirklich Cloudreve v4?
+Cloudreve вход: {}	Cloudreve-Login: {}
+Укажите пароль (или токен доступа) для Cloudreve	Geben Sie ein Passwort (oder ein Zugriffstoken) für Cloudreve ein
+Cloudreve: не удалось авторизоваться	Cloudreve: Anmeldung nicht möglich
+Cloudreve скачивание: {}	Cloudreve-Download: {}
+Cloudreve: не удалось определить политику хранения папки	Cloudreve: Die Speicherrichtlinie des Ordners konnte nicht gefunden werden
+Cloudreve: файл загружен как {}, заменить не удалось: {}	Cloudreve: Die Datei wurde als {} hochgeladen, konnte aber die alte nicht ersetzen: {}
+Cloudreve: политика хранения «{}» не поддерживается для загрузки; используйте WebDAV (…/dav)	Cloudreve: Das Hochladen auf die Speicherrichtlinie „{}“ wird nicht unterstützt; WebDAV verwenden (…/dav)
+Cloudreve: нет URL удалённого узла	Cloudreve: Keine Adresse des Remote-Knotens
+Cloudreve загрузка части {}: {}	Cloudreve-Upload von Teil {}: {}
+Cloudreve, список папки: {}	Cloudreve-Liste JSON: {}
+FTP, список папки: {}	FTP LIST-Fehler: {}
+FTP, разбор списка папки: {}	FTP LIST-Analysefehler: {}
+FTP, новая папка: {}	FTP MKD-Fehler: {}
+FTP, скачивание: {}	FTP RETR-Fehler: {}
+FTP, загрузка: {}	FTP-STOR-Fehler: {}
+FTP, удаление: {}	FTP-Löschfehler: {}
+FTP, переименование: {}	FTP-Umbenennungsfehler: {}
+FTP, подключение к {}: {}	FTP-Verbindung {}: {}
+FTP, вход не удался: {}	FTP-Anmeldung fehlgeschlagen: {}
+FTPS: защищённое соединение с {} не установлено: {}	FTPS TLS-Handshake mit {} fehlgeschlagen: {}
+FTP: «{}» уже существует	FTP: „{}“ existiert bereits
+FTP: загружено как {}, переименовать не удалось: {}	FTP: hochgeladen als {}, konnte es aber nicht umbenennen: {}
+FTP: не удалось разобрать строку LIST: {}	FTP: Eine LIST-Zeile konnte nicht analysiert werden: {}
+FTP: недопустимое имя в списке: {}	FTP: Ungültiger Name im Eintrag: {}
+FTP: недопустимое имя: {}	FTP: ungültiger Name: {}
+Immich, ответ на загрузку: {}	Immich JSON (hochladen): {}
+Immich, ответ сервера ({}): {}	Immich JSON ({}): {}
+Immich, вход: {}	Immich Auth JSON-Fehler: {}
+Immich auth/login не вернул accessToken	Immich Auth/Login hat kein AccessToken zurückgegeben
+Укажите API-ключ (или Email + Пароль) для Immich	Geben Sie einen API-Schlüssel (oder E-Mail-Adresse und Passwort) für Immich ein
+Immich 401 Unauthorized ({}/{}) — проверьте API-ключ (Настройки Immich → API Keys, права album.read / asset.read) или введите Email + Пароль	Immich 401 Unauthorized ({}/{}): API-Schlüssel prüfen (Immich-Einstellungen → API-Schlüssel, Berechtigungen album.read / asset.read) oder E-Mail und Passwort eingeben
+Immich: альбом не найден: {}	Immich: Album nicht gefunden: {}
+Immich: альбом «{}» изменился на сервере, обновите папку	Immich: Das Album „{}“ wurde auf dem Server geändert, bitte Ordner aktualisieren
+Immich: имя альбома «{}» неоднозначно, обновите папку	Immich: Mehrere Alben heißen „{}“, bitte Ordner aktualisieren
+Immich: неизвестный ID альбома, обновите папку	Immich: Unbekannte Album-ID, Ordner aktualisieren
+Неизвестный ID файла Immich	Unbekannte Immich-Datei-ID
+Неизвестный ID альбома Immich	Unbekannte Immich-Album-ID
+Неизвестный ID Immich	Unbekannte Immich-ID
+У файла нет миниатюры	Die Datei hat kein Miniaturbild
+Адрес миниатюры не принадлежит серверу Immich	Die Miniaturbildadresse befindet sich nicht auf dem Immich-Server
+S3: не указан сервер	S3: kein Server angegeben
+S3: слишком длинный список	S3: Die Auflistung ist zu lang
+S3: получено {} из {} байт	S3: {} von {} Bytes erhalten
+S3: недопустимое имя: {}	S3: ungültiger Name: {}
+S3: «{}» уже существует	S3: „{}“ existiert bereits
+S3: нельзя переместить папку в саму себя	S3: Ein Ordner kann nicht in sich selbst verschoben werden
+S3: такого файла нет (404)	S3: 404 nicht gefunden
+S3: сервер не вернул ETag	S3: kein ETag
+S3: сервер не начал загрузку	S3: keine Upload-ID
+S3: непонятный ответ сервера	S3: unerwartete Antwort
+SFTP, подключение к {}:{}: {}	SFTP-Verbindung {}:{}: {}
+SFTP {}: время ожидания истекло	SFTP {}: Zeitüberschreitung
+SFTP: «{}» уже существует	SFTP: „{}“ existiert bereits
+SFTP: время ожидания входа истекло	SFTP: Zeitüberschreitung bei der Anmeldung
+SFTP: вход на {} отклонён (проверьте логин, пароль или ключ)	SFTP: {} hat die Anmeldung abgelehnt (überprüfen Sie den Benutzernamen, das Passwort oder den Schlüssel)
+SFTP: ключ {}: {}	SFTP: Schlüssel {}: {}
+SFTP: ключ сервера {} отозван (known_hosts, строка {})	SFTP: Der Hostschlüssel von {} wurde widerrufen (known_hosts, Zeile {})
+SFTP: ключ сервера {} не подтверждён	SFTP: Der Hostschlüssel von {} wurde nicht bestätigt
+SFTP: {}:{}: время ожидания подключения истекло	SFTP: {}:{}: Zeitüberschreitung bei der Verbindung
+SFTP: не указан сервер	SFTP: kein Server angegeben
+SFTP: недопустимое имя: {}	SFTP: ungültiger Name: {}
+WebDAV, удаление: {}	WebDAV DELETE-Fehler: {}
+WebDAV, скачивание: {}	WebDAV GET-Fehler: {}
+WebDAV, список папки: {}	WebDAV PROPFIND-Fehler: {}
+WebDAV, загрузка: {}	WebDAV PUT-Fehler: {}
+WebDAV, запрос: {}	WebDAV-Build-Fehler: {}
+WebDAV, чтение ответа: {}	WebDAV-Lesefehler: {}
+WebDAV, ошибка {}: {}	WebDAV {} Fehler: {}
+Ответ сервера не разобран: {}	XML-Analysefehler: {}
+Ошибка в регулярном выражении: {}	ungültiger regulärer Ausdruck: {}
+недопустимый путь к программе	ungültiger Programmpfad
+в аргументе есть нулевой символ	Literalargument enthält NUL
+LocalSend: порт UDP {} не открылся: {}	UDP-Bindung:{} fehlgeschlagen: {}
+LocalSend: сокет UDP: {}	UDP-Socket-Fehler: {}
+LocalSend: порт не открылся: {}	LocalSend-Bindung fehlgeschlagen: {}
+Не удалось запустить LocalSend: {}	LocalSend konnte nicht gestartet werden: {}
+Получатель использует незащищённый http; отправка отклонена	Der Empfänger verwendet einfaches http; es wurde nichts gesendet
+Нет файлов для отправки	Keine Dateien zum Senden
+Получатель требует PIN-код	Der Empfänger fragt nach einer PIN
+Получатель отклонил передачу	Der Empfänger hat die Übertragung abgelehnt
+Ошибка подготовки LocalSend (HTTP {})	LocalSend konnte die Übertragung nicht vorbereiten (HTTP {})
+Некорректный ответ: {}	Ungültige Antwort: {}
+Ошибка передачи {} (HTTP {})	{} konnte nicht gesendet werden (HTTP {})
+Не удалось подключиться к {}: {}	Es konnte keine Verbindung zu {} hergestellt werden: {}
+LocalSend: отпечаток сертификата получателя неверного вида	Der LocalSend-Peer hat einen fehlerhaften Zertifikat-Fingerabdruck gemeldet
+LocalSend: отпечаток сертификата получателя не совпадает	Fingerabdruck des LocalSend-Peer-Zertifikats stimmt nicht überein
+LocalSend: у получателя нет отпечатка сертификата	LocalSend-Peer hat keinen Zertifikat-Fingerabdruck
+LocalSend: сертификат не создан: {}	Generierung des TLS-Zertifikats fehlgeschlagen: {}
+LocalSend: настройка TLS клиента: {}	TLS-Client-Authentifizierungskonfiguration fehlgeschlagen: {}
+LocalSend: настройка TLS сервера: {}	TLS-Serverkonfiguration fehlgeschlagen: {}
+плагин: недопустимый id действия: {}	fehlerhafte Aktions-ID: {}
+плагин: недопустимый id: {}	fehlerhafte ID: {}
+плагин: недопустимое имя программы: {}	Ungültiger Programmname: {}
+программа не найдена	Anwendung nicht gefunden
+файл не найден	Datei nicht gefunden
+Проводник не отвечает	Die Shell antwortet nicht
+Не найден {} рядом с folderfox.exe	{} fehlt neben „folderfox.exe“.
+LOCALAPPDATA не задан	LOCALAPPDATA ist nicht festgelegt
+дисков NTFS не найдено	Keine NTFS-Laufwerke gefunden
+журнал NTFS сброшен, нужна новая постройка	USN-Journal zurückgesetzt oder umgebrochen
+помощник завершился с ошибкой	Helfer wurde mit Fehler beendet
+помощник не ответил вовремя	Zeitüberschreitung beim Helfer
+нет родительской папки	kein übergeordnetes Verzeichnis
+Неизвестный исходный путь элемента	Es ist nicht bekannt, woher dieser Artikel stammt
+Скопировано, но не удалось удалить исходный файл: {}	Kopiert, aber das Original konnte nicht gelöscht werden: {}
+Проверка копии: размер не совпадает	Kopierprüfung: Die Größe ist unterschiedlich
+Проверка копии: содержимое не совпадает	Kopierprüfung: Der Inhalt ist unterschiedlich
+Список блокирующих процессов постоянно меняется	Die Liste der blockierenden Prozesse ändert sich ständig
+Формат виртуальных файлов недоступен	Das virtuelle Dateiformat ist nicht verfügbar
+сохранённый пароль повреждён	beschädigte dpapi-Hex-Nutzlast
+в ярлыке нет команды запуска	leer Exec
+не найден терминал	kein Terminal
+{}: не найдено	{}: nicht gefunden
+не удалось занять буфер обмена	CLIPBOARD konnte nicht übernommen werden
+в этой системе негде хранить пароли	kein geheimer Speicher auf dieser Plattform
+не найдена папка настроек	kein Konfigurationsverzeichnis
+папка настроек недоступна	kein Konfigurationsordner
+не найдена папка данных	kein Datenverzeichnis
+нет папки данных	kein Datenordner
+не определён путь к программе	kein exe-Pfad
+цвет «{}» не в виде #RRGGBB	ungültige Hex-Farbe „{}“
+файл темы не разобран: {}	ungültiges Theme-JSON: {}
+файл темы больше {} байт	Die Designdatei überschreitet {} Bytes
+имя темы должно быть от 1 до 64 символов	Der Theme-Name muss 1..=64 Zeichen lang sein
+версия темы {} не поддерживается (нужна {})	nicht unterstütztes Theme schema_version {} (erwartet {})
+недопустимый код языка	fehlerhafter Code
+файл больше допустимого	Datei zu groß
+нет поля "name"	kein „Name“
+нет объекта "strings"	kein „Strings“-Objekt
+это не файл	keine Datei
+восстановление прервалось	Der Wiederherstellungsjob wurde unerwartet beendet
+хранилище паролей: чтение завершилось с кодом {}	Secret-Tool-Suche wurde mit {} beendet
+хранилище паролей недоступно для чтения: {}	Secret-Tool-Suche nicht verfügbar: {}
+хранилище паролей: запись завершилась с кодом {}	Secret-Tool-Store wurde mit {} beendet
+хранилище паролей недоступно: {}	Secret-Tool nicht verfügbar: {}
+хранилище паролей не ответило: {}	Secret-Tool-Warten fehlgeschlagen: {}
+хранилище паролей: запись не удалась: {}	Schreiben des Secret-Tools fehlgeschlagen: {}
+чтение MFT есть только в Windows	NTFS MFT ist nur unter Windows verfügbar
+недопустимый путь	fehlerhafter Pfad
+недопустимое имя файла	ungültiger Name
+не удалось выполнить	fehlgeschlagen
+не указана папка назначения	kein Ziel
+недоступно или не ответило вовремя	nicht verfügbar oder Zeitüberschreitung
+Нет доступа к буферу обмена (установите wl-clipboard или xclip)	Kein Zugriff auf die Zwischenablage (wl-clipboard oder xclip installieren)
+{} повторяется в пакете плагина	Duplikat {} im Paket
+нет папки для плагинов	kein Ordner für Plugins
+плагин не отвечает	keine Pipes
+в пакете нет plugin.json	kein Plugin.json im Paket
+такого плагина нет	kein solches Plugin
+плагин ещё не настроен	noch nicht eingerichtet
+пакет плагина слишком большой	Das Paket ist zu groß
+в пакете плагина слишком много файлов	zu viele Dateien im Paket
+лишний файл в пакете плагина: {}	unerwarteter Eintrag im Paket: {}
+это другой плагин: {}	unerwartetes Plugin: {}
+в пакете плагина нет {}	{} ist nicht im Paket
+модуль предпросмотра не запустился: {}	Vorschau-Worker konnte nicht gestartet werden: {}
+рядом с программой нет folderfox-preview-worker	folderfox-preview-worker-Binärdatei wurde nicht neben FolderFox gefunden
+модуль предпросмотра не ответил: {}	Handshake-Lesen fehlgeschlagen: {}
+модуль предпросмотра не принял запрос: {}	Handshake-Schreiben fehlgeschlagen: {}
+модуль предпросмотра другой версии ({})	Inkompatible Worker-Protokoll-Hauptversion {}
+версия модуля предпросмотра не совпадает ({} и {})	Vorschau-Worker-Version stimmt nicht überein: worker={}, host={}
+модуль предпросмотра закрылся при запуске	Vorschau-Worker vor HelloAck geschlossen
+модуль предпросмотра не ответил вовремя	Zeitüberschreitung beim Vorschau-Worker-Handshake
+модуль предпросмотра недоступен	Vorschau-Worker-Stdio nicht verfügbar
+непонятный ответ модуля предпросмотра: {}	unerwartete Handshake-Antwort: {}
+связь с модулем предпросмотра потеряна: {}	Worker-Lesen fehlgeschlagen: {}
+модуль предпросмотра не принял данные: {}	Worker-Schreibvorgang fehlgeschlagen: {}
+некуда записать отчёт	Kein Ordner zum Schreiben
+не найдена программа	kein Programm
+не найдена папка программы	kein Programmordner
+нет папки для временных подключений	kein Laufzeitverzeichnis
+это не подключение sshfs	kein SSHFS-Mount
+"mode" должно быть dark или light	„Modus“ muss dunkel oder hell sein
+недопустимый цвет {}	schlechte Farbe {}
+цвет должен быть строкой	Farbe ist keine Zeichenfolge
+загрузка больше допустимого размера	Der Download überschreitet die Größenbeschränkung
+{} повторяется в пакете	dupliziert {} im Paket
+открытый ключ неверен: {}	ungültiger öffentlicher Schlüssel: {}
+подпись неверного вида: {}	ungültige Signatur: {}
+нет папки программы	kein exe-Ordner
+это не AppImage (нет заголовка ELF)	kein AppImage (kein ELF-Header)
+подпись не совпадает: {}	Signatur stimmt nicht überein: {}
+подпись: {}	Signatur: {}
+подписано для «{}», нужно «{}»	signiert für „{}“, erwartet „{}“
+v{} не новее v{}	v{} ist nicht neuer als v{}
+{}: файл слишком большой	{} ist zu groß
+в пакете нет {}	{} fehlt im Paket
+файл больше {} МБ	Datei überschreitet {} MB-Grenze
+это не обычный файл	keine normale Datei
+пустое изображение	leeres Bild
+изображение слишком большое	Bild zu groß
+данные изображения обрываются	Pixelpuffer abgeschnitten
+нет открытого окна FolderFox	kein aktives FolderFox-Fenster
+неизвестная команда «{}»	unbekannter Befehl „{}“
+git не найден: {}	Git nicht gefunden: {}
+Неизвестный формат: {}	Unbekanntes Format: {}
+Не удалось открыть изображение: {}	Das Bild konnte nicht geöffnet werden: {}
+Не удалось сохранить изображение: {}	Das Bild konnte nicht gespeichert werden: {}
+SFTP: ключ сервера {} изменился (known_hosts, строка {}); отпечаток {}. Подключение отклонено: возможна подмена сервера. Если ключ сменили намеренно, удалите старую строку из known_hosts	SFTP: Der Hostschlüssel von {} hat sich geändert (known_hosts, Zeile {}); Fingerabdruck {}. Die Verbindung wurde abgelehnt: Möglicherweise gibt sich jemand als Server aus. Wenn der Schlüssel absichtlich geändert wurde, löschen Sie die alte Zeile aus known_hosts
+модель слишком большая: {} байт	3D-Modellgröße {} überschreitet Worker-Grenze
+файл слишком большой: {} байт	Dateigröße {} überschreitet Worker-Grenze
+формат 3D «{}» не поддерживается	nicht unterstützte 3D-Erweiterung „{}“
+# Formats: the decimal sign, then date and time as in strftime.
+,	.
+%d.%m.%Y %H:%M	%Y-%m-%d %H:%M
+Получить	Abrufen
+Подтянуть	Pull
+Отправить коммиты	Push
+Отложить	Stash
+Вернуть отложенное	Stash-Pop
+Слить	Zusammenführen
+Отложено: {}	Versteckt: {}
+{} (индексировано)	{} (bereitgestellt)
+Цвета Carbon и контраст WCAG AA	Carbonfarben und WCAG AA-Kontrast
+Состояния кнопок	Schaltflächenzustände
+Обычная	Primär
+Без фона	Ghost
+Опасная	Gefahr
+Недоступная	Deaktiviert
+Не удалось вставить: {}	konnte nicht eingefügt werden: {}
+Аккаунт «{}» и сохранённый пароль будут удалены. Файлы в облаке останутся.	Das Konto „{}“ und sein gespeichertes Passwort werden gelöscht. Die Dateien bleiben in der Cloud.
+Отключить облако?	Verbindung zur Cloud trennen?
+Ссылки и особые файлы не перенесены: {}. Первый: {}	Links und spezielle Dateien wurden nicht übertragen: {}. Der erste: {}
+Настройки не сохранены: {}	Die Einstellungen werden nicht gespeichert: {}
+Рядом с плагином нет файла подписи (.minisig). Без неё плагин не ставится.	Neben dem Plugin befindet sich keine Signaturdatei (.minisig). Ohne eines wird ein Plugin nicht installiert.
+Подпись плагина не подходит, он не установлен: {}	Die Signatur des Plugins ist ungültig, daher wurde es nicht installiert: {}
+Файлы плагина изменены или не подписаны. Установите его заново.	Die Dateien des Plugins wurden geändert oder sind nicht signiert. Installieren Sie es erneut.
+Файлы плагина изменены или не подписаны, поэтому он не запускается.	Die Dateien des Plugins wurden geändert oder sind nicht signiert, daher wird es nicht gestartet.
+Установить заново	Neu installieren
+Плагины — отдельные программы с дополнительными возможностями. Они ставятся только по вашему нажатию, запускаются, когда нужны, и удаляются целиком. Ставятся только плагины с подписью FolderFox, и подпись проверяется перед каждым запуском.	Plugins sind separate Programme, die Funktionen hinzufügen. Sie werden nur installiert, wenn Sie darauf klicken, bei Bedarf gestartet und vollständig entfernt. Es werden nur von FolderFox signierte Plugins installiert und die Signatur wird vor jedem Start überprüft.
+Контрольная сумма не совпала, файл удалён	Die Prüfsumme stimmt nicht überein, die Datei wurde gelöscht
+Программа занята, закройте FolderFox и повторите: {}	Das Programm wird verwendet, schließen Sie FolderFox und versuchen Sie es erneut: {}
+Файл загружен не полностью	Die Datei wurde nicht vollständig heruntergeladen
+Сервер не отвечает	Der Server antwortet nicht
+ffmpeg не найден — аудио и видео конвертироваться не будут. Его можно получить на странице «Программы» или указать путь.	ffmpeg wurde nicht gefunden, Audio und Video werden nicht konvertiert. Rufen Sie es auf der Seite „Programme“ auf oder geben Sie den Pfad ein.
+видео играет прямо в предпросмотре; нужен mpv (libmpv), его можно получить на странице «Программы»	Video wird direkt in der Vorschau abgespielt; benötigt mpv (libmpv), lade es auf der Seite „Programme“ herunter
+Нужен mpv (libmpv) — см. Настройки → Программы	mpv (libmpv) wird benötigt – siehe Einstellungen → Programme
+отчёт о проблеме	Problembericht
+скачать ffmpeg, mpv и другие	Laden Sie ffmpeg, mpv und andere herunter
+программы, которые скачивает загрузчик	Programme, die der Downloader lädt
+Скачать ffmpeg, mpv, fzf	Laden Sie ffmpeg, mpv, fzf herunter
+внешние программы	externe Programme
+видеоплеер	Videoplayer
+конвертация через ffmpeg	Konvertierung mit ffmpeg
+загрузчик	Downloader
+Готовить меню заранее	Bereiten Sie das Menü vor
+Программы для типа файла и их значки узнаются, пока указатель стоит на файле, и меню открывается сразу.	Die Programme für den Dateityp und ihre Symbole werden nachgeschlagen, während der Zeiger auf einer Datei ruht, sodass das Menü sofort geöffnet wird.
+{} скачан и готов к работе	{} wurde heruntergeladen und ist bereit
+скачивается…	wird heruntergeladen…
+скачан, {}	heruntergeladen, {}
+{} удалён	{} wurde entfernt
+Скачать, {}	Herunterladen, {}
+Открыть сайт	Öffnen Sie die Site
+Скачать всё недостающее, {}	Alles herunterladen, was fehlt, {}
+Скачиваются официальные сборки с GitHub в папку FolderFox, без прав администратора. Версия и контрольная сумма каждой записаны в самой программе: подменённый файл не установится. Ход виден в списке операций.	Offizielle Builds werden ohne Administratorrechte von GitHub in den FolderFox-Ordner heruntergeladen. Die Version und die Prüfsumme werden jeweils im Programm selbst geschrieben: Eine ersetzte Datei wird nicht installiert. Der Fortschritt steht in der Liste der Vorgänge.
+Пакеты системы	Systempakete
+Остальное ставится из пакетов вашей системы. Выполните в терминале:	Der Rest stammt aus den Paketen Ihres Systems. In einem Terminal ausführen:
+Программы загрузчика	Programme des Downloaders
+yt-dlp, gallery-dl и Deno плагин «Загрузчик» скачивает сам, когда они впервые нужны. Новые версии первых двух он ищет раз в два дня. Можно сделать это сейчас.	Das Downloader-Plugin ruft yt-dlp, gallery-dl und Deno ab, wenn sie zum ersten Mal benötigt werden. Alle zwei Tage wird nach neuen Versionen der ersten beiden gesucht. Sie können es jetzt tun.
+файл из архива слишком большой	Eine Datei des Archivs ist zu groß
+нет папки для программ	kein Ordner für Programme
+в архиве нет {}	{} ist nicht im Archiv
+подписано как {} {}	signiert als {} {}
+подписано для «{}»	signiert für „{}“
+Плагин занят, закройте браузер и повторите: {}	Das Plugin wird verwendet, schließen Sie den Browser und versuchen Sie es erneut: {}
+Список отложенного изменился, повторите	Die Stash-Liste hat sich geändert. Versuchen Sie es erneut
+Конфликта в этом файле уже нет	Diese Datei steht nicht mehr im Konflikt
+Файл не в UTF-8: выберите одну из версий целиком	Die Datei ist nicht UTF-8: Nehmen Sie eine der Versionen als Ganzes
+Файл изменился, откройте его заново	Die Datei wurde geändert, öffnen Sie sie erneut
+Новый сервер. Подключиться?	Neuer Server. Verbinden?
+Имя пользователя для {}	Benutzername für {}
+{} принимает здесь токен доступа, а не пароль от сайта.	{} benötigt hier ein Zugriffstoken, nicht das Passwort der Website.
+Пароль или токен для {}	Passwort oder Token für {}
+Пароль ключа SSH	SSH-Schlüsselpassphrase
+Git спрашивает	Git fragt
+Подключиться	Verbinden
+Продолжить	Weiter
+Сверьте отпечаток с тем, что указан на сайте сервера.	Vergleichen Sie den Fingerabdruck mit dem auf der Website des Servers.
+Спрашивать пароль для приватных репозиториев	Fordern Sie das Passwort privater Repositories an
+Имя, пароль или токен, пароль ключа SSH и доверие новому серверу. FolderFox ответы не сохраняет.	Name, Passwort oder Token, SSH-Schlüsselpassphrase und Vertrauen in einen neuen Server. FolderFox speichert die Antworten nicht.
+Изменений слишком много: показано только начало.	Zu viele Änderungen: Es wird nur der Anfang angezeigt.
+Коммит {}	Commit {}
+Фрагмент снят с индекса	Hunk nicht bereitgestellt
+Фрагмент добавлен в индекс	Hunk bereitgestellt
+Убрать фрагмент из индекса	Hunk nicht bereitstellen
+Фрагмент в индекс	Hunk bereitstellen
+Рядом	Seite an Seite
+Найти в истории…	Durchsuchen Sie den Verlauf…
+Имя ветки или тега…	Name eines Zweigs oder Tags…
+Введите имя без пробелов.	Geben Sie einen Namen ohne Leerzeichen ein.
+Сохраняю {}…	Speichern {}…
+Конфликт разрешён: {}	Konflikt gelöst: {}
+Подтвердить	Bestätigen
+Слияние не закончено	Die Zusammenführung ist nicht abgeschlossen
+Перенос коммитов (rebase) не закончен	Der Rebase ist noch nicht abgeschlossen
+Перенос коммита не закончен	Cherry-Pick ist nicht abgeschlossen
+Отмена коммита не закончена	Die Wiederherstellung ist noch nicht abgeschlossen
+Есть конфликты	Es gibt Konflikte
+Разобрать	Auflösen
+Взять текущую	Nehmen Sie den aktuellen Stand
+Весь файл из текущей ветки	Die gesamte Datei des aktuellen Zweigs
+Взять входящую	Eingehende Daten entgegennehmen
+Весь файл с другой стороны	Die gesamte Datei der anderen Seite
+Закончить	Fertig stellen
+Заканчиваю…	Fertig stellen…
+Прервать	Abbrechen
+Прервать и вернуть всё, как было до начала?	Abbrechen und alles wieder so machen, wie es vorher war?
+Прерываю…	Abbruch…
+Конфликтов не осталось, можно закончить.	Keine Konflikte mehr, es kann abgeschlossen werden.
+Сообщение	Nachricht
+Все ветки	Alle Zweige
+История файла {}	Verlauf von {}
+Вся история	Gesamter Verlauf
+Копировать хеш	Hash kopieren
+Отменить коммит	Zurücksetzen
+Новый коммит, который убирает эти изменения (git revert)	Ein neues Commit, das diese Änderungen rückgängig macht (git revert)
+Перенести в текущую ветку	Cherry-Pick
+Создать тег	Tag erstellen
+ещё не в коммите	noch nicht festgeschrieben
+Авторы строк: {}	Zeilenautoren: {}
+История файла	Dateiverlauf
+Показать	Anzeigen
+Вернуть изменения и оставить запись (git stash apply)	Bringen Sie die Änderungen zurück und behalten Sie den Eintrag bei (git stash apply)
+Вернуть изменения и убрать запись (git stash pop)	Bringen Sie die Änderungen zurück und entfernen Sie den Eintrag (git stash pop)
+Удалить отложенное «{}»? Вернуть его будет нельзя.	Den Stash „{}“ löschen? Er kann nicht wiederhergestellt werden.
+Ничего не отложено	Kein Stash vorhanden
+Показать коммит	Commit anzeigen
+Удалить тег «{}» на этом компьютере?	Tag „{}“ auf diesem Computer löschen?
+Тегов нет	Keine Tags
+без ветки	kein Zweig
+Удалить рабочую копию {}? Папку с несохранёнными изменениями Git не удалит.	Den Arbeitsbaum {} entfernen? Git entfernt keinen Ordner mit nicht gespeicherten Änderungen.
+Создать рабочую копию	Arbeitsbaum erstellen
+Папка рядом с репозиторием, в которой открыта другая ветка	Ein Ordner neben dem Repository mit einem weiteren geöffneten Zweig
+Сохранить и отметить решённым	Speichern und als gelöst markieren
+Отложенное	Stashes
+Теги	Tags
+Рабочие копии	Worktrees
+Авторы строк	Zeilenautoren
+Исправить последний	Letzten Commit amendieren
+Заменить последний коммит вместо нового (git commit --amend)	Ersetzen Sie den letzten Commit, anstatt einen neuen zu erstellen (git commit --amend)
+Последний коммит уже отправлен: после исправления обычная отправка не пройдёт.	Der letzte Commit wurde bereits gepusht: Nach der Änderung wird ein einfacher Push abgelehnt.
+История файла в Git	Dateiverlauf in Git
+Вернуть изменения	Pop
+Это не обычный файл репозитория	Keine reguläre Datei des Repositorys
+Отменить несохранённые в Git изменения файла {}?	Die nicht festgeschriebenen Änderungen von {} verwerfen?
+Дождитесь, пока закончится текущая операция.	Warten Sie, bis der aktuelle Vorgang abgeschlossen ist.
+Весь файл из ветки, на которую переносятся коммиты	Die gesamte Datei des Zweigs, in den die Commits verschoben werden
+Весь файл из переносимого коммита	Die gesamte Datei des Commits, die verschoben wird
+Этот вопрос мог прислать сервер. Не вводите здесь пароль ключа SSH и пароли от других сайтов.	Möglicherweise hat der Server diese Frage gesendet. Geben Sie hier nicht die Passphrase eines SSH-Schlüssels oder Passwörter anderer Websites ein.
+Загрузка обновления: {} из {}	Das Update wird heruntergeladen: {} von {}
+Сначала дождитесь конца файловых операций	Warten Sie zunächst, bis die Dateivorgänge abgeschlossen sind
+Перезапустить и обновить до v{}	Neu starten und auf v{} aktualisieren
+Перезапустить и обновить	Neu starten und aktualisieren
+Скачать v{}	v{} herunterladen
+Обновление v{} готово	Update v{} ist bereit
+Доступна v{}	v{} ist verfügbar
+Открыть страницу загрузки	Öffnen Sie die Download-Seite
+Меньше всего места для фотографий. Прозрачности нет.	Kleinste Größe für Fotos. Keine Transparenz.
+Без потерь: файл больше, прозрачность сохраняется.	Verlustfrei: eine größere Datei, die Transparenz bleibt erhalten.
+Без сжатия: файл большой.	Nicht komprimiert: eine große Datei.
+Значок: не больше 256 точек по длинной стороне.	Ein Symbol: höchstens 256 Pixel auf der längeren Seite.
+Почти без потерь (95)	Nahezu verlustfrei (95)
+Хорошее (85)	Gut (85)
+Среднее (75)	Mittel (75)
+Компактное (60)	Kompakt (60)
+Длинная сторона	Längere Seite
+Повернуть	Drehen
+Вправо на 90°	Um 90° nach rechts
+Влево на 90°	Um 90° nach links
+Цветное	In Farbe
+Чёрно-белое	Schwarzweiß
+Белый	Weiß
+Чёрный	Schwarz
+Сохранить дату, камеру и место съёмки (EXIF)	Datum, Kamera und Ort der Aufnahme speichern (EXIF)
+Неверный размер пакета в выпуске: {}	falsche Paketgröße in der Version: {}
+Пакет не прошёл проверку подписи: {}	Verifizierung fehlgeschlagen: {}
+Пакет обновления повреждён: {}	fehlerhaftes Paket: {}
+Не удалось подготовить обновление рядом с программой: {}	kann neben der Installation keine Aktualisierung durchführen: {}
+Терминал открывается только в папках на этом компьютере	Ein Terminal wird nur in Ordnern auf diesem Computer geöffnet
+Меньше JPEG, прозрачность сохраняется. Открывается почти везде.	Kleiner als JPEG, die Transparenz bleibt erhalten. Öffnet fast überall.
+Намного меньше JPEG, прозрачность сохраняется. Сохраняется дольше.	Viel kleiner als JPEG, die Transparenz bleibt erhalten. Das Speichern dauert länger.
+Меньше JPEG, прозрачность сохраняется. Открывают не все программы.	Kleiner als JPEG, die Transparenz bleibt erhalten. Nicht jedes Programm öffnet es.
+Без потерь. Для сжатия с потерями установите ffmpeg: Настройки → Конвертация.	Verlustfrei. Für verlustbehaftete Komprimierung installieren Sie ffmpeg: Einstellungen → Konvertierung.
+Без потерь	Verlustfrei
+WebP не бывает больше 16383 точек по стороне	WebP darf nicht größer als 16383 Pixel pro Seite sein
+файл повреждён или не поддерживается	Die Datei ist beschädigt oder wird nicht unterstützt
+libwebp не записал файл	libwebp hat die Datei nicht geschrieben
+пауза	pausiert
+Загрузок: {}	Downloads: {}
+Загрузка началась	Download gestartet
+Начато загрузок: {}	Downloads gestartet: {}
+Загрузка завершена	Download abgeschlossen
+Завершено загрузок: {}	Downloads abgeschlossen: {}
+Загрузка не удалась	Download fehlgeschlagen
+Не удалось загрузок: {}	Downloads fehlgeschlagen: {}
+Ход загрузок в строке состояния	Downloads in der Statusleiste
+Имя, процент и скорость загрузок плагинов; в Windows ещё и полоса на кнопке панели задач. Нажатие открывает список.	Name, Prozentsatz und Geschwindigkeit der Downloads von Plugins; unter Windows auch eine Leiste auf der Taskleistenschaltfläche. Ein Klick öffnet die Liste.
+Уведомления о загрузках	Meldungen zu Downloads
+Когда загрузка началась, завершилась или не удалась. Если окно FolderFox не активно, уведомление покажет система.	Wenn ein Download beginnt, endet oder fehlschlägt. Während das FolderFox-Fenster nicht aktiv ist, zeigt das System die Meldung an.
+Вкладка «Загрузки»	Downloads-Tab
+Все загрузки плагинов с ходом, скоростью и историей. Выключена: история не пополняется.	Alle Downloads der Plugins mit Fortschritt, Geschwindigkeit und Verlauf. Wenn diese Option deaktiviert ist, wird der Verlauf nicht erweitert.
+Файла там больше нет	Die Datei ist nicht mehr vorhanden
+Папки больше нет	Der Ordner ist weg
+Новая ссылка на тот же файл	Neuer Link zur gleichen Datei
+Это не ссылка	Dies ist kein Link
+Все загрузки	Alle
+Идут	Läuft
+Готовые	Fertig
+Неудачные	Fehler
+Приостановить все	Alles anhalten
+Продолжить все	Alles fortsetzen
+Файлы останутся на месте	Die Dateien bleiben dort, wo sie sind
+Скачать по ссылке	Per Link herunterladen
+Считаю SHA-256…	SHA-256 wird berechnet…
+SHA-256 совпадает с буфером обмена: {}	SHA-256 stimmt mit der Zwischenablage überein: {}
+SHA-256 НЕ совпадает с буфером обмена: {}	SHA-256 stimmt NICHT mit der Zwischenablage überein: {}
+Приостановить	Pause
+Отменить загрузку	Brechen Sie den Download ab
+Попробовать ещё раз	Versuchen Sie es erneut
+Вставить новую ссылку и продолжить с того же места	Fügen Sie einen neuen Link ein und fahren Sie an derselben Stelle fort
+Скопировать ссылку	Kopieren Sie den Link
+Посчитать SHA-256	SHA-256 berechnen
+Скачать ещё раз	Erneut herunterladen
+Убрать из списка	Aus der Liste entfernen
+соединений: {}	Verbindungen: {}
+в очереди загрузок	in der Warteschlange
+файл удалён или перемещён	Die Datei wurde gelöscht oder verschoben
+Здесь пусто	Hier ist nichts
+Загрузок пока нет. Скачайте что-нибудь по ссылке или из браузера.	Noch keine Downloads. Laden Sie etwas über einen Link oder über den Browser herunter.
+Загрузок пока нет. Установите загрузчик: Настройки → Плагины.	Noch keine Downloads. Installieren Sie den Downloader: Einstellungen → Plugins.
+Показать ещё: {}	Mehr anzeigen: {}
+Открыть вкладку «Загрузки»	Downloads-Tab öffnen
+Загрузки  {}	Downloads {}
+{}/с	{}/s
+Плагин обновлён: {}	Plugin aktualisiert: {}
+Не удалось получить список плагинов: {}	Die Liste der Plugins konnte nicht abgerufen werden: {}
+Для этой версии FolderFox нет подходящей версии плагина. Обновите FolderFox.	Für diese Version von FolderFox gibt es keine Version des Plugins. FolderFox aktualisieren.
+Эта версия плагина небезопасна и отозвана. Установите новую.	Diese Version des Plugins ist unsicher und wurde zurückgezogen. Installieren Sie ein neues.
+Обновить до {}	Update auf {}
+В этой версии плагина нашлась уязвимость, она не запускается. Обновите плагин.	In dieser Version des Plugins wurde eine Sicherheitslücke gefunden, sodass es nicht startet. Aktualisieren Sie das Plugin.
+Плагину нужна FolderFox {} или новее.	Das Plugin benötigt FolderFox {} oder neuer.
+Список версий плагинов получен	Die Liste der Plugin-Versionen ist aktuell
+Обновлять плагины сами	Plugins selbst aktualisieren
+Плагины выходят чаще, чем FolderFox. Раз в день FolderFox смотрит, есть ли их новые версии, и ставит, когда плагин ничем не занят. Подпись проверяется у каждой версии.	Plugins kommen häufiger heraus als FolderFox. Einmal am Tag sucht FolderFox nach neuen Versionen und installiert sie, wenn das Plugin inaktiv ist. Die Signatur jeder Version wird überprüft.
+Список плагинов старее уже полученного ({} < {})	Die Liste der Plugins ist älter als die bereits vorhandene ({} < {})
+Подпись сделана для другого файла: {}	Die Signatur wurde für eine andere Datei erstellt: {}
+чтение	lesen
+запись копии	Die Kopie wird geschrieben
+замена (прежний файл сохранён)	Ersetzen (alte Datei bleibt erhalten)
+сохранение под своим именем	Unter seinem Namen speichern
+неполная копия осталась:	Es bleibt eine Teilkopie übrig:
+Оффлайн (кэш от {}): показано {} из {} — сетевая папка недоступна	Offline (zwischengespeichert {}): {} von {} angezeigt – Netzwerkfreigabe nicht verfügbar
+Оффлайн (кэш от {}, полнота неизвестна) — сетевая папка недоступна	Offline (zwischengespeichert {}, möglicherweise unvollständig) – Netzwerkfreigabe nicht verfügbar
+Сокращать длинные имена посередине	Lange Namen in der Mitte kürzen
+«План…ездки.md» вместо «План поездк…»: видны конец имени и расширение.	„Trip pl…an.md“ statt „Trip pla…“: Das Ende des Namens und die Erweiterung bleiben sichtbar.
+Нет совпадений с фильтром	Nichts entspricht dem Filter
+Сбросить фильтр	Setzen Sie den Filter zurück
+Создать папку	Erstellen Sie einen Ordner
+Корзина пуста	Der Papierkorb ist leer
+Папка пуста	Der Ordner ist leer
+Здесь только скрытые файлы	Hier sind nur versteckte Dateien
+Показать скрытые	Versteckte Dateien anzeigen
+Подсказки в пустом списке	Hinweise in einer leeren Liste
+Почему список пуст и что сделать: создать папку, сбросить фильтр, показать скрытые, повторить.	Warum die Liste leer ist und was zu tun ist: Ordner erstellen, Filter zurücksetzen, versteckte Dateien anzeigen, erneut versuchen.
+{} — копировать в «{}»	{} – kopieren nach „{}“
+{} · новее	{} · neuer
+Отменить операцию	Brechen Sie den Vorgang ab
+Применить к остальным конфликтам	Auf die anderen Konflikte anwenden
+«{}» уже есть	„{}“ existiert bereits
+Не удалось создать папку для {}	Der Ordner für {} konnte nicht erstellt werden
+Не удалось вернуть {}: {}	{} konnte nicht wiederhergestellt werden: {}
+{}. Сейчас он в {}	{}. Es ist jetzt in {}
+«{}» не читается после копирования: источник удаляется не дальше этого места	„{}“ kann nach dem Kopieren nicht mehr gelesen werden: Die Quelle wird nicht weiter gelöscht
+отменено: «{}» скопировано полностью, из источника удалена часть	abgebrochen: „{}“ wird vollständig kopiert, ein Teil der Quelle wird gelöscht
+Скопировано в «{}», но в источнике осталось объектов: {} (изменены, новые или не удаляются)	Nach „{}“ kopiert, aber {} Elemente der Quelle blieben erhalten (geändert, neu oder nicht löschbar)
+  ·  фильтр «{}», Esc — сбросить	  · Filter „{}“, Esc zum Löschen
+%d.%m.%Y %H:%M:%S	%Y-%m-%d %H:%M:%S
+Git в строке состояния	Git in der Statusleiste
+{} пикс.	{} px
+{} → {} · проверка копии · {} из {}{}	{} → {} · Kopie wird geprüft · {} von {}{}
+{} → {}: ждёт решения о конфликте	{} → {}: Warten auf eine Konfliktentscheidung
+{} → {}: отменено, сделано {} из {}	{} → {}: abgebrochen, {} von {} erledigt
+{}% от «{}»	{} % von „{}“
+«Оставить оба» назовёт копию «{}»	„Beide behalten“ nennt die Kopie „{}“
+Автомасштаб интерфейса	Automatische Schnittstellenskalierung
+Автомасштаб интерфейса: {}%	Automatische Schnittstellenskalierung: {}%
+В папке «{}»	Im Ordner „{}“
+Вернуть прежний набор	Bringt den vorherigen Satz zurück
+Время изменения отличается меньше чем на секунду	Die Änderungszeiten unterscheiden sich um weniger als eine Sekunde
+Из папки «{}»	Aus Ordner „{}“
+Ничего не изменится.	Es ändert sich nichts.
+Обновить состояние	Status aktualisieren
+Поиск в «{}»	Suche in „{}“
+Появится: {}	Erscheint: {}
+Размер значков	Symbolgröße
+Размер значков: Ctrl+колесо мыши, клик — обычный. Масштаб интерфейса — Ctrl+= / Ctrl+-	Symbolgröße: Strg+Mausrad, klicken für Normal. Schnittstellenskalierung: Strg+= / Strg+-
+Репозиторий:	Repository:
+Сейчас: {}	Jetzt: {}
+Скроется: {}	Versteckt: {}
+Скрытое остаётся доступным: горячие клавиши и Палитра команд (Ctrl+K) работают, каждый модуль можно вернуть переключателем ниже.	Versteckte Dinge bleiben erreichbar: Verknüpfungen und die Befehlspalette (Strg+K) funktionieren, und jedes Modul kann unten wieder aktiviert werden.
+Удалить навсегда…	Endgültig löschen…
+Файл в папке назначения новее: «Заменить» удалит более свежую версию	Die Datei im Ziel ist neuer: „Ersetzen“ löscht die neuere Version
+Фильтр этой папки  Ctrl+F	Diesen Ordner filtern  Strg+F
+анализ диска	Festplattennutzung
+боковая панель	Seitenleiste
+быстрый просмотр	Quick Look
+время неизвестно	Zeit unbekannt
+загрузки	Downloads
+закрепить в Пуске	an Start anheften
+запуск от администратора	als Administrator ausführen
+инструменты внизу боковой панели	Tools unten in der Seitenleiste
+карточки при наведении	Hoverkarten
+кнопка файловых операций	Schaltfläche für Dateioperationen
+колонки свойств	Eigenschaftsspalten
+конвертация	Konvertierung
+корзина в боковой панели	Papierkorb in der Seitenleiste
+лента по датам	Zeitleiste
+метки	Tags
+нет сведений	keine Daten
+новые файлы по шаблону	Neue Dateien aus Vorlagen
+облака	Clouds
+открыть расположение	Dateispeicherort öffnen
+открыть с помощью	öffnen mit
+панель команд	Befehlsleiste
+поиск дубликатов	Duplikat-Finder
+полка	Regal
+сортировщик	Organizer
+строка состояния	Statusleiste
+терминал	Terminal
+тест скорости	Geschwindigkeitstest
+цель F5/F6	F5/F6-Ziel
+● источник	● Quelle
+проверка копии и удаление источника…	überprüft die Kopie und löscht die Quelle…
+Не удалось вернуть прежнее имя, файл сохранён как {}	Der alte Name konnte nicht wiederhergestellt werden, die Datei wird als {} beibehalten
+остались временные имена:	Es bleiben temporäre Namen übrig:
+Не открыто {} из {}. {}: {}	Nicht geöffnet: {} von {}. {}: {}
+xdg-open завершился с кодом {}	xdg-open wurde mit Code {} beendet
+Некорректное имя пользователя	Ungültiger Benutzername
+Запрещено безвозвратное удаление системного каталога: {}	Das dauerhafte Löschen eines Systemverzeichnisses ist verboten: {}
+Некорректное имя сервера или пользователя	Ungültiger Server- oder Benutzername
+Некорректное имя точки монтирования	Ungültiger Mountpunktname
+Эта версия плагина отозвана; обновите плагин	Diese Plugin-Version wurde widerrufen; Bitte aktualisieren Sie das Plugin
+слишком сложная сцена glTF	glTF-Szene ist zu komplex
+Некорректные управляющие символы в запросе	Ungültige Steuerzeichen in der Anfrage
+Буфер обмена пуст	Zwischenablage ist leer
+В буфере нет файла, изображения или текста	Die Zwischenablage enthält keine Datei, kein Bild oder Text
+Не удалось прочитать буфер обмена	Zwischenablage konnte nicht gelesen werden
+Размер файла изменился во время передачи	Dateigröße hat sich während der Übertragung geändert
+«{}» изменился во время переноса: исходник сохранён	„{}“ wurde während des Verschiebens geändert: Original beibehalten
+целевой файл изменился во время копирования	Zieldatei wurde beim Kopieren geändert
+«{}»: размер исходника неизвестен, исходник сохранён	„{}“: Quellgröße unbekannt, Original beibehalten
+«{}»: получено {} байт вместо {}, исходник сохранён	„{}“: {} Bytes statt {} empfangen, Original beibehalten
+Слишком длинная строка ответа	HTTP-Statuszeile zu lang
+Слишком длинный заголовок ответа	HTTP-Antwortheader zu lang
+Слишком много заголовков ответа	Zu viele HTTP-Antwortheader
+Копии отправлены в корзину ({}); изменённые или новые элементы сохранены	Kopien in den Papierkorb verschoben ({}); geänderte oder neue Artikel wurden beibehalten
+не удалось запустить потоки распаковки	konnte keine Extraktions-Worker-Threads erzeugen
+Очередь отмены недоступна	Die Rückgängig-Warteschlange ist nicht verfügbar
+По размеру и дате отличий на этом уровне нет (вложенные папки и содержимое не проверялись)	Keine Größen- oder Datumsunterschiede auf dieser Ebene (Unterordner und Dateiinhalte wurden nicht überprüft)
+Слева: {}, справа: {}, отличаются: {}. Выделено для копирования (F5)	Nur links: {}, nur rechts: {}, abweichend: {}. Zum Kopieren ausgewählt (F5)
+Только различия	Nur Unterschiede
+Показано {} из {}	Zeigt {} von {} an
+Повторить сканирование	Wiederholen Sie den Scan
+Ошибка чтения левой папки: {}	Linker Ordner konnte nicht gelesen werden: {}
+Ошибка чтения правой папки: {}	Rechter Ordner konnte nicht gelesen werden: {}
+Пропущено элементов с ошибками чтения: {}	Unlesbare Elemente übersprungen: {}
+Не удалось прочитать при проверке SHA-256: {}	Fehler beim Lesen während der SHA-256-Prüfung: {}
+Нет элементов для отображения	Keine Elemente zum Anzeigen
+Следующая область	Nächste Region
+Предыдущая область	Vorherige Region
+Удалить сочетание	Verknüpfung entfernen
+Добавить сочетание	Verknüpfung hinzufügen
+Уже активен	Bereits aktiv
+Файлы и папки с атрибутом Windows «Скрытый» (и с точкой в начале имени, если они скрыты).	Dateien und Ordner mit dem Windows-Attribut „Ausgeblendet“.
+Файлы и папки, имя которых начинается с точки (например, .gitignore, .env).	Dateien und Ordner, deren Namen mit einem Punkt beginnen (z. B. .gitignore, .env).
+Пауза	Pause
+Открыть в новой вкладке	In neuem Tab öffnen
+Дублировать вкладку	Tab duplizieren
+Закрыть другие вкладки	Andere Tabs schließen
+Закрыть вкладки справа	Tabs rechts schließen
+Поменять панели местами	Fenster austauschen
+Открыть эту папку в другой панели	Öffnen Sie diesen Ordner in einem anderen Bereich
+Открыть в другой панели	In anderem Bereich öffnen
+Инвертировать выделение	Auswahl umkehren
+Выделить с тем же расширением	Wählen Sie dieselbe Erweiterung
+Копировать имена	Namen kopieren
+Имя скопировано	Name kopiert
+Имена скопированы	Namen kopiert
+Предыдущий откат обновления завершился не полностью; разберите оставшиеся файлы .bak перед новым обновлением	vorheriges Update-Rollback war unvollständig; Lösen Sie verbleibende .bak-Dateien auf, bevor Sie erneut aktualisieren
+файл изменился сразу после сохранения	Datei wurde direkt nach dem Speichern geändert
+Удалить правило	Regel löschen
+Удалить ветку	Zweig löschen
+Убрать с полки	Aus Regal entfernen
+Откройте две разные папки в двухпанельном режиме для сравнения	Öffnen Sie zum Vergleichen zwei verschiedene Ordner im Dual-Pane-Modus
+Палитра команд ({})	Befehlspalette ({})
+Терракотовый	Terrakotta
+Убрать из индекса	Nicht bereitstellen
+Откатить изменения	Änderungen verwerfen
+Добавить в индекс	Bereitstellen
+Отправлено на {}	Gesendet an {}
+Коммит создан	Commit erstellt
+Для этой папки пока нет правил	Für diesen Ordner gibt es noch keine Regeln
+Этот компьютер	Dieser PC
+
+# v0.5.1
+Открыть внешнюю ссылку?	Externen Link öffnen?
+Эта ссылка не является веб-страницей (http/https). Открывайте её только если доверяете файлу:	Dieser Link ist keine Webseite (http/https). Öffnen Sie es nur, wenn Sie der Datei vertrauen:
+Сравнение файлов	Dateien vergleichen
+Сравнить файлы	Dateien vergleichen
+не является файлом	ist keine Datei
+Сравниваю…	Vergleichen…
+Идентичны	Identisch
+Различаются	Unterschiedlich
+Загрузка и сравнение файлов…	Dateien laden und vergleichen…
+Шторка	Teilen
+Разница	Diff
+(показаны первые 4000 строк)	(zeigt die ersten 4.000 Zeilen)
+Только отличия	Nur Unterschiede
+Бинарные файлы полностью идентичны (SHA-256 совпадает)	Binärdateien sind identisch (SHA-256 stimmt überein)
+Бинарные файлы различаются	Binärdateien unterscheiden sich
+Выберите 2 файла в панели или по одному файлу в обеих панелях	Wählen Sie 2 Dateien in einem Bereich oder eine Datei in jedem Bereich aus
+Поиск по вкладкам	Suchregisterkarten
+Закрепить / открепить вкладку	Tab anheften/lösen
+Переименовать вкладку	Registerkarte „Umbenennen“.
+Переименовать вкладку…	Registerkarte umbenennen…
+Закрепить вкладку	Registerkarte „Anheften“.
+Открепить вкладку	Tab lösen
+Оставьте пустым для имени папки	Leer lassen, um den Ordnernamen zu verwenden
+Поиск по открытым и закрытым вкладкам…	Offene und kürzlich geschlossene Tabs durchsuchen …
+Недавно закрытые	Kürzlich geschlossen
+Переименование	Umbenennen
+Автоочистка запрещённых символов при переименовании	Ungültige Zeichen beim Umbenennen automatisch bereinigen
+: → « - », /\| → «-», " → «'», *?<> удаляются. Пробелы и точки в конце убираются.	: → „-“, /\| → „-“, „ → „‘“, *?<> entfernt. Nachgestellte Leerzeichen und Punkte werden abgeschnitten.
+невозможно перезаписать символическую ссылку: {}	kann den Symlink nicht überschreiben: {}
+Недостаточно места для распаковки архива	Nicht genügend freier Speicherplatz zum Extrahieren des Archivs
+Размер файла в ZIP превышает заявленный	Der ZIP-Eintrag überschreitet die angegebene Größe
+Очистка завершена	Bereinigung abgeschlossen
+Освобождено: {}	Freigegeben: {}
+Пропущено: {}	Übersprungen: {}
+Свободно: {} → {}	Freier Speicherplatz: {} → {}
+Объект изменён, недоступен или защищён	Element geändert, nicht verfügbar oder geschützt
+Поиск настроек…	Sucheinstellungen…
+Сбросить по умолчанию	Auf Standard zurücksetzen
+Формат копирования пути	Pfadformat kopieren
+В кавычках	Mit Anführungszeichen
+Прямые слэши (/)	Schrägstriche (/)
+Показывать все размеры в КБ	Alle Größen in KB anzeigen
+Как в Проводнике Windows (колонка «Размер»)	Wie Windows-Datei-Explorer (Spalte „Größe“)
+Перетащите файлы на Полку	Ziehen Sie Dateien auf das Regal
++{} ещё	+{} mehr
+Быстрая конвертация (колесо)	Schnellkonvertierung (radial)
+Быстрая конвертация (колесо)…	Schnellkonvertierung (radial)…
+Быстрая конвертация	Schnelle Konvertierung
+Для выбранных файлов нет доступных форматов конвертации	Für die ausgewählten Dateien sind keine Konvertierungsformate verfügbar
+Слои PSD будут сведены в одно изображение	PSD-Ebenen werden zu einem einzigen Bild zusammengefasst
+Прозрачность не сохранится в этом формате	Die Transparenz bleibt in diesem Format nicht erhalten
+Видео будет преобразовано в анимацию без звука	Das Video wird in eine Animation ohne Ton umgewandelt
+Сжатие с потерями качества	Verlustbehaftete Komprimierung
+Конвертация без потерь качества	Verlustfreie Konvertierung
+{} файлов → *.{}	{} Dateien → *.{}
+{} файлов	{} Dateien
+Формат	Format
+Результат	Ausgabe
+Папка: {}	Ordner: {}
+Конвертировать	Konvertieren
+Параметры…	Optionen…
+← / → — выбор формата · Enter — конвертировать · Esc — закрыть	← / → Format wählen · Enter konvertieren · Esc schließen
+Закрыть дубликаты вкладок	Doppelte Tabs schließen
+Разделить по горизонтали	Horizontal teilen
+Разделить по вертикали	Vertikal teilen
+Закрыть панель сплита	Geteilten Bereich schließen
+Быстрый переход	Schneller Sprung
+Папка или файл: часть пути или имени	Ordner oder Datei: Teil des Pfads oder Namens
+Папки	Ordner
+↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит	↑↓ auswählen · Enter öffnen · Strg+Enter in geteiltem Bereich öffnen
+WebDAV: небезопасный или некорректный редирект	WebDAV: unsichere oder ungültige Weiterleitung
+WebDAV: неподдерживаемый редирект или слишком много перенаправлений	WebDAV: nicht unterstützte Weiterleitung oder zu viele Weiterleitungen
+запасной запрос releases/latest: нет заголовка Location (HTTP {})	Versionen/aktueller Fallback: fehlender Speicherort (HTTP {})
+запасной запрос releases/latest: неожиданный Location '{}'	Versionen/aktueller Fallback: unerwarteter Speicherort „{}“
+Умный поиск	Semantische Suche
+Локальный поиск по смыслу среди текстов, кода, документов, фото и медиа (EmbeddingGemma 2). Модель скачивается отдельно.	Lokale semantische Suche in Text, Code, Dokumenten, Fotos und Medien (EmbeddingGemma 2). Das Modell wird separat heruntergeladen.
+Плагин умного поиска не установлен или выключен	Das Plugin für die semantische Suche ist nicht installiert oder deaktiviert
+Превышено время ожидания поиска	Zeitüberschreitung bei der Suche
+Поиск по смыслу…	Suche nach Bedeutung…
+Введите запрос (от 2 символов) для поиска по смыслу	Geben Sie eine Suchanfrage (mehr als zwei Zeichen) ein, um nach Bedeutung zu suchen
+Файлы и папки	Dateien und Ordner
+По смыслу	Nach Bedeutung
+↑↓ — выбор · Tab — по смыслу · Enter — перейти · Ctrl+Enter — в сплит	↑↓ – auswählen · Tab – nach Bedeutung · Eingabetaste – öffnen · Strg+Eingabetaste – teilen
+В папке	Im Ordner anzeigen
+В сплите	In Split öffnen
+Везде	Überall
+Все	Alle
+Медиа	Medien
+Окно с превью	Vorschaufenster
+Опишите файл, сцену, документ или смысл…	Beschreiben Sie eine Datei, Szene, ein Dokument oder eine Idee ...
+Совпадение	Übereinstimmung
+Текущая папка	Aktueller Ordner
+Умный поиск  {}	Semantische Suche {}
+Умный поиск (по смыслу)	Semantische Suche (nach Bedeutung)
+Умный поиск…	Semantische Suche…
+Установите и включите плагин «Умный поиск» в Настройки → Плагины	Installieren und aktivieren Sie das Plugin „Semantische Suche“ unter Einstellungen → Plugins
+↑↓ — выбор · Enter — открыть · Alt+Enter — в папке · Ctrl+Enter — в сплите · Esc — закрыть	↑↓ – auswählen · Eingabetaste – öffnen · Alt+Eingabetaste – anzeigen · Strg+Eingabetaste – teilen · Esc – schließen
+Развернуть	Erweitern
+Свернуть	Reduzieren
+Крупные файлы	Große Dateien
+Пустые папки	Leere Ordner
+Временный мусор	Temporäre Junk-Dateien
+Хвосты программ	App-Reste
+Обзор	Übersicht
+Выбрать всё	Alle auswählen
+Найти в предпросмотре…	In der Vorschau suchen…
+Поиск в предпросмотре (Ctrl+F)	In der Vorschau suchen (Strg+F)
+Предыдущее совпадение	Vorheriger Treffer
+Следующее совпадение	Nächster Treffer
+Скопировано	Kopiert
+Копировать ячейку	Zelle kopieren
+Перейти по пути из буфера обмена	Zum Pfad in der Zwischenablage gehen
+В буфере обмена нет пути	Zwischenablage enthält keinen Pfad
+Закрепить порядок строк	Zeilenreihenfolge einfrieren
+Порядок закреплён	Reihenfolge eingefroren
+Порядок строк закреплён — нажмите, чтобы снять	Die Zeilenreihenfolge ist eingefroren – klicken Sie, um die Fixierung aufzuheben
+Меняются: {}	Änderung: {}
+Незакрытая кавычка в команде	Nicht beendetes Anführungszeichen im Befehl
+Пустая команда	Leerer Befehl
+Недопустимый символ в команде	Ungültiges Zeichen im Befehl
+Не удалось запустить «{}»: {}	„{}“ konnte nicht gestartet werden: {}
+Запустить действие?	Aktion ausführen?
+Выполнить команду «{}»?	Befehl „{}“ ausführen?
+Только файлы	Nur Dateien
+Только папки	Nur Ordner
+Команда (напр. code --wait {path})	Befehl (z. B. code --wait {path})
+Укажите название и команду	Geben Sie einen Namen und einen Befehl ein
+Пока нет пользовательских действий	Noch keine benutzerdefinierten Aktionen
+Выше	Nach oben verschieben
+Вниз	Nach unten bewegen
+Изменить	Bearbeiten
+Плейсхолдеры: {path} — путь к выбранному, {dir} — его папка, {name} — имя. Кавычки группируют аргумент с пробелами; без плейсхолдеров путь добавляется в конец. Расширения — необязательный фильтр.	Platzhalter: {path} – ausgewählter Pfad, {dir} – sein Ordner, {name} – sein Name. Anführungszeichen gruppieren ein Argument, das Leerzeichen enthält; Ohne Platzhalter wird der Pfad am Ende angehängt. Erweiterungen sind ein optionaler Filter.
+Спрашивать перед запуском	Vor dem Ausführen fragen
+Включено действий: {} из {}	Aktionen aktiviert: {} von {}
+Свои команды для выбранных файлов и папок: появляются в контекстном меню, подставляют путь, папку или имя и могут ограничиваться расширениями.	Eigene Befehle für ausgewählte Dateien und Ordner: werden im Kontextmenü angezeigt, ersetzen Pfad, Ordner oder Namen und können auf bestimmte Erweiterungen beschränkt werden.
+Открыть пользовательские действия…	Benutzerdefinierte Aktionen öffnen…
+Шаблон	Vorlage
+По примеру	Anhand eines Beispiels
+Новое имя	Neuer Name
+Второй пример (необязательно)	Zweites Beispiel (optional)
+Новое имя для первого файла (второй пример уточняет нумерацию)	Neuer Name für die erste Datei (das zweite Beispiel verfeinert die Nummerierung)
+В тексте	Im Text
+Искать внутри файлов (можно начать запрос с text:)	In Dateien suchen (oder die Abfrage mit Text starten:)
+Поиск по содержимому работает только в обычных папках	Die Inhaltssuche funktioniert nur in regulären Ordnern
+Удалён из папки	Entfernt
+Новый	Neu
+Без изменений	Unverändert
+Восстановление из теневых копий доступно только в Windows	Die Wiederherstellung aus Schattenkopien ist nur unter Windows verfügbar
+Теневые копии Windows не найдены. Включите «Защиту системы» для этого диска в Windows — точки восстановления создаются автоматически, и Folder Time Machine покажет их без прав администратора.	Windows-Schattenkopien wurden nicht gefunden. Aktivieren Sie den Systemschutz für dieses Laufwerk in Windows – Wiederherstellungspunkte werden automatisch erstellt und Folder Time Machine zeigt sie ohne Administratorrechte an.
+Folder Time Machine использует теневые копии Windows (VSS / «Защита системы»). На этой системе снимки недоступны; слева показана история операций FolderFox для этой папки.	Ordner Time Machine verwendet Windows-Schattenkopien (VSS / Systemschutz). Snapshots sind auf diesem System nicht verfügbar; Der FolderFox-Vorgangsverlauf für diesen Ordner wird links angezeigt.
+Групповое переименование	Stapelumbenennung
+объектов: {}	Elemente: {}
+Частичная операция	Teilbetrieb
+замен: {}	Ersetzungen: {}
+Перемещение с объединением папок	Mit Ordnerzusammenführung verschieben
+Машина времени	Time Machine
+Восстанавливаю «{}»…	„{}“ wird wiederhergestellt…
+Восстановлено: {}	Wiederhergestellt: {}
+Восстановлен файл: {}	Wiederhergestellte Datei: {}
+Ищу теневые копии…	Suche nach Schattenkopien…
+Теневые копии Windows	Windows-Schattenkopien
+Теневые копии недоступны	Schattenkopien nicht verfügbar
+Моменты времени	Zeitpunkte
+Изменений: {}	Änderungen: {}
+Изменений: {} из {}	Änderungen: {} von {}
+История FolderFox	FolderFox-Verlauf
+Недавних операций для этой папки нет	Keine aktuellen Vorgänge für diesen Ordner
+Нет файлов для выбранного фильтра	Keine Dateien entsprechen dem ausgewählten Filter
+Снимок	Schnappschuss
+Снимков для сравнения нет	Keine Schnappschüsse zum Vergleichen
+Теневые копии доступны только в Windows	Schattenkopien sind nur unter Windows verfügbar
+Недопустимое имя файла для восстановления	Ungültiger Dateiname für die Wiederherstellung
+Источник недоступен: {}	Quelle ist nicht verfügbar: {}
+Нельзя восстановить ссылку из снимка	Ein Link von einem Snapshot kann nicht wiederhergestellt werden
+Из снимка можно восстановить только обычный файл	Aus einem Snapshot kann nur eine normale Datei wiederhergestellt werden
+Папка восстановления недоступна: {}	Wiederherstellungsordner ist nicht verfügbar: {}
+Папка восстановления недоступна	Wiederherstellungsordner ist nicht verfügbar
+Не удалось создать файл: {}	Die Datei konnte nicht erstellt werden: {}
+Не удалось скопировать файл: {}	Die Datei konnte nicht kopiert werden: {}
+Не удалось подобрать свободное имя для восстановления	Es konnte kein freier Name für die Wiederherstellung gefunden werden
+Рабочие пространства	Arbeitsbereiche
+Переход по подсказкам	Hinweissprung
+Рабочие пространства  {}	Arbeitsbereiche {}
+Название рабочего пространства	Arbeitsbereichsname
+Сохранить текущее	Aktuelles speichern
+Введите название	Geben Sie einen Namen ein
+Сохранённых рабочих пространств пока нет	Noch keine gespeicherten Arbeitsbereiche
+Вкладок: {}	Registerkarten: {}
+Введите название и нажмите «Сохранить текущее». Щелчок по строке или Enter — переключиться.	Geben Sie einen Namen ein und klicken Sie auf „Aktuelles speichern“. Klicken Sie auf eine Zeile oder drücken Sie die Eingabetaste, um zu wechseln.
+Режим перехода: введите буквы подсказки  ·  Esc — отмена	Hop-Modus: Hinweisbuchstaben eingeben · Esc abbrechen
+Режим перехода: {}  ·  Backspace — стереть, Esc — отмена	Hop-Modus: {} · Rücktaste zum Löschen, Esc abbrechen
+Дублировать	Duplizieren
+Новая папка из выделения…	Neuer Ordner aus Auswahl…
+Новая папка из выделения	Neuer Ordner aus Auswahl
+Подпапки	Unterordner
+Скопировать блок слева направо	Block von links nach rechts kopieren
+Скопировать блок справа налево	Block von rechts nach links kopieren
+Не удалось прочитать файл {}: {}	Datei {} konnte nicht gelesen werden: {}
+Не удалось записать файл {}: {}	Datei {} konnte nicht geschrieben werden: {}
+{}: файл слишком большой для текстового сравнения	{}: Datei ist zu groß für Textvergleich
+{}: файл больше не является текстом	{}: Datei ist kein Text mehr
+Файл изменился во время сравнения	Die Datei wurde während des Vergleichs geändert
+Показывать строку «..» (вверх)	„..“-Zeile für übergeordneten Ordner anzeigen
+Строка «..» в начале списка открывает родительскую папку двойным щелчком или Enter; её нельзя выделить или удалить.	Die „..“-Zeile oben öffnet per Doppelklick oder Enter den übergeordneten Ordner; sie kann nicht ausgewählt oder gelöscht werden.
+Файл получен из интернета (Mark of the Web)	Datei stammt aus dem Internet (Mark of the Web)
+Разблокировать	Entsperren
+Файл разблокирован	Datei entsperrt
+Не удалось разблокировать файл: {}	Die Datei konnte nicht entsperrt werden: {}
+Панель инструментов	Symbolleiste
+Порядок и видимость кнопок панели. Навигация, адресная строка и поиск закреплены в основной панели.	Reihenfolge und Sichtbarkeit der Symbolleistenschaltflächen. Navigation, Adressleiste und Suche bleiben in der Hauptleiste angeheftet.
+Разделитель	Trennzeichen
+Своя кнопка	Benutzerdefinierte Schaltfläche
+Доступные кнопки	Verfügbare Schaltflächen
+Добавить свою кнопку…	Benutzerdefinierte Schaltfläche hinzufügen…
+Убрать	Entfernen
+Укажите название кнопки	Geben Sie eine Schaltflächenbezeichnung ein
+Укажите команду	Geben Sie einen Befehl ein
+Название кнопки	Schaltflächenbezeichnung
+Команда (напр. ffmpeg)	Befehl (z. B. ffmpeg)
+Аргументы (необязательно)	Argumente (optional)
+Аргументы разделяются пробелами; {folder} — текущая папка, {file} — первый выбранный файл, {files} — все выбранные файлы, {name} — имя первого.	Argumente werden durch Leerzeichen getrennt; {folder} ist der aktuelle Ordner, {file} die erste ausgewählte Datei, {files} alle ausgewählten Dateien, {name} der Name der ersten.
+Своя кнопка панели инструментов	Benutzerdefinierte Symbolleistenschaltfläche
+Команда запускается только в папках на этом компьютере	Befehle können nur in Ordnern auf diesem Computer ausgeführt werden
+Стартовая страница (Главная)	Startseite (Home)
+Места и папки в левой колонке стартовой страницы.	Orte und Ordner in der linken Spalte der Startseite.
+Закреплённые папки (Ctrl+D).	Angeheftete Ordner (Strg+D).
+Подключённые облака и сетевые папки.	Verbundene Clouds und Netzwerkordner.
+Последние открытые папки.	Zuletzt geöffnete Ordner.
+Диски, объём и свободное место.	Laufwerke, Kapazität und freier Speicherplatz.
+Все разделы скрыты в настройках	Alle Abschnitte sind in den Einstellungen ausgeblendet
+Закрыть панель	Bereich schließen
+Устройство доступно только для чтения	Das Gerät ist schreibgeschützt
+Недостаточно места на устройстве	Nicht genügend Speicherplatz auf dem Gerät
+нет массива "themes"	kein „themes“-Array
+в файле нет тем	Keine Themen in der Datei
+в теме нет "style"	Thema hat keinen „Stil“
+в теме нет имени	Thema hat keinen Namen
+"appearance" должно быть dark или light	Das Erscheinungsbild muss dunkel oder hell sein
+в палитре нет цветов	Keine Farben in der Palette
+нет известных цветов	Keine bekannten Farben
+в архиве темы нет файла цветов	Keine Farbdatei im Theme-Archiv
+файл цветов слишком большой	Die Farbdatei ist zu groß
+нет известных цветов темы Android	Keine bekannten Android-Designfarben
+неподдерживаемый файл темы	nicht unterstützte Designdatei
+слишком много тем с одинаковым именем	zu viele Themes mit demselben Namen
+Поиск темы…	Themen durchsuchen…
+Сообщество	Community
+Пользовательские	Benutzerthemen
+Импортировать…	Importieren…
+Импортировано тем: {}	Importierte Themes: {}
+Не удалось импортировать: {}	Konnte nicht importiert werden: {}
+Файл .torrent повреждён	Die .torrent-Datei ist beschädigt
+Общий размер	Gesamtgröße
+Файлов	Dateien
+Части	Teile
+Дата создания	Erstellungsdatum
+Создано программой	Erstellt von
+Комментарий	Kommentar
+Трекеры	Tracker
+Приватный	Privat
+Инфо-хэш	Info-Hash
+Копировать magnet	Magnet-Link kopieren
+Загружается	Wird heruntergeladen
+На паузе	Angehalten
+В очереди	In der Warteschlange
+Завершено	Abgeschlossen
+Статус	Status
+Прогресс	Fortschritt
+Чанки	Chunks
+Источник	Quelle
+Плагин	Plugin
+пик {}/с	Spitze {}/s
+осталось {}	{} verbleibend
+{} (готово {})	{} ({} erledigt)
+Автор (необязательно)	Autor (optional)
+Тема «{}» установлена	Theme „{}“ installiert
+Не удалось установить тему: {}	Design konnte nicht installiert werden: {}
+Тема отправлена на модерацию (PR #{})	Thema zur Überprüfung eingereicht (PR #{})
+Тема отправлена на модерацию	Theme zur Überprüfung eingereicht
+Не удалось опубликовать: {}	Veröffentlichung fehlgeschlagen: {}
+Опубликовать…	Veröffentlichen…
+Каталог тем	Themenkatalog
+Отправка…	Senden…
+Отправить в каталог	An Katalog senden
+Тема отправится как PR в kitsuneorg/folderfox-themes и появится у всех после апрува.	Ihr Theme wird als PR in kitsuneorg/folderfox-themes geöffnet und erscheint nach der Genehmigung für alle.
+Открыть PR	Öffnen Sie PR
+Каталог тем сообщества	Community-Themenkatalog
+Тем не найдено	Keine Themen gefunden
+Переустановить	Neu installieren
+некорректный JSON каталога: {}	ungültiger Katalog-JSON: {}
+ответ превышает допустимый размер	Die Antwort überschreitet die Größenbeschränkung
+ссылка темы вне официального каталога	Die Themen-URL liegt außerhalb des offiziellen Katalogs
+не совпал SHA-256 (ожидалось {}, получено {})	SHA-256-Konflikt (erwartet {}, erhalten {})
+название темы должно быть от 1 до 40 символов	Der Themenname muss 1..=40 druckbare Zeichen lang sein
+палитра файла не совпадает с карточкой каталога	Die heruntergeladene Themenpalette stimmt nicht mit der Katalogkarte überein
+сервер вернул ошибку HTTP {}	Server hat HTTP {} zurückgegeben
+Цель ссылки	Linkziel
+Чередование фона строк	Alternative Zeilenschattierung
+Лёгкая заливка каждой второй строки в таблице и списке — легче следить за строкой на широком экране.	Eine subtile Füllung jeder zweiten Zeile in Tabellen- und Listenansichten erleichtert das Verfolgen einer Zeile auf einem breiten Bildschirm.
+Скрывать подписи под плитками	Beschriftungen unter Kacheln ausblenden
+В сетке и фото: остаются только значки и миниатюры, имя файла видно в подсказке при наведении.	In der Raster- und Fotoansicht bleiben nur Symbole und Miniaturansichten übrig; Der Dateiname wird im Hover-Tooltip angezeigt.
+Вид списка и плитки	Listen- und Kachelansicht
+Всегда открывать в…	Immer öffnen mit…
+Приложение по умолчанию обновлено	Standard-App aktualisiert
+Не удалось изменить приложение по умолчанию: {}	Die Standardanwendung konnte nicht geändert werden: {}
+недопустимый идентификатор .desktop	ungültige Desktop-Datei-ID
+недопустимый тип MIME для приложения по умолчанию: {}	unsicherer MIME-Typ für Standard-App: {}
+неизвестная программа: {}	unbekannte Anwendung: {}
+ошибка xdg-mime: {}	xdg-mime: {}
+не удалось выполнить xdg-mime default: {}	xdg-mime-Standard fehlgeschlagen: {}
+Переместить влево	Nach links bewegen
+Переместить вправо	Nach rechts bewegen
+Поиск по смыслу: опишите содержимое файла	Semantische Suche: Dateiinhalte beschreiben
+Ничего не найдено по смыслу	Keine semantischen Übereinstimmungen gefunden
+Подсказка действия при перетаскивании	Aktionshinweis ziehen
+Показывает под курсором «Переместить» или «Копировать» и папку назначения.	Zeigt „Verschieben“ oder „Kopieren“ und den Zielordner unter dem Cursor an.
+Сюда переместить нельзя	Kann nicht hierher verschoben werden
+Уже в этой папке	Bereits in diesem Ordner
+Копировать → {}	Kopieren → {}
+Переместить → {}	Verschieben → {}
+Поворот анимированных и многокадровых изображений не поддерживается	Das Drehen animierter Bilder und Bilder mit mehreren Bildern wird nicht unterstützt
+TAR: пропущено записей: {} (символические ссылки и специальные файлы)	TAR: {} Einträge übersprungen (symlinks und spezielle Dateien)
+Архив нельзя переписать: цель ссылки не в UTF-8 ({})	Archiv kann nicht neu geschrieben werden: Linkziel ist ungültig UTF-8 ({})
+символические ссылки	Symlinks
+слишком глубокая вложенность	Verschachtelung zu tief
+нечитаемые элементы	unlesbare Elemente
+специальные файлы	spezielle Dateien
+недопустимые имена	ungültige Namen
+Не удалось добавить в архив; пропущено элементов: {} ({})	Konnte nicht zum Archiv hinzugefügt werden; {} Elemente übersprungen ({})
+Не удалось распаковать архив; пропущено элементов: {} ({})	Archiv konnte nicht extrahiert werden; {} Elemente übersprungen ({})
+В 7z-архиве найдено недопустимое имя записи: {}	Ungültiger Eintragsname im 7z-Archiv: {}
+Не удалось сохранить запись «{}» при пересборке 7z-архива	Der Eintrag „{}“ konnte beim Neuaufbau des 7z-Archivs nicht beibehalten werden
+Пересобранный 7z-архив неполный: записей {}, ожидалось {}	Das neu erstellte 7z-Archiv ist unvollständig: {} Einträge, erwartet {}
+Не удалось проверить пересобранный 7z-архив: {}	Das neu erstellte 7z-Archiv konnte nicht überprüft werden: {}
+Правки «{}» не попали в облако, они сохранены в файле {}	Ihre Änderungen an „{}“ haben die Cloud nicht erreicht; sie werden in {} gespeichert
+glTF ссылается на файл вне своей папки: {}	Der glTF verweist auf eine Datei außerhalb seines Ordners: {}
+{} не поддерживается на этой архитектуре	{} wird auf dieser Architektur nicht unterstützt
+Плагины для этой архитектуры пока не выпускаются	Für diese Architektur sind noch keine Plugins veröffentlicht
+Не удалось проверить состояние архива: записи не удалены	Der Archivstatus konnte nicht überprüft werden: Einträge wurden nicht entfernt
+Архив изменён после добавления: отмена остановлена, записи не удалены	Das Archiv wurde nach dem Hinzufügen geändert: Rückgängigmachen gestoppt, Einträge wurden nicht entfernt
+{}: слишком много изменённых копий	{}: zu viele bearbeitete Kopien
+{}: файл был изменён локально	{}: Datei wurde lokal bearbeitet
+файл уменьшился во время упаковки	Datei ist beim Packen geschrumpft
+файл увеличился во время упаковки, дописанное в архив не вошло	Datei wuchs beim Packen; Was hinzugefügt wurde, befindet sich nicht im Archiv
+{} → {}: готово, предупреждений: {}. {}	{} → {}: erledigt, Warnungen: {}. {}
+Версия v{} откачена после сбоя запуска и пропущена; скачайте вручную: {}	Version v{} wurde nach einem Startabsturz zurückgesetzt und wird übersprungen; Laden Sie es manuell herunter: {}
+символическая ссылка пропущена	symbolischer Link übersprungen
+специальный файл пропущен	Spezielle Datei übersprungen
+жёсткая ссылка пропущена: цель не найдена в папке распаковки	Hardlink übersprungen: Ziel im Extraktionsordner nicht gefunden
+другая установка FolderFox уже ожидает обновление	Bei einer anderen FolderFox-Installation ist ein aktives, ausstehendes Update vorhanden
+предыдущее обновление ещё не подтверждено	Das vorherige Update wurde noch nicht bestätigt
+Команда git превысила время ожидания и была остановлена	Git-Befehl hat eine Zeitüberschreitung erlitten und wurde gestoppt
+Не удалось прочитать состояние репозитория	Der Repository-Status konnte nicht gelesen werden
+Операция прервана из-за внутренней ошибки	Vorgang aufgrund eines internen Fehlers abgebrochen
+Скрыть из боковой панели	Aus der Seitenleiste ausblenden
+Скрытые диски	Versteckte Laufwerke
+Показать все	Alle anzeigen
+{} с	{} s
+{} м {} с	{} m {} s
+Завершено за {}	Abgeschlossen in {}
+Название группы	Gruppenname
+Существующие группы	Vorhandene Gruppen
+Новая группа	Neue Gruppe
+В группу	Zur Gruppe hinzufügen
+Группа пина	Gruppe anpinnen
+Убрать из группы	Aus Gruppe entfernen
+Добавить в группу…	Zur Gruppe hinzufügen…
+Открыть корзину	Öffnen Sie den Papierkorb
+Адрес	Adresse
+Логин	Benutzername
+Выбрано: {} · {}	Ausgewählt: {} · {}

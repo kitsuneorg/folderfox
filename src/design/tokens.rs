@@ -48,9 +48,9 @@ impl DesignTokens {
         inactive_selection: 0x2A2725,
         hover: 0x23201E,
         pressed: 0x322E2B,
-        focus_ring: 0xE5714A,
+        focus_ring: 0xF08C69,
         active_pane: 0xE5714A,
-        drop_target: 0xE5714A,
+        drop_target: 0x7BAEE8,
         danger: 0xF08B8B,
         success: 0x86B89B,
         warning: 0xDDB77C,
@@ -58,6 +58,34 @@ impl DesignTokens {
         cut_text: 0xA39E99,
         disabled_text: 0x87827D,
         scrollbar_thumb: 0x5A5550,
+    };
+
+    /// FolderFox Carbon Light — warm alabaster light counterpart with WCAG AA contrast
+    /// and distinct visual roles for active pane, keyboard focus, and drop targets.
+    pub const CARBON_LIGHT: Self = Self {
+        dark: false,
+        canvas: 0xF7F5F2,
+        surface: 0xEFECE7,
+        raised: 0xFFFFFF,
+        border: 0xD8D2C9,
+        text: 0x1D1A17,
+        muted: 0x5E5852,
+        accent: 0xAD401B,
+        on_accent: 0xFFFFFF,
+        selection: 0xF4DDD3,
+        inactive_selection: 0xE6E1DA,
+        hover: 0xEAE5DE,
+        pressed: 0xDDD6CC,
+        focus_ring: 0x943514,
+        active_pane: 0xAD401B,
+        drop_target: 0x1F65B7,
+        danger: 0xB82E2E,
+        success: 0x216E43,
+        warning: 0x8A5A10,
+        info: 0x1F65B7,
+        cut_text: 0x6E6760,
+        disabled_text: 0x76706A,
+        scrollbar_thumb: 0xB8B1A8,
     };
 
     /// Six legacy base colors `[bg, panel, fg, muted, border, hover]` compatible with `src/themes.rs`.
@@ -182,6 +210,23 @@ mod tests {
         assert!(contrast_ratio(c.muted, c.canvas) >= 4.5, "muted on canvas");
         assert!(contrast_ratio(c.on_accent, c.accent) >= 4.5, "on_accent on accent");
         assert!(contrast_ratio(c.danger, c.canvas) >= 4.5, "danger on canvas");
+        assert_ne!(c.active_pane, c.drop_target, "active pane and drop target should be distinct");
+    }
+
+    #[test]
+    fn carbon_light_meets_wcag_aa_for_primary_pairs() {
+        let c = DesignTokens::CARBON_LIGHT;
+        assert!(!c.dark);
+        assert!(contrast_ratio(c.text, c.canvas) >= 4.5, "light text on canvas");
+        assert!(contrast_ratio(c.text, c.surface) >= 4.5, "light text on surface");
+        assert!(contrast_ratio(c.text, c.raised) >= 4.5, "light text on raised");
+        assert!(contrast_ratio(c.text, c.selection) >= 4.5, "light text on selection");
+        assert!(contrast_ratio(c.muted, c.canvas) >= 4.5, "light muted on canvas");
+        assert!(contrast_ratio(c.on_accent, c.accent) >= 4.5, "light on_accent on accent");
+        assert!(contrast_ratio(c.danger, c.canvas) >= 4.5, "light danger on canvas");
+        assert!(contrast_ratio(c.success, c.canvas) >= 4.5, "light success on canvas");
+        assert!(contrast_ratio(c.info, c.canvas) >= 4.5, "light info on canvas");
+        assert_ne!(c.active_pane, c.drop_target, "light active pane and drop target should be distinct");
     }
 
     #[test]

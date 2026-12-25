@@ -1,22 +1,24 @@
 //! Self-hosted Clouds (Nextcloud, WebDAV, Immich, Cloudreve) & FTP: the
-//! account store (`clouds.json` + keychain) and the dialog that adds and
-//! removes accounts. Browsing happens in the file pane (`cloud_vfs`).
+//! account store (`clouds.json` + keychain) and the dialog that adds, edits,
+//! tests and removes accounts. Browsing happens in the file pane (`cloud_vfs`).
 
-use crate::ui::{CenteredDialog as _, ResizableSpec};
+use crate::design::{inline_error_banner, modal_footer, modal_header};
+use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use folderfox_cloud::{CloudKind, CloudProfile, CloudProfiles};
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{tr, trf};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn profiles_file() -> Option<PathBuf> {
     crate::util::config_dir().map(|d| d.join("clouds.json"))
@@ -166,6 +168,19 @@ fn set_locked(id: &str, locked: bool) {
     }
 }
 
+/// Applies in-memory session secrets over loaded profiles. Session secrets are
+/// only populated when the system keychain rejected a save (and cleared once a
+/// later save succeeds or the account is removed), so they always win over a
+/// stale or locked keychain entry for the rest of this session.
+fn apply_session_secrets(profiles: &mut CloudProfiles) {
+    for p in &mut profiles.profiles {
+        if let Some(s) = session_secret_get(&p.id) {
+            p.secret = s;
+            set_locked(&p.id, false);
+        }
+    }
+}
+
 pub fn load_profiles() -> CloudProfiles {
     let mut profiles: CloudProfiles = profiles_file()
         .map(|f| crate::util::load_json_resilient(&f))
@@ -198,13 +213,7 @@ pub fn load_profiles() -> CloudProfiles {
             }
         }
     }
-    for p in &mut profiles.profiles {
-        if p.secret.is_empty()
-            && let Some(s) = session_secret_get(&p.id)
-        {
-            p.secret = s;
-        }
-    }
+    apply_session_secrets(&mut profiles);
     profiles
 }
 
@@ -213,8 +222,12 @@ pub fn load_profiles() -> CloudProfiles {
 enum SecretOnDisk {
     /// The keychain took it: write this token.
     Token(String),
-    /// Write again what the file already holds for the account.
+    /// Write again what the file already holds for an unchanged or locked secret.
     Keep(String),
+    /// The user changed the password, but the keychain rejected it: keep the
+    /// old disk reference, hold the new secret in memory for this session, and
+    /// warn the user.
+    KeepSessionFallback(String),
     /// Nothing can be written: the secret lasts until the program is closed.
     SessionOnly,
 }
@@ -225,6 +238,7 @@ enum SecretOnDisk {
 fn secret_on_disk(
     secret: &str,
     stored: Option<&str>,
+    password_changed: bool,
     protect: impl FnOnce(&str) -> Result<String, String>,
 ) -> SecretOnDisk {
     let stored = stored.filter(|s| !s.is_empty());
@@ -235,47 +249,109 @@ fn secret_on_disk(
     }
     match (protect(secret), stored) {
         (Ok(token), _) => SecretOnDisk::Token(token),
-        // Nor can it change one, so what is stored still fits.
+        (Err(_), Some(s)) if password_changed => SecretOnDisk::KeepSessionFallback(s.to_string()),
+        // Password was not changed in this edit, so what is stored still fits.
         (Err(_), Some(s)) => SecretOnDisk::Keep(s.to_string()),
         (Err(_), None) => SecretOnDisk::SessionOnly,
     }
 }
 
 /// Writes `clouds.json`. Secrets are stored only through the system keychain;
-/// when that fails, an account keeps the reference it already has, and the
-/// secret of a new one is kept in memory for this session and NOT written to
+/// when that fails, an account keeps the reference it already has, and a new
+/// or changed secret is kept in memory for this session and NOT written to
 /// disk. Returns the names of profiles whose secret was not saved, or the
 /// error when `clouds.json` could not be written. Blocks (keychain + disk).
 fn save_profiles(p: &CloudProfiles) -> Result<Vec<String>, String> {
+    save_profiles_with_changes(p, &HashSet::new())
+}
+
+enum SessionUpdate {
+    Set(String),
+    /// Only populate when no newer session fallback secret is already stored,
+    /// so a stale window never overwrites a password changed elsewhere.
+    SetIfAbsent(String),
+    Clear,
+}
+
+fn apply_session_updates(session_updates: Vec<(String, SessionUpdate)>) {
+    for (id, update) in session_updates {
+        match update {
+            SessionUpdate::Set(s) => {
+                session_secret_set(&id, &s);
+                set_locked(&id, false);
+            }
+            SessionUpdate::SetIfAbsent(s) => {
+                if session_secret_get(&id).is_none() {
+                    session_secret_set(&id, &s);
+                }
+                set_locked(&id, false);
+            }
+            SessionUpdate::Clear => {
+                session_secret_clear(&id);
+                set_locked(&id, false);
+            }
+        }
+    }
+}
+
+/// Picks what to write to disk and which secrets to keep in memory for each
+/// profile, calling `protect` for every secret that must be stored in the
+/// system keychain. Pure apart from `protect`, so it can be tested with a
+/// failing keychain.
+fn plan_profile_secrets(
+    to_save: &mut CloudProfiles,
+    stored: &CloudProfiles,
+    changed_secret_ids: &HashSet<String>,
+    mut protect: impl FnMut(&str, &str) -> Result<String, String>,
+) -> (Vec<(String, SessionUpdate)>, Vec<String>) {
     let mut unsaved = Vec::new();
-    let mut to_save = p.clone();
-    // Read again: the cached list may miss what another window has saved.
-    let stored: CloudProfiles = profiles_file().map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
+    let mut session_updates: Vec<(String, SessionUpdate)> = Vec::new();
     for prof in &mut to_save.profiles {
         let old = stored.find(&prof.id).map(|o| o.secret.as_str());
-        match secret_on_disk(&prof.secret, old, |secret| protect_for_disk(&prof.id, secret)) {
+        let changed = changed_secret_ids.contains(&prof.id);
+        match secret_on_disk(&prof.secret, old, changed, |secret| protect(&prof.id, secret)) {
             SecretOnDisk::Token(token) => {
-                session_secret_clear(&prof.id);
+                session_updates.push((prof.id.clone(), SessionUpdate::Clear));
                 prof.secret = token;
             }
             SecretOnDisk::Keep(old) => {
-                // Still usable while the keychain is away.
                 if !prof.secret.is_empty() {
-                    session_secret_set(&prof.id, &prof.secret);
+                    session_updates.push((prof.id.clone(), SessionUpdate::SetIfAbsent(prof.secret.clone())));
                 }
                 prof.secret = old;
             }
+            SecretOnDisk::KeepSessionFallback(old) => {
+                session_updates.push((prof.id.clone(), SessionUpdate::Set(prof.secret.clone())));
+                prof.secret = old;
+                unsaved.push(prof.name.clone());
+            }
             SecretOnDisk::SessionOnly => {
-                session_secret_set(&prof.id, &prof.secret);
+                session_updates.push((prof.id.clone(), SessionUpdate::Set(prof.secret.clone())));
                 prof.secret = String::new();
                 unsaved.push(prof.name.clone());
             }
         }
     }
+    (session_updates, unsaved)
+}
+
+fn save_profiles_with_changes(
+    p: &CloudProfiles,
+    changed_secret_ids: &HashSet<String>,
+) -> Result<Vec<String>, String> {
+    let mut to_save = p.clone();
+    // Read again: the cached list may miss what another window has saved.
+    let stored: CloudProfiles = profiles_file().map(|f| crate::util::load_json_resilient(&f)).unwrap_or_default();
+    let (session_updates, unsaved) =
+        plan_profile_secrets(&mut to_save, &stored, changed_secret_ids, protect_for_disk);
     let written = match profiles_file() {
         Some(f) => crate::util::write_json_atomic(&f, &to_save, true).map_err(|e| e.to_string()),
         None => Err(tr("нет папки настроек").to_string()),
     };
+    // Apply in-memory session updates only after `clouds.json` is written.
+    if written.is_ok() {
+        apply_session_updates(session_updates);
+    }
     invalidate_light_cache();
     crate::cloud_vfs::invalidate_accounts();
     written.map(|()| unsaved)
@@ -284,32 +360,71 @@ fn save_profiles(p: &CloudProfiles) -> Result<Vec<String>, String> {
 /// Asks before an account is forgotten together with its password.
 pub fn ask_remove(name: &str, window: &mut Window, cx: &mut App, go: impl Fn(&mut Window, &mut App) + 'static) {
     let (go, text) = (Rc::new(go), trf("Аккаунт «{}» и сохранённый пароль будут удалены. Файлы в облаке останутся.", &[&name]));
-    window.open_centered(cx, move |dialog, _, _| {
+    window.open_centered(cx, move |dialog, _, cx| {
         let go = go.clone();
-        dialog.title(tr("Отключить облако?")).w(crate::ui::s(460.)).child(div().child(text.clone())).footer(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .justify_end()
-                .child(
-                    Button::new("cloud-ask-no").label(tr("Отмена")).on_click(|_, window, cx| window.close_dialog(cx)),
-                )
-                .child(Button::new("cloud-ask-yes").primary().label(tr("Отключить")).on_click(move |_, window, cx| {
-                    window.close_dialog(cx);
-                    go(window, cx);
-                })),
-        )
+        dialog
+            .title(tr("Отключить облако?"))
+            .w(crate::ui::s(460.))
+            .child(div().child(text.clone()))
+            .footer(
+                modal_footer(cx).child(div().flex_1()).child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("cloud-ask-no")
+                                .label(tr("Отмена"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("cloud-ask-yes")
+                                .primary()
+                                .label(tr("Отключить"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    go(window, cx);
+                                }),
+                        ),
+                ),
+            )
     });
+}
+
+/// The original profile plus, for an SFTP profile whose endpoint is a
+/// `~/.ssh/config` alias, the resolved profile whose pool entries must also be
+/// evicted.
+fn evict_targets_for_sftp(p: &CloudProfile, hosts: &[crate::sshconfig::SshHost]) -> Vec<CloudProfile> {
+    let mut out = vec![p.clone()];
+    if p.kind == CloudKind::Sftp
+        && let Ok(resolved) = crate::cloud_vfs::apply_ssh_alias(p.clone(), hosts)
+        && (resolved.endpoint != p.endpoint || resolved.username != p.username)
+    {
+        out.push(resolved);
+    }
+    out
+}
+
+fn evict_profile_credentials(p: &CloudProfile) {
+    folderfox_cloud::evict_account(p);
+    if p.kind == CloudKind::Sftp {
+        for target in evict_targets_for_sftp(p, &crate::sshconfig::hosts()).into_iter().skip(1) {
+            folderfox_cloud::evict_account(&target);
+        }
+    }
 }
 
 /// Removes a saved cloud/FTP profile and its stored secret. Blocks (keychain +
 /// disk); call from a background worker.
 fn remove_profile_blocking(id: &str) -> Result<(), String> {
     let mut profiles = load_profiles();
+    let removed = profiles.find(id).cloned();
     if profiles.remove(id) {
         // The list goes first: the keychain entry is dropped only once the
         // account is really gone from the file.
         save_profiles(&profiles)?;
+        if let Some(old) = removed {
+            evict_profile_credentials(&old);
+        }
         #[cfg(target_os = "linux")]
         crate::linux_vault::clear_secret(id);
         session_secret_clear(id);
@@ -345,10 +460,23 @@ pub type OpenAccount = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 /// calls `on_open` with the account's `cloud://` location.
 pub fn open(on_open: OpenAccount, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| CloudModal::new(on_open, window, cx));
-    window.open_resizable_centered(cx, ResizableSpec::design(700., 500., 520., 320.), move |dialog, _, _| {
+    window.open_resizable_centered(cx, ResizableSpec::design(700., 560., 520., 360.), move |dialog, _, cx| {
         dialog
-            .title(tr("Облака и серверы"))
+            .title(modal_header(
+                Lucide::Cloud,
+                tr("Облака и серверы"),
+                Some(tr("Подключённые облака и сетевые папки.").into()),
+                cx,
+            ))
             .child(view.clone())
+            .footer(
+                modal_footer(cx).child(div().flex_1()).child(
+                    Button::new("cclose")
+                        .small()
+                        .label(tr("Закрыть"))
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
     });
 }
 
@@ -359,6 +487,13 @@ struct CloudModal {
     loaded: bool,
     /// A save is running in the background.
     saving: bool,
+    /// The saved profile being edited in the form, if any.
+    editing_id: Option<String>,
+    /// A connection test is running in the background.
+    testing: bool,
+    /// Generation of the running test; stale results are discarded.
+    test_gen: u64,
+    test_status: Option<Result<String, String>>,
     error: Option<String>,
     new_kind: CloudKind,
     new_insecure_tls: bool,
@@ -368,6 +503,7 @@ struct CloudModal {
     secret_in: Entity<InputState>,
     key_in: Entity<InputState>,
     ssh_hosts: Vec<crate::sshconfig::SshHost>,
+    _subs: Vec<Subscription>,
 }
 
 fn url_placeholder(kind: CloudKind) -> &'static str {
@@ -382,6 +518,38 @@ fn url_placeholder(kind: CloudKind) -> &'static str {
     }
 }
 
+/// Updates the profile `id` in place with `updated`, keeping its `id`. With
+/// `keep_secret_if_empty`, an empty `updated.secret` keeps the saved secret.
+/// Returns `false` without changing anything when `id` is unknown.
+fn apply_edit_profile(profiles: &mut CloudProfiles, id: &str, updated: CloudProfile, keep_secret_if_empty: bool) -> bool {
+    let Some(slot) = profiles.profiles.iter_mut().find(|p| p.id == id) else {
+        return false;
+    };
+    let mut next = updated;
+    next.id = id.to_string();
+    if keep_secret_if_empty && next.secret.is_empty() {
+        next.secret = slot.secret.clone();
+    }
+    *slot = next;
+    true
+}
+
+/// Path listed to probe connectivity and authentication for `kind`.
+/// Immich returns four static virtual folders for `""` without hitting the
+/// network, so `"Albums"` is used to perform a real authenticated request.
+fn test_probe_path(kind: CloudKind) -> &'static str {
+    match kind {
+        CloudKind::Immich => "Albums",
+        _ => "",
+    }
+}
+
+/// Connects to `profile` and lists its probe path. Blocks; call off the UI thread.
+fn test_profile_blocking(profile: &CloudProfile) -> Result<(), String> {
+    let profile = crate::cloud_vfs::usable(profile.clone())?;
+    folderfox_cloud::list(&profile, test_probe_path(profile.kind)).map(|_| ())
+}
+
 impl CloudModal {
     fn new(on_open: OpenAccount, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Название (напр. Мой Immich)")));
@@ -389,6 +557,15 @@ impl CloudModal {
         let user_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Логин или email")));
         let secret_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Пароль / API-ключ")).masked(true));
         let key_in = cx.new(|cx| InputState::new(window, cx).placeholder(tr("SFTP: файл приватного ключа (необязательно)")));
+        let mut subs = Vec::with_capacity(5);
+        for input in [&name_in, &url_in, &user_in, &secret_in, &key_in] {
+            subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) && (this.testing || this.test_status.is_some()) {
+                    this.invalidate_test();
+                    cx.notify();
+                }
+            }));
+        }
         // Show the account list immediately, then unlock secrets off the UI thread.
         let light = load_profiles_light();
         cx.spawn(async move |this, cx| {
@@ -407,6 +584,10 @@ impl CloudModal {
             profiles: light,
             loaded: false,
             saving: false,
+            editing_id: None,
+            testing: false,
+            test_gen: 0,
+            test_status: None,
             error: None,
             new_kind: CloudKind::Nextcloud,
             new_insecure_tls: false,
@@ -416,13 +597,273 @@ impl CloudModal {
             secret_in,
             key_in,
             ssh_hosts: crate::sshconfig::hosts().into_iter().take(24).collect(),
+            _subs: subs,
         }
     }
 
-    fn disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn effective_kind(&self, cx: &App) -> CloudKind {
+        let ftp_enabled = crate::settings::General::get(cx).ui.feat_ftp;
+        if !ftp_enabled && self.new_kind == CloudKind::Ftp && self.editing_id.is_none() {
+            CloudKind::Nextcloud
+        } else {
+            self.new_kind
+        }
+    }
+
+    fn form_profile(&self, id: String, existing: Option<&CloudProfile>, cx: &App) -> Result<CloudProfile, String> {
+        let kind = self.effective_kind(cx);
+        let name = self.name_in.read(cx).value().trim().to_string();
+        let endpoint = self.url_in.read(cx).value().trim().to_string();
+        if name.is_empty() || endpoint.is_empty() {
+            return Err(tr("Укажите название и URL сервера.").to_string());
+        }
+        let mut secret = self.secret_in.read(cx).value().trim().to_string();
+        if secret.is_empty()
+            && let Some(old) = existing
+        {
+            secret = old.secret.clone();
+        }
+        Ok(CloudProfile {
+            id,
+            name,
+            kind,
+            endpoint,
+            username: self.user_in.read(cx).value().trim().to_string(),
+            secret,
+            root_path: existing.map(|p| p.root_path.clone()).unwrap_or_default(),
+            insecure_tls: kind == CloudKind::Immich && self.new_insecure_tls,
+            key_file: if kind == CloudKind::Sftp {
+                self.key_in.read(cx).value().trim().to_string()
+            } else {
+                String::new()
+            },
+            jumps: if kind == CloudKind::Sftp {
+                existing.map(|p| p.jumps.clone()).unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    fn clear_fields(&mut self, window: &mut Window, cx: &mut Context<Self>, reset_kind: bool) {
+        self.name_in.update(cx, |i, cx| i.set_value("", window, cx));
+        self.url_in.update(cx, |i, cx| i.set_value("", window, cx));
+        self.user_in.update(cx, |i, cx| i.set_value("", window, cx));
+        self.secret_in.update(cx, |i, cx| i.set_value("", window, cx));
+        self.key_in.update(cx, |i, cx| i.set_value("", window, cx));
+        self.secret_in.update(cx, |i, cx| i.set_placeholder(tr("Пароль / API-ключ"), window, cx));
+        self.new_insecure_tls = false;
+        if reset_kind {
+            self.new_kind = CloudKind::Nextcloud;
+            self.url_in.update(cx, |i, cx| i.set_placeholder(url_placeholder(CloudKind::Nextcloud), window, cx));
+        }
+    }
+
+    fn invalidate_test(&mut self) {
+        self.test_gen = self.test_gen.wrapping_add(1);
+        self.testing = false;
+        self.test_status = None;
+    }
+
+    fn start_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.profiles.find(id).cloned() else { return };
+        self.editing_id = Some(id.to_string());
+        self.new_kind = p.kind;
+        self.new_insecure_tls = p.insecure_tls;
+        self.name_in.update(cx, |i, cx| i.set_value(p.name.clone(), window, cx));
+        self.url_in.update(cx, |i, cx| {
+            i.set_value(p.endpoint.clone(), window, cx);
+            i.set_placeholder(url_placeholder(p.kind), window, cx);
+        });
+        self.user_in.update(cx, |i, cx| i.set_value(p.username.clone(), window, cx));
+        self.secret_in.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.set_placeholder(tr("Оставьте пустым, чтобы не менять"), window, cx);
+        });
+        self.key_in.update(cx, |i, cx| i.set_value(p.key_file.clone(), window, cx));
+        self.error = None;
+        self.invalidate_test();
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_id = None;
+        self.clear_fields(window, cx, true);
+        self.error = None;
+        self.invalidate_test();
+        cx.notify();
+    }
+
+    fn save_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.loaded || self.saving {
             return;
         }
+        let password_changed = !self.secret_in.read(cx).value().trim().is_empty();
+        let (profile, editing, old_profile) = if let Some(edit_id) = self.editing_id.clone() {
+            let Some(existing) = self.profiles.find(&edit_id).cloned() else {
+                self.error = Some(trf("Облако «{}» не найдено", &[&edit_id]));
+                cx.notify();
+                return;
+            };
+            match self.form_profile(edit_id.clone(), Some(&existing), cx) {
+                Ok(p) => (p, Some(edit_id), Some(existing)),
+                Err(e) => {
+                    self.error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let id = format!("cloud-{ts}");
+            match self.form_profile(id, None, cx) {
+                Ok(p) => (p, None, None),
+                Err(e) => {
+                    self.error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let edited_id = profile.id.clone();
+        let was_edit = editing.is_some();
+        let mut changed_secrets = HashSet::new();
+        if password_changed {
+            changed_secrets.insert(edited_id.clone());
+        }
+        let previous = self.profiles.clone();
+        if was_edit {
+            if !apply_edit_profile(&mut self.profiles, &edited_id, profile, true) {
+                self.error = Some(trf("Облако «{}» не найдено", &[&edited_id]));
+                cx.notify();
+                return;
+            }
+        } else {
+            self.profiles.upsert(profile);
+        }
+        self.error = None;
+        self.saving = true;
+        self.invalidate_test();
+        cx.notify();
+        let profiles = self.profiles.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let edited_id_bg = edited_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let saved = save_profiles_with_changes(&profiles, &changed_secrets);
+                    if saved.is_ok() && was_edit {
+                        if let Some(old) = old_profile {
+                            evict_profile_credentials(&old);
+                        }
+                        crate::cloud_vfs::mark_dirty_accounts(std::slice::from_ref(&edited_id_bg));
+                    }
+                    saved
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(unsaved) => {
+                        if !unsaved.is_empty() {
+                            window.push_notification(
+                                tr("Пароль/ключ не сохранён: системное хранилище секретов недоступно. Он действует только до закрытия FolderFox."),
+                                cx,
+                            );
+                        }
+                        this.editing_id = None;
+                        this.error = None;
+                        this.clear_fields(window, cx, false);
+                        this.invalidate_test();
+                        cx.refresh_windows();
+                    }
+                    Err(e) => {
+                        this.profiles = previous;
+                        this.error = Some(trf(
+                            "Не удалось сохранить список облаков: {}",
+                            &[&crate::i18n::say(&e)],
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_connection(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.testing {
+            return;
+        }
+        let candidate = if let Some(edit_id) = self.editing_id.clone() {
+            let Some(existing) = self.profiles.find(&edit_id).cloned() else {
+                self.error = Some(trf("Облако «{}» не найдено", &[&edit_id]));
+                self.test_status = None;
+                cx.notify();
+                return;
+            };
+            match self.form_profile(edit_id, Some(&existing), cx) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.error = Some(e);
+                    self.test_status = None;
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            match self.form_profile(format!("cloud-test-{ts}"), None, cx) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.error = Some(e);
+                    self.test_status = None;
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.error = None;
+        self.test_gen = self.test_gen.wrapping_add(1);
+        let token = self.test_gen;
+        self.testing = true;
+        self.test_status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { test_profile_blocking(&candidate) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.test_gen != token {
+                    return;
+                }
+                this.testing = false;
+                this.test_status = Some(match result {
+                    Ok(()) => Ok(tr("Подключение успешно").to_string()),
+                    Err(e) => Err(crate::i18n::say(&e)),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn disconnect(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.loaded || self.saving {
+            return;
+        }
+        if self.editing_id.as_deref() == Some(id) {
+            self.cancel_edit(window, cx);
+        }
+        let previous = self.profiles.clone();
+        let removed_profile = self.profiles.find(id).cloned();
         if self.profiles.remove(id) {
             let profiles = self.profiles.clone();
             let id = id.to_string();
@@ -435,6 +876,9 @@ impl CloudModal {
                     .spawn(async move {
                         let saved = save_profiles(&profiles);
                         if saved.is_ok() {
+                            if let Some(old) = removed_profile {
+                                evict_profile_credentials(&old);
+                            }
                             #[cfg(target_os = "linux")]
                             crate::linux_vault::clear_secret(&id_bg);
                             session_secret_clear(&id_bg);
@@ -445,6 +889,7 @@ impl CloudModal {
                 let _ = this.update(cx, |this, cx| {
                     this.saving = false;
                     if let Err(e) = result {
+                        this.profiles = previous;
                         this.error = Some(trf(
                             "Не удалось сохранить список облаков: {}",
                             &[&crate::i18n::say(&e)],
@@ -462,15 +907,19 @@ impl CloudModal {
 impl Render for CloudModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, border, secondary, danger) =
-            (theme.muted_foreground, theme.border, theme.secondary, theme.danger);
+        let (muted, border, secondary, danger, success, primary) = (
+            theme.muted_foreground,
+            theme.border,
+            theme.secondary,
+            theme.danger,
+            theme.success,
+            theme.primary,
+        );
 
         let ftp_enabled = crate::settings::General::get(cx).ui.feat_ftp;
-        if !ftp_enabled && self.new_kind == CloudKind::Ftp {
-            self.new_kind = CloudKind::Nextcloud;
-        }
+        let active_kind = self.effective_kind(cx);
         let mut kinds = vec![CloudKind::Nextcloud, CloudKind::Immich, CloudKind::Cloudreve, CloudKind::WebDav];
-        if ftp_enabled {
+        if ftp_enabled || active_kind == CloudKind::Ftp {
             kinds.push(CloudKind::Ftp);
         }
         kinds.extend([CloudKind::Sftp, CloudKind::S3]);
@@ -480,16 +929,17 @@ impl Render for CloudModal {
                 Button::new(("ckind", i))
                     .small()
                     .label(kind.label())
-                    .selected(self.new_kind == kind)
+                    .selected(active_kind == kind)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.new_kind = kind;
+                        this.invalidate_test();
                         this.url_in.update(cx, |i, cx| i.set_placeholder(url_placeholder(kind), window, cx));
                         cx.notify();
                     })),
             );
         }
 
-        let kind_hint = match self.new_kind {
+        let kind_hint = match active_kind {
             CloudKind::Immich => tr("Immich: URL (https://imm.example.com) + API-ключ (логин пусто) ИЛИ Email + Пароль."),
             CloudKind::Cloudreve => tr("Cloudreve v4: URL сервера + Email и пароль аккаунта (или токен доступа без логина). Для v3 и WebDAV: URL/dav + логин и пароль WebDAV."),
             CloudKind::Sftp => tr("SFTP: сервер (host, host:порт или алиас из ~/.ssh/config) и логин; пароль ИЛИ файл ключа (тогда пароль — это фраза ключа). Без них используются ssh-agent и ключи из ~/.ssh. Ключ сервера проверяется по ~/.ssh/known_hosts. ProxyJump из ~/.ssh/config учитывается."),
@@ -498,15 +948,21 @@ impl Render for CloudModal {
             _ => tr("Укажите URL сервера, логин и пароль (или пароль приложения / токен)."),
         };
 
+        let editing_id = self.editing_id.clone();
         let mut prof_row = h_flex().gap_1p5().flex_wrap();
         for (i, p) in self.profiles.profiles.iter().enumerate() {
-            let (id_open, id_del, name_del) = (p.id.clone(), p.id.clone(), p.name.clone());
+            let (id_open, id_edit, id_del, name_del) =
+                (p.id.clone(), p.id.clone(), p.id.clone(), p.name.clone());
             prof_row = prof_row.child(
                 h_flex()
                     .items_center()
                     .rounded_md()
                     .border_1()
-                    .border_color(border)
+                    .border_color(if editing_id.as_deref() == Some(p.id.as_str()) {
+                        primary
+                    } else {
+                        border
+                    })
                     .bg(secondary)
                     .child(
                         Button::new(("cprof", i))
@@ -521,6 +977,18 @@ impl Render for CloudModal {
                             })),
                     )
                     .child(
+                        Button::new(("cedit", i))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Pencil)
+                            .named_tooltip(tr("Изменить"))
+                            .disabled(!self.loaded || self.saving || self.testing)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.start_edit(&id_edit, window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new(("cdel", i))
                             .ghost()
                             .xsmall()
@@ -530,8 +998,8 @@ impl Render for CloudModal {
                             .on_click(cx.listener(move |_, _, window, cx| {
                                 cx.stop_propagation();
                                 let (me, id) = (cx.entity().downgrade(), id_del.clone());
-                                ask_remove(&name_del, window, cx, move |_, cx| {
-                                    let _ = me.update(cx, |this, cx| this.disconnect(&id, cx));
+                                ask_remove(&name_del, window, cx, move |window, cx| {
+                                    let _ = me.update(cx, |this, cx| this.disconnect(&id, window, cx));
                                 });
                             })),
                     ),
@@ -539,6 +1007,7 @@ impl Render for CloudModal {
         }
 
         let field_label = |text: &'static str| div().text_xs().text_color(muted).child(tr(text));
+        let editing = self.editing_id.is_some();
         let form = v_flex()
             .w_full()
             .min_w_0()
@@ -586,86 +1055,10 @@ impl Render for CloudModal {
                             .gap_0p5()
                             .child(field_label("Пароль"))
                             .child(Input::new(&self.secret_in).mask_toggle()),
-                    )
-                    .child(
-                        Button::new("cadd")
-                            .primary()
-                            .label(tr("Добавить"))
-                            .disabled(!self.loaded || self.saving)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.loaded || this.saving {
-                                    return;
-                                }
-                                let name = this.name_in.read(cx).value().trim().to_string();
-                                let endpoint = this.url_in.read(cx).value().trim().to_string();
-                                if name.is_empty() || endpoint.is_empty() {
-                                    this.error = Some(tr("Укажите название и URL сервера.").into());
-                                    cx.notify();
-                                    return;
-                                }
-                                this.error = None;
-                                let ts = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis())
-                                    .unwrap_or(0);
-                                let id = format!("cloud-{ts}");
-                                let new_id = id.clone();
-                                this.profiles.upsert(CloudProfile {
-                                    id,
-                                    name,
-                                    kind: this.new_kind,
-                                    endpoint,
-                                    username: this.user_in.read(cx).value().trim().to_string(),
-                                    secret: this.secret_in.read(cx).value().trim().to_string(),
-                                    root_path: String::new(),
-                                    insecure_tls: this.new_kind == CloudKind::Immich && this.new_insecure_tls,
-                                    key_file: if this.new_kind == CloudKind::Sftp { this.key_in.read(cx).value().trim().to_string() } else { String::new() },
-                                    jumps: Vec::new(),
-                                });
-                                this.saving = true;
-                                cx.notify();
-                                let profiles = this.profiles.clone();
-                                let new_id_bg = new_id.clone();
-                                cx.spawn_in(window, async move |this, cx| {
-                                    let result = cx
-                                        .background_executor()
-                                        .spawn(async move { save_profiles(&profiles) })
-                                        .await;
-                                    let _ = this.update_in(cx, |this, window, cx| {
-                                        this.saving = false;
-                                        match result {
-                                            Ok(unsaved) => {
-                                                if !unsaved.is_empty() {
-                                                    window.push_notification(
-                                                        tr("Пароль/ключ не сохранён: системное хранилище секретов недоступно. Он действует только до закрытия FolderFox."),
-                                                        cx,
-                                                    );
-                                                }
-                                                this.new_insecure_tls = false;
-                                                this.name_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                                this.url_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                                this.user_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                                this.secret_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                                this.key_in.update(cx, |i, cx| i.set_value("", window, cx));
-                                                cx.refresh_windows();
-                                            }
-                                            Err(e) => {
-                                                this.profiles.remove(&new_id_bg);
-                                                this.error = Some(trf(
-                                                    "Не удалось сохранить список облаков: {}",
-                                                    &[&crate::i18n::say(&e)],
-                                                ));
-                                            }
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .detach();
-                            })),
                     ),
             )
-            .when(self.new_kind == CloudKind::Sftp, |d| d.child(Input::new(&self.key_in)))
-            .when(self.new_kind == CloudKind::Sftp && !self.ssh_hosts.is_empty(), |d| {
+            .when(active_kind == CloudKind::Sftp, |d| d.child(Input::new(&self.key_in)))
+            .when(active_kind == CloudKind::Sftp && !self.ssh_hosts.is_empty(), |d| {
                 let hosts = self.ssh_hosts.iter().enumerate().map(|(i, h)| {
                     let alias = h.alias.clone();
                     Button::new(("cssh", i)).ghost().xsmall().label(h.alias.clone()).on_click(cx.listener(
@@ -675,6 +1068,8 @@ impl Render for CloudModal {
                             if this.name_in.read(cx).value().trim().is_empty() {
                                 this.name_in.update(cx, |i, cx| i.set_value(alias.clone(), window, cx));
                             }
+                            this.invalidate_test();
+                            cx.notify();
                         },
                     ))
                 });
@@ -687,7 +1082,7 @@ impl Render for CloudModal {
                 )
             })
             .child(div().text_xs().text_color(muted).child(kind_hint))
-            .when(self.new_kind == CloudKind::Ftp, |d| {
+            .when(active_kind == CloudKind::Ftp, |d| {
                 d.child(
                     div()
                         .text_xs()
@@ -695,7 +1090,7 @@ impl Render for CloudModal {
                         .child(tr("Внимание: обычный FTP передаёт логин и пароль без шифрования. Используйте ftps:// или другой протокол.")),
                 )
             })
-            .when(self.new_kind == CloudKind::Immich, |d| {
+            .when(active_kind == CloudKind::Immich, |d| {
                 let on = self.new_insecure_tls;
                 d.child(
                     v_flex()
@@ -710,6 +1105,7 @@ impl Render for CloudModal {
                                 .child(div().text_sm().child(tr("Не проверять сертификат (небезопасно)")))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.new_insecure_tls = !this.new_insecure_tls;
+                                    this.invalidate_test();
                                     cx.notify();
                                 })),
                         )
@@ -719,39 +1115,113 @@ impl Render for CloudModal {
                             )))
                         }),
                 )
-            })
-            .when_some(self.error.clone(), |d, err| {
-                d.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(danger)
-                        .bg(danger.opacity(0.12))
+            });
+
+        // Pinned outside the scroll container so Test/Save/Add buttons stay
+        // visible even with a long account list or compact dialog height.
+        let actions_bar = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(border)
+            .when_some(self.test_status.clone(), |d, status| match status {
+                Ok(msg) => d.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
                         .text_xs()
-                        .text_color(danger)
-                        .child(err),
-                )
+                        .text_color(success)
+                        .child(Icon::new(Lucide::Check).size_4().text_color(success))
+                        .child(div().min_w_0().child(msg)),
+                ),
+                Err(msg) => d.child(inline_error_banner(msg, cx)),
             })
-            .child(div().text_xs().text_color(muted).child(if self.profiles.profiles.is_empty() {
-                tr("Добавьте облако или FTP выше — оно появится в боковой панели и на Главной и откроется как обычный диск.")
+            .when_some(self.error.clone(), |d, err| d.child(inline_error_banner(err, cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1())
+                    .when(editing, |d| {
+                        d.child(
+                            Button::new("ccancel")
+                                .label(tr("Отмена"))
+                                .disabled(self.saving)
+                                .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("ctest")
+                            .label(if self.testing { tr("Проверка…") } else { tr("Проверить соединение") })
+                            .disabled(self.saving || self.testing)
+                            .on_click(cx.listener(|this, _, _, cx| this.test_connection(cx))),
+                    )
+                    .child(
+                        Button::new("cadd")
+                            .primary()
+                            .label(if editing { tr("Сохранить") } else { tr("Добавить") })
+                            .disabled(!self.loaded || self.saving)
+                            .on_click(cx.listener(|this, _, window, cx| this.save_account(window, cx))),
+                    ),
+            );
+
+        let accounts = if self.profiles.profiles.is_empty() {
+            let hint: SharedString = if ftp_enabled {
+                tr("Добавьте облако или FTP ниже — оно появится в боковой панели и на Главной и откроется как обычный диск.")
             } else {
-                tr("Нажмите на облако, чтобы открыть его в панели.")
-            }))
-            .when(!self.profiles.profiles.is_empty(), |d| d.child(prof_row));
+                tr("Добавьте облако ниже — оно появится в боковой панели и на Главной и откроется как обычный диск.")
+            }
+            .into();
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(secondary)
+                .child(Icon::new(Lucide::Cloud).size_4().flex_shrink_0().text_color(muted))
+                .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(hint))
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(tr("Нажмите на облако, чтобы открыть его в панели.")),
+                )
+                .child(prof_row)
+                .into_any_element()
+        };
         v_flex()
             .size_full()
             .min_h_0()
             .gap_2()
-            .child(div().id("cloud-form-scroll").flex_1().min_h_0().overflow_y_scroll().child(form))
             .child(
-                h_flex().justify_end().child(
-                    Button::new("cclose")
-                        .small()
-                        .label(tr("Закрыть"))
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                ),
+                div()
+                    .id("cloud-form-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3()
+                            .child(accounts)
+                            .child(div().w_full().border_t_1().border_color(border))
+                            .child(form),
+                    ),
             )
+            .child(actions_bar)
     }
 }
 
@@ -765,7 +1235,7 @@ pub fn ask_host_key(req: crate::cloud_vfs::HostKeyRequest, window: &mut Window, 
         "Сервер {} (порт {}) подключается впервые. Тип ключа: {}. Отпечаток: {}. Сверьте отпечаток с тем, что показывает администратор сервера. Если доверять, ключ будет записан в ~/.ssh/known_hosts.",
         &[&q.host, &q.port, &q.key_type, &q.fingerprint],
     );
-    window.open_centered(cx, move |dialog, _, _| {
+    window.open_centered(cx, move |dialog, _, cx| {
         let (yes, no) = (yes.clone(), no.clone());
         dialog
             .title(tr("Доверять ключу SFTP-сервера?"))
@@ -783,25 +1253,32 @@ pub fn ask_host_key(req: crate::cloud_vfs::HostKeyRequest, window: &mut Window, 
                 }
             })
             .footer(
-                h_flex()
-                    .w_full()
-                    .justify_end()
-                    .gap_2()
-                    .child(Button::new("hk-no").label(tr("Отмена")).on_click({
-                        let no = no;
-                        move |_, window, cx| {
-                            if let Some(tx) = no.borrow_mut().take() {
-                                let _ = tx.send(false);
+                modal_footer(cx).child(div().flex_1()).child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .items_center()
+                        .child(Button::new("hk-no").label(tr("Отмена")).on_click({
+                            let no = no;
+                            move |_, window, cx| {
+                                if let Some(tx) = no.borrow_mut().take() {
+                                    let _ = tx.send(false);
+                                }
+                                window.close_dialog(cx);
                             }
-                            window.close_dialog(cx);
-                        }
-                    }))
-                    .child(Button::new("hk-yes").primary().label(tr("Доверять и подключиться")).on_click(move |_, window, cx| {
-                        if let Some(tx) = yes.borrow_mut().take() {
-                            let _ = tx.send(true);
-                        }
-                        window.close_dialog(cx);
-                    })),
+                        }))
+                        .child(
+                            Button::new("hk-yes")
+                                .primary()
+                                .label(tr("Доверять и подключиться"))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(tx) = yes.borrow_mut().take() {
+                                        let _ = tx.send(true);
+                                    }
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                ),
             )
     });
 }
@@ -816,17 +1293,177 @@ mod secret_tests {
         let down = |_: &str| Err("keychain is locked".to_string());
         let up = |_: &str| Ok("secret-tool:a".to_string());
         let kept = SecretOnDisk::Keep("secret-tool:a".into());
-        // The password was read earlier, but cannot be stored again now.
-        assert_eq!(secret_on_disk("pw", Some("secret-tool:a"), down), kept);
+        // The password was read earlier and was not changed, but cannot be re-stored now.
+        assert_eq!(secret_on_disk("pw", Some("secret-tool:a"), false, down), kept);
         // It could not be read, whether or not the keychain answers by now.
-        assert_eq!(secret_on_disk("", Some("secret-tool:a"), down), kept);
-        assert_eq!(secret_on_disk("", Some("secret-tool:a"), up), kept);
+        assert_eq!(secret_on_disk("", Some("secret-tool:a"), false, down), kept);
+        assert_eq!(secret_on_disk("", Some("secret-tool:a"), false, up), kept);
         // A new account has nothing stored; its password never goes to the file.
-        assert_eq!(secret_on_disk("pw", None, down), SecretOnDisk::SessionOnly);
-        assert_eq!(secret_on_disk("pw", Some(""), down), SecretOnDisk::SessionOnly);
-        assert_eq!(secret_on_disk("pw", None, up), SecretOnDisk::Token("secret-tool:a".into()));
+        assert_eq!(secret_on_disk("pw", None, true, down), SecretOnDisk::SessionOnly);
+        assert_eq!(secret_on_disk("pw", Some(""), true, down), SecretOnDisk::SessionOnly);
+        assert_eq!(secret_on_disk("pw", None, true, up), SecretOnDisk::Token("secret-tool:a".into()));
         // An account without a password stays without one.
-        assert_eq!(secret_on_disk("", None, down), SecretOnDisk::Token(String::new()));
+        assert_eq!(secret_on_disk("", None, false, down), SecretOnDisk::Token(String::new()));
+    }
+
+    #[test]
+    fn changed_password_uses_session_fallback_and_warns_when_keychain_fails() {
+        let down = |_: &str| Err("keychain is locked".to_string());
+        // Editing an existing account's password while the keychain rejects writes
+        // must keep the old disk reference AND signal a session-only fallback warning.
+        assert_eq!(
+            secret_on_disk("new-pw", Some("secret-tool:a"), true, down),
+            SecretOnDisk::KeepSessionFallback("secret-tool:a".into())
+        );
+
+        // The session fallback secret must override a stale keychain password on reload.
+        let id = "test-session-override-p1-4";
+        session_secret_set(id, "new-pw");
+        set_locked(id, true);
+        let mut profiles = CloudProfiles {
+            profiles: vec![CloudProfile {
+                id: id.into(),
+                name: "Cloud".into(),
+                kind: CloudKind::Nextcloud,
+                endpoint: "https://cloud.example".into(),
+                username: "alice".into(),
+                secret: "stale-old-pw".into(),
+                root_path: String::new(),
+                insecure_tls: false,
+                key_file: String::new(),
+                jumps: Vec::new(),
+            }],
+        };
+        apply_session_secrets(&mut profiles);
+        assert_eq!(profiles.find(id).unwrap().secret, "new-pw");
+        assert!(!is_locked(id));
+        session_secret_clear(id);
+    }
+
+    fn profile(id: &str, secret: &str) -> CloudProfile {
+        CloudProfile {
+            id: id.into(),
+            name: format!("Cloud {id}"),
+            kind: CloudKind::WebDav,
+            endpoint: "https://cloud.example".into(),
+            username: "alice".into(),
+            secret: secret.into(),
+            root_path: String::new(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn kept_unlocked_secret_stays_in_session_when_keychain_fails() {
+        let id = "test-keep-unlocked-a-p1-4";
+        let sibling = "test-keep-unlocked-b-p1-4";
+        session_secret_clear(id);
+        session_secret_clear(sibling);
+        set_locked(id, false);
+        set_locked(sibling, false);
+
+        // Both accounts were unlocked earlier in this session; clouds.json holds
+        // their keychain references, and the keychain rejects re-protecting now.
+        let stored = CloudProfiles {
+            profiles: vec![profile(id, "secret-tool:a"), profile(sibling, "secret-tool:b")],
+        };
+        let mut to_save = CloudProfiles {
+            profiles: vec![profile(id, "pw-a"), profile(sibling, "pw-b")],
+        };
+        let (updates, unsaved) = plan_profile_secrets(&mut to_save, &stored, &HashSet::new(), |_, _| {
+            Err("keychain is locked".to_string())
+        });
+        assert!(unsaved.is_empty());
+        assert_eq!(to_save.find(id).unwrap().secret, "secret-tool:a");
+        assert_eq!(to_save.find(sibling).unwrap().secret, "secret-tool:b");
+        apply_session_updates(updates);
+
+        // A later reload finds the keychain locked and returns empty secrets for
+        // both sibling accounts; the session copies win and keep them unlocked.
+        let mut reloaded = CloudProfiles {
+            profiles: vec![profile(id, ""), profile(sibling, "")],
+        };
+        set_locked(id, true);
+        set_locked(sibling, true);
+        apply_session_secrets(&mut reloaded);
+        assert_eq!(reloaded.find(id).unwrap().secret, "pw-a");
+        assert_eq!(reloaded.find(sibling).unwrap().secret, "pw-b");
+        assert!(!is_locked(id));
+        assert!(!is_locked(sibling));
+
+        // A stale window saving with an older password for `sibling` must not
+        // overwrite a newer session fallback secret already stored in memory.
+        session_secret_set(sibling, "newer-pw-b");
+        let mut stale = CloudProfiles {
+            profiles: vec![profile(sibling, "old-stale-pw-b")],
+        };
+        let (stale_updates, _) = plan_profile_secrets(&mut stale, &stored, &HashSet::new(), |_, _| {
+            Err("keychain is locked".to_string())
+        });
+        apply_session_updates(stale_updates);
+        assert_eq!(session_secret_get(sibling).as_deref(), Some("newer-pw-b"));
+
+        session_secret_clear(id);
+        session_secret_clear(sibling);
+    }
+}
+
+#[cfg(test)]
+mod evict_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn profile(endpoint: &str, username: &str) -> CloudProfile {
+        CloudProfile {
+            id: "acc-sftp".into(),
+            name: "SFTP".into(),
+            kind: CloudKind::Sftp,
+            endpoint: endpoint.into(),
+            username: username.into(),
+            secret: String::new(),
+            root_path: String::new(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        }
+    }
+
+    fn host(alias: &str, hostname: &str, user: Option<&str>, port: Option<u16>) -> crate::sshconfig::SshHost {
+        crate::sshconfig::SshHost {
+            alias: alias.into(),
+            hostname: hostname.into(),
+            user: user.map(str::to_string),
+            port,
+            identity_file: None,
+            has_extra: false,
+            needs_proxy: false,
+            jump: None,
+        }
+    }
+
+    #[test]
+    fn evict_targets_include_resolved_ssh_alias_only_when_it_changes() {
+        let p = profile("prod", "");
+        let hosts = vec![host("prod", "10.0.0.5", Some("deploy"), Some(2222))];
+        let targets = evict_targets_for_sftp(&p, &hosts);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].endpoint, "prod");
+        assert_eq!(targets[1].endpoint, "10.0.0.5:2222");
+        assert_eq!(targets[1].username, "deploy");
+
+        // An alias that resolves to the same endpoint and username adds no extra target.
+        let resolved = profile("10.0.0.5:22", "bob");
+        let same = vec![host("10.0.0.5", "10.0.0.5", Some("deploy"), Some(22))];
+        assert_eq!(evict_targets_for_sftp(&resolved, &same).len(), 1);
+        // A non-matching alias adds nothing either.
+        assert_eq!(evict_targets_for_sftp(&p, &[host("other", "10.0.0.9", None, None)]).len(), 1);
+
+        // Non-SFTP profiles never consult SSH config aliases.
+        let mut nc = p.clone();
+        nc.kind = CloudKind::Nextcloud;
+        assert_eq!(evict_targets_for_sftp(&nc, &hosts).len(), 1);
     }
 }
 
@@ -860,5 +1497,111 @@ mod light_cache_tests {
             panic!("simulated panic in refresh thread");
         });
         assert!(!LIGHT_REFRESHING.load(std::sync::atomic::Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod profile_edit_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn sample(id: &str) -> CloudProfile {
+        CloudProfile {
+            id: id.into(),
+            name: "Old".into(),
+            kind: CloudKind::Nextcloud,
+            endpoint: "https://old.example".into(),
+            username: "alice".into(),
+            secret: "old-secret".into(),
+            root_path: "/old".into(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn edit_updates_profile_in_place_without_changing_id_or_duplicating() {
+        let mut profiles = CloudProfiles { profiles: vec![sample("a"), sample("b")] };
+        let mut updated = sample("ignored-new-id");
+        updated.name = "New".into();
+        updated.kind = CloudKind::WebDav;
+        updated.endpoint = "https://new.example".into();
+        updated.username = "bob".into();
+        updated.insecure_tls = true;
+        updated.secret = "new-secret".into();
+
+        assert!(apply_edit_profile(&mut profiles, "a", updated, true));
+        assert_eq!(profiles.profiles.len(), 2);
+        let edited = profiles.find("a").expect("edited profile keeps its id");
+        assert_eq!(edited.id, "a");
+        assert_eq!(edited.name, "New");
+        assert_eq!(edited.kind, CloudKind::WebDav);
+        assert_eq!(edited.endpoint, "https://new.example");
+        assert_eq!(edited.username, "bob");
+        assert!(edited.insecure_tls);
+        assert_eq!(edited.secret, "new-secret");
+        assert_eq!(profiles.find("b").unwrap().name, "Old");
+    }
+
+    #[test]
+    fn empty_secret_keeps_saved_secret_and_new_secret_replaces_it() {
+        let mut profiles = CloudProfiles { profiles: vec![sample("a")] };
+
+        let mut updated = sample("a");
+        updated.name = "Renamed".into();
+        updated.secret.clear();
+        assert!(apply_edit_profile(&mut profiles, "a", updated, true));
+        let edited = profiles.find("a").unwrap();
+        assert_eq!(edited.name, "Renamed");
+        assert_eq!(edited.secret, "old-secret");
+
+        let mut updated = sample("a");
+        updated.secret = "brand-new".into();
+        assert!(apply_edit_profile(&mut profiles, "a", updated, true));
+        assert_eq!(profiles.find("a").unwrap().secret, "brand-new");
+    }
+
+    #[test]
+    fn unknown_id_returns_false_without_mutating_profiles() {
+        let mut profiles = CloudProfiles { profiles: vec![sample("a")] };
+        let before = profiles.profiles.clone();
+        assert!(!apply_edit_profile(&mut profiles, "missing", sample("missing"), true));
+        assert_eq!(profiles.profiles, before);
+    }
+
+    #[test]
+    fn immich_test_connection_hits_network_and_fails_on_closed_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut profile = sample("immich-closed");
+        profile.kind = CloudKind::Immich;
+        profile.endpoint = format!("http://127.0.0.1:{port}");
+        profile.username.clear();
+        profile.secret = "bad-api-key".into();
+        assert_eq!(test_probe_path(CloudKind::Immich), "Albums");
+        assert!(
+            test_profile_blocking(&profile).is_err(),
+            "Immich test connection must hit the network and fail on a closed port"
+        );
+    }
+
+    #[test]
+    fn sftp_test_connection_initializes_host_key_prompt() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut profile = sample("sftp-closed");
+        profile.kind = CloudKind::Sftp;
+        profile.endpoint = format!("127.0.0.1:{port}");
+        profile.username = "tester".into();
+        profile.secret = "pw".into();
+        let res = test_profile_blocking(&profile);
+        assert!(res.is_err(), "closed localhost port must fail to connect");
+        assert!(
+            folderfox_cloud::sftp::has_host_key_prompt(),
+            "SFTP test connection must initialize the host-key prompt via cloud_vfs::usable"
+        );
     }
 }

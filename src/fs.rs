@@ -23,12 +23,35 @@ pub struct EntryExtra {
     pub full: Option<PathBuf>,
     /// Name Windows shows instead of the real one (`desktop.ini`).
     pub label: Option<String>,
+    /// Compressed byte size of an archive file entry (zip / compressed stream).
+    pub compressed_size: Option<u64>,
 }
 
 /// Show the folder names Windows localizes ("Загрузки" for `Downloads`).
 pub static LOCALIZED_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// Show every file size in the list's Size column in KB, matching Windows File Explorer.
 pub static SIZE_IN_KB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Cloud sync state of an entry decoded from Windows Cloud Files attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum CloudSyncState {
+    #[default]
+    None,
+    OnlineOnly,
+    AvailableLocally,
+    AlwaysKeepOnDevice,
+}
+
+/// Localized label for the optional cloud-status column.
+pub fn cloud_sync_label(state: CloudSyncState) -> &'static str {
+    match state {
+        CloudSyncState::None => "",
+        CloudSyncState::OnlineOnly => tr("В облаке"),
+        CloudSyncState::AvailableLocally => tr("На устройстве"),
+        CloudSyncState::AlwaysKeepOnDevice => tr("Всегда на устройстве"),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -47,6 +70,8 @@ pub struct Entry {
     pub encrypted: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// Windows Cloud Files state; `None` outside cloud sync roots.
+    pub sync_state: CloudSyncState,
     pub extra: Option<Box<EntryExtra>>,
 }
 
@@ -60,7 +85,8 @@ pub const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 pub fn is_gvfs_mount(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        imp::gvfs_dir().is_some_and(|g| path.starts_with(&g) && path != g)
+        let g = imp::gvfs_root();
+        path.starts_with(g) && path != g
     }
     #[cfg(not(unix))]
     {
@@ -73,15 +99,18 @@ pub fn is_gvfs_mount(path: &Path) -> bool {
 /// mount, a shell (MTP) path, or on Windows a UNC path / remote drive.
 #[allow(dead_code)]
 pub fn is_network(path: &Path) -> bool {
-    is_shell_path(path) || crate::gvfs::is_uri(path) || crate::cloud_vfs::is_cloud(path) || is_gvfs_mount(path) || imp::is_network(path)
+    let loc = crate::location::Location::parse(path);
+    loc.caps().has(crate::location::LocationCaps::NETWORK)
+        || is_gvfs_mount(path)
+        || (loc.is_on_disk() && imp::is_network(path))
 }
 
-/// Like `is_network` for several paths at once; the mount table is read once.
-pub fn any_network(paths: &[&Path]) -> bool {
-    if paths.iter().any(|p| is_shell_path(p) || crate::gvfs::is_uri(p) || crate::cloud_vfs::is_cloud(p) || is_gvfs_mount(p)) {
-        return true;
-    }
-    imp::any_network(paths)
+/// Longest matching mount point of `path` from the cached mount table.
+/// Pure/lexical apart from refreshing the process-wide table once per TTL;
+/// never `stat`s the path itself. `None` when no cached mount contains it.
+#[cfg(unix)]
+pub(crate) fn mount_point_of(path: &Path) -> Option<String> {
+    imp::mount_point_of(path)
 }
 
 /// The start page ("Главная"): drives, pinned and recent folders. A pane
@@ -97,26 +126,23 @@ pub fn is_home(path: &Path) -> bool {
 /// pages without a folder for the home folder. None = it is elsewhere
 /// (cloud, phone, network address).
 pub fn local_folder(path: &Path) -> Option<PathBuf> {
-    if crate::disk_usage::is_page(path) {
-        return crate::disk_usage::target(path).filter(|d| d.is_dir()).or_else(dirs::home_dir);
+    use crate::location::Location;
+    match Location::parse(path) {
+        Location::DiskUsage(target) | Location::Git(target) => {
+            target.filter(|d| d.is_dir()).or_else(dirs::home_dir)
+        }
+        Location::Downloads => dirs::download_dir().or_else(dirs::home_dir),
+        Location::Home | Location::Trash | Location::Recent => dirs::home_dir(),
+        Location::Shell(_) | Location::Gvfs { .. } | Location::Cloud { .. } => None,
+        Location::ArchiveEntry { archive, .. } => archive.parent().filter(|d| d.is_dir()).map(PathBuf::from),
+        Location::Local(_) => {
+            if path.is_dir() {
+                return Some(path.to_path_buf());
+            }
+            let (archive, _) = archive::split(path)?;
+            archive.parent().filter(|d| d.is_dir()).map(PathBuf::from)
+        }
     }
-    if crate::git_ui::is_page(path) {
-        return crate::git_ui::target(path).filter(|d| d.is_dir()).or_else(dirs::home_dir);
-    }
-    if crate::downloads_ui::is_page(path) {
-        return dirs::download_dir().or_else(dirs::home_dir);
-    }
-    if is_home(path) || crate::trash::is_trash(path) || crate::recent_files::is_recent(path) {
-        return dirs::home_dir();
-    }
-    if is_shell_path(path) || crate::gvfs::is_uri(path) || crate::cloud_vfs::is_cloud(path) {
-        return None;
-    }
-    if path.is_dir() {
-        return Some(path.to_path_buf());
-    }
-    let (archive, _) = archive::split(path)?;
-    archive.parent().filter(|d| d.is_dir()).map(PathBuf::from)
 }
 
 pub fn is_shell_path(path: &Path) -> bool {
@@ -126,31 +152,28 @@ pub fn is_shell_path(path: &Path) -> bool {
 /// Parent folder; shell paths are split by hand, since their "\\\\?\\usb#..."
 /// device segment is not a path prefix.
 pub fn parent_of(path: &Path) -> Option<PathBuf> {
-    if is_home(path) {
-        return None;
+    use crate::location::Location;
+    match Location::parse(path) {
+        Location::Home | Location::Trash | Location::Downloads | Location::Git(_) => None,
+        Location::Cloud { .. } => crate::cloud_vfs::parent(path),
+        Location::DiskUsage(_) => crate::disk_usage::up(path),
+        Location::Gvfs { .. } => {
+            // smb://nas → none (its parent "smb:" is no place).
+            path.parent()
+                .map(PathBuf::from)
+                .filter(|p| matches!(Location::parse(p), Location::Gvfs { .. }))
+        }
+        Location::Recent => None,
+        Location::Shell(_) => {
+            let s = path.to_string_lossy();
+            let i = s.rfind('\\')?;
+            let parent = &s[..i];
+            // "::{This PC}\\\\?\\usb#..." is the device: its parent is This PC.
+            let parent = parent.strip_suffix(r"\\\?").unwrap_or(parent);
+            (!parent.is_empty()).then(|| PathBuf::from(parent))
+        }
+        Location::Local(_) | Location::ArchiveEntry { .. } => path.parent().map(PathBuf::from),
     }
-    if crate::cloud_vfs::is_cloud(path) {
-        return crate::cloud_vfs::parent(path);
-    }
-    if crate::trash::is_trash(path) || crate::downloads_ui::is_page(path) || crate::git_ui::is_page(path) {
-        return None;
-    }
-    if crate::disk_usage::is_page(path) {
-        return crate::disk_usage::up(path);
-    }
-    if crate::gvfs::is_uri(path) {
-        // smb://nas → none (its parent "smb:" is no place).
-        return path.parent().map(PathBuf::from).filter(|p| crate::gvfs::is_uri(p));
-    }
-    if !is_shell_path(path) {
-        return path.parent().map(PathBuf::from);
-    }
-    let s = path.to_string_lossy();
-    let i = s.rfind('\\')?;
-    let parent = &s[..i];
-    // "::{This PC}\\\\?\\usb#..." is the device: its parent is This PC.
-    let parent = parent.strip_suffix(r"\\\?").unwrap_or(parent);
-    (!parent.is_empty()).then(|| PathBuf::from(parent))
 }
 
 /// Absolute shell PIDL of a path, also for deep MTP paths (Windows).
@@ -315,9 +338,21 @@ impl Entry {
         self.extra.as_deref().and_then(|x| x.label.as_deref())
     }
 
+    pub fn compressed_size(&self) -> Option<u64> {
+        self.extra.as_deref().and_then(|x| x.compressed_size)
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_label(&mut self, label: String) {
         self.extra.get_or_insert_with(Default::default).label = Some(label);
+    }
+
+    pub fn set_compressed_size(&mut self, compressed: Option<u64>) {
+        if let Some(compressed) = compressed {
+            self.extra.get_or_insert_with(Default::default).compressed_size = Some(compressed);
+        } else if let Some(x) = self.extra.as_deref_mut() {
+            x.compressed_size = None;
+        }
     }
 
     /// The name on screen: the localized one, else the real one, without its
@@ -408,7 +443,7 @@ impl Entry {
                 _ => String::new(),
             }
         };
-        Self { name, name_lower, ext, is_dir, hidden, system: false, link: false, broken: false, encrypted: false, size, modified, extra: None }
+        Self { name, name_lower, ext, is_dir, hidden, system: false, link: false, broken: false, encrypted: false, size, modified, sync_state: CloudSyncState::None, extra: None }
     }
 
     pub fn type_label(&self) -> String {
@@ -425,27 +460,23 @@ impl Entry {
 pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
     prof_scope!("fs::list_dir");
     crate::perf::count_list_dir();
-    if is_home(path)
-        || crate::disk_usage::is_page(path)
-        || crate::downloads_ui::is_page(path)
-        || crate::git_ui::is_page(path)
-    {
-        return Ok(Vec::new());
-    }
-    if crate::trash::is_trash(path) {
-        return crate::trash::list();
-    }
-    if cfg!(target_os = "linux") && crate::recent_files::is_recent(path) {
-        return crate::recent_files::list();
-    }
-    if crate::cloud_vfs::is_cloud(path) {
-        return crate::cloud_vfs::list(path);
-    }
-    if crate::gvfs::is_uri(path) {
-        return crate::gvfs::list(path);
-    }
-    if is_shell_path(path) {
-        return imp::list_shell(path);
+    use crate::location::Location;
+    match Location::parse(path) {
+        Location::Home | Location::DiskUsage(_) | Location::Downloads | Location::Git(_) => {
+            return Ok(Vec::new());
+        }
+        Location::Trash => return crate::trash::list(),
+        Location::Recent => {
+            if cfg!(target_os = "linux") {
+                return crate::recent_files::list();
+            }
+            return crate::gvfs::list(path);
+        }
+        Location::Cloud { .. } => return crate::cloud_vfs::list(path),
+        Location::Gvfs { .. } => return crate::gvfs::list(path),
+        Location::Shell(_) => return imp::list_shell(path),
+        Location::ArchiveEntry { archive, inner, .. } => return archive::list(&archive, &inner),
+        Location::Local(_) => {}
     }
     if !path.is_dir()
         && let Some((arc, inner)) = archive::split(path)
@@ -567,10 +598,6 @@ mod imp {
     use crate::i18n::tr;
     use super::Entry;
     use std::ffi::c_void;
-
-    pub fn any_network(paths: &[&Path]) -> bool {
-        paths.iter().any(|p| is_network(p))
-    }
 
     /// UNC path or a drive of type DRIVE_REMOTE.
     pub fn is_network(path: &Path) -> bool {
@@ -759,6 +786,7 @@ mod imp {
             return Ok(pidl);
         }
         let err = io::Error::other(whole.err().map(|e| e.message()).unwrap_or_default());
+        #[allow(clippy::disallowed_methods)]
         if !super::is_shell_path(path) {
             return Err(err);
         }
@@ -856,7 +884,9 @@ mod imp {
                 let is_dir = e.is_dir;
                 let name = e.name.clone();
                 let full = e.into_full()?;
-                (is_dir && super::is_shell_path(&full)).then_some((full, name))
+                #[allow(clippy::disallowed_methods)]
+                let is_shell = super::is_shell_path(&full);
+                (is_dir && is_shell).then_some((full, name))
             })
             .collect()
     }
@@ -922,9 +952,13 @@ mod imp {
 
         // Windows marks folders that have a desktop.ini as read-only or system.
         let labels = super::LOCALIZED_NAMES.load(std::sync::atomic::Ordering::Relaxed) && !is_network(path);
+        let in_sync_root = !is_network(path) && {
+            let roots = folderfox_win::syncroots::discover_cfapi_roots_cached();
+            folderfox_win::syncroots::is_path_in_sync_roots(path, &roots)
+        };
         let mut out = Vec::with_capacity(256);
         let result = loop {
-            if let Some(mut entry) = convert(&data) {
+            if let Some(mut entry) = convert(&data, in_sync_root) {
                 if entry.link {
                     entry.set_target(read_link_target(&path.join(&entry.name)));
                 }
@@ -971,7 +1005,11 @@ mod imp {
         unsafe {
             let _ = FindClose(handle);
         }
-        let mut entry = convert(&data)?;
+        let in_sync_root = !is_network(path) && {
+            let roots = folderfox_win::syncroots::discover_cfapi_roots_cached();
+            folderfox_win::syncroots::is_path_in_sync_roots(path, &roots)
+        };
+        let mut entry = convert(&data, in_sync_root)?;
         if entry.link {
             entry.set_target(read_link_target(path));
         }
@@ -995,7 +1033,7 @@ mod imp {
         (e.code().0 as u32) & 0xFFFF
     }
 
-    fn convert(d: &WIN32_FIND_DATAW) -> Option<Entry> {
+    fn convert(d: &WIN32_FIND_DATAW, in_sync_root: bool) -> Option<Entry> {
         let len = d.cFileName.iter().position(|&c| c == 0).unwrap_or(d.cFileName.len());
         let name = String::from_utf16_lossy(&d.cFileName[..len]);
         if name == "." || name == ".." {
@@ -1010,6 +1048,17 @@ mod imp {
         let modified = super::filetime_to_system(ft);
         let mut entry = Entry::new(name, is_dir, hidden, if is_dir { 0 } else { size }, modified);
         entry.system = attrs & ATTR_HIDDEN != 0 && attrs & ATTR_SYSTEM != 0;
+        entry.sync_state =
+            match folderfox_win::syncroots::cloud_sync_state_in_root(attrs, d.dwReserved0, in_sync_root) {
+                folderfox_win::syncroots::CloudSyncState::Local => super::CloudSyncState::None,
+                folderfox_win::syncroots::CloudSyncState::OnlineOnly => super::CloudSyncState::OnlineOnly,
+                folderfox_win::syncroots::CloudSyncState::AvailableLocally => {
+                    super::CloudSyncState::AvailableLocally
+                }
+                folderfox_win::syncroots::CloudSyncState::AlwaysKeepOnDevice => {
+                    super::CloudSyncState::AlwaysKeepOnDevice
+                }
+            };
         // Only mark actual symlinks (0xA000000C) and junctions/mount points (0xA0000003) as links,
         // avoiding OneDrive Files On-Demand placeholders and AppExecLinks.
         entry.link = attrs & 0x400 != 0 && matches!(d.dwReserved0, 0xA000_000C | 0xA000_0003);
@@ -1136,21 +1185,24 @@ mod imp {
             .collect()
     }
 
-    /// Longest-prefix mount lookup, purely lexical: no stat or canonicalize,
-    /// so a dead network mount can never block the UI thread.
-    pub(super) fn in_network(table: &[Mount], path: &Path) -> bool {
+    fn longest_mount<'a>(table: &'a [Mount], path: &Path) -> Option<&'a Mount> {
         table
             .iter()
             .filter(|m| path.starts_with(&m.point))
             .max_by_key(|m| m.point.as_os_str().len())
-            .is_some_and(|m| NET_FS.contains(&m.fstype.as_str()))
     }
 
-    /// True when any of `paths` (absolute, compared lexically against one
-    /// read of the mount table) lies on a network filesystem.
-    pub fn any_network(paths: &[&Path]) -> bool {
+    /// Longest-prefix mount lookup, purely lexical: no stat or canonicalize,
+    /// so a dead network mount can never block the UI thread.
+    pub(super) fn in_network(table: &[Mount], path: &Path) -> bool {
+        longest_mount(table, path).is_some_and(|m| NET_FS.contains(&m.fstype.as_str()))
+    }
+
+    /// Longest matching mount point from the already-cached mount table:
+    /// zero per-file `stat`, safe on the UI thread during drag moves.
+    pub(super) fn mount_point_of(path: &Path) -> Option<String> {
         let table = cached_mounts();
-        paths.iter().any(|p| in_network(&table, p))
+        longest_mount(&table, path).map(|m| m.point.to_string_lossy().into_owned())
     }
 
     /// True when the longest matching mount of `path` is a network filesystem.
@@ -1158,11 +1210,20 @@ mod imp {
         in_network(&cached_mounts(), path)
     }
 
+    /// Expected GVfs mount root path (`/run/user/<uid>/gvfs`), pure and zero-I/O.
+    pub(super) fn gvfs_root() -> &'static Path {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| {
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/run/user/{uid}/gvfs"))
+        })
+        .as_path()
+    }
+
     /// GVFS (GNOME/GTK) exposes phones, cameras and network shares opened in
     /// the desktop as folders under /run/user/<uid>/gvfs.
     pub fn gvfs_dir() -> Option<PathBuf> {
-        let uid = unsafe { libc::getuid() };
-        let dir = PathBuf::from(format!("/run/user/{uid}/gvfs"));
+        let dir = gvfs_root().to_path_buf();
         dir.is_dir().then_some(dir)
     }
 
@@ -1634,6 +1695,24 @@ pub fn format_list_size(bytes: u64) -> String {
     }
 }
 
+/// Compression ratio of `compressed` to `size` as a rounded percentage clamped
+/// to 0..=999; `None` when `size` is zero.
+pub fn compression_pct(size: u64, compressed: u64) -> Option<u64> {
+    if size == 0 {
+        return None;
+    }
+    Some((((compressed as f64 / size as f64) * 100.0).round() as u64).min(999))
+}
+
+/// Size column text for an archive entry: `"12,4 МБ (42%)"`.
+pub fn format_compressed_size(size: u64, compressed: u64) -> String {
+    let base = format_list_size(size);
+    match compression_pct(size, compressed) {
+        Some(pct) => format!("{base} ({pct}%)"),
+        None => base,
+    }
+}
+
 /// "1,5" / "1.5": a number with the decimal sign of the language.
 pub fn decimal(value: f64, digits: usize) -> String {
     format!("{value:.digits$}").replace('.', tr(","))
@@ -1684,8 +1763,7 @@ pub fn format_time(t: Option<SystemTime>) -> String {
 pub fn shown_name(path: &Path) -> String {
     #[cfg(windows)]
     if LOCALIZED_NAMES.load(std::sync::atomic::Ordering::Relaxed)
-        && !is_home(path)
-        && !crate::gvfs::is_uri(path)
+        && crate::location::Location::parse(path).is_on_disk()
         && path.parent().is_some()
         && !is_network(path)
         && let Some(label) = folderfox_win::localized::folder_label(path)
@@ -1697,32 +1775,26 @@ pub fn shown_name(path: &Path) -> String {
 
 /// Short title for a tab: the folder name, or the path itself for a root.
 pub fn display_name(path: &Path) -> String {
-    if is_home(path) {
-        return tr("Главная").into();
+    use crate::location::Location;
+    match Location::parse(path) {
+        Location::Home => return tr("Главная").into(),
+        Location::Cloud { .. } => return crate::cloud_vfs::display_name(path),
+        Location::DiskUsage(_) => return crate::disk_usage::title(path),
+        Location::Git(_) => return crate::git_ui::title(path),
+        Location::Downloads => return tr("Загрузки").into(),
+        Location::Trash => return tr("Корзина").into(),
+        Location::Recent => return tr("Недавние").into(),
+        Location::Gvfs { .. } => {
+            let text = path.to_string_lossy();
+            return match text.trim_end_matches('/') {
+                "network:" => tr("Сеть").into(),
+                "computer:" => tr("Компьютер").into(),
+                t => t.rsplit('/').find(|s| !s.is_empty()).unwrap_or(t).to_string(),
+            };
+        }
+        Location::Shell(_) | Location::Local(_) | Location::ArchiveEntry { .. } => {}
     }
-    if crate::cloud_vfs::is_cloud(path) {
-        return crate::cloud_vfs::display_name(path);
-    }
-    if crate::disk_usage::is_page(path) {
-        return crate::disk_usage::title(path);
-    }
-    if crate::git_ui::is_page(path) {
-        return crate::git_ui::title(path);
-    }
-    if crate::downloads_ui::is_page(path) {
-        return tr("Загрузки").into();
-    }
-    if crate::gvfs::is_uri(path) {
-        let text = path.to_string_lossy();
-        return match text.trim_end_matches('/') {
-            "network:" => tr("Сеть").into(),
-            "trash:" => tr("Корзина").into(),
-            "recent:" => tr("Недавние").into(),
-            "computer:" => tr("Компьютер").into(),
-            t => t.rsplit('/').find(|s| !s.is_empty()).unwrap_or(t).to_string(),
-        };
-    }
-    if is_shell_path(path) {
+    if matches!(Location::parse(path), Location::Shell(_)) {
         // Friendly names are looked up once per path.
         static NAMES: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, String>>> =
             std::sync::Mutex::new(None);
@@ -1825,6 +1897,20 @@ mod tests {
         );
         let root = Entry::found(PathBuf::from("C:\\x"), true, false, 0, None);
         assert_eq!(root.dir().map(PathBuf::as_path), Some(Path::new("C:\\")));
+    }
+
+    #[test]
+    fn cloud_sync_defaults_and_labels() {
+        let e = Entry::new("a.txt".into(), false, false, 1, None);
+        assert_eq!(e.sync_state, CloudSyncState::None);
+        assert_eq!(cloud_sync_label(CloudSyncState::None), "");
+        for state in [
+            CloudSyncState::OnlineOnly,
+            CloudSyncState::AvailableLocally,
+            CloudSyncState::AlwaysKeepOnDevice,
+        ] {
+            assert!(!cloud_sync_label(state).is_empty(), "{state:?}");
+        }
     }
 
     #[test]

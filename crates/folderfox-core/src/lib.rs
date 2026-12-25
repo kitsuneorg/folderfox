@@ -6,7 +6,6 @@
 pub mod addrcmd;
 pub mod aliases;
 pub mod batch_rename;
-pub mod capabilities;
 pub mod compare;
 pub mod config;
 pub mod custom_actions;

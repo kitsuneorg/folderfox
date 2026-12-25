@@ -5,38 +5,28 @@
 use super::*;
 use crate::menu::{self, Place};
 
-/// The pages, in the order of the side bar.
+/// The pages, in the order of the side bar (7 thematic sections + About).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     General,
+    Workspace,
     Look,
-    Layout,
-    Menu,
-    Archives,
-    Preview,
-    Search,
-    Plugins,
-    Programs,
-    System,
-    Developer,
+    Files,
+    Extensions,
     Keys,
+    System,
     About,
 }
 
 impl Page {
-    pub const ALL: [Page; 13] = [
+    pub const ALL: [Page; 8] = [
         Page::General,
+        Page::Workspace,
         Page::Look,
-        Page::Layout,
-        Page::Menu,
-        Page::Archives,
-        Page::Preview,
-        Page::Search,
-        Page::Plugins,
-        Page::Programs,
-        Page::System,
-        Page::Developer,
+        Page::Files,
+        Page::Extensions,
         Page::Keys,
+        Page::System,
         Page::About,
     ];
 
@@ -48,17 +38,12 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::General => "Общие",
+            Page::Workspace => "Рабочее пространство",
             Page::Look => "Внешний вид",
-            Page::Layout => "Интерфейс и модули",
-            Page::Menu => "Контекстное меню",
-            Page::Archives => "Архивы и конвертация",
-            Page::Preview => "Предпросмотр",
-            Page::Search => "Поиск и индекс",
-            Page::Plugins => "Плагины",
-            Page::Programs => "Программы",
-            Page::System => "Система и интеграция",
-            Page::Developer => "Разработчику",
+            Page::Files => "Файлы и поиск",
+            Page::Extensions => "Расширения",
             Page::Keys => "Горячие клавиши",
+            Page::System => "Система и интеграция",
             Page::About => "О программе",
         }
     }
@@ -66,17 +51,12 @@ impl Page {
     pub fn icon(self) -> Icon {
         match self {
             Page::General => Icon::new(Lucide::SlidersHorizontal),
+            Page::Workspace => Icon::new(Lucide::LayoutGrid),
             Page::Look => Icon::new(Lucide::Eye),
-            Page::Layout => Icon::new(Lucide::LayoutGrid),
-            Page::Menu => Icon::new(Lucide::SquareMenu),
-            Page::Archives => Icon::new(Lucide::Package),
-            Page::Preview => Icon::new(Lucide::ScanEye),
-            Page::Search => Icon::new(Lucide::Search),
-            Page::Plugins => Icon::new(Lucide::Puzzle),
-            Page::Programs => Icon::new(Lucide::Download),
-            Page::System => Icon::new(IconName::Settings),
-            Page::Developer => Icon::new(Lucide::Code),
+            Page::Files => Icon::new(Lucide::ScanEye),
+            Page::Extensions => Icon::new(Lucide::Puzzle),
             Page::Keys => Icon::new(Lucide::Command),
+            Page::System => Icon::new(IconName::Settings),
             Page::About => Icon::new(Lucide::Info),
         }
     }
@@ -177,23 +157,23 @@ impl SettingsView {
     pub(super) fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.tab = page;
         self.capture = None;
-        if page == Page::Programs
-            && let Some(view) = &self.programs_page
-        {
-            view.update(cx, |v, cx| v.look(cx));
-        }
-        if page == Page::Developer && self.dev_tools.is_none() {
-            self.dev_tools = Some(Default::default());
-            cx.spawn(async move |this, cx| {
-                let tools = cx
-                    .background_spawn(async { (crate::devtools::editors(), crate::devtools::terminals()) })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.dev_tools = Some(tools);
-                    cx.notify();
-                });
-            })
-            .detach();
+        if page == Page::Extensions {
+            if let Some(view) = &self.programs_page {
+                view.update(cx, |v, cx| v.look(cx));
+            }
+            if self.dev_tools.is_none() {
+                self.dev_tools = Some(Default::default());
+                cx.spawn(async move |this, cx| {
+                    let tools = cx
+                        .background_spawn(async { (crate::devtools::editors(), crate::devtools::terminals()) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.dev_tools = Some(tools);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
         cx.notify();
     }
@@ -411,7 +391,7 @@ impl SettingsView {
             .child(self.related(
                 &[
                     (Page::Look, "анимации, плавная прокрутка, масштаб"),
-                    (Page::Layout, "панели, широкие окна, модули"),
+                    (Page::Workspace, "панели, широкие окна, модули"),
                     (Page::System, "файловый менеджер по умолчанию"),
                 ],
                 cx,
@@ -424,9 +404,10 @@ impl SettingsView {
         let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
         let ui = general.ui.clone();
         let sets = [
-            ("Минимальный", UiConfig::minimal()),
+            ("Обзор файлов", UiConfig::minimal()),
             ("Стандартный", UiConfig::standard()),
-            ("Всё включено", UiConfig::all()),
+            ("Фото и документы", UiConfig::media()),
+            ("Максимум", UiConfig::all()),
         ];
         let mut buttons = h_flex().gap_1().flex_wrap();
         for (i, (label, set)) in sets.iter().enumerate() {
@@ -709,20 +690,22 @@ impl SettingsView {
                 |g| &mut g.ui.show_sidebar,
                 cx,
             ))
-            .child(self.switch(
-                "ui-sb-hover",
-                "Свёрнутая панель раскрывается при наведении",
-                "Свёрнутая панель — полоса значков мест; при наведении полная панель выезжает поверх файлов. Булавка в панели закрепляет её. Выключено — свёрнутая панель показывает инструменты.",
-                |g| &mut g.ui.sidebar_hover,
-                cx,
-            ))
-            .child(self.switch(
-                "ui-sb-tools",
-                "Панель инструментов внизу боковой панели",
-                "Значки включённых модулей: полка, Git, анализ диска и другие.",
-                |g| &mut g.ui.show_sidebar_tools,
-                cx,
-            ))
+            .when(ui.show_sidebar, |d| {
+                d.child(self.switch(
+                    "ui-sb-hover",
+                    "Свёрнутая панель раскрывается при наведении",
+                    "Свёрнутая панель — полоса значков мест; при наведении полная панель выезжает поверх файлов. Булавка в панели закрепляет её. Выключено — свёрнутая панель показывает инструменты.",
+                    |g| &mut g.ui.sidebar_hover,
+                    cx,
+                ))
+                .child(self.switch(
+                    "ui-sb-tools",
+                    "Панель инструментов внизу боковой панели",
+                    "Значки включённых модулей: полка, Git, анализ диска и другие.",
+                    |g| &mut g.ui.show_sidebar_tools,
+                    cx,
+                ))
+            })
             .child(self.switch(
                 "ui-command-bar",
                 "Панель команд над файлами",
@@ -761,8 +744,15 @@ impl SettingsView {
             .child(self.switch(
                 "ui-downloads-tab",
                 "Вкладка «Загрузки»",
-                "Все загрузки плагинов с ходом, скоростью и историей. Выключена: история не пополняется.",
+                "Показывать отдельную вкладку со списком и историей загрузок плагинов.",
                 |g| &mut g.ui.downloads_tab,
+                cx,
+            ))
+            .child(self.switch(
+                "ui-record-downloads",
+                "Записывать историю загрузок",
+                "Сохранять историю и ссылки завершённых загрузок плагинов в фоне, даже если вкладка «Загрузки» скрыта.",
+                |g| &mut g.ui.record_downloads,
                 cx,
             ))
             .child(self.switch(
@@ -884,20 +874,6 @@ impl SettingsView {
                 "Раскладывает файлы по папкам по вашим правилам, с показом до применения.",
                 |g| &mut g.ui.feat_organizer,
                 cx,
-            ))
-            .child(self.switch(
-                "feat-propcols",
-                "Колонки свойств",
-                "Длительность, размеры снимка, автор и другие свойства в таблице.",
-                |g| &mut g.ui.feat_propcols,
-                cx,
-            ))
-            .child(self.switch(
-                "feat-speedtest",
-                "Тест скорости",
-                "Скорость чтения и записи диска или сетевой папки.",
-                |g| &mut g.ui.feat_speedtest,
-                cx,
             ));
         let places_body = v_flex()
             .child(self.switch(
@@ -923,13 +899,15 @@ impl SettingsView {
                 |g| &mut g.ui.feat_clouds,
                 cx,
             ))
-            .child(self.switch(
-                "feat-ftp",
-                "FTP (небезопасно)",
-                "Пароль и файлы по обычному FTP идут по сети открыто. Включайте для старых серверов в своей сети.",
-                |g| &mut g.ui.feat_ftp,
-                cx,
-            ))
+            .when(ui.feat_clouds, |d| {
+                d.child(self.switch(
+                    "feat-ftp",
+                    "FTP (небезопасно)",
+                    "Пароль и файлы по обычному FTP идут по сети открыто. Включайте для старых серверов в своей сети.",
+                    |g| &mut g.ui.feat_ftp,
+                    cx,
+                ))
+            })
             .child(self.switch(
                 "feat-timeline",
                 "Фото из Immich открывать лентой по дням",
@@ -958,8 +936,7 @@ impl SettingsView {
             .child(self.settings_card("Места и сеть", places_body, cx))
             .child(self.related(
                 &[
-                    (Page::Menu, "какие команды видны по правой кнопке"),
-                    (Page::Developer, "Git, терминал, редактор"),
+                    (Page::Extensions, "Git, терминал, редактор"),
                     (Page::Keys, "клавиши для скрытых кнопок"),
                 ],
                 cx,
@@ -1083,20 +1060,23 @@ impl SettingsView {
                     }),
                 )))
             });
-        let with_body = v_flex().child(self.switch(
-            "feat-open-with",
-            "Программы для типа файла в «Открыть с помощью»",
-            "Выключено — остаются найденные редакторы и выбор программы.",
-            |g| &mut g.ui.feat_open_with,
-            cx,
-        ))
-        .child(self.switch(
-            "menu-ahead",
-            "Готовить меню заранее",
-            "Программы для типа файла и их значки узнаются, пока указатель стоит на файле, и меню открывается сразу.",
-            |g| &mut g.menu_ahead,
-            cx,
-        ));
+        let with_body = v_flex()
+            .child(self.switch(
+                "feat-open-with",
+                "Программы для типа файла в «Открыть с помощью»",
+                "Выключено — остаются найденные редакторы и выбор программы.",
+                |g| &mut g.ui.feat_open_with,
+                cx,
+            ))
+            .when(general.own_context_menu && general.ui.feat_open_with, |d| {
+                d.child(self.switch(
+                    "menu-ahead",
+                    "Готовить меню заранее",
+                    "Программы для типа файла и их значки узнаются, пока указатель стоит на файле, и меню открывается сразу.",
+                    |g| &mut g.menu_ahead,
+                    cx,
+                ))
+            });
         let (enabled_actions, total_actions) = crate::custom_actions_ui::action_counts();
         let actions_note = if total_actions == 0 {
             tr("Пока нет пользовательских действий").to_string()
@@ -1127,8 +1107,7 @@ impl SettingsView {
             .child(self.settings_card("Открыть с помощью", with_body, cx))
             .child(self.related(
                 &[
-                    (Page::Developer, "редактор для пункта «Открыть в редакторе»"),
-                    (Page::Layout, "модули, которые добавляют пункты"),
+                    (Page::Extensions, "редактор для пункта «Открыть в редакторе»"),
                     (Page::System, "FolderFox в меню Проводника"),
                 ],
                 cx,
@@ -1199,8 +1178,7 @@ impl SettingsView {
             .child(self.settings_card("Конвертация", convert_body, cx))
             .child(self.related(
                 &[
-                    (Page::Menu, "пункты «Распаковать», «Создать архив», «Конвертировать»"),
-                    (Page::Preview, "просмотр архивов без распаковки"),
+                    (Page::Workspace, "пункты «Распаковать», «Создать архив», «Конвертировать»"),
                 ],
                 cx,
             ))
@@ -1226,7 +1204,7 @@ impl SettingsView {
         }
         let page = self.plugins_page.get_or_insert_with(|| cx.new(|_| crate::plugins_ui::Page::new())).clone();
         out.child(page).child(self.related(
-            &[(Page::Menu, "место пунктов плагинов в меню"), (Page::Programs, "программы, которые скачивает загрузчик")],
+            &[(Page::Workspace, "место пунктов плагинов в меню")],
             cx,
         ))
     }
@@ -1240,7 +1218,7 @@ impl SettingsView {
                 .cursor_pointer()
                 .text_color(cx.theme().link)
                 .child(tr("Скачать ffmpeg, mpv, fzf"))
-                .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Programs, cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.open_page(Page::Extensions, cx)))
                 .into_any_element();
             return v_flex().child(self.found_or_here("Скачать ffmpeg, mpv, fzf", Some("внешние программы"), row));
         }
@@ -1248,9 +1226,7 @@ impl SettingsView {
             self.programs_page.get_or_insert_with(|| cx.new(crate::programs_ui::Page::new)).clone();
         v_flex().gap_4().child(page).child(self.related(
             &[
-                (Page::Preview, "видеоплеер"),
-                (Page::Archives, "конвертация через ffmpeg"),
-                (Page::Plugins, "загрузчик"),
+                (Page::Files, "видеоплеер и конвертация через ffmpeg"),
             ],
             cx,
         ))
@@ -1327,20 +1303,24 @@ impl SettingsView {
                 |g| &mut g.ui.feat_git,
                 cx,
             ))
-            .child(self.switch(
-                "feat-git-ask",
-                "Спрашивать пароль для приватных репозиториев",
-                "Имя, пароль или токен, пароль ключа SSH и доверие новому серверу. FolderFox ответы не сохраняет.",
-                |g| &mut g.ui.feat_git_ask,
-                cx,
-            ))
-            .child(self.switch(
-                "ui-status-git",
-                "Индикатор ветки Git в строке состояния",
-                "Нажатие открывает панель Git.",
-                |g| &mut g.ui.show_status_git,
-                cx,
-            ));
+            .when(general.ui.feat_git, |d| {
+                d.child(self.switch(
+                    "feat-git-ask",
+                    "Спрашивать пароль для приватных репозиториев",
+                    "Имя, пароль или токен, пароль ключа SSH и доверие новому серверу. FolderFox ответы не сохраняет.",
+                    |g| &mut g.ui.feat_git_ask,
+                    cx,
+                ))
+                .when(general.ui.show_status_bar, |d| {
+                    d.child(self.switch(
+                        "ui-status-git",
+                        "Индикатор ветки Git в строке состояния",
+                        "Нажатие открывает панель Git.",
+                        |g| &mut g.ui.show_status_git,
+                        cx,
+                    ))
+                })
+            });
         let debug_body = v_flex().child(self.switch(
             "show-perf",
             "Показывать панель производительности (FPS, кадр, ОЗУ)",
@@ -1355,7 +1335,7 @@ impl SettingsView {
             .child(self.settings_card("Git", git_body, cx))
             .child(self.settings_card("Отладка", debug_body, cx))
             .child(self.related(
-                &[(Page::Menu, "место пунктов в меню"), (Page::About, "отчёт о проблеме"), (Page::Programs, "скачать ffmpeg, mpv и другие")],
+                &[(Page::Workspace, "место пунктов в меню"), (Page::About, "отчёт о проблеме")],
                 cx,
             ))
     }
@@ -1582,9 +1562,7 @@ const PRESET_NAMES: &[(&str, &str)] = &[
     ("feat_localsend", "LocalSend"),
     ("feat_ftp", "FTP"),
     ("feat_dupes", "поиск дубликатов"),
-    ("feat_speedtest", "тест скорости"),
     ("feat_terminal", "терминал"),
-    ("feat_propcols", "колонки свойств"),
     ("feat_recycle", "корзина в боковой панели"),
     ("feat_quicklook", "быстрый просмотр"),
     ("feat_wsl", "WSL"),

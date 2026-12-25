@@ -445,6 +445,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn knows_the_bin() {
         assert!(is_trash(Path::new("trash:///")) && is_trash(Path::new("trash:")));
         assert!(!is_trash(Path::new("trash:///a")) && !is_trash(Path::new("/trash")));

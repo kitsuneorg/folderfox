@@ -33,11 +33,11 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 
 | Platform | Package | How to get it |
 | --- | --- | --- |
-| **Windows** | Installer (recommended) | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64-setup.exe`) |
+| **Windows** | Installer (recommended) | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64-setup.exe`, `*-windows-arm64-setup.exe`) |
 | **Windows** | Portable ZIP | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-windows-x64.zip`, `*-windows-arm64.zip`) |
 | **Linux** | Tarball / Installer | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-linux-x64.tar.gz`, `*-linux-arm64.tar.gz`) |
 | **Linux** | DEB / RPM | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*.deb`, `*.rpm` for x64 and arm64) |
-| **Linux** | AppImage | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-x86_64.AppImage`) |
+| **Linux** | AppImage | [Download from Latest Release](https://github.com/kitsuneorg/folderfox/releases/latest) (`*-x86_64.AppImage`, `*-aarch64.AppImage`) |
 
 [All releases & checksums](https://github.com/kitsuneorg/folderfox/releases) · [Install notes](#install)
 
@@ -91,29 +91,29 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 ## Features
 
 ### Navigation & Workspace
-- **Tabs & dual panes** (`Ctrl+\`), draggable splitters, shared or **per-pane tabs**, drag tabs out into new windows, **Open in new tab** (`Ctrl+Enter`), **Swap panes** (`Ctrl+U`), **Sync / Open in other pane** (`Alt+O` / `Ctrl+Alt+Enter`).
+- **Tabs & dual panes** (`Ctrl+\`), draggable splitters, shared or **per-pane tabs**, **drag tabs to pane edges to split** or out into new windows, **Open in new tab** (`Ctrl+Enter`), **Swap panes** (`Ctrl+U`), **Sync / Open in other pane** (`Alt+O` / `Ctrl+Alt+Enter`).
 - **Quick Jump (`Ctrl+P`)** to recent, pinned, or known folders; **`/`** / **`Ctrl+L`** jumps to the address bar with Tab completion, **`↑`/`↓` input history**, and **wildcard search** (`*.jpg`, `*invoice*`); **Command Palette (`Ctrl+Shift+P` / `Ctrl+K`)** for every action.
-- **Sidebar**: quick access or folder tree, **workspace icons strip**, **collapsible pin groups** (`Ctrl+D`), drives with free space & **hide-drive** menu, live **non-empty Recycle Bin indicator** with *Empty Trash*, removable USB mount/eject, MTP devices, network shares, and a compact tool dock.
-- **Single instance & session restore**: tabs, panes, views, and window layout persist across restarts; folders opened externally route to the running instance.
-- **Languages**: Russian and English out of the box (switched live in Settings), plus custom JSON translations.
+- **Sidebar**: quick access or folder tree, **workspace icons strip**, **collapsible pin groups** (`Ctrl+D`), tag filters (`tag:` / `тег:`) with hover focus, drives with free space & **hide-drive** menu, live **non-empty Recycle Bin indicator** with *Empty Trash*, removable USB mount/eject, MTP devices, network shares, and a compact tool dock.
+- **Single instance, session restore & low idle footprint**: tabs, panes, views, and window layout persist across restarts; folders opened externally route to the running instance; hiding to tray shuts down idle preview workers and trims GPU/thumbnail caches.
+- **Languages & customization**: **English, Russian, German, and Simplified Chinese** out of the box (switched live in Settings), plus community catalogs and guides for [Themes](docs/THEMES.md), [Icon Packs](docs/ICONS.md), and [Languages](docs/LANGUAGES.md).
 
 ### Files & Operations
-- **Own copy queue**: speed, elapsed time & ETA, pause/resume, cancel, conflict dialog (*Replace / Skip / Keep both* + *for all*), atomic `.part` publishing, and verified cross-device moves.
-- **Undo / Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)**: FIFO-serialized across windows; copy undo verifies file identity before moving to Trash so user edits are never lost.
-- **Power selection & fast creation**: multi-select, type-ahead, **Invert selection (`Ctrl+Shift+I`)**, **Select same extension (`Ctrl+Shift+E`)**, **Copy path (`Ctrl+Shift+C`)**, **Copy names**, **nested path creation** (`a/b/c.txt` in one step), and **The Shelf** (collect files from multiple folders and copy/move together).
-- **Archives as folders**: browse `zip`, `7z`, `rar`, `iso/udf`, `tar` (`.gz/.zst/.xz/.bz2`), and split `.001` volumes; **drag files directly out of archives into external apps**; create & modify `zip`, `7z`, and `tar` archives (`Alt+F5`), extract (`Alt+F9`).
+- **Own copy queue**: SSD-aware parallel small-file copying and Linux CoW (`FICLONE`) cloning, speed, elapsed time & ETA, pause/resume, cancel, conflict dialog (*Replace / Skip / Keep both* + *for all*), atomic `.part` publishing, and verified cross-device moves.
+- **Undo / Redo (`Ctrl+Z` / `Ctrl+Shift+Z`)**: per-window FIFO-serialized stacks; copy undo verifies file identity before moving to Trash so user edits are never lost.
+- **Power selection & fast creation**: multi-select, type-ahead, **Invert selection (`Ctrl+Shift+I`)**, **Select same extension (`Ctrl+Shift+E`)**, **Copy path (`Ctrl+Shift+C`)**, **Copy names**, **immediate inline rename** on New Folder/File + **nested path creation** (`a/b/c.txt`), bulk Windows MOTW unblock, and **The Shelf** (collect files from multiple folders and copy/move together).
+- **Archives as folders**: browse `zip`, `7z`, `rar`, `iso/udf`, `tar` (`.gz/.zst/.xz/.bz2`), and split `.001` volumes with packed size & compression ratio; **drag files directly out of archives into external apps**; create & modify `zip`, `7z`, and `tar` archives (`Alt+F5`), extract (`Alt+F9`).
 - **Batch rename (`Ctrl+Shift+R`)**: templates (`{name}`, `{ext}`, `{n:3}`, `{date}`, `{parent}`), regex find/replace, case transforms, and live preview.
-- **Compare panes (`Ctrl+Shift+D`) & File compare**: side-by-side / unified diff with syntax highlighting and safe hunk copy, **Quick Compare** (size/date + on-demand SHA-256), **File converter** (documents, images, audio/video via Craft & ffmpeg), **Auto-organizer**, and **LocalSend** LAN transfer.
+- **Built-in tools as workspace tabs**: **Compare panes (`Ctrl+Shift+D`)**, **File compare** (side-by-side / unified diff with syntax highlighting and safe hunk copy), **Quick Compare** (size/date + on-demand SHA-256), **Duplicate finder**, **Auto-organizer**, **File converter** (documents, images, audio/video via Craft & ffmpeg), and **LocalSend** LAN transfer.
 
 ### Preview (`Alt+P`) & DirectLook (`Space`)
-- **Images**: PNG, JPEG, **animated GIF & WebP**, **JPEG XL, AVIF, HEIC, JPEG 2000**, EXR, HDR, DDS, TGA, **SVG**, **PSD/PSB**, camera **RAW**, and **Figma / FigCraft** — with zoomable magnifier.
+- **Images**: PNG, JPEG, **animated GIF & WebP**, **JPEG XL, AVIF, HEIC, JPEG 2000**, EXR, HDR, DDS, TGA, **SVG**, **PSD/PSB**, camera **RAW**, and **Figma / FigCraft** — decoded in the isolated worker with zoomable magnifier.
 - **Documents & code**: **PDF** (`←`/`→` or `PgUp`/`PgDn` page navigation, `.ai`), **Word / PowerPoint / Excel / OpenDocument**, **Markdown**, **213+ syntax-highlighted languages** (worker-isolated), and streamed viewing for huge logs.
-- **Video, audio & 3D**: built-in **mpv** player (seek, volume, audio covers/tags), **STL, OBJ, PLY, 3MF, glTF/GLB, STEP** interactive 3D viewer, font specimens, EXE/DLL metadata, and live folder totals.
+- **Video, audio & 3D**: built-in **mpv** player (seek, volume, worker-isolated audio covers/tags), **STL, OBJ, PLY, 3MF, glTF/GLB, STEP** interactive 3D viewer, font specimens, EXE/DLL metadata, and live folder totals.
 
 ### Search, Clouds & Plugins
-- **Instant disk search (`Ctrl+E`)**: built-in trigram index (compressed blocks, millisecond queries), plus [Everything](https://www.voidtools.com/) (Windows), `plocate` (Linux), `fzf`, or folder walk.
-- **Clouds & remote servers as folders**: **S3**, **SFTP** (with `~/.ssh/config` aliases, keys & `ProxyJump`), **FTP/FTPS**, **WebDAV / Nextcloud**, **Immich**, and **Cloudreve**, plus SMB/NFS/GVfs/sshfs.
-- **Signed plugins** (Settings → Plugins): isolated add-ons verified against the release key before every launch. Ships with **Downloader** (HTTP, yt-dlp, gallery-dl, aria2 torrents, browser extension, `Ctrl+J` Downloads tab) and **Semantic Search** (local multimodal search by meaning via EmbeddingGemma 2 + `llama.cpp`, integrated into `Ctrl+P`).
+- **Unified Search (`Ctrl+F` / `Ctrl+E`)**: switch between **Files**, **parallel Content search** (text, Office & cancellable PDF), and **Disk search** via the built-in trigram index, [Everything](https://www.voidtools.com/) (Windows), `plocate` (Linux), or `fzf`.
+- **Clouds & remote servers as folders**: **S3**, **SFTP** (with `~/.ssh/config` aliases, keys & `ProxyJump`), **FTP/FTPS**, **WebDAV / Nextcloud**, **Immich**, and **Cloudreve** (with in-place edit & live connection test), plus SMB/NFS/GVfs/sshfs and **Windows Cloud Sync status** (OneDrive / Google Drive / iCloud / Dropbox pin & free-up-space).
+- **Signed plugins** (Settings → Plugins): isolated add-ons verified against the release key before every launch. Ships with **Downloader** (HTTP, yt-dlp, gallery-dl, aria2 torrents with sequential streaming, browser extension, `Ctrl+J` Downloads tab) and **Semantic Search** (local multimodal search by meaning via EmbeddingGemma 2 + `llama.cpp`, CRC32-verified WAL, integrated into `Ctrl+P`).
 
 ### Windows and Linux
 
@@ -131,6 +131,7 @@ GPU-rendered in Rust with <a href="https://www.gpui.rs/">GPUI</a> — dual panes
 | MTP devices (phones, cameras) | ✅ (native) | via GVfs |
 | USB drives | Native drives | Mount & eject (`udisksctl`) |
 | System file chooser ("Open / Save" dialogs) | Optional COM dialog | `xdg-desktop-portal` |
+| Cloud sync status (OneDrive / Google Drive / iCloud) | ✅ (CFAPI pin / free up space) | — |
 
 ## Install
 
@@ -292,12 +293,12 @@ It connects to the network only for:
   come from the GitHub releases of this repository; with plugins installed
   and their updates on, the list is fetched once a day. The downloader connects to the links you give it and fetches
   yt-dlp, Deno and aria2 from GitHub and gallery-dl from Codeberg. The Semantic Search plugin downloads the EmbeddingGemma 2 GGUF model from Hugging Face and `llama.cpp` binaries from GitHub only when you trigger a download or index; all indexing and search runs locally.
-- the opt-in Community Theme Market (`kitsuneorg/folderfox-themes`): only
-  when you open the theme catalog in Settings → Appearance, it fetches the
-  catalog index and a theme file you choose from
-  `raw.githubusercontent.com/kitsuneorg/folderfox-themes`; a theme you submit
-  is sent to the project's Cloudflare Worker, which opens a pull request
-  against `kitsuneorg/folderfox-themes`.
+- the opt-in community catalogs (`kitsuneorg/folderfox-themes`, `kitsuneorg/folderfox-icons`, `kitsuneorg/folderfox-languages`): only
+  when you open a catalog in Settings, FolderFox fetches its index and the
+  theme, icon pack, or translation file you choose from
+  `raw.githubusercontent.com/kitsuneorg/...`; a theme you submit from
+  Settings is sent to the project's submission endpoint, which opens a pull
+  request against `kitsuneorg/folderfox-themes`.
 
 The browser extension sends links only to FolderFox on this computer. The list
 of files and the button over videos need access to the sites you open; they are

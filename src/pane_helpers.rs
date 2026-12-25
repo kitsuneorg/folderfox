@@ -491,6 +491,7 @@ impl BatchRename {
         self.busy = true;
         cx.notify();
         let pane = self.pane.clone();
+        let win_id = window.window_handle().window_id().as_u64();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
@@ -518,7 +519,7 @@ impl BatchRename {
                 }
                 if !history_pairs.is_empty() {
                     crate::tags::remap(&history_pairs, cx);
-                    crate::history::record(crate::history::UndoEntry::BatchRename(history_pairs));
+                    crate::history::record_for_window(win_id, crate::history::UndoEntry::BatchRename(history_pairs));
                 }
                 if failed > 0 {
                     window.push_notification(trf("Не переименовано: {}", &[&failed]), cx);

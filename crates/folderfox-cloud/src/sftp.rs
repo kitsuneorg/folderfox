@@ -146,6 +146,11 @@ pub fn set_host_key_prompt(f: impl Fn(&HostKeyQuery) -> bool + Send + Sync + 'st
     let _ = PROMPT.set(Box::new(f));
 }
 
+/// True once a host-key prompt callback has been registered.
+pub fn has_host_key_prompt() -> bool {
+    PROMPT.get().is_some()
+}
+
 struct Handler {
     host: String,
     port: u16,
@@ -226,6 +231,14 @@ static POOL: Mutex<Vec<(String, Instant, Conn)>> = Mutex::new(Vec::new());
 
 fn pool_key(p: &CloudProfile) -> String {
     format!("{}\0{}\0{}\0{}\0{}\0{:?}", p.endpoint, p.username, p.secret, p.key_file, p.root_path, p.jumps)
+}
+
+/// Drops idle pooled connections for `p` (called when an account is edited or removed).
+pub(crate) fn evict(p: &CloudProfile) {
+    let prefix = format!("{}\0{}\0", p.endpoint, p.username);
+    POOL.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(k, _, _)| !k.starts_with(&prefix));
 }
 
 fn default_keys() -> Vec<std::path::PathBuf> {
@@ -771,7 +784,36 @@ mod tests {
     #[test]
     fn names() {
         assert!(bad_name("a/b") && bad_name("..") && bad_name(""));
-        assert!(!bad_name("a b.txt"));
+        assert!(bad_name("a\\b") && bad_name("a\0b") && bad_name("."));
+        assert!(!bad_name("a b.txt") && !bad_name("файл.txt"));
+    }
+
+    #[test]
+    fn endpoint_and_uri_edge_cases() {
+        assert_eq!(parse_endpoint("  sftp://u:p@host.example:2222/dir  "), ("host.example".into(), 2222));
+        assert_eq!(parse_endpoint("ssh://host"), ("host".into(), 22));
+        assert_eq!(parse_endpoint("host:notaport"), ("host:notaport".into(), 22));
+        assert_eq!(parse_endpoint("[::1]:70000"), ("::1".into(), 22));
+        assert_eq!(parse_endpoint("[::1]:"), ("::1".into(), 22));
+        assert_eq!(parse_endpoint(""), (String::new(), 22));
+
+        assert!(parse_uri("").is_none());
+        assert!(parse_uri("ssh://host/x").is_none());
+        assert!(parse_uri("sftp://@/x").is_none());
+        let u = parse_uri("SFTP://Host:22/").unwrap();
+        assert_eq!((u.user.as_str(), u.host.as_str(), u.port, u.path.as_str()), ("", "Host", 22, ""));
+        let u = parse_uri("sftp://user%20name@h/a%20b/").unwrap();
+        assert_eq!((u.user.as_str(), u.path.as_str(), u.port), ("user name", "a b", 22));
+        assert_eq!(pct_decode("a%20b%ZZ%2"), "a b%ZZ%2");
+        assert_eq!(pct_decode("%FF"), "�");
+        assert_eq!(pct_decode("%"), "%");
+
+        assert_eq!(remote_path(&prof(""), "/"), ".");
+        assert_eq!(remote_path(&prof("/"), "/a/"), "/a");
+        assert_eq!(remote_path(&prof("/srv"), "/"), "/srv");
+        assert_eq!(remote_path(&prof(" /srv/x/ "), "/a//b/"), "/srv/x/a//b");
+        assert_eq!(join_rel("/a/", "b"), "a/b");
+        assert_eq!(join_rel("///", "b"), "b");
     }
 
     /// A small SSH server: the gate forwards "inner.invalid" to `inner`,

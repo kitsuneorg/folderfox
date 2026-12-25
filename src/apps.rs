@@ -411,10 +411,20 @@ fn lang() -> String {
     match crate::i18n::language() {
         0 => return "ru".into(),
         1 => return String::new(),
+        2 => return "de".into(),
+        3 => return "zh_CN".into(),
         _ => {}
     }
     let l = std::env::var("LC_MESSAGES").or_else(|_| std::env::var("LANG")).unwrap_or_default();
-    if l.starts_with("ru") { "ru".into() } else { String::new() }
+    if l.starts_with("ru") {
+        "ru".into()
+    } else if l.starts_with("de") {
+        "de".into()
+    } else if l.starts_with("zh") {
+        "zh_CN".into()
+    } else {
+        String::new()
+    }
 }
 
 fn scan() -> Db {

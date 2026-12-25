@@ -30,6 +30,7 @@ pub fn list(path: &Path, password: Option<&str>) -> Result<Vec<ArchiveItem>, Arc
             path: e.name.replace('\\', "/").trim_matches('/').to_string(),
             is_dir: e.is_dir,
             size: if e.is_dir { 0 } else { e.size },
+            compressed_size: None,
             modified: e.mtime,
             encrypted: e.encrypted,
         })
@@ -284,5 +285,44 @@ mod collision_tests {
         assert!(result.is_err(), "limit must fail the extraction");
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "partial file must be removed");
         d.close().unwrap();
+    }
+
+    #[test]
+    fn corrupt_and_truncated_rar_are_rejected() {
+        let d = tempfile::tempdir().unwrap();
+        for (i, body) in [
+            &b""[..],
+            b"not a rar archive",
+            b"Rar!\x1a\x07\x00\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"Rar!\x1a\x07\x01\x00\x00",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = d.path().join(format!("bad{i}.rar"));
+            std::fs::write(&p, body).unwrap();
+            let listed = list(&p, None);
+            let out = d.path().join(format!("out{i}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let extracted = extract(&p, "", &out, None, u64::MAX, &crate::NoObserver);
+            assert!(listed.is_err(), "case {i}: list must fail");
+            assert!(extracted.is_err(), "case {i}: extract must fail");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "case {i}: no partial output");
+        }
+        let good = d.path().join("good.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&good).unwrap());
+        writer.start_file("report.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"secret contents").unwrap();
+        drop(writer.finish().unwrap());
+        let bytes = std::fs::read(&good).unwrap();
+        for (i, cut) in [bytes.len() / 2, bytes.len() - 1].into_iter().enumerate() {
+            let p = d.path().join(format!("cut{i}.rar"));
+            std::fs::write(&p, &bytes[..cut]).unwrap();
+            assert!(list(&p, None).is_err(), "cut {cut}: list must fail");
+            let out = d.path().join(format!("cut-out{i}"));
+            std::fs::create_dir_all(&out).unwrap();
+            assert!(extract(&p, "", &out, None, u64::MAX, &crate::NoObserver).is_err());
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "cut {cut}: no partial output");
+        }
     }
 }

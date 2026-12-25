@@ -32,11 +32,17 @@ struct Tokens {
     refresh: String,
 }
 
-static TOKENS: OnceLock<Mutex<HashMap<(String, String), Tokens>>> = OnceLock::new();
+static TOKENS: OnceLock<Mutex<HashMap<(String, String), (String, Tokens)>>> = OnceLock::new();
 static V4_CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 
-fn tokens() -> &'static Mutex<HashMap<(String, String), Tokens>> {
+fn tokens() -> &'static Mutex<HashMap<(String, String), (String, Tokens)>> {
     TOKENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drops any cached bearer/refresh tokens for `p` (called when an account is edited or removed).
+pub(crate) fn evict(p: &CloudProfile) {
+    let key = (site_base(p), p.username.trim().to_string());
+    tokens().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
 }
 
 fn v4_cache() -> &'static Mutex<HashMap<String, bool>> {
@@ -325,7 +331,12 @@ fn bearer(agent: &ureq::Agent, p: &CloudProfile, force_new: bool) -> Result<Stri
         return Ok(secret.strip_prefix("Bearer ").unwrap_or(secret).trim().to_string());
     }
     let key = (site_base(p), user.to_string());
-    let cached = tokens().lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+    let cached = tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|(cached_secret, _)| cached_secret == secret)
+        .map(|(_, t)| t.clone());
     if !force_new
         && let Some(t) = &cached
     {
@@ -335,7 +346,7 @@ fn bearer(agent: &ureq::Agent, p: &CloudProfile, force_new: bool) -> Result<Stri
         Some(old) if !old.refresh.is_empty() => refresh(agent, p, &old).or_else(|_| login(agent, p))?,
         _ => login(agent, p)?,
     };
-    tokens().lock().unwrap_or_else(|e| e.into_inner()).insert(key, fresh.clone());
+    tokens().lock().unwrap_or_else(|e| e.into_inner()).insert(key, (secret.to_string(), fresh.clone()));
     Ok(fresh.access)
 }
 
@@ -406,7 +417,9 @@ pub fn list(p: &CloudProfile, rel_path: &str) -> Result<Vec<RemoteEntry>, String
     Ok(entries)
 }
 
-static POLICIES: Mutex<Vec<((String, String, String), std::time::Instant, String)>> = Mutex::new(Vec::new());
+type PolicyKey = (String, String, String);
+type PolicyEntry = (PolicyKey, std::time::Instant, String);
+static POLICIES: Mutex<Vec<PolicyEntry>> = Mutex::new(Vec::new());
 const POLICY_TTL: Duration = Duration::from_secs(300);
 
 /// Storage policy id of a folder, remembered for a few minutes so that a job
@@ -744,5 +757,65 @@ mod tests {
         assert_eq!(s.policy_type, "local");
         assert!(!s.relay);
         assert!(parse_upload_session(&json!({})).is_err());
+    }
+
+    #[test]
+    fn url_and_uri_normalization_edges() {
+        assert_eq!(site_base(&prof("cloud.example.com/")), "https://cloud.example.com");
+        assert_eq!(site_base(&prof("cloud.example.com/api/v4/")), "https://cloud.example.com");
+        assert_eq!(site_base(&prof("HTTP://Nas.Local:5212/api/v4")), "HTTP://Nas.Local:5212");
+        assert_eq!(site_base(&prof("127.0.0.1:5212/api/v4/")), "http://127.0.0.1:5212");
+        assert_eq!(api_url(&prof("https://cloud.example.com/api/v4"), "/file"), "https://cloud.example.com/api/v4/file");
+        assert_eq!(file_uri("/"), "cloudreve://my");
+        assert_eq!(file_uri("///A//"), "cloudreve://my/A");
+        assert_eq!(file_uri("/Документы/100% #?.txt"), "cloudreve://my/%D0%94%D0%BE%D0%BA%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D1%8B/100%25%20%23%3F.txt");
+        let p = prof("https://cloud.example.com/api/v4");
+        assert!(!uses_webdav_endpoint(&p));
+        assert!(uses_webdav_endpoint(&prof("https://cloud.example.com/dav")));
+        let dav = dav_profile(&prof("https://cloud.example.com/"));
+        assert_eq!(dav.endpoint, "https://cloud.example.com/dav");
+        // An endpoint already carrying /dav is left as it is.
+        assert_eq!(dav_profile(&prof("https://c.example/dav/")).endpoint, "https://c.example/dav/");
+        assert_eq!(folderfox_name_of("/a/b/name.txt"), "name.txt");
+        assert_eq!(folderfox_name_of("/"), "");
+    }
+
+    #[test]
+    fn parser_edge_cases_and_special_names() {
+        // Missing/non-numeric code is treated as an error; data defaults to null.
+        assert_eq!(parse_envelope(json!({})).unwrap_err(), (-1, "код -1".into()));
+        assert_eq!(parse_envelope(json!({"code":0})).unwrap(), Value::Null);
+        assert_eq!(parse_envelope(json!({"code":7,"msg":"m","error":"e"})).unwrap_err(), (7, "m: e".into()));
+        assert_eq!(parse_envelope(json!({"code":7,"error":"e"})).unwrap_err(), (7, "e".into()));
+        assert!(parse_envelope(json!({"code":7,"msg":"m"})).unwrap_err().1 == "m");
+        // Tokens can come without the nested "token" object; empty access fails.
+        let t = parse_tokens(&json!({"access_token":"A","refresh_token":"R"})).unwrap();
+        assert_eq!(t, Tokens { access: "A".into(), refresh: "R".into() });
+        assert!(parse_tokens(&json!({"access_token":"","refresh_token":"R"})).is_err());
+        // Listing tolerates missing optional fields and trims parent slashes.
+        let (entries, pg, pol) = parse_list(
+            json!({"files":[{"name":"пусто","type":0,"size":3},{"name":"dir//","type":1,"updated_at":"bad"}]}),
+            "/Docs//",
+        )
+        .unwrap();
+        assert_eq!((entries[0].rel_path.as_str(), entries[0].size), ("Docs/пусто", 3));
+        assert!(entries[1].is_dir && entries[1].size == 0 && entries[1].modified_unix.is_none());
+        assert_eq!(pol, "");
+        assert!(!pg.is_cursor && pg.next_token.is_none());
+        // Download URLs: absolute kept, absolute-path gets site, null/missing fails.
+        assert_eq!(parse_download_url(&json!({"urls":[{"url":"https://dl.example/x"}]}), "https://s").unwrap(), "https://dl.example/x");
+        assert_eq!(parse_download_url(&json!({"urls":[{"url":"/x"}]}), "https://s").unwrap(), "https://s/x");
+        assert!(parse_download_url(&json!({"urls":[null,{"url":"/x"}]}), "https://s").is_err());
+        assert!(parse_download_url(&json!({"urls":[{"url":null}]}), "https://s").is_err());
+        assert!(parse_download_url(&json!({"urls":"nope"}), "https://s").is_err());
+        // Upload session defaults: local policy, no relay, chunk size 0.
+        let s = parse_upload_session(&json!({
+            "session_id":"S","upload_urls":[1,"https://u"],"chunk_size":"big","storage_policy":{"relay":true}
+        }))
+        .unwrap();
+        assert_eq!(
+            (s.id.as_str(), s.chunk_size, s.policy_type.as_str(), s.relay, s.credential.as_str(), s.remote_urls.len()),
+            ("S", 0, "local", true, "", 1)
+        );
     }
 }

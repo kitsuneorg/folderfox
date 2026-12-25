@@ -307,7 +307,7 @@ impl DownloadsView {
             Phase::Failed => (Icon::new(Lucide::CircleAlert), danger),
             Phase::Cancelled => (Icon::new(IconName::Close), muted),
             Phase::Paused => (Icon::new(IconName::Pause), muted),
-            Phase::Queued => (Icon::new(Lucide::Clock), muted),
+            Phase::Queued | Phase::Unknown => (Icon::new(Lucide::Clock), muted),
             Phase::Running => (Icon::new(Lucide::Download), primary),
         };
         let live = !row.phase.is_over();
@@ -436,6 +436,7 @@ impl DownloadsView {
             Phase::Done => tr("Завершено"),
             Phase::Failed => tr("Ошибка"),
             Phase::Cancelled => tr("Отменено"),
+            Phase::Unknown => tr("Неизвестно"),
         };
         let progress_line = match (row.done, row.total) {
             (0, 0) => String::new(),
@@ -604,6 +605,18 @@ impl DownloadsView {
                     .on_click(cx.listener(move |this, _, window, cx| this.open_file(file.clone(), window, cx))),
             );
         }
+        if row.streamable
+            && row.phase == Phase::Running
+            && let Some(file) = stream_video_path(row)
+            && can_stream_video_download(&file, row.done, row.phase)
+        {
+            let open = file.clone();
+            out = out.child(
+                button("stream", Icon::new(Lucide::Play), "Смотреть")
+                    .label(tr("Смотреть"))
+                    .on_click(move |_, window, cx| crate::ops::open_reporting(open.clone(), window, cx)),
+            );
+        }
         let shown = row.clone();
         out = out.child(
             button("folder", Icon::new(Lucide::Folder), "Показать в папке")
@@ -649,6 +662,37 @@ impl DownloadsView {
             },
         ))
     }
+}
+
+/// Minimum downloaded bytes before an active video torrent can be played.
+const STREAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
+/// Video containers that can be watched while downloading.
+const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "m4v", "ts"];
+
+fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| VIDEO_EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+}
+
+/// Whether an active download can be watched right now: it is a local video,
+/// still running, and at least 4 MiB are already on disk.
+fn can_stream_video_download(path: &Path, done: u64, phase: Phase) -> bool {
+    phase == Phase::Running
+        && done >= STREAM_MIN_BYTES
+        && is_video_path(path)
+        && path.is_absolute()
+        && !crate::fs::is_network(path)
+        && crate::location::Location::parse(path).is_on_disk()
+}
+
+/// Returns the active downloadable video file reported by the downloader plugin.
+/// Pure and zero-I/O: safe to call from `render()`.
+fn stream_video_path(row: &Row) -> Option<PathBuf> {
+    if row.phase != Phase::Running || !row.streamable {
+        return None;
+    }
+    row.file.as_ref().filter(|f| is_video_path(f)).cloned()
 }
 
 fn is_web(text: &str) -> bool {
@@ -864,6 +908,7 @@ mod tests {
     use core::prelude::v1::test;
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn the_page_and_its_links() {
         assert!(is_page(Path::new(URI)) && is_page(Path::new("downloads:")) && !is_page(Path::new("/downloads")));
         assert!(is_web("https://a/b") && is_web("HTTP://a") && !is_web("magnet:?xt=1") && !is_web("https://a b"));
@@ -876,6 +921,40 @@ mod tests {
         assert!(line.starts_with("25% · ") && line.contains("5 MB/s") && line.contains('4'), "{line}");
         (row.phase, row.links, row.note) = (Phase::Done, 0, String::new());
         assert_eq!(status(&row, false), format_size(200));
+    }
+
+    #[test]
+    fn stream_button_needs_active_local_video_with_bytes() {
+        let temp = std::env::temp_dir();
+        let video = temp.join("movie.mp4");
+        let zip = temp.join("movie.zip");
+        let threshold = 4 * 1024 * 1024;
+        assert!(can_stream_video_download(&video, threshold, Phase::Running));
+        assert!(!can_stream_video_download(&video, threshold - 1, Phase::Running));
+        assert!(!can_stream_video_download(&video, threshold, Phase::Paused));
+        assert!(!can_stream_video_download(&video, threshold, Phase::Done));
+        assert!(!can_stream_video_download(&zip, threshold, Phase::Running));
+        assert!(!can_stream_video_download(Path::new("downloads:///movie.mp4"), threshold, Phase::Running));
+        assert!(!can_stream_video_download(Path::new("movie.mp4"), threshold, Phase::Running));
+        #[cfg(windows)]
+        assert!(!can_stream_video_download(Path::new(r"\\server\share\movie.mp4"), threshold, Phase::Running));
+        assert!(is_video_path(Path::new("Show/EP1.MKV")) && !is_video_path(Path::new("a.mp3")));
+    }
+
+    #[test]
+    fn stream_path_requires_explicit_streamable_flag() {
+        let file = std::env::temp_dir().join("movie.mp4");
+        let row = Row {
+            file: Some(file.clone()),
+            phase: Phase::Running,
+            done: 8 * 1024 * 1024,
+            ..Row::default()
+        };
+        assert_eq!(stream_video_path(&row), None);
+        let row = Row { streamable: true, ..row };
+        assert_eq!(stream_video_path(&row), Some(file));
+        let done = Row { phase: Phase::Done, ..row };
+        assert_eq!(stream_video_path(&done), None);
     }
 
     #[test]

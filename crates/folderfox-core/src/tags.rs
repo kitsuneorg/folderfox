@@ -137,11 +137,11 @@ impl TagStore {
             changed = true;
         }
         for k in children {
-            if let Some(v) = self.files.remove(&k) {
-                if let Some(rest) = k.strip_prefix(&prefix) {
-                    self.files.insert(format!("{new_prefix}{rest}"), v);
-                    changed = true;
-                }
+            if let Some(v) = self.files.remove(&k)
+                && let Some(rest) = k.strip_prefix(&prefix)
+            {
+                self.files.insert(format!("{new_prefix}{rest}"), v);
+                changed = true;
             }
         }
         changed
@@ -274,7 +274,7 @@ fn tokenize_query(input: &str) -> (Vec<QueryToken>, bool) {
             i += 1;
             continue;
         }
-        if c == '-' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() && chars[i + 1] != ')' {
+        if (c == '-' || c == '!') && i + 1 < chars.len() && !chars[i + 1].is_whitespace() && chars[i + 1] != ')' {
             out.push(QueryToken::Not);
             i += 1;
             continue;
@@ -462,6 +462,11 @@ mod tests {
         let q = parse_tag_query("tag:red AND work").unwrap();
         assert_eq!(q.tag_terms(), vec!["red"]);
         assert_eq!(q.text_terms(), vec!["work"]);
+        let bang = parse_tag_query("(tag:red OR !tag:blue)").unwrap();
+        let store = store_with();
+        assert!(store.query_matches(Path::new("/d/report.pdf"), &bang, &|_| true));
+        assert!(!store.query_matches(Path::new("/d/notes.txt"), &bang, &|_| true));
+        assert!(store.query_matches(Path::new("/d/old.7z"), &bang, &|_| true));
     }
 
     #[test]

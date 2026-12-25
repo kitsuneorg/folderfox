@@ -167,6 +167,14 @@ fn pool_key(p: &CloudProfile) -> String {
     format!("{}\0{}\0{}", p.endpoint, p.username, p.secret)
 }
 
+/// Drops idle pooled connections for `p` (called when an account is edited or removed).
+pub(crate) fn evict(p: &CloudProfile) {
+    let prefix = format!("{}\0{}\0", p.endpoint, p.username);
+    POOL.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(k, _, _)| !k.starts_with(&prefix));
+}
+
 /// A logged-in connection: an idle one of the pool when it still answers,
 /// else a new one. Give it back with [`release`] after a clean operation;
 /// a connection that failed is simply dropped.
@@ -496,5 +504,63 @@ mod tests {
         assert_eq!((t.addr.as_str(), t.host.as_str(), t.tls), ("host.example:990", "host.example", true));
         let t = parse_target("10.0.0.5");
         assert_eq!((t.addr.as_str(), t.tls), ("10.0.0.5:21", false));
+    }
+
+    #[test]
+    fn endpoint_and_path_edge_cases() {
+        let t = parse_target("  FTPS://user:pass@Host.Example:2121/dir  ");
+        assert_eq!((t.addr.as_str(), t.host.as_str(), t.tls), ("Host.Example:2121", "Host.Example", true));
+        let t = parse_target("ftp://[::1]:2121/x");
+        assert_eq!((t.addr.as_str(), t.host.as_str(), t.tls), ("[::1]:2121", "::1", false));
+        let t = parse_target("ftp://[::1]/x");
+        assert_eq!((t.addr.as_str(), t.host.as_str(), t.tls), ("[::1]:21", "::1", false));
+        let t = parse_target("ftp://ali@ce@host.example/dir");
+        assert_eq!((t.addr.as_str(), t.host.as_str()), ("host.example:21", "host.example"));
+        let t = parse_target("");
+        assert_eq!((t.addr.as_str(), t.host.as_str(), t.tls), (":21", "", false));
+
+        let profile = |root: &str| CloudProfile {
+            id: "f".into(),
+            name: "f".into(),
+            kind: crate::CloudKind::Ftp,
+            endpoint: "ftp://host".into(),
+            username: String::new(),
+            secret: String::new(),
+            root_path: root.into(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        };
+        assert_eq!(remote_full(&profile(""), ""), "/");
+        assert_eq!(remote_full(&profile("/"), "/"), "/");
+        assert_eq!(remote_full(&profile("/"), "/a/"), "/a");
+        assert_eq!(remote_full(&profile("/base/"), "/a/"), "/base/a");
+        assert_eq!(remote_full(&profile("base"), ""), "/base");
+        assert_eq!(join_rel("/a/", "b"), "a/b");
+        assert_eq!(join_rel("", "b"), "b");
+
+        for bad in ["", ".", "..", "a/b", "a\0b", "a\rb", "a\nb"] {
+            assert!(bad_name(bad), "{bad:?}");
+        }
+        assert!(!bad_name("a\\b") && !bad_name("a b.txt") && !bad_name("файл.txt"));
+        assert!(ftp_name_taken("file.txt", "FILE.TXT", None));
+        assert!(!ftp_name_taken("file.txt", "File.TXT", Some("file.txt")));
+        assert!(ftp_name_taken("file.txt", "file.txt", Some("file.txt")));
+        assert!(!ftp_name_taken("a.txt", "b.txt", None));
+    }
+
+    #[test]
+    fn list_collision_check_edges() {
+        let lines = vec![
+            "total 12".to_string(),
+            String::new(),
+            "-rw-r--r-- 1 owner group 5 Jul 21 08:12 file.txt".to_string(),
+        ];
+        assert!(ftp_list_check_taken(&lines, "FILE.TXT", None).unwrap());
+        assert!(!ftp_list_check_taken(&lines, "File.TXT", Some("file.txt")).unwrap());
+        assert!(!ftp_list_check_taken(&lines, "other.txt", None).unwrap());
+        assert!(!ftp_list_check_taken(&["total 3".into()], "x", None).unwrap());
+        // A line that cannot be parsed must fail closed, never look empty.
+        assert!(ftp_list_check_taken(&["type=bogus; x".into()], "x", None).is_err());
     }
 }

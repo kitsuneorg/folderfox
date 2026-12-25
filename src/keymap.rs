@@ -134,7 +134,7 @@ pub fn actions() -> Vec<ActionDef> {
         def!("SwapPanes", "Поменять панели местами", "Вкладки и панели", WS, ["ctrl-u"], SwapPanes),
         def!("SyncOtherPane", "Открыть эту папку в другой панели", "Вкладки и панели", WS, ["alt-o"], SyncOtherPane),
         def!("OpenInOtherPane", "Открыть в другой панели", "Вкладки и панели", WS, ["ctrl-alt-enter"], OpenInOtherPane),
-        def!("SwitchSide", "Другая панель", "Вкладки и панели", WS, ["tab"], SwitchSide),
+        def!("SwitchSide", "Другая панель", "Вкладки и панели", WS_NO_INPUT, ["tab"], SwitchSide),
         def!("FocusFilter", "Фильтр", "Вид и поиск", WS, ["ctrl-f"], FocusFilter),
         def!("FocusSearch", "Поиск по диску", "Вид и поиск", WS, ["ctrl-e"], FocusSearch),
         def!("TogglePreview", "Предпросмотр", "Вид и поиск", WS, ["alt-p"], TogglePreview),
@@ -165,9 +165,9 @@ pub fn actions() -> Vec<ActionDef> {
         def!("OpenRecycleBin", "Корзина", "Файлы", WS, ["ctrl-alt-r"], OpenRecycleBin),
         def!("OpenCloudManager", "Облака и FTP (Nextcloud/Immich/Cloudreve)", "Навигация", WS, ["ctrl-alt-k"], OpenCloudManager),
         def!("OpenLocalSend", "LocalSend — передача по сети", "Файлы", WS, ["ctrl-alt-l"], OpenLocalSend),
-        def!("OpenSpeedTest", "Тест скорости", "Вид и поиск", WS, [], OpenSpeedTest),
         def!("RotateImageCw", "Повернуть фото на 90° вправо", "Файлы", PANE, ["ctrl-alt-right"], RotateImageCw),
         def!("RotateImageCcw", "Повернуть фото на 90° влево", "Файлы", PANE, ["ctrl-alt-left"], RotateImageCcw),
+        def!("ResetUiLayout", "Восстановить расположение интерфейса", "Вид и поиск", WS, [], ResetUiLayout),
         #[cfg(feature = "dev")]
         def!("CreateTestData", "Создать тестовые данные", "Файлы", WS, [], CreateTestData),
         #[cfg(feature = "dev")]
@@ -401,17 +401,31 @@ pub fn shortcut(id: &str, cx: &App) -> String {
     keys(id, cx).first().map(|k| display(k)).unwrap_or_default()
 }
 
+/// True when two keymap context strings can be active simultaneously (e.g.
+/// `Workspace` overlaps with `Workspace && !Input` and `FilePane && !Input`).
+fn contexts_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!(
+        (a, b),
+        (WS, WS_NO_INPUT | PANE)
+            | (WS_NO_INPUT, WS | PANE)
+            | (PANE, WS | WS_NO_INPUT)
+    )
+}
+
 /// Sets the keys of `id`, applies them and saves the file. Returns the labels
-/// of commands in the same context that lost a key to this one.
+/// of commands in overlapping contexts that lost a key to this one.
 pub fn set(id: &str, keys: Vec<String>, cx: &mut App) -> Vec<&'static str> {
     let mut taken_from = Vec::new();
     {
         let km = cx.global::<Keymap>();
         let Some(def) = km.defs.iter().find(|d| d.id == id) else { return taken_from };
         let context = def.context;
-        // A key does one thing per context: take it away from the others.
+        // A key does one thing per overlapping context: take it away from others.
         let mut changes: Vec<(&'static str, Vec<String>)> = Vec::new();
-        for other in km.defs.iter().filter(|d| d.id != id && d.context == context) {
+        for other in km.defs.iter().filter(|d| d.id != id && contexts_overlap(d.context, context)) {
             let current = effective(km, other);
             let kept: Vec<String> = current.iter().filter(|k| !keys.contains(k)).cloned().collect();
             if kept.len() != current.len() {
@@ -536,7 +550,10 @@ pub fn display(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActionDef, clean_overrides, display, layout_aliases, load_overrides_from, split_key};
+    use super::{
+        ActionDef, clean_overrides, contexts_overlap, display, layout_aliases, load_overrides_from,
+        split_key,
+    };
 
     #[test]
     fn redo_supports_ctrl_y_and_ctrl_shift_z() {
@@ -575,22 +592,6 @@ mod tests {
         assert!(crate::util::write_json_atomic(&file, &overrides, false).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), original);
         folderfox_core::config::clear_unreadable(&file);
-    }
-
-    fn contexts_overlap(a: &str, b: &str) -> bool {
-        let tokens = |s: &str| -> Vec<String> { s.split("&&").map(|t| t.trim().to_string()).collect() };
-        let (ta, tb) = (tokens(a), tokens(b));
-        for t in ta.iter().filter_map(|t| t.strip_prefix('!')) {
-            if tb.iter().any(|u| u == t) {
-                return false;
-            }
-        }
-        for t in tb.iter().filter_map(|t| t.strip_prefix('!')) {
-            if ta.iter().any(|u| u == t) {
-                return false;
-            }
-        }
-        true
     }
 
     #[test]
@@ -652,7 +653,17 @@ mod tests {
     #[test]
     fn pane_and_undo_bindings_exclude_input_context() {
         let defs = super::actions();
-        for id in ["GoUp", "DeleteToTrash", "Undo", "Redo", "SelectAll", "CopyFiles", "CutFiles", "PasteFiles"] {
+        for id in [
+            "GoUp",
+            "DeleteToTrash",
+            "Undo",
+            "Redo",
+            "SelectAll",
+            "CopyFiles",
+            "CutFiles",
+            "PasteFiles",
+            "SwitchSide",
+        ] {
             let def = defs.iter().find(|a| a.id == id).unwrap_or_else(|| panic!("missing action {id}"));
             assert!(
                 def.context.contains("!Input"),
@@ -660,6 +671,15 @@ mod tests {
                 def.context
             );
         }
+    }
+
+    #[test]
+    fn overlapping_contexts_detect_workspace_vs_pane_collisions() {
+        assert!(contexts_overlap(super::WS, super::PANE));
+        assert!(contexts_overlap(super::PANE, super::WS));
+        assert!(contexts_overlap(super::WS, super::WS_NO_INPUT));
+        assert!(contexts_overlap(super::PANE, super::WS_NO_INPUT));
+        assert!(!contexts_overlap("AddressBar", super::PANE));
     }
 
     #[gpui_kit::test]

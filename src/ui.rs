@@ -403,6 +403,19 @@ pub trait CenteredDialog {
     fn open_resizable_centered<F>(&mut self, cx: &mut App, spec: ResizableSpec, build: F) -> gpui_kit::component::dialog::DialogId
     where
         F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static;
+
+    /// Like [`Self::open_resizable_centered`], publishing the clamped `(width, height)`
+    /// in window pixels into `size_out` on every layout/resize pass so views inside the
+    /// dialog can adapt their internal layout to manual resizing.
+    fn open_resizable_centered_with_size<F>(
+        &mut self,
+        cx: &mut App,
+        spec: ResizableSpec,
+        size_out: Rc<Cell<(f32, f32)>>,
+        build: F,
+    ) -> gpui_kit::component::dialog::DialogId
+    where
+        F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static;
 }
 
 fn resize_dialog_overlay(
@@ -550,6 +563,7 @@ impl RenderOnce for ResizeOverlay {
 fn decorate_resizable_dialog(
     dialog: gpui_kit::component::dialog::Dialog,
     state: Rc<ResizeState>,
+    size_out: Option<Rc<Cell<(f32, f32)>>>,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::component::dialog::Dialog {
@@ -570,6 +584,9 @@ fn decorate_resizable_dialog(
     let width = clamped.width.min(max_w);
     let height = clamped.height.min(max_h);
     state.displayed.set(size(width, height));
+    if let Some(cell) = size_out {
+        cell.set((f32::from(width), f32::from(height)));
+    }
     let left = paddings.left + (view_size.width - width) / 2.;
     let top = paddings.top + view_size.height / 2. - height / 2.;
     let surface = Bounds::new(point(left, top), size(width, height));
@@ -602,7 +619,25 @@ impl CenteredDialog for Window {
         let state = Rc::new(ResizeState::new(spec));
         self.open_dialog(cx, move |dialog, window, cx| {
             let dialog = build(enter_keeps_open(dialog), window, cx);
-            decorate_resizable_dialog(dialog, state.clone(), window, cx).centered()
+            decorate_resizable_dialog(dialog, state.clone(), None, window, cx).centered()
+        })
+    }
+
+    fn open_resizable_centered_with_size<F>(
+        &mut self,
+        cx: &mut App,
+        spec: ResizableSpec,
+        size_out: Rc<Cell<(f32, f32)>>,
+        build: F,
+    ) -> gpui_kit::component::dialog::DialogId
+    where
+        F: Fn(gpui_kit::component::dialog::Dialog, &mut Window, &mut App) -> gpui_kit::component::dialog::Dialog + 'static,
+    {
+        use gpui_kit::component::WindowExt as _;
+        let state = Rc::new(ResizeState::new(spec));
+        self.open_dialog(cx, move |dialog, window, cx| {
+            let dialog = build(enter_keeps_open(dialog), window, cx);
+            decorate_resizable_dialog(dialog, state.clone(), Some(size_out.clone()), window, cx).centered()
         })
     }
 }

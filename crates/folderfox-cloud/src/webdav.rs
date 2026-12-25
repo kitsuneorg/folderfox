@@ -95,14 +95,15 @@ fn redact_url_credentials(s: &str) -> String {
                     || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
             })
             .map_or(tail.len(), |(j, _)| j);
-        let authority = &tail[..end];
+        let (authority, after) = tail.split_at(end);
         if let Some(at) = authority.rfind('@') {
+            let (_, host) = authority.split_at(at);
             out.push_str("***");
-            out.push_str(&authority[at..]);
+            out.push_str(host);
         } else {
             out.push_str(authority);
         }
-        rest = &tail[end..];
+        rest = after;
     }
     out.push_str(rest);
     out
@@ -766,5 +767,65 @@ mod tests {
         let err = dav_error("WebDAV PUT error", "PUT https://user:pass@dav.example/f: 500");
         assert!(!err.contains("user") && !err.contains("pass"), "{err}");
         assert!(err.contains("https://***@dav.example/f"), "{err}");
+        // Multi-byte characters around the authority must not panic or leak.
+        assert_eq!(
+            redact_url_credentials("https://юзер:пароль@dav.example/путь?ключ=1"),
+            "https://***@dav.example/путь?ключ=1"
+        );
+        assert_eq!(redact_url_credentials("https://dav.example/путь"), "https://dav.example/путь");
+    }
+
+    #[test]
+    fn path_and_url_normalization_edges() {
+        let mut p = mock_profile("https://cloud.example.com/");
+        p.kind = CloudKind::Nextcloud;
+        p.username = "bob smith".into();
+        p.root_path = "/Photos/2026/".into();
+        assert_eq!(base_url(&p), "https://cloud.example.com/remote.php/dav/files/bob%20smith");
+        assert_eq!(
+            full_url(&p, "/a b/ф/#x?"),
+            "https://cloud.example.com/remote.php/dav/files/bob%20smith/Photos/2026/a%20b/%D1%84/%23x%3F"
+        );
+        // Endpoints already pointing at the DAV root are not expanded again.
+        let mut dav = mock_profile("https://nc.example/remote.php/dav/files/u/");
+        dav.kind = CloudKind::Nextcloud;
+        dav.root_path.clear();
+        assert_eq!(full_url(&dav, ""), "https://nc.example/remote.php/dav/files/u");
+        let plain = mock_profile("https://dav.example/");
+        assert_eq!(full_url(&plain, "///"), "https://dav.example/root");
+        assert_eq!(full_url(&plain, "/a//b/"), "https://dav.example/root/a/b");
+        assert_eq!(decode_percent("%"), "%");
+        assert_eq!(decode_percent("%4"), "%4");
+        assert_eq!(decode_percent("%C3%28"), "�(");
+        assert_eq!(decode_percent("%FF"), "�");
+        assert_eq!(decode_percent("%00"), "\0");
+        assert_eq!(url_path("https://h.example/path%20x/?q=1#f"), "path x");
+        assert_eq!(url_path("/foo/bar/"), "foo/bar");
+        assert_eq!(url_path(""), "");
+    }
+
+    #[test]
+    fn multistatus_empty_truncated_and_special_names() {
+        assert!(parse_multistatus("", "", "dav").unwrap().is_empty());
+        assert!(parse_multistatus("<multistatus><response></multistatus>", "", "dav").is_err());
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+          <d:response><d:href>/dav/%D1%84%20%C2%A0.txt</d:href><d:propstat><d:prop>
+            <d:getcontentlength>999999999999999999999999</d:getcontentlength>
+            <d:getlastmodified>not a date</d:getlastmodified>
+          </d:prop></d:propstat></d:response>
+          <d:response><d:href>/dav/100%25.txt?a=1#frag</d:href><d:propstat><d:prop><d:getcontentlength>-5</d:getcontentlength></d:prop></d:propstat></d:response>
+          <d:response><d:href>https://h.example</d:href></d:response>
+          <d:response><d:href>/dav/.</d:href></d:response>
+          <d:response><d:href>/dav/..%2Fevil</d:href></d:response>
+          <d:response><d:href>/dav/a%5Cb</d:href></d:response>
+        </d:multistatus>"#;
+        let items = parse_multistatus(xml, "/dir/", "dav").unwrap();
+        let names: Vec<&str> = items.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["ф \u{a0}.txt", "100%.txt"]);
+        assert_eq!(items[0].rel_path, "dir/ф \u{a0}.txt");
+        assert_eq!(items[0].size, 0, "overflowing size falls back to zero");
+        assert_eq!(items[0].modified_unix, None);
+        assert_eq!(items[1].size, 0, "negative size falls back to zero");
     }
 }

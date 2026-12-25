@@ -5,12 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::design::{modal_footer, modal_header};
 use crate::fs::archive::{self, Level, Packing};
 use crate::i18n::{tr, trf};
 use crate::pane::FilePane;
@@ -152,23 +154,33 @@ pub fn open(
             form.read(cx).name.focus_handle(cx).focus(window, cx);
         }
         let ok = form.clone();
-        dialog.title(tr("Создать архив")).w(s(560.)).child(form.clone()).footer(
-            h_flex()
-                .w_full()
-                .justify_end()
-                .gap_2()
-                .child(
-                    Button::new("arc-cancel")
-                        .label(tr("Отмена"))
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                )
-                .child(
-                    Button::new("arc-ok")
-                        .primary()
-                        .label(tr("Создать"))
-                        .on_click(move |_, window, cx| ok.update(cx, |f, cx| f.commit(window, cx))),
+        dialog
+            .title(modal_header(
+                Lucide::FolderArchive,
+                tr("Создать архив"),
+                None,
+                cx,
+            ))
+            .w(s(560.))
+            .child(form.clone())
+            .footer(
+                modal_footer(cx).child(div().flex_1()).child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("arc-cancel")
+                                .label(tr("Отмена"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("arc-ok")
+                                .primary()
+                                .label(tr("Создать"))
+                                .on_click(move |_, window, cx| ok.update(cx, |f, cx| f.commit(window, cx))),
+                        ),
                 ),
-        )
+            )
     });
 }
 

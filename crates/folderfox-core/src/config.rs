@@ -227,4 +227,103 @@ mod tests {
         assert!(!is_unreadable(&file));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("folderfox-cfg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn missing_and_valid_files_do_not_create_backups_or_marks() {
+        let dir = temp_dir("valid");
+        let missing = dir.join("missing.json");
+        let v: Dummy2 = load_json_resilient(&missing);
+        assert_eq!(v, Dummy2::default());
+        assert!(!is_unreadable(&missing));
+        assert!(!missing.exists());
+        assert_eq!(backup_corrupt(&missing), None);
+        assert_eq!(backup_corrupt(&dir), None, "directories are not backed up");
+
+        let valid = dir.join("valid.json");
+        std::fs::write(&valid, r#"{"x": 42}"#).unwrap();
+        mark_unreadable(&valid);
+        let v: Dummy2 = load_json_resilient(&valid);
+        assert_eq!(v.x, 42);
+        assert!(valid.exists());
+        assert!(!is_unreadable(&valid), "a successful load clears the unreadable mark");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().flatten().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_corrupt_moves_file_verbatim_and_returns_destination() {
+        let dir = temp_dir("backup");
+        let file = dir.join("broken.json");
+        let bytes = b"{\"x\":1";
+        std::fs::write(&file, bytes).unwrap();
+        let dst = backup_corrupt(&file).unwrap();
+        assert!(!file.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), bytes);
+        let name = dst.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("broken.json.corrupt-"), "{name}");
+        assert_eq!(backup_corrupt(&file), None, "second backup has nothing to move");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_config_retry_returns_immediately_on_missing_and_invalid_utf8() {
+        let dir = temp_dir("retry");
+        let missing = dir.join("missing.json");
+        assert_eq!(read_config_retry(&missing).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, [0xff, 0xfe]).unwrap();
+        assert_eq!(read_config_retry(&bad).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+
+        let good = dir.join("good.json");
+        std::fs::write(&good, "  ok\n").unwrap();
+        assert_eq!(read_config_retry(&good).unwrap(), "  ok\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_detection_checks_all_markers_and_ignores_empty_override() {
+        let dir = temp_dir("portable-cases");
+        let default = PathBuf::from("/default");
+        let plain = dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(resolve_config_dir(None, Some(&plain), Some(default.clone())), Some(default.clone()));
+        assert_eq!(
+            resolve_config_dir(Some(Path::new("")), Some(&plain), Some(default.clone())),
+            Some(default.clone())
+        );
+        assert_eq!(resolve_config_dir(None, None, None), None);
+
+        let config_dir = dir.join("with-dir");
+        std::fs::create_dir_all(config_dir.join("folderfox-config")).unwrap();
+        assert_eq!(
+            resolve_config_dir(None, Some(&config_dir), None),
+            Some(config_dir.join("folderfox-config"))
+        );
+
+        let marker_txt = dir.join("marker-txt");
+        std::fs::create_dir_all(&marker_txt).unwrap();
+        std::fs::write(marker_txt.join("portable.txt"), "").unwrap();
+        assert_eq!(
+            resolve_config_dir(None, Some(&marker_txt), Some(default.clone())),
+            Some(marker_txt.join("config"))
+        );
+
+        let general = dir.join("general");
+        std::fs::create_dir_all(&general).unwrap();
+        std::fs::write(general.join("general.json"), "{}").unwrap();
+        assert_eq!(resolve_config_dir(None, Some(&general), Some(default.clone())), Some(general.join("config")));
+        assert_eq!(
+            resolve_config_dir(Some(Path::new("/custom")), Some(&general), Some(default.clone())),
+            Some(PathBuf::from("/custom"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

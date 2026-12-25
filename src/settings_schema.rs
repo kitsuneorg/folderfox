@@ -80,6 +80,12 @@ fn appearance_file() -> Option<std::path::PathBuf> {
     crate::util::config_dir().map(|d| d.join("appearance.json"))
 }
 
+/// Whether `appearance.json` already existed before `init_appearance` wrote
+/// defaults (a fresh install saves its appearance before `init_general`).
+static APPEARANCE_EXISTED_AT_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set once `init_appearance` captured the pre-init existence above.
+static APPEARANCE_INIT_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Loads `appearance.json` safely: missing -> defaults; empty/unparsable ->
 /// moved aside as `.corrupt-<ms>` and defaults; other read errors -> marked
 /// unreadable so a later save cannot overwrite the user's file with defaults.
@@ -118,6 +124,9 @@ fn load_appearance_from(path: &std::path::Path) -> Appearance {
 
 /// Loads and applies the saved appearance; call once at start.
 pub fn init_appearance(cx: &mut App) {
+    let existed = appearance_file().is_some_and(|f| f.is_file());
+    APPEARANCE_EXISTED_AT_INIT.store(existed, std::sync::atomic::Ordering::Relaxed);
+    APPEARANCE_INIT_RAN.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::themes::scan_user();
     let saved = appearance_file()
         .map(|f| load_appearance_from(&f))
@@ -324,7 +333,11 @@ pub struct UiConfig {
     /// Downloads of the plugins in the status bar and on the taskbar button.
     pub show_downloads: bool,
     /// The "Загрузки" tab and its history.
+    /// Show the dedicated "Загрузки" tab in the UI.
     pub downloads_tab: bool,
+    /// Record plugin download history in the background (migrated from legacy
+    /// `downloads_tab = false` opt-out on upgrade from `layout_version < 4`).
+    pub record_downloads: bool,
     /// Messages when a download starts, ends or fails.
     pub download_notes: bool,
     /// Show file metadata hover card near the cursor.
@@ -351,9 +364,7 @@ pub struct UiConfig {
     /// Plain/explicit-TLS FTP profiles in the cloud dialog. Off by default.
     pub feat_ftp: bool,
     pub feat_dupes: bool,
-    pub feat_speedtest: bool,
     pub feat_terminal: bool,
-    pub feat_propcols: bool,
     pub feat_recycle: bool,
     pub feat_quicklook: bool,
     /// WSL distributions in the sidebar (Windows).
@@ -402,14 +413,14 @@ pub struct UiConfig {
 
 impl Default for UiConfig {
     fn default() -> Self {
-        Self::all()
+        Self::standard()
     }
 }
 
 impl UiConfig {
     pub fn all() -> Self {
         Self {
-            layout_version: 3,
+            layout_version: 4,
             show_sidebar: true,
             show_sidebar_tools: true,
             tab_style: "browser".into(),
@@ -420,6 +431,7 @@ impl UiConfig {
             show_status_git: true,
             show_downloads: true,
             downloads_tab: true,
+            record_downloads: true,
             download_notes: true,
             hover_cards: true,
             drag_action_hint: true,
@@ -435,9 +447,7 @@ impl UiConfig {
             feat_localsend: false,
             feat_ftp: false,
             feat_dupes: true,
-            feat_speedtest: true,
             feat_terminal: true,
-            feat_propcols: true,
             feat_recycle: true,
             feat_quicklook: true,
             feat_wsl: true,
@@ -462,7 +472,7 @@ impl UiConfig {
 
     pub fn standard() -> Self {
         Self {
-            layout_version: 3,
+            layout_version: 4,
             show_sidebar: true,
             show_sidebar_tools: true,
             tab_style: "browser".into(),
@@ -473,6 +483,7 @@ impl UiConfig {
             show_status_git: true,
             show_downloads: true,
             downloads_tab: true,
+            record_downloads: true,
             download_notes: true,
             hover_cards: true,
             drag_action_hint: true,
@@ -488,9 +499,7 @@ impl UiConfig {
             feat_localsend: false,
             feat_ftp: false,
             feat_dupes: false,
-            feat_speedtest: false,
             feat_terminal: true,
-            feat_propcols: false,
             feat_recycle: true,
             feat_quicklook: true,
             feat_wsl: true,
@@ -513,9 +522,26 @@ impl UiConfig {
         }
     }
 
+    /// Scenario preset for photo & document review: preview/Quick Look, tags,
+    /// conversions and timeline enabled without developer/Git clutter.
+    pub fn media() -> Self {
+        Self {
+            feat_git: false,
+            show_status_git: false,
+            feat_terminal: false,
+            feat_disk_usage: true,
+            feat_shelf: true,
+            feat_tags: true,
+            feat_convert: true,
+            feat_quicklook: true,
+            feat_timeline: true,
+            ..Self::standard()
+        }
+    }
+
     pub fn minimal() -> Self {
         Self {
-            layout_version: 3,
+            layout_version: 4,
             show_sidebar: true,
             show_sidebar_tools: false,
             tab_style: "browser".into(),
@@ -526,6 +552,7 @@ impl UiConfig {
             show_status_git: false,
             show_downloads: true,
             downloads_tab: true,
+            record_downloads: true,
             download_notes: true,
             hover_cards: true,
             drag_action_hint: true,
@@ -541,9 +568,7 @@ impl UiConfig {
             feat_localsend: false,
             feat_ftp: false,
             feat_dupes: false,
-            feat_speedtest: false,
             feat_terminal: true,
-            feat_propcols: false,
             feat_recycle: true,
             feat_quicklook: true,
             feat_wsl: true,
@@ -608,7 +633,7 @@ fn default_true() -> bool {
 }
 
 /// General options, in `%APPDATA%\\FolderFox\\general.json`:
-/// `{"search":"auto","language":"ru","disk_search":true}`.
+/// `{"search":"auto","language":"ru"}`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct General {
@@ -616,9 +641,6 @@ pub struct General {
     pub search: String,
     /// "ru" or "en".
     pub language: String,
-    /// The disk search field in the toolbar; when off only the filter is
-    /// there and Ctrl+E brings the field up while it is used.
-    pub disk_search: bool,
     /// Filter and search fields stay open in the toolbar instead of folding
     /// into icons when empty.
     pub fields_open: bool,
@@ -663,6 +685,19 @@ pub struct General {
     pub disk_queue_max_per_disk: usize,
     /// Periodically check for signed releases in the background (skips metered connections & active copies).
     pub auto_update: bool,
+    /// Show the "What's new" dialog once after upgrading to a new version.
+    #[serde(default = "default_true")]
+    pub show_whats_new: bool,
+    /// Last app version seen on startup (empty on a fresh install).
+    #[serde(default)]
+    pub last_seen_version: String,
+    /// Whether the first-run default file manager prompt has already been handled.
+    #[serde(default)]
+    pub first_run_prompted: bool,
+    /// In-memory only: the profile already had config files before this launch
+    /// (used by startup onboarding; never written to `general.json`).
+    #[serde(skip)]
+    pub had_existing_config: bool,
     /// Optional mirror / proxy base URL for release checks (empty = GitHub Releases directly).
     pub update_mirror: String,
     /// Linux: also put `text/uri-list` on the clipboard when copying files
@@ -727,7 +762,6 @@ impl Default for General {
             search: "auto".into(),
             // First start: the system language (Russian or English).
             language: crate::i18n::system_language().into(),
-            disk_search: true,
             fields_open: false,
             show_link_targets: false,
             show_hidden: false,
@@ -747,6 +781,10 @@ impl Default for General {
             disk_queue_enabled: true,
             disk_queue_max_per_disk: 1,
             auto_update: true,
+            show_whats_new: true,
+            last_seen_version: String::new(),
+            first_run_prompted: false,
+            had_existing_config: false,
             update_mirror: String::new(),
             clipboard_files: true,
             mouse_gestures: true,
@@ -824,20 +862,56 @@ fn general_file() -> Option<std::path::PathBuf> {
     crate::util::config_dir().map(|d| d.join("general.json"))
 }
 
+/// Whether a profile without `general.json` still belongs to an existing user
+/// (an older `session.json` and/or `appearance.json` was already on disk).
+fn profile_had_existing_config(general_exists: bool, session_exists: bool, appearance_existed: bool) -> bool {
+    general_exists || session_exists || appearance_existed
+}
+
+fn migrate_general(saved: &mut General, existed: bool) -> bool {
+    let mut persist = false;
+    // A general.json already on disk belongs to an existing user: never nag
+    // them with the first-run default file manager opt-in on upgrade.
+    if existed && !saved.first_run_prompted {
+        saved.first_run_prompted = true;
+        persist = true;
+    }
+    if saved.ui.layout_version < 4 {
+        // Legacy v0.7.2 used `downloads_tab = false` to also disable recording
+        // download history; preserve that opt-out on upgrade.
+        if !saved.ui.downloads_tab {
+            saved.ui.record_downloads = false;
+        }
+        if saved.ui.layout_version == 2 {
+            // One-time migration from dev.16 layouts: show the tool dock again.
+            saved.ui.show_sidebar_tools = true;
+            persist = true;
+        }
+        saved.ui.layout_version = 4;
+    }
+    persist
+}
+
 pub fn init_general(cx: &mut App) {
+    let existed = general_file().is_some_and(|f| f.is_file());
+    let dir = crate::util::config_dir();
+    let session_exists = dir.as_deref().is_some_and(|d| d.join("session.json").is_file());
+    let appearance_existed = if APPEARANCE_INIT_RAN.load(std::sync::atomic::Ordering::Relaxed) {
+        APPEARANCE_EXISTED_AT_INIT.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        dir.as_deref().is_some_and(|d| d.join("appearance.json").is_file())
+    };
+    let had_existing_config = profile_had_existing_config(existed, session_exists, appearance_existed);
     let mut saved: General = general_file()
         .map(|f| crate::util::load_json_resilient(&f))
         .unwrap_or_default();
-    if saved.ui.layout_version == 2 {
-        // One-time migration from dev.16 layouts: show the tool dock again.
-        saved.ui.show_sidebar_tools = true;
-        saved.ui.layout_version = 3;
+    saved.had_existing_config = had_existing_config;
+    if migrate_general(&mut saved, had_existing_config) {
         if let Some(path) = general_file() {
             let _ = crate::util::write_json_atomic(&path, &saved, false);
         }
-    } else if saved.ui.layout_version < 3 {
-        saved.ui.layout_version = 3;
     }
+    crate::download_list::switch(saved.ui.record_downloads);
     crate::fs::LOCALIZED_NAMES.store(saved.localized_names, std::sync::atomic::Ordering::Relaxed);
     crate::fs::SIZE_IN_KB.store(saved.size_in_kb, std::sync::atomic::Ordering::Relaxed);
     crate::gesture::set_enabled(saved.mouse_gestures);
@@ -998,6 +1072,7 @@ pub fn set_general(g: General, cx: &mut App) {
     crate::gesture::set_enabled(g.mouse_gestures);
     crate::motion::set_smooth_scroll(g.smooth_scroll);
     crate::report::set_enabled(g.keep_log);
+    crate::download_list::switch(g.ui.record_downloads);
     crate::plugins::apply(&g);
     crate::motion::apply(&g.motion, cx);
     crate::folder_sizes::set_enabled(g.folder_sizes);
@@ -1275,6 +1350,71 @@ mod toolbar_settings_tests {
         custom.home_storage = false;
         let back: UiConfig = serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert!(back.home_quick_access && !back.home_pinned && back.home_clouds && back.home_recent && !back.home_storage);
+    }
+
+    #[test]
+    fn clean_default_profile_and_legacy_removed_fields_ignored() {
+        let def = UiConfig::default();
+        assert_eq!(def, UiConfig::standard());
+        assert!(!def.feat_organizer && !def.feat_dupes && !def.feat_localsend && !def.feat_ftp);
+
+        // Existing user general.json containing removed legacy keys still deserializes cleanly.
+        let legacy = r#"{"search":"auto","disk_search":true,"ui":{"layout_version":3,"downloads_tab":false,"feat_speedtest":true,"feat_propcols":true,"feat_organizer":true}}"#;
+        let mut parsed: General = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.ui.feat_organizer, "existing user switch must be preserved");
+        super::migrate_general(&mut parsed, true);
+        assert_eq!(parsed.ui.layout_version, 4);
+        assert!(!parsed.ui.record_downloads, "legacy downloads_tab=false opt-out must preserve history opt-out");
+        assert!(parsed.first_run_prompted, "existing configs must not see the first-run prompt");
+        assert_eq!(parsed.last_seen_version, "");
+        assert!(parsed.show_whats_new);
+    }
+
+    #[test]
+    fn fresh_default_config_has_unprompted_default_fm_and_missing_keys_are_safe() {
+        // A brand-new install has no general.json and keeps `first_run_prompted = false`.
+        let mut fresh = General::default();
+        assert!(!fresh.first_run_prompted);
+        assert!(!super::migrate_general(&mut fresh, false));
+        assert!(!fresh.first_run_prompted);
+
+        // Older general.json files without the new keys deserialize cleanly;
+        // migration marks them as already prompted.
+        let legacy = r#"{"search":"auto","auto_update":true}"#;
+        let mut parsed: General = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.show_whats_new);
+        assert_eq!(parsed.last_seen_version, "");
+        assert!(!parsed.first_run_prompted);
+        assert!(super::migrate_general(&mut parsed, true));
+        assert!(parsed.first_run_prompted);
+
+        // An explicit saved prompt state round-trips.
+        let raw = r#"{"first_run_prompted":true,"show_whats_new":false,"last_seen_version":"0.7.1"}"#;
+        let parsed: General = serde_json::from_str(raw).unwrap();
+        assert!(parsed.first_run_prompted);
+        assert!(!parsed.show_whats_new);
+        assert_eq!(parsed.last_seen_version, "0.7.1");
+    }
+
+    #[test]
+    fn existing_profile_without_general_json_is_detected_and_prompted() {
+        assert!(!super::profile_had_existing_config(false, false, false));
+        // An existing user with session.json or appearance.json but no general.json.
+        assert!(super::profile_had_existing_config(false, true, false));
+        assert!(super::profile_had_existing_config(false, false, true));
+        assert!(super::profile_had_existing_config(true, false, false));
+
+        let mut saved = General::default();
+        let had_existing = super::profile_had_existing_config(false, true, false);
+        assert!(super::migrate_general(&mut saved, had_existing));
+        assert!(saved.first_run_prompted, "existing profile must not be nagged with first-run prompt");
+
+        // had_existing_config is in-memory only and never serialized.
+        saved.had_existing_config = had_existing;
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(!json.contains("had_existing_config"));
+        let round_trip: General = serde_json::from_str(&json).unwrap();
+        assert!(!round_trip.had_existing_config);
     }
 }
 

@@ -14,7 +14,6 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::fs;
 use crate::i18n::{tr, trf};
 #[cfg(target_os = "linux")]
 use crate::portal::{Filter, Mode, PickRequest, PickResult, path_to_uri, safe_file_name};
@@ -309,7 +308,7 @@ pub fn reply_line(r: &PickResult) -> String {
 }
 
 fn is_real_dir(p: &Path) -> bool {
-    !fs::is_home(p) && !fs::is_shell_path(p) && p.is_dir()
+    crate::location::Location::parse(p).is_on_disk() && p.is_dir()
 }
 
 /// Folder to start in: the request's, else the folder of `current_file`,

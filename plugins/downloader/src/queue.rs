@@ -87,6 +87,8 @@ struct Entry {
     /// Where it is saved, once that is known.
     dest: Option<PathBuf>,
     file: Option<PathBuf>,
+    /// `file` is a verified local video that may be played while downloading.
+    streamable: bool,
     /// Its sum was the right one.
     checked: bool,
     /// The last progress.
@@ -95,7 +97,16 @@ struct Entry {
 
 impl Entry {
     fn new(item: Item) -> Self {
-        Self { item, ctl: None, sharing: false, dest: None, file: None, checked: false, last: Progress::default() }
+        Self {
+            item,
+            ctl: None,
+            sharing: false,
+            dest: None,
+            file: None,
+            streamable: false,
+            checked: false,
+            last: Progress::default(),
+        }
     }
 }
 
@@ -218,6 +229,7 @@ impl Queue {
                 error: error.into(),
                 link: item.what.clone(),
                 file: entry.file.clone(),
+                streamable: entry.streamable,
                 rate: entry.last.rate,
                 links: entry.last.links,
                 map: entry.last.map.clone(),
@@ -411,6 +423,14 @@ impl Queue {
         if !p.title.is_empty() {
             e.item.title = p.title.clone();
         }
+        if p.streamable {
+            e.file = p.file.clone();
+            e.streamable = e.file.is_some();
+        } else if e.streamable {
+            // Torrent streaming stopped: never keep a stale stream path.
+            e.file = None;
+            e.streamable = false;
+        }
         (e.item.done, e.item.total) = (p.done, p.total);
         let note = p.note.clone();
         e.last = p;
@@ -592,6 +612,7 @@ impl Run<'_> {
     fn saved(&self, path: &Path) {
         if let Some(e) = lock(&self.queue.state).entries.iter_mut().find(|e| e.item.id == self.item.id) {
             e.file = Some(path.to_path_buf());
+            e.streamable = false;
         }
     }
 
@@ -820,6 +841,70 @@ mod tests {
         let job = last.unwrap();
         assert!(job.phase == Phase::Done && job.note.contains("SHA-256") && job.dest.ends_with("out"), "{job:?}");
         assert!(!b.dir.join("out/c.zip").exists());
+        std::fs::remove_dir_all(b.dir).unwrap();
+    }
+
+    #[test]
+    fn streamable_progress_only_from_torrent_and_clears_stale_file() {
+        let b = bench("streamable", 1);
+        let item = Item { id: "s".into(), paused: true, ..link("https://example.org/a".into()) };
+        b.queue.add(vec![item]);
+        while let Ok(m) = b.rx.try_recv() {
+            if let FromPlugin::Job { job } = m {
+                assert!(!job.streamable, "{job:?}");
+            }
+        }
+        let video = b.dir.join("movie.mp4");
+        b.queue.progress(
+            "s",
+            Progress { file: Some(video.clone()), streamable: true, done: 8 << 20, total: 16 << 20, ..Default::default() },
+            &Mutex::new(None),
+        );
+        match b.rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            FromPlugin::Job { job } => {
+                assert!(job.streamable && job.file.as_ref() == Some(&video), "{job:?}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Streaming ended: the stale path must be forgotten and streamable cleared.
+        b.queue.progress(
+            "s",
+            Progress { done: 9 << 20, total: 16 << 20, ..Default::default() },
+            &Mutex::new(None),
+        );
+        match b.rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            FromPlugin::Job { job } => {
+                assert!(!job.streamable && job.file.is_none(), "{job:?}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // A finished HTTP file is never marked streamable while it is checked.
+        b.queue.progress(
+            "s",
+            Progress { title: "x".into(), ..Default::default() },
+            &Mutex::new(None),
+        );
+        {
+            let mut state = lock(&b.queue.state);
+            let e = state.entries.iter_mut().find(|e| e.item.id == "s").unwrap();
+            e.file = Some(b.dir.join("out/a.zip"));
+            e.streamable = false;
+        }
+        b.queue.progress(
+            "s",
+            Progress { file: None, streamable: false, done: 1, total: 2, ..Default::default() },
+            &Mutex::new(None),
+        );
+        while let Ok(m) = b.rx.try_recv() {
+            if let FromPlugin::Job { job } = m {
+                assert!(!job.streamable);
+            }
+        }
+        {
+            let state = lock(&b.queue.state);
+            let e = state.entries.iter().find(|e| e.item.id == "s").unwrap();
+            assert!(!e.streamable && e.file.as_ref().is_some_and(|p| p.ends_with("out/a.zip")));
+        }
         std::fs::remove_dir_all(b.dir).unwrap();
     }
 

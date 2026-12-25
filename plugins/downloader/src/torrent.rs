@@ -106,6 +106,7 @@ fn link(program: &Path, data: &Path, proxy: &str) -> Result<Link, Stop> {
         "enable-rpc=true\nrpc-listen-all=false\nrpc-listen-port={port}\nrpc-secret={secret}\n\
          stop-with-process={}\nauto-file-renaming=true\nallow-overwrite=false\nseed-time=0\n\
          bt-save-metadata=false\nrpc-save-upload-metadata=false\nfollow-torrent=false\nmax-concurrent-downloads=50\nfile-allocation=none\n\
+         bt-prioritize-piece=head=32M,tail=8M\n\
          max-connection-per-server=8\nsplit=8\nenable-dht=true\nbt-enable-lpd=false\nquiet=true\n",
         std::process::id()
     );
@@ -285,7 +286,9 @@ pub fn run(program: &Path, data: &Path, task: &Task, ctl: &Ctl, report: Report) 
         };
         let (done, total) = if meta { (0, 0) } else { (done, total) };
         let rate = num(&s, "downloadSpeed");
-        report(Progress { title, done, total, note, sharing, rate, ..Default::default() });
+        let file = if meta { None } else { stream_video(&s, task.dir) };
+        let streamable = file.is_some();
+        report(Progress { title, done, total, note, sharing, rate, file, streamable, ..Default::default() });
     }
 }
 
@@ -296,12 +299,80 @@ fn inside(dir: &Path, p: &Path) -> bool {
     })
 }
 
+/// Rejects symlinks and Windows directory junctions without mistaking OneDrive
+/// cloud placeholders (`FILE_ATTRIBUTE_REPARSE_POINT` with a cloud reparse tag)
+/// for links: Rust's `FileType::is_symlink()` on Windows already covers both
+/// symbolic links and mount-point junctions.
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// A regular file strictly inside `dir`, with no symlink/reparse point in its
+/// path and its canonical path confined to the canonical path of `dir`.
+fn inside_real(dir: &Path, p: &Path) -> Option<PathBuf> {
+    if !inside(dir, p) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if is_link_or_reparse(&meta) || !meta.is_file() {
+        return None;
+    }
+    let mut cur = p.parent()?;
+    while cur != dir {
+        if !cur.starts_with(dir) {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(cur).ok()?;
+        if is_link_or_reparse(&meta) || !meta.is_dir() {
+            return None;
+        }
+        cur = cur.parent()?;
+    }
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let canon_p = std::fs::canonicalize(p).ok()?;
+    if !canon_p.starts_with(&canon_dir) || canon_p == canon_dir {
+        return None;
+    }
+    Some(p.to_path_buf())
+}
+
+/// Video containers that can be played while the rest of the torrent is still
+/// downloading (paired with `bt-prioritize-piece=head=...,tail=...`).
+fn is_video_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "ts"))
+}
+
+/// Minimum bytes of the video file itself already on disk before it may be played.
+const STREAM_MIN_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The largest video file of an active torrent whose own bytes are already on disk.
+#[allow(dead_code)]
+fn stream_video(status: &Value, dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    for f in status["files"].as_array()? {
+        let path = PathBuf::from(f["path"].as_str().unwrap_or(""));
+        if num(f, "completedLength") < STREAM_MIN_BYTES || !is_video_file(&path) {
+            continue;
+        }
+        let Some(path) = inside_real(dir, &path) else {
+            continue;
+        };
+        let length = num(f, "length");
+        if best.as_ref().is_none_or(|(l, _)| length > *l) {
+            best = Some((length, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// Windows asks before it starts a program from the internet.
 fn mark(status: &Value, dir: &Path) {
     if cfg!(windows) {
         for f in status["files"].as_array().into_iter().flatten() {
             let path = PathBuf::from(f["path"].as_str().unwrap_or(""));
-            if inside(dir, &path) && path.is_file() {
+            if let Some(path) = inside_real(dir, &path) {
                 crate::http::mark_as_downloaded(&path);
             }
         }
@@ -323,13 +394,12 @@ fn not_ours(dir: &Path) -> HashSet<OsString> {
 /// Removes what a cancelled job has written: only its own files in `dir`.
 fn clean(status: &Value, dir: &Path, before: &HashSet<OsString>) {
     let files = status["files"].as_array().cloned().unwrap_or_default();
-    let inside = |p: &Path| inside(dir, p);
     let state = |p: &Path| PathBuf::from(format!("{}.aria2", p.display()));
     for f in &files {
         let path = PathBuf::from(f["path"].as_str().unwrap_or(""));
-        if !inside(&path) {
+        let Some(path) = inside_real(dir, &path) else {
             continue;
-        }
+        };
         // The ".aria2" file proves that the download is not a finished one.
         let top = path.strip_prefix(dir).ok().and_then(|r| r.components().next()).map(|c| dir.join(c));
         let top = top.filter(|t| t.file_name().is_some_and(|n| !before.contains(n)));
@@ -340,7 +410,7 @@ fn clean(status: &Value, dir: &Path, before: &HashSet<OsString>) {
         let _ = std::fs::remove_file(&path);
         // Folders left empty on the way up.
         let mut up = path.parent();
-        while let Some(d) = up.filter(|d| *d != dir && inside(d)) {
+        while let Some(d) = up.filter(|d| *d != dir && inside(dir, d)) {
             if std::fs::remove_dir(d).is_err() {
                 break;
             }
@@ -379,6 +449,70 @@ mod tests {
         assert!(!dir.join("show/one").exists());
         assert!(dir.join("show/mine.txt").exists() && dir.join("other.mkv").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stream_video_picks_largest_downloaded_video() {
+        let dir = std::env::temp_dir().join(format!("folderfox-torrent-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("show")).unwrap();
+        let small = dir.join("show/a.mp4");
+        let big = dir.join("show/b.mkv");
+        let _pending = dir.join("show/c.webm");
+        std::fs::write(&small, b"x").unwrap();
+        std::fs::write(&big, b"xx").unwrap();
+        let path = |f: &str| dir.join(f).to_string_lossy().into_owned();
+        let threshold = STREAM_MIN_BYTES.to_string();
+        let status = json!({ "files": [
+            { "path": path("show/a.mp4"), "length": "10485760", "completedLength": threshold },
+            { "path": path("show/b.mkv"), "length": "20971520", "completedLength": "5242880" },
+            { "path": path("show/c.webm"), "length": "31457280", "completedLength": "1048575" },
+            { "path": path("show/d.txt"), "length": "41943040", "completedLength": "41943040" },
+        ]});
+        assert_eq!(stream_video(&status, &dir), Some(big));
+        assert_eq!(stream_video(&status, &dir.join("elsewhere")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_video_rejects_symlink_escaping_dir() {
+        let root = std::env::temp_dir().join(format!("folderfox-torrent-symlink-{}", std::process::id()));
+        let dir = root.join("dir");
+        let outside = root.join("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let secret = outside.join("secret.mp4");
+        std::fs::write(&secret, b"x").unwrap();
+        let link = dir.join("evil.mp4");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&secret, &link).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&secret, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let made = false;
+        if made {
+            let dir_link = dir.join("show");
+            #[cfg(unix)]
+            let linked_dir = std::os::unix::fs::symlink(&outside, &dir_link).is_ok();
+            #[cfg(windows)]
+            let linked_dir = std::os::windows::fs::symlink_dir(&outside, &dir_link).is_ok();
+            let mut files = vec![json!({
+                "path": link.to_string_lossy().into_owned(),
+                "length": "20971520",
+                "completedLength": "8388608",
+            })];
+            if linked_dir {
+                files.push(json!({
+                    "path": dir_link.join("secret.mp4").to_string_lossy().into_owned(),
+                    "length": "20971520",
+                    "completedLength": "8388608",
+                }));
+            }
+            let status = json!({ "files": files });
+            assert_eq!(stream_video(&status, &dir), None);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

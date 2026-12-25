@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: KitsuneOrg.FolderFox
+PackageVersion: 0.8.0
+PackageLocale: en-US
+Publisher: KitsuneOrg
+PublisherUrl: https://github.com/kitsuneorg
+PublisherSupportUrl: https://github.com/kitsuneorg/folderfox/issues
+Author: FolderFox developers
+PackageName: FolderFox
+PackageUrl: https://github.com/kitsuneorg/folderfox
+License: MIT
+LicenseUrl: https://github.com/kitsuneorg/folderfox/blob/main/LICENSE
+Copyright: Copyright (c) 2026 FolderFox developers
+ShortDescription: Fast native file manager for Windows and Linux
+Description: |-
+  FolderFox is a fast native file manager for Windows 10/11 and Linux, built
+  in Rust with GPUI. It offers dual panes, tabs, a folder tree, command palette,
+  a copy queue with pause and conflict resolution, undo/redo, batch rename,
+  archive browsing and creation, live previews of images, PDF, Office files,
+  code and 3D models, built-in Git, a disk usage analyzer, and S3/SFTP/FTP/
+  WebDAV/Immich/Cloudreve mounts. It ships with no telemetry, accounts, or ads.
+Moniker: folderfox
+Tags:
+  - file-manager
+  - file-explorer
+  - files
+  - explorer
+  - windows
+  - rust
+  - gpui
+ReleaseNotesUrl: https://github.com/kitsuneorg/folderfox/releases/tag/v0.8.0
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

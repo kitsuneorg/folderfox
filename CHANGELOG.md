@@ -3,6 +3,30 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.8.0] - 2026-12-25
+
+### New Features & Workspace UX
+
+- **Unified Search modes & parallel content search:** switch seamlessly between **Files**, **Content**, and **Disk** search chips inside the search bar (`Esc` exits search cleanly); content search now runs in parallel across 2–6 bounded workers with an ASCII fast path, per-file hit capping, and a cancellable worker gate for PDF/Excel files.
+- **Embedded workspace tool tabs:** Duplicate Finder, File Compare, and Auto-organizer now open directly inside integrated workspace tabs alongside `git:///`, `disk:///`, and `downloads:///`.
+- **Windows Cloud Sync status (CFAPI):** displays OneDrive / Google Drive / iCloud / Dropbox sync state in a dedicated Cloud Status column, with context-menu actions to **Keep on this device** (pin) or **Free up space** (unpin) and placeholder checks before thumbnail/FFmpeg decoding.
+- **Drag-to-split tabs & full-row DnD:** drag any tab to a pane edge to split immediately; drag files from anywhere across a Details row (with selection highlight stopping cleanly at the Size column edge), with icons/thumbnails + multi-item count badges in the drag preview and distinct drop-target styling.
+- **4 built-in languages & community catalogs:** added built-in **German (`de`)** and **Simplified Chinese (`zh`)** translations alongside English and Russian, plus online catalogs and guides for [Themes](docs/THEMES.md), [Icon Packs](docs/ICONS.md), and [Languages](docs/LANGUAGES.md).
+- **Cloud accounts overhaul:** connected accounts now appear at the top of the modal with in-place **Edit** (preserving IDs, roots, and jump targets), live **Test Connection** (including SFTP host-key init and Immich probe), pinned action bar, credential eviction on edit/delete, and session-secret fallback when the OS keychain is unavailable.
+- **Quality of life:** immediate inline rename when creating a new folder or file, tag hover-dimming and `tag:`/`тег:` filter syntax, archive compressed size & ratio column, bulk Mark-of-the-Web (MOTW) unblock on Windows, sequential torrent streaming (`Job.streamable`) in Downloader, What's New dialog on upgrades, and optional first-run Windows default file manager prompt.
+
+### Performance, Memory & Isolation
+
+- **SSD-aware parallel small-file copying & Linux `FICLONE`:** small-file `Copy` batches (`<= 4 MiB`) automatically parallelize on non-rotational SSD/NVMe drives (detected via sysfs on Linux and `StorageDeviceSeekPenaltyProperty` on Windows) while staying sequential on spinning HDDs; Linux also uses `FICLONE` CoW cloning on btrfs/XFS with `unix_identity` Undo guards.
+- **Tray VRAM/GPU cleanup & memory diagnostics:** hiding to tray shuts down idle preview workers and trims shared `ThumbCache` generations to free VRAM/RAM; Diagnostics now include a `[Memory]` breakdown.
+- **Complete preview worker isolation:** moved modern photo codecs (JXL, AVIF, HEIC, JPEG 2000 with magic-byte content sniffing), `lofty` audio tags/artwork, and thumbnails (dedicated `THUMB` slot) into `folderfox-preview-worker`, eliminating untrusted codec crashes from the UI process.
+
+### Architecture, Safety & Packaging
+
+- **Typed `Location`, `LocationCaps` & unified `commands::availability()`:** replaced ad-hoc URI string checks with an 11-variant typed `Location` model, `transfer_plan()` parity across DnD/F5/F6/paste, and workspace-wide `clippy::disallowed_methods = "deny"` enforcement.
+- **Per-window Undo/Redo & Semantic Search WAL:** isolated Undo/Redo stacks per window with strict archive/file stamp validation; added CRC32-checksummed WAL integrity checks and fail-closed poison handling in `plugins/semantic`.
+- **Live Windows 11 QA fixes & ARM64 packages:** fixed live Dark ↔ Light titlebar re-rendering, multi-selection preview summary card, unfocused selection row contrast, theme palette tile truncation, and Windows boot-time `Instant` safety; added Linux `aarch64` AppImage, Windows ARM64 `setup.exe`, and Winget / Flatpak / Nix packaging manifests.
+
 ## [0.7.2] - 2026-12-24
 
 ### Built-in Git & UI Polish

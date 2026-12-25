@@ -37,8 +37,19 @@ fn save_rules(s: &RulesStore) {
     }
 }
 
+/// Builds an embeddable folder organizer view for `dir`.
+pub fn open_view(
+    dir: PathBuf,
+    on_close: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<OrganizerModal> {
+    cx.new(|cx| OrganizerModal::new(dir, on_close, window, cx))
+}
+
+#[allow(dead_code)]
 pub fn open(dir: PathBuf, window: &mut Window, cx: &mut App) {
-    let view = cx.new(|cx| OrganizerModal::new(dir, window, cx));
+    let view = open_view(dir, None, window, cx);
     window.open_resizable_centered(cx, ResizableSpec::design(680., 560., 460., 340.), move |dialog, _, _| {
         dialog
             .title(tr("Автоорганизатор папки (правила)"))
@@ -46,7 +57,7 @@ pub fn open(dir: PathBuf, window: &mut Window, cx: &mut App) {
     });
 }
 
-struct OrganizerModal {
+pub struct OrganizerModal {
     dir: PathBuf,
     store: RulesStore,
     ext_input: Entity<InputState>,
@@ -56,10 +67,16 @@ struct OrganizerModal {
     applying: bool,
     /// The dry-run scan runs on a background thread.
     planning: bool,
+    on_close: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
 impl OrganizerModal {
-    fn new(dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        dir: PathBuf,
+        on_close: Option<std::rc::Rc<dyn Fn(&mut Window, &mut App)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let ext_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("Расширения через запятую (напр. jpg, png, webp)"))
         });
@@ -75,6 +92,7 @@ impl OrganizerModal {
             status: None,
             applying: false,
             planning: false,
+            on_close,
         }
     }
 
@@ -316,6 +334,7 @@ impl Render for OrganizerModal {
 
         v_flex()
             .size_full()
+            .flex_1()
             .min_h_0()
             .gap_3()
             .child(div().text_xs().text_color(muted).child(trf("Папка: {}", &[&self.dir.display()])))
@@ -387,12 +406,19 @@ impl Render for OrganizerModal {
                                 cx.notify();
                             })),
                     )
-                    .child(
+                    .child({
+                        let close_cb = self.on_close.clone();
                         Button::new("org-close")
                             .small()
                             .label(tr("Закрыть"))
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    ),
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &close_cb {
+                                    cb(window, cx);
+                                } else {
+                                    window.close_dialog(cx);
+                                }
+                            })
+                    }),
             )
     }
 }

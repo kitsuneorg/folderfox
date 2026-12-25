@@ -59,7 +59,7 @@ pub fn actions(g: &General, place: Place, files: &[PathBuf]) -> Vec<Offered> {
 
 /// Every action that has a row in the context menu, for its settings page.
 pub fn menu_actions(g: &General) -> Vec<Offered> {
-    let in_menu = |a: &Action| a.places.iter().any(|p| *p != Place::Settings);
+    let in_menu = |a: &Action| a.places.iter().any(|p| matches!(p, Place::Background | Place::Files | Place::Folders));
     plugins::list()
         .iter()
         .filter(|p| p.sound && g.plugins.active(&p.manifest.id))
@@ -270,10 +270,11 @@ impl Render for Fields {
                     Some(area) => Textarea::new(area).into_any_element(),
                     None => continue,
                 },
-                _ => match self.inputs.get(&f.id) {
+                Kind::Text => match self.inputs.get(&f.id) {
                     Some(input) => Input::new(input).into_any_element(),
                     None => continue,
                 },
+                Kind::Toggle | Kind::Unknown => continue,
             };
             body = body.child(v_flex().gap_1().child(div().text_sm().child(title)).child(control).children(hint));
         }
@@ -298,6 +299,7 @@ fn permission_text(p: Permission) -> &'static str {
         Permission::Files => tr("сохраняет файлы в выбранные вами папки"),
         Permission::Programs => tr("скачивает и запускает свои программы"),
         Permission::Browser => tr("принимает ссылки из браузера, а cookies — если разрешите"),
+        Permission::Unknown => tr("использует дополнительные возможности"),
     }
 }
 
@@ -427,17 +429,27 @@ impl Page {
             .child(div().text_sm().child(about))
     }
 
-    /// What a plugin is allowed to do.
+    /// What a plugin declares it does (informational, not enforced by the OS).
     fn permissions(permissions: &[Permission], cx: &App) -> Option<Div> {
-        let can = permissions.iter().map(|p| permission_text(*p)).collect::<Vec<_>>().join(", ");
-        if can.is_empty() {
+        let mut parts: Vec<&'static str> = Vec::with_capacity(permissions.len());
+        for p in permissions {
+            let text = permission_text(*p);
+            if !parts.contains(&text) {
+                parts.push(text);
+            }
+        }
+        if parts.is_empty() {
             return None;
         }
+        let can = parts.join(", ");
+        let muted = cx.theme().muted_foreground;
         Some(
-            div()
+            v_flex()
+                .gap_0p5()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(trf("Плагин {}.", &[&can])),
+                .text_color(muted)
+                .child(trf("Плагин {}.", &[&can]))
+                .child(tr("Это заявленные возможности плагина — операционная система их не ограничивает.")),
         )
     }
 
