@@ -74,6 +74,25 @@ pub struct CopiedFile {
 }
 
 impl CopiedFile {
+    /// Builds a `CopiedFile` directly from the metadata of an already-open
+    /// published file handle without re-reading the path from disk.
+    pub fn from_open_file(path: PathBuf, meta: &std::fs::Metadata, sha256: Option<[u8; 32]>) -> Self {
+        #[cfg(unix)]
+        let unix_identity = {
+            use std::os::unix::fs::MetadataExt as _;
+            Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+        };
+        Self {
+            path,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            sha256,
+            link_target: None,
+            #[cfg(unix)]
+            unix_identity,
+        }
+    }
+
     pub fn from_disk(path: PathBuf, sha256: Option<[u8; 32]>) -> Self {
         let meta = std::fs::symlink_metadata(&path).ok();
         if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {

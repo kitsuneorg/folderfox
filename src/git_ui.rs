@@ -146,6 +146,8 @@ struct DiffView {
 enum Tab {
     Changes,
     History,
+    /// Read-only historical folder browser.
+    TimeMachine,
     Branches,
     Stashes,
     Tags,
@@ -1560,6 +1562,8 @@ impl Render for GitModal {
                     if tab == Tab::History {
                         let file = this.more.history_file();
                         this.show_history(file, cx);
+                    } else if tab == Tab::TimeMachine {
+                        this.open_time_machine(None, cx);
                     }
                     cx.notify();
                 }))
@@ -1575,6 +1579,7 @@ impl Render for GitModal {
             .items_center()
             .child(tab_btn("git-tab-changes", tr("Изменения"), Some(repo.dirty), Tab::Changes, self.tab == Tab::Changes, cx))
             .child(tab_btn("git-tab-history", tr("История"), None, Tab::History, self.tab == Tab::History, cx))
+            .child(tab_btn("git-tab-timemachine", tr("Машина времени"), None, Tab::TimeMachine, self.tab == Tab::TimeMachine, cx))
             .child(tab_btn("git-tab-branches", tr("Ветки"), Some(repo.branches.len()), Tab::Branches, self.tab == Tab::Branches, cx))
             .child(tab_btn("git-tab-stashes", tr("Отложенное"), Some(self.more.lists.stashes.len()), Tab::Stashes, self.tab == Tab::Stashes, cx))
             .child(tab_btn("git-tab-tags", tr("Теги"), Some(self.more.lists.tags.len()), Tab::Tags, self.tab == Tab::Tags, cx))
@@ -1906,6 +1911,7 @@ impl Render for GitModal {
             }
 
             Tab::History => self.render_history(diff.as_deref(), cx),
+            Tab::TimeMachine => self.render_time_machine(cx),
             Tab::Stashes => self.render_stashes(diff.as_deref(), cx),
             Tab::Tags => self.render_tags(cx),
             Tab::Trees => self.render_trees(cx),

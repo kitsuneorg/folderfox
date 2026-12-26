@@ -238,6 +238,180 @@ pub fn history(dir: &Path, query: &Query, skip: usize, running: &Running) -> Res
     }
 }
 
+// ---------------------------------------------------------------- time machine
+
+/// One entry of a historical folder tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub is_submodule: bool,
+    pub size: Option<u64>,
+}
+
+/// A commit-like revision that cannot be taken for an option or path traversal.
+fn valid_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && rev.len() <= 128
+        && rev != "."
+        && !rev.starts_with('-')
+        && !rev.contains("..")
+        && !rev.contains("@{")
+        && rev.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+}
+
+/// Normalizes a repository-relative path; rejects anything that could escape it.
+fn normalize_tree_rel(rel: &str) -> Result<String, String> {
+    if rel.len() > 4096 {
+        return Err(tr("Слишком длинный путь в репозитории").into());
+    }
+    if rel.is_empty() {
+        return Ok(String::new());
+    }
+    if rel.contains('\0') || rel.contains('\\') || rel.contains(':') || rel.chars().any(char::is_control) {
+        return Err(tr("Недопустимый путь в репозитории").into());
+    }
+    let trimmed = rel.trim_end_matches('/');
+    let mut parts = Vec::new();
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(tr("Недопустимый путь в репозитории").into());
+        }
+        parts.push(part);
+    }
+    Ok(parts.join("/"))
+}
+
+/// Newest `limit` commits, read-only and without optional locks.
+pub fn log(dir: &Path, limit: usize) -> Result<Vec<Commit>, String> {
+    let limit = limit.clamp(1, PAGE);
+    let args: Vec<String> = vec![
+        "--no-optional-locks".into(),
+        "log".into(),
+        "--no-color".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+        "--no-show-signature".into(),
+        "--topo-order".into(),
+        "-z".into(),
+        "--format=%H%x1f%P%x1f%an%x1f%ct%x1f%D%x1f%s".into(),
+        "--decorate=short".into(),
+        format!("--max-count={limit}"),
+        "--".into(),
+    ];
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match limited(dir, &refs, MAX_LOG) {
+        Ok((mut data, cut)) => {
+            if cut {
+                data.truncate(data.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1));
+            }
+            Ok(parse_log(&data))
+        }
+        Err(e) => {
+            if crate::gitcmd::auto_query_allowed(dir)
+                && bytes(dir, &["--no-optional-locks", "rev-parse", "--verify", "-q", "HEAD"]).is_err()
+            {
+                Ok(Vec::new())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn parse_tree(data: &[u8], rel_dir: &str) -> Vec<TreeEntry> {
+    let mut entries = Vec::new();
+    for record in data.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = record.iter().position(|b| *b == b'\t') else { continue };
+        let (head, path) = (&record[..tab], &record[tab + 1..]);
+        let head = String::from_utf8_lossy(head);
+        let mut fields = head.split_whitespace();
+        let (Some(_mode), Some(kind), Some(_hash), Some(size)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(path).into_owned();
+        if path.is_empty() {
+            continue;
+        }
+        let is_dir = kind == "tree";
+        let is_submodule = kind == "commit";
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let full_path = if rel_dir.is_empty() { path.clone() } else { format!("{rel_dir}/{path}") };
+        let size = if is_dir || is_submodule { None } else { size.parse::<u64>().ok() };
+        entries.push(TreeEntry { name, path: full_path, is_dir, is_submodule, size });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    entries
+}
+
+/// The direct children of `rel_dir` at `commit`; strictly read-only.
+/// The boolean reports whether the listing was truncated at `MAX_LOG`.
+pub fn list_tree(root: &Path, commit: &str, rel_dir: &str) -> Result<(Vec<TreeEntry>, bool), String> {
+    if !valid_rev(commit) {
+        return Err(tr("Недопустимый идентификатор коммита").into());
+    }
+    let rel = normalize_tree_rel(rel_dir)?;
+    let target = (!rel.is_empty()).then(|| format!("{commit}:{rel}"));
+    let args: Vec<&str> = match &target {
+        Some(target) => vec!["--no-optional-locks", "ls-tree", "-z", "-l", target.as_str()],
+        None => vec!["--no-optional-locks", "ls-tree", "-z", "-l", commit],
+    };
+    let (mut data, cut) = limited(root, &args, MAX_LOG)?;
+    if cut {
+        // Keep only whole NUL-separated records.
+        data.truncate(data.iter().rposition(|b| *b == 0).map_or(0, |i| i + 1));
+    }
+    Ok((parse_tree(&data, &rel), cut))
+}
+
+/// The bytes of a file as it was in `commit` (never the working tree).
+pub fn show_file_at(root: &Path, commit: &str, rel_path: &str, max_bytes: usize) -> Result<(Vec<u8>, bool), String> {
+    if !valid_rev(commit) {
+        return Err(tr("Недопустимый идентификатор коммита").into());
+    }
+    let rel = normalize_tree_rel(rel_path)?;
+    if rel.is_empty() {
+        return Err(tr("Нужно указать путь к файлу").into());
+    }
+    let spec = format!("{commit}:{rel}");
+    limited(root, &["--no-optional-locks", "show", spec.as_str()], max_bytes)
+}
+
+/// The diff between `commit`'s copy of a file and the current working tree.
+/// The boolean reports whether the diff was truncated at `MAX_PATCH`.
+pub fn diff_file_with_working_tree(root: &Path, commit: &str, rel_path: &str) -> Result<(String, bool), String> {
+    if !valid_rev(commit) {
+        return Err(tr("Недопустимый идентификатор коммита").into());
+    }
+    let rel = normalize_tree_rel(rel_path)?;
+    if rel.is_empty() {
+        return Err(tr("Нужно указать путь к файлу").into());
+    }
+    let spec = literal(&rel);
+    limited(
+        root,
+        &[
+            "--no-optional-locks",
+            "diff",
+            crate::gitcmd::IGNORE_SUBMODULES,
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            commit,
+            "--",
+            spec.as_str(),
+        ],
+        MAX_PATCH,
+    )
+    .map(|(data, cut)| (String::from_utf8_lossy(&data).into_owned(), cut))
+}
+
 /// A line of the graph inside one row: from one lane to another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -740,6 +914,11 @@ mod tests {
         assert!(String::from_utf8_lossy(&file_patch(&trap.repo, "top", false).unwrap().data).contains("+two"));
         assert!(file_patch(&trap.repo, "sub", false).unwrap().data.is_empty());
         assert!(file_patch(&trap.repo, "sub", true).unwrap().data.is_empty());
+        let (tree, _) = list_tree(&trap.repo, "HEAD", "").unwrap();
+        let sub_entry = tree.iter().find(|e| e.name == "sub").expect("submodule gitlink present");
+        assert!(sub_entry.is_submodule && !sub_entry.is_dir && sub_entry.size.is_none());
+        let (sub_diff, _) = diff_file_with_working_tree(&trap.repo, "HEAD", "sub").unwrap();
+        assert!(sub_diff.is_empty());
         assert!(!trap.sprung());
     }
 
@@ -886,5 +1065,48 @@ mod tests {
         assert_eq!(pending(&r.0), Some(Pending::CherryPick));
         Pending::CherryPick.abort(&r.0).unwrap();
         assert_eq!(pending(&r.0), None);
+    }
+
+    #[test]
+    fn read_only_time_machine_browses_history_and_diff() {
+        let r = Repo::new("timemachine");
+        assert!(log(&r.0, 50).unwrap().is_empty());
+        r.commit("top.txt", "v1\n", "first");
+        std::fs::create_dir_all(r.0.join("sub")).unwrap();
+        r.commit("sub/inner.txt", "inner\n", "second");
+        let head = r.git(&["rev-parse", "HEAD"]).trim().to_string();
+
+        let (root, root_cut) = list_tree(&r.0, &head, "").unwrap();
+        assert!(!root_cut);
+        assert_eq!(root.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["sub", "top.txt"]);
+        assert!(root[0].is_dir && !root[0].is_submodule && root[0].size.is_none());
+        assert_eq!((root[1].name.as_str(), root[1].size), ("top.txt", Some(3)));
+
+        let (sub, _) = list_tree(&r.0, &head, "sub/").unwrap();
+        assert_eq!(sub.len(), 1);
+        assert_eq!((sub[0].name.as_str(), sub[0].path.as_str(), sub[0].is_dir), ("inner.txt", "sub/inner.txt", false));
+
+        let commits = log(&r.0, 1).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "second");
+
+        std::fs::write(r.0.join("top.txt"), "changed in worktree\n").unwrap();
+        let (bytes, cut) = show_file_at(&r.0, &head, "top.txt", 1024).unwrap();
+        assert_eq!((String::from_utf8(bytes).unwrap().as_str(), cut), ("v1\n", false));
+        let (bytes, cut) = show_file_at(&r.0, &head, "top.txt", 1).unwrap();
+        assert!(cut && bytes.as_slice() == b"v");
+        let (diff, diff_cut) = diff_file_with_working_tree(&r.0, &head, "top.txt").unwrap();
+        assert!(!diff_cut && diff.contains("changed in worktree"));
+
+        assert!(list_tree(&r.0, "--help", "").is_err());
+        assert!(list_tree(&r.0, "HEAD", "../x").is_err());
+        assert!(list_tree(&r.0, "HEAD", "a//b").is_err());
+        assert!(show_file_at(&r.0, &head, "", 10).is_err());
+        assert!(show_file_at(&r.0, &head, "a\\b", 10).is_err());
+        assert!(diff_file_with_working_tree(&r.0, "--no-pager", "top.txt").is_err());
+        assert!(valid_rev("HEAD") && valid_rev(&head));
+        assert!(!valid_rev("HEAD~1") && !valid_rev("HEAD@{1}") && !valid_rev("a..b"));
+        assert_eq!(normalize_tree_rel("sub/").unwrap(), "sub");
+        assert_eq!(normalize_tree_rel("").unwrap(), "");
     }
 }

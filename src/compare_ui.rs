@@ -3,7 +3,7 @@
 //! matches (`UnverifiedSameSizeMtime`) from SHA-256 `VerifiedEqual`.
 
 use crate::design::{empty_state, inline_error_banner, modal_footer, modal_header};
-use crate::ui::{CenteredDialog as _, ResizableSpec};
+use crate::ui::{ButtonA11y as _, CenteredDialog as _, ResizableSpec};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,6 +65,9 @@ pub struct QuickCompareModal {
     /// The running scan/hash (None = idle) and whether it hashes (else scans).
     work: Option<Arc<Work>>,
     hashing: bool,
+    /// A one-way copy started from the table is running.
+    copying: bool,
+    copy_error: Option<String>,
     _task: Option<Task<()>>,
 }
 
@@ -259,6 +262,16 @@ fn join_rel(dir: &Path, rel_path: &str) -> PathBuf {
     out
 }
 
+/// The destination folder for a copy of `rel_path` into `dir` (its parent below `dir`).
+#[cfg(test)]
+fn copy_dest_dir(dir: &Path, rel_path: &str) -> PathBuf {
+    let full = join_rel(dir, rel_path);
+    full.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dir.to_path_buf())
+}
+
 /// Hash-map key for a forward-slash relative path; matches the per-component
 /// key built during `walk_dir` (including non-UTF-8 Unix names).
 fn rel_hash_key(rel_path: &str) -> String {
@@ -359,6 +372,16 @@ fn is_diff_status(st: CompareStatus) -> bool {
     !matches!(st, CompareStatus::VerifiedEqual | CompareStatus::UnverifiedSameSizeMtime)
 }
 
+/// Which one-way copy buttons a compared row offers: `(left_to_right, right_to_left)`.
+fn copy_directions(st: CompareStatus) -> (bool, bool) {
+    match st {
+        CompareStatus::OnlyLeft => (true, false),
+        CompareStatus::OnlyRight => (false, true),
+        CompareStatus::VerifiedEqual | CompareStatus::UnverifiedSameSizeMtime => (false, false),
+        CompareStatus::DifferentSize | CompareStatus::SameSizeDiffMtime | CompareStatus::VerifiedDifferent => (true, true),
+    }
+}
+
 fn filter_row_indices(rows: &[CompareRow], only_diffs: bool) -> Vec<usize> {
     if !only_diffs {
         return (0..rows.len()).collect();
@@ -373,11 +396,11 @@ fn status_badge(st: CompareStatus, muted: Hsla, success: Hsla, danger: Hsla, war
     match st {
         CompareStatus::OnlyLeft => (tr("Только слева"), warning),
         CompareStatus::OnlyRight => (tr("Только справа"), warning),
-        CompareStatus::DifferentSize => (tr("Разный размер"), danger),
-        CompareStatus::SameSizeDiffMtime => (tr("Разные даты"), warning),
-        CompareStatus::UnverifiedSameSizeMtime => (tr("Совпадает размер/дата (не проверено)"), muted),
-        CompareStatus::VerifiedEqual => (tr("Идентичны (SHA-256)"), success),
-        CompareStatus::VerifiedDifferent => (tr("Разное содержимое (SHA-256)"), danger),
+        CompareStatus::DifferentSize | CompareStatus::SameSizeDiffMtime | CompareStatus::VerifiedDifferent => {
+            (tr("Различаются"), danger)
+        }
+        CompareStatus::UnverifiedSameSizeMtime => (tr("Совпадает (метаданные)"), muted),
+        CompareStatus::VerifiedEqual => (tr("Проверено SHA-256"), success),
     }
 }
 
@@ -398,6 +421,8 @@ impl QuickCompareModal {
             scroll: UniformListScrollHandle::new(),
             work: None,
             hashing: false,
+            copying: false,
+            copy_error: None,
             _task: None,
         };
         if crate::util::path_eq(&m.left_dir, &m.right_dir) {
@@ -419,11 +444,51 @@ impl QuickCompareModal {
         let (l, r) = (self.left_dir.clone(), self.right_dir.clone());
         let recursive = self.recursive;
         self.verified = false;
+        self.copy_error = None;
         self.start(false, move |w| compare_dirs(&l, &r, recursive, &w.cancel), cx);
         cx.notify();
     }
 
+    /// Copies one side's entry over the other side through the ops worker,
+    /// keeping all symlink/reparse checks and directory creation inside the
+    /// worker itself to prevent queue-wait TOCTOU.
+    fn copy_entry(&mut self, rel_path: String, left_to_right: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.work.is_some() || self.copying {
+            return;
+        }
+        let win_id = window.window_handle().window_id().as_u64();
+        let (src_root, dest_root) = if left_to_right {
+            (self.left_dir.clone(), self.right_dir.clone())
+        } else {
+            (self.right_dir.clone(), self.left_dir.clone())
+        };
+        self.copying = true;
+        self.copy_error = None;
+        cx.notify();
+        let rx = crate::ops::copy_relative_for_window(win_id, src_root, dest_root, rel_path);
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await.unwrap_or_else(|_| Err(tr("Копирование прервано").to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.copying = false;
+                match outcome {
+                    Ok(()) => {
+                        this.copy_error = None;
+                        this.rescan(cx);
+                    }
+                    Err(e) => {
+                        this.copy_error = Some(e);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn toggle_recursive(&mut self, cx: &mut Context<Self>) {
+        if self.copying {
+            return;
+        }
         self.recursive = !self.recursive;
         self.cancel_work(cx);
         self.rescan(cx);
@@ -478,7 +543,7 @@ impl QuickCompareModal {
     }
 
     fn verify_hashes(&mut self, cx: &mut Context<Self>) {
-        if self.work.is_some() {
+        if self.work.is_some() || self.copying {
             return;
         }
         let names: Vec<String> = self
@@ -503,23 +568,89 @@ impl QuickCompareModal {
 
     fn render_rows(&mut self, range: std::ops::Range<usize>, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
-        let (muted, success, danger, warning) = (theme.muted_foreground, theme.success, theme.danger, theme.warning);
+        let (fg, muted, success, danger, warning) =
+            (theme.foreground, theme.muted_foreground, theme.success, theme.danger, theme.warning);
+        let busy = self.work.is_some() || self.copying;
         let mut out = Vec::with_capacity(range.len());
         for vis_i in range {
             let Some(&row_i) = self.visible_indices.get(vis_i) else {
                 continue;
             };
-            let r = &self.rows[row_i];
-            let (label, color) = status_badge(r.status, muted, success, danger, warning);
+            let Some(row) = self.rows.get(row_i).cloned() else {
+                continue;
+            };
+            let (label, color) = status_badge(row.status, muted, success, danger, warning);
+            let (ltr_dir, rtl_dir) = copy_directions(row.status);
+            let ltr = ltr_dir && row.left_size.is_some();
+            let rtl = rtl_dir && row.right_size.is_some();
+
+            let left_cell = if let Some(size) = row.left_size {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .items_center()
+                    .child(div().min_w_0().truncate().text_color(fg).child(row.rel_path.clone()))
+                    .child(div().flex_shrink_0().text_color(muted).child(crate::fs::format_size(size)))
+            } else {
+                h_flex().flex_1().min_w_0().text_color(muted).child("—")
+            };
+            let right_cell = if let Some(size) = row.right_size {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .items_center()
+                    .child(div().min_w_0().truncate().text_color(fg).child(row.rel_path.clone()))
+                    .child(div().flex_shrink_0().text_color(muted).child(crate::fs::format_size(size)))
+            } else {
+                h_flex().flex_1().min_w_0().text_color(muted).child("—")
+            };
+
+            let rel_lr = row.rel_path.clone();
+            let rel_rl = row.rel_path.clone();
+            let mut center = h_flex()
+                .w(crate::ui::s(210.))
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .justify_center();
+            if ltr {
+                center = center.child(
+                    Button::new(("qc-copy-lr", vis_i))
+                        .xsmall()
+                        .ghost()
+                        .disabled(busy)
+                        .label("→")
+                        .named_tooltip(tr("Копировать слева направо"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.copy_entry(rel_lr.clone(), true, window, cx))),
+                );
+            }
+            center = center.child(div().flex_1().min_w_0().truncate().text_center().text_color(color).child(label));
+            if rtl {
+                center = center.child(
+                    Button::new(("qc-copy-rl", vis_i))
+                        .xsmall()
+                        .ghost()
+                        .disabled(busy)
+                        .label("←")
+                        .named_tooltip(tr("Копировать справа налево"))
+                        .on_click(cx.listener(move |this, _, window, cx| this.copy_entry(rel_rl.clone(), false, window, cx))),
+                );
+            }
+
             out.push(
                 h_flex()
-                    .h(crate::ui::s(22.))
+                    .h(crate::ui::s(24.))
+                    .w_full()
+                    .min_w_0()
                     .px_1()
                     .gap_2()
                     .items_center()
                     .text_xs()
-                    .child(div().flex_1().truncate().child(r.rel_path.clone()))
-                    .child(div().text_color(color).flex_shrink_0().child(label))
+                    .child(left_cell)
+                    .child(center)
+                    .child(right_cell)
                     .into_any_element(),
             );
         }
@@ -548,6 +679,9 @@ impl Render for QuickCompareModal {
         if self.hash_errors > 0 {
             warnings.push(trf("Не удалось прочитать при проверке SHA-256: {}", &[&self.hash_errors]));
         }
+        if let Some(e) = &self.copy_error {
+            warnings.push(trf("Ошибка копирования: {}", &[&crate::i18n::say(e)]));
+        }
         let has_errors = !warnings.is_empty();
         let error_banners: Vec<AnyElement> = warnings
             .into_iter()
@@ -556,6 +690,27 @@ impl Render for QuickCompareModal {
 
         let visible_count = self.visible_indices.len();
         let total_count = self.rows.len();
+        let left_name = self
+            .left_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.left_dir.display().to_string());
+        let right_name = self
+            .right_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.right_dir.display().to_string());
+        let table_header = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .px_1()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(muted)
+            .child(div().flex_1().min_w_0().truncate().child(trf("Слева: {}", &[&left_name])))
+            .child(div().w(crate::ui::s(210.)).flex_shrink_0().text_center().child(tr("Статус и действия")))
+            .child(div().flex_1().min_w_0().truncate().text_right().child(trf("Справа: {}", &[&right_name])));
 
         v_flex()
             .size_full()
@@ -578,7 +733,7 @@ impl Render for QuickCompareModal {
                         .child(
                             Button::new("qc-retry")
                                 .small()
-                                .disabled(busy.is_some())
+                                .disabled(busy.is_some() || self.copying)
                                 .label(tr("Повторить сканирование"))
                                 .on_click(cx.listener(|this, _, _, cx| this.rescan(cx))),
                         ),
@@ -592,7 +747,7 @@ impl Render for QuickCompareModal {
                         Button::new("qc-verify")
                             .primary()
                             .small()
-                            .disabled(busy.is_some())
+                            .disabled(busy.is_some() || self.copying)
                             .label(tr("Проверить содержимое (SHA-256)"))
                             .on_click(cx.listener(|this, _, _, cx| this.verify_hashes(cx))),
                     )
@@ -606,6 +761,7 @@ impl Render for QuickCompareModal {
                     .child(
                         Button::new("qc-recursive")
                             .small()
+                            .disabled(self.copying)
                             .selected(self.recursive)
                             .label(tr("Подпапки"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_recursive(cx))),
@@ -650,7 +806,7 @@ impl Render for QuickCompareModal {
                     }),
             )
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -658,25 +814,33 @@ impl Render for QuickCompareModal {
                     .border_color(border)
                     .rounded_md()
                     .p_1()
-                    .child(if visible_count == 0 {
+                    .gap_1()
+                    .child(table_header)
+                    .child(
                         div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(empty_state(
-                                Lucide::FolderOpen,
-                                tr("Нет элементов для отображения"),
-                                None,
-                                cx,
-                            ))
-                            .into_any_element()
-                    } else {
-                        uniform_list("qc-list", visible_count, cx.processor(Self::render_rows))
-                            .track_scroll(&self.scroll)
-                            .size_full()
-                            .into_any_element()
-                    }),
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(if visible_count == 0 {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(empty_state(
+                                        Lucide::FolderOpen,
+                                        tr("Нет элементов для отображения"),
+                                        None,
+                                        cx,
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                uniform_list("qc-list", visible_count, cx.processor(Self::render_rows))
+                                    .track_scroll(&self.scroll)
+                                    .size_full()
+                                    .into_any_element()
+                            }),
+                    ),
             )
     }
 }
@@ -808,6 +972,56 @@ mod tests {
         let paths: Vec<&str> = outcome.files.iter().map(|f| f.rel_path.as_str()).collect();
         assert!(paths.contains(&"real/file.txt"));
         assert!(paths.iter().all(|p| !p.starts_with("loop/")), "directory symlinks must not be followed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_directions_match_row_status() {
+        assert_eq!(copy_directions(CompareStatus::VerifiedEqual), (false, false));
+        assert_eq!(copy_directions(CompareStatus::UnverifiedSameSizeMtime), (false, false));
+        assert_eq!(copy_directions(CompareStatus::OnlyLeft), (true, false));
+        assert_eq!(copy_directions(CompareStatus::OnlyRight), (false, true));
+        for st in [CompareStatus::DifferentSize, CompareStatus::SameSizeDiffMtime, CompareStatus::VerifiedDifferent] {
+            assert_eq!(copy_directions(st), (true, true), "differing rows offer both directions: {st:?}");
+        }
+    }
+
+    #[test]
+    fn join_rel_resolves_parent_destination_folder() {
+        let root = Path::new("/right");
+        let nested = join_rel(root, "sub/deep/file.txt");
+        assert_eq!(nested, root.join("sub").join("deep").join("file.txt"));
+        assert_eq!(copy_dest_dir(root, "sub/deep/file.txt"), root.join("sub").join("deep"));
+        assert_eq!(copy_dest_dir(root, "top.txt"), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_copy_worker_rejects_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("folderfox-qc-safe-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let left = root.join("left");
+        let right = root.join("right");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(left.join("sub")).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(left.join("sub/file.txt"), b"data").unwrap();
+        std::os::unix::fs::symlink(&outside, right.join("sub")).unwrap();
+
+        let rx1 = crate::ops::copy_relative_for_window(0, left.clone(), right.clone(), "sub/file.txt".into());
+        assert!(futures::executor::block_on(rx1).unwrap().is_err());
+        assert!(!outside.join("file.txt").exists(), "must never write through symlinked subdir");
+
+        let rx2 = crate::ops::copy_relative_for_window(0, left.clone(), right.clone(), "../outside/file.txt".into());
+        assert!(futures::executor::block_on(rx2).unwrap().is_err());
+
+        // Valid nested copy without symlinks succeeds cleanly.
+        let clean_right = root.join("clean_right");
+        std::fs::create_dir_all(&clean_right).unwrap();
+        let rx3 = crate::ops::copy_relative_for_window(0, left, clean_right.clone(), "sub/file.txt".into());
+        assert!(futures::executor::block_on(rx3).unwrap().is_ok());
+        assert_eq!(std::fs::read(clean_right.join("sub/file.txt")).unwrap(), b"data");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -82,3 +82,17 @@ pub mod win_extras {
 
     pub fn install_legacy_acrylic_resize_pause(_hwnd: isize) {}
 }
+
+/// Returns `true` when either Alt key (`VK_MENU`) is currently held down at
+/// the OS level. Used on Windows so external OLE drops cannot miss Alt even
+/// when GPUI's cached `window.modifiers()` is stale.
+#[cfg(windows)]
+pub fn alt_key_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+    unsafe { (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16) & 0x8000 != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn alt_key_down() -> bool {
+    false
+}

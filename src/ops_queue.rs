@@ -377,11 +377,28 @@ impl Job {
         if let Some(p) = *self.policy.lock().unwrap_or_else(|e| e.into_inner()) {
             return p;
         }
-        let read = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+        let new = std::fs::metadata(from).ok().map(|m| (m.len(), m.modified().ok()));
+        self.decide_with_prefetched_versions(from, to, new, old, both)
+    }
+
+    /// Like [`Self::decide_with_versions`], but takes pre-fetched source/target
+    /// metadata and rename candidate so descriptor-pinned callers perform zero
+    /// path-based filesystem I/O.
+    pub(crate) fn decide_with_prefetched_versions(
+        &self,
+        from: &Path,
+        to: &Path,
+        new: Option<(u64, Option<std::time::SystemTime>)>,
+        old: Option<(u64, Option<std::time::SystemTime>)>,
+        both: PathBuf,
+    ) -> Conflict {
+        if let Some(p) = *self.policy.lock().unwrap_or_else(|e| e.into_inner()) {
+            return p;
+        }
         let versions = Versions {
             from: from.to_path_buf(),
             to: to.to_path_buf(),
-            new: read(from),
+            new,
             old,
             both,
         };
@@ -901,6 +918,37 @@ pub(super) fn start_fetch_job(path: PathBuf, done: futures::channel::oneshot::Se
             && e != &tr("отменено")
         {
             *job.error.lock().unwrap_or_else(|x| x.into_inner()) = Some(e.clone());
+        }
+        let _ = done.send(result);
+    });
+}
+
+/// Starts a safe relative single-file copy from `src_root/rel_path` into
+/// `dest_root/rel_path` inside the disk queue, verifying every path component
+/// against symlinks and Windows reparse points inside the worker itself.
+pub(super) fn start_relative_copy_job(
+    win: u64,
+    src_root: PathBuf,
+    dest_root: PathBuf,
+    rel_path: String,
+    done: futures::channel::oneshot::Sender<Result<(), String>>,
+) {
+    let display_src = rel_path.split('/').fold(src_root.clone(), |mut p, part| {
+        p.push(part);
+        p
+    });
+    let sources = vec![display_src];
+    let job = Arc::new(with_window(win, || new_job(FileOp::Copy, &sources, dest_root.clone())));
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
+    std::thread::spawn(move || {
+        let _guard = FinishGuard(job.clone());
+        let disks = involved_disks(&sources, &dest_root);
+        let result = match disk_scheduler().acquire(disks, &job) {
+            Some(_slot) => run_relative_copy(&job, &src_root, &dest_root, &rel_path),
+            None => Err(tr("отменено").into()),
+        };
+        if let Err(e) = &result {
+            *job.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
         }
         let _ = done.send(result);
     });
@@ -1620,6 +1668,979 @@ impl Done {
     }
 }
 
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Copies a single relative path from `src_root` into `dest_root` inside the
+/// worker using descriptor-pinned directory handles (`openat`/`mkdirat`/
+/// `fstatat`/`renameat2` on Unix; non-delete-shared directory handles opened
+/// with `FILE_FLAG_OPEN_REPARSE_POINT` on Windows) so neither roots nor
+/// intermediate directories can be swapped for symlinks/junctions (no TOCTOU).
+pub(super) fn run_relative_copy(
+    job: &Job,
+    src_root: &Path,
+    dest_root: &Path,
+    rel_path: &str,
+) -> Result<(), String> {
+    run_relative_copy_impl(job, src_root, dest_root, rel_path, || {}, || {})
+}
+
+#[cfg(unix)]
+fn run_relative_copy_impl(
+    job: &Job,
+    src_root: &Path,
+    dest_root: &Path,
+    rel_path: &str,
+    before_open_part: impl FnOnce(),
+    before_exchange: impl FnOnce(),
+) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::io::ErrorKind;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    fn cstr_from_segment(seg: &str) -> Result<CString, String> {
+        CString::new(seg.as_bytes()).map_err(|_| tr("Недопустимый относительный путь").into())
+    }
+
+    fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
+        // Trim trailing `/` (except filesystem root `/`) so Linux `O_NOFOLLOW`
+        // cannot be bypassed on a symlinked root path with a trailing slash.
+        let bytes = path.as_os_str().as_bytes();
+        let trimmed = if bytes.len() > 1 {
+            let end = bytes.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
+            &bytes[..end]
+        } else {
+            bytes
+        };
+        let c = CString::new(trimmed).map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "NUL in path"))?;
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    fn openat_dir_nofollow(parent: RawFd, seg: &CString) -> std::io::Result<OwnedFd> {
+        let fd = unsafe {
+            libc::openat(
+                parent,
+                seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    fn fstatat_nofollow(dir_fd: RawFd, name: &CString) -> std::io::Result<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if rc != 0 { Err(std::io::Error::last_os_error()) } else { Ok(st) }
+    }
+
+    fn unique_name_in_dir_fd(dir_fd: RawFd, name: &str) -> Result<String, String> {
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+            _ => (name, String::new()),
+        };
+        for n in 1usize.. {
+            let suffix = crate::i18n::copy_suffix(n);
+            let candidate = format!("{stem}{suffix}{ext}");
+            let c = cstr_from_segment(&candidate)?;
+            match fstatat_nofollow(dir_fd, &c) {
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(candidate),
+                Ok(_) => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        unreachable!()
+    }
+
+    fn renameat_no_replace(dir_fd: RawFd, from: &CString, to: &CString) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    dir_fd,
+                    from.as_ptr(),
+                    dir_fd,
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)) {
+                return Err(err);
+            }
+        }
+        let rc = unsafe { libc::linkat(dir_fd, from.as_ptr(), dir_fd, to.as_ptr(), 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _ = unsafe { libc::unlinkat(dir_fd, from.as_ptr(), 0) };
+        Ok(())
+    }
+
+    if rel_path.is_empty() || rel_path.contains('\0') || rel_path.contains('\\') {
+        return Err(tr("Недопустимый относительный путь").into());
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return Err(tr("Недопустимый относительный путь").into());
+    }
+    let src_root_fd = open_dir_nofollow(src_root)
+        .map_err(|_| tr("Исходная папка недоступна или является ссылкой").to_string())?;
+    let dest_root_fd = open_dir_nofollow(dest_root)
+        .map_err(|_| tr("Целевая папка недоступна или является ссылкой").to_string())?;
+
+    let (parents, file_name) = parts.split_at(parts.len() - 1);
+    let file_name = file_name[0];
+    let file_c = cstr_from_segment(file_name)?;
+
+    // Walk source parents strictly via `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+    let mut src_dir_fd = src_root_fd;
+    let mut src_dir_path = src_root.to_path_buf();
+    for part in parents {
+        let seg_c = cstr_from_segment(part)?;
+        src_dir_path.push(part);
+        src_dir_fd = openat_dir_nofollow(src_dir_fd.as_raw_fd(), &seg_c)
+            .map_err(|_| tr("Нельзя копировать через символическую ссылку").to_string())?;
+    }
+    let src_file_path = src_dir_path.join(file_name);
+
+    // Pin source file via `openat(..., O_NOFOLLOW)` right away.
+    let src_fd = unsafe {
+        libc::openat(
+            src_dir_fd.as_raw_fd(),
+            file_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if src_fd < 0 {
+        return Err(tr("Исходный файл недоступен или является ссылкой").into());
+    }
+    let src_file = unsafe { std::fs::File::from_raw_fd(src_fd) };
+    let src_meta = src_file.metadata().map_err(|e| e.to_string())?;
+    if !src_meta.is_file() {
+        return Err(tr("Исходный файл недоступен или является ссылкой").into());
+    }
+    job.total_bytes.store(src_meta.len(), Ordering::Relaxed);
+    job.total_files.store(1, Ordering::Relaxed);
+    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = file_name.to_string();
+
+    // Walk/create destination parents strictly via `openat`/`mkdirat` anchored at `dest_root_fd`.
+    let mut dest_dir_fd = dest_root_fd;
+    let mut dest_dir_path = dest_root.to_path_buf();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    for part in parents {
+        let seg_c = cstr_from_segment(part)?;
+        dest_dir_path.push(part);
+        match openat_dir_nofollow(dest_dir_fd.as_raw_fd(), &seg_c) {
+            Ok(next) => dest_dir_fd = next,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let rc = unsafe { libc::mkdirat(dest_dir_fd.as_raw_fd(), seg_c.as_ptr(), 0o777) };
+                if rc == 0 {
+                    created_dirs.push(dest_dir_path.clone());
+                } else {
+                    let me = std::io::Error::last_os_error();
+                    if me.kind() != ErrorKind::AlreadyExists {
+                        return Err(format!("{}: {me}", dest_dir_path.display()));
+                    }
+                }
+                dest_dir_fd = openat_dir_nofollow(dest_dir_fd.as_raw_fd(), &seg_c)
+                    .map_err(|_| tr("Нельзя копировать через символическую ссылку").to_string())?;
+            }
+            Err(e) => {
+                if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                    return Err(tr("Нельзя копировать через символическую ссылку").into());
+                }
+                return Err(format!("{}: {e}", dest_dir_path.display()));
+            }
+        }
+    }
+
+    let mut target_name = file_name.to_string();
+    let mut target_path = dest_dir_path.join(&target_name);
+    let mut replace_expected: Option<FileStamp> = None;
+    let mut replaced = false;
+    let new_ver = Some((src_meta.len(), src_meta.modified().ok()));
+    match fstatat_nofollow(dest_dir_fd.as_raw_fd(), &file_c) {
+        Ok(st) => {
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
+                return Err(tr("Нельзя копировать поверх символической ссылки").into());
+            }
+            if ftype == libc::S_IFDIR {
+                return Err(trf("«{}» — это папка: заменить её файлом нельзя", &[&file_name]));
+            }
+            let old_stamp = FileStamp::from_stat(&st);
+            let old_ver = Some((old_stamp.len, old_stamp.modified));
+            let rename_candidate = unique_name_in_dir_fd(dest_dir_fd.as_raw_fd(), file_name)?;
+            match job.decide_with_prefetched_versions(
+                &src_file_path,
+                &target_path,
+                new_ver,
+                old_ver,
+                dest_dir_path.join(&rename_candidate),
+            ) {
+                Conflict::Skip => {
+                    job.record_skipped(file_name.to_string());
+                    return Ok(());
+                }
+                Conflict::Rename => {
+                    target_name = rename_candidate;
+                    target_path = dest_dir_path.join(&target_name);
+                }
+                Conflict::Replace => {
+                    replace_expected = Some(old_stamp);
+                    replaced = true;
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", target_path.display())),
+    }
+    before_open_part();
+    if !job.proceed() {
+        return Err(tr("отменено").into());
+    }
+
+    // Stage the copy into an unlinked `O_TMPFILE` inode (Linux) or a `0o600`
+    // `.part` file inside pinned `dest_dir_fd`, keeping `output` open until
+    // AFTER atomic publish so the staged file cannot be swapped.
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part_name = format!(".folderfox-{}-{seq}.part", std::process::id());
+    let part_c = cstr_from_segment(&part_name)?;
+    let target_c = cstr_from_segment(&target_name)?;
+
+    #[cfg(target_os = "linux")]
+    let (output, mut is_tmpfile) = {
+        let tmp_fd = unsafe {
+            libc::openat(
+                dest_dir_fd.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_TMPFILE | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if tmp_fd >= 0 {
+            (unsafe { std::fs::File::from_raw_fd(tmp_fd) }, true)
+        } else {
+            let part_fd = unsafe {
+                libc::openat(
+                    dest_dir_fd.as_raw_fd(),
+                    part_c.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if part_fd < 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(step_error(e, tr("запись копии"), &target_path).to_string());
+            }
+            (unsafe { std::fs::File::from_raw_fd(part_fd) }, false)
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (mut output, is_tmpfile) = {
+        let part_fd = unsafe {
+            libc::openat(
+                dest_dir_fd.as_raw_fd(),
+                part_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if part_fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(step_error(e, tr("запись копии"), &target_path).to_string());
+        }
+        (unsafe { std::fs::File::from_raw_fd(part_fd) }, false)
+    };
+    let mut part_linked = !is_tmpfile;
+
+    let modified = src_meta.modified().ok();
+    let mode = (src_meta.mode() & 0o7777) as libc::mode_t;
+    let mut bytes_copied = 0u64;
+
+    let publish_res = (|| -> std::io::Result<()> {
+        let write = |e| step_error(e, tr("запись копии"), &target_path);
+        #[cfg(target_os = "linux")]
+        {
+            if !job.proceed() {
+                return Err(std::io::Error::other(tr("отменено")));
+            }
+            if try_ficlone(&src_file, &output).is_ok() {
+                let len = output.metadata().map_or(src_meta.len(), |m| m.len());
+                bytes_copied = len;
+                job.done_bytes.fetch_add(len, Ordering::Relaxed);
+            } else {
+                copy_file_chunks(
+                    &src_file,
+                    &output,
+                    COPY_FILE_RANGE_CHUNK,
+                    &|| job.proceed(),
+                    &mut |n| {
+                        bytes_copied = bytes_copied.saturating_add(n);
+                        job.done_bytes.fetch_add(n, Ordering::Relaxed);
+                    },
+                )
+                .map_err(write)?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::io::{Read as _, Write as _};
+            let mut src_reader = &src_file;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                if !job.proceed() {
+                    return Err(std::io::Error::other(tr("отменено")));
+                }
+                let n = src_reader.read(&mut buf).map_err(|e| step_error(e, tr("чтение"), &src_file_path))?;
+                if n == 0 {
+                    break;
+                }
+                output.write_all(&buf[..n]).map_err(write)?;
+                bytes_copied = bytes_copied.saturating_add(n as u64);
+                job.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        if let Some(t) = modified {
+            let _ = output.set_modified(t);
+        }
+        let _ = unsafe { libc::fchmod(output.as_raw_fd(), mode) };
+        let stamp = FileStamp::of(&output.metadata().map_err(write)?);
+
+        // Non-replace with `O_TMPFILE`: materialize directly into `target_c`
+        // via `linkat` — zero `.part` entry is ever exposed in `dest_dir_fd`.
+        #[cfg(target_os = "linux")]
+        if is_tmpfile && replace_expected.is_none() {
+            let proc_fd = CString::new(format!("/proc/self/fd/{}", output.as_raw_fd()))
+                .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "NUL in proc fd path"))?;
+            let rc = unsafe {
+                libc::linkat(
+                    libc::AT_FDCWD,
+                    proc_fd.as_ptr(),
+                    dest_dir_fd.as_raw_fd(),
+                    target_c.as_ptr(),
+                    libc::AT_SYMLINK_FOLLOW,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            return Err(step_error(
+                std::io::Error::last_os_error(),
+                tr("сохранение под своим именем"),
+                &target_path,
+            ));
+        }
+
+        // Materialize `O_TMPFILE` into `part_c` just before atomic exchange.
+        #[cfg(target_os = "linux")]
+        if is_tmpfile {
+            let proc_fd = CString::new(format!("/proc/self/fd/{}", output.as_raw_fd()))
+                .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "NUL in proc fd path"))?;
+            let rc = unsafe {
+                libc::linkat(
+                    libc::AT_FDCWD,
+                    proc_fd.as_ptr(),
+                    dest_dir_fd.as_raw_fd(),
+                    part_c.as_ptr(),
+                    libc::AT_SYMLINK_FOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(step_error(
+                    std::io::Error::last_os_error(),
+                    tr("запись копии"),
+                    &target_path,
+                ));
+            }
+            part_linked = true;
+            is_tmpfile = false;
+        }
+
+        // Verify `part_c` still points to our exact open `output` inode.
+        let part_st = fstatat_nofollow(dest_dir_fd.as_raw_fd(), &part_c).map_err(write)?;
+        if !stamp.same_published_file(&FileStamp::from_stat(&part_st)) {
+            // `part_c` was swapped to another inode: never unlink the foreign file.
+            part_linked = false;
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                tr("целевой файл изменился во время копирования"),
+            ));
+        }
+
+        if let Some(expected) = replace_expected.as_ref() {
+            // Pre-check full stamp (including `ctime`) before exchange.
+            match fstatat_nofollow(dest_dir_fd.as_raw_fd(), &target_c) {
+                Ok(tm) => {
+                    if (tm.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+                        return Err(std::io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            tr("Нельзя копировать поверх символической ссылки"),
+                        ));
+                    }
+                    if FileStamp::from_stat(&tm) != *expected {
+                        return Err(std::io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            tr("целевой файл изменился во время копирования"),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    renameat_no_replace(dest_dir_fd.as_raw_fd(), &part_c, &target_c)
+                        .map_err(|e| step_error(e, tr("сохранение под своим именем"), &target_path))?;
+                    part_linked = false;
+                    return Ok(());
+                }
+                Err(e) => return Err(step_error(e, tr("замена (прежний файл сохранён)"), &target_path)),
+            }
+
+            before_exchange();
+
+            // Atomic `RENAME_EXCHANGE` swaps `part_c` <-> `target_c` without
+            // destroying the displaced target: inspect what was actually
+            // displaced and roll back atomically if it changed or became a link.
+            #[cfg(target_os = "linux")]
+            {
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        dest_dir_fd.as_raw_fd(),
+                        part_c.as_ptr(),
+                        dest_dir_fd.as_raw_fd(),
+                        target_c.as_ptr(),
+                        libc::RENAME_EXCHANGE,
+                    )
+                };
+                if rc == 0 {
+                    let displaced = fstatat_nofollow(dest_dir_fd.as_raw_fd(), &part_c);
+                    let published = fstatat_nofollow(dest_dir_fd.as_raw_fd(), &target_c);
+                    let displaced_ok = displaced.as_ref().is_ok_and(|st| {
+                        (st.st_mode & libc::S_IFMT) != libc::S_IFLNK
+                            && expected.same_published_file(&FileStamp::from_stat(st))
+                    });
+                    let published_ok = published
+                        .as_ref()
+                        .is_ok_and(|st| stamp.same_published_file(&FileStamp::from_stat(st)));
+                    if displaced_ok && published_ok {
+                        let _ = unsafe { libc::unlinkat(dest_dir_fd.as_raw_fd(), part_c.as_ptr(), 0) };
+                        part_linked = false;
+                        crate::history::invalidate_replaced(std::slice::from_ref(&target_path));
+                        return Ok(());
+                    }
+                    // Concurrent modification, symlink swap, or `.part` swap:
+                    // atomically exchange the displaced file back to `target_c`.
+                    let rollback_rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            dest_dir_fd.as_raw_fd(),
+                            part_c.as_ptr(),
+                            dest_dir_fd.as_raw_fd(),
+                            target_c.as_ptr(),
+                            libc::RENAME_EXCHANGE,
+                        )
+                    };
+                    if rollback_rc != 0 || !published_ok {
+                        // Never unlink `part_c` if rollback failed (it still holds the
+                        // displaced target) or if `part_c` was swapped to a foreign file.
+                        part_linked = false;
+                    }
+                    let msg = if displaced.as_ref().is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK) {
+                        tr("Нельзя копировать поверх символической ссылки")
+                    } else {
+                        tr("целевой файл изменился во время копирования")
+                    };
+                    return Err(std::io::Error::new(ErrorKind::AlreadyExists, msg));
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::NotFound {
+                    renameat_no_replace(dest_dir_fd.as_raw_fd(), &part_c, &target_c)
+                        .map_err(|e| step_error(e, tr("сохранение под своим именем"), &target_path))?;
+                    part_linked = false;
+                    return Ok(());
+                }
+                // Fail closed when `RENAME_EXCHANGE` is unsupported: never fall
+                // back to blind `renameat`, which could clobber a concurrent edit.
+                return Err(step_error(err, tr("замена (прежний файл сохранён)"), &target_path));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = expected;
+                return Err(step_error(
+                    std::io::Error::new(ErrorKind::Unsupported, "atomic replace exchange unsupported"),
+                    tr("замена (прежний файл сохранён)"),
+                    &target_path,
+                ));
+            }
+        } else {
+            renameat_no_replace(dest_dir_fd.as_raw_fd(), &part_c, &target_c)
+                .map_err(|e| step_error(e, tr("сохранение под своим именем"), &target_path))?;
+            part_linked = false;
+            Ok(())
+        }
+    })();
+
+    if let Err(e) = publish_res {
+        if e.kind() == ErrorKind::AlreadyExists && bytes_copied > 0 {
+            let _ = job.done_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |done| {
+                Some(done.saturating_sub(bytes_copied))
+            });
+        }
+        if part_linked {
+            // Only unlink `part_c` if its `(dev, ino)` still matches our open `output` fd
+            // (fail closed if metadata cannot be read: never unlink a swapped file).
+            let is_ours = output.metadata().ok().is_some_and(|om| {
+                fstatat_nofollow(dest_dir_fd.as_raw_fd(), &part_c)
+                    .ok()
+                    .is_some_and(|st| st.st_dev as u64 == om.dev() && st.st_ino as u64 == om.ino())
+            });
+            if is_ours {
+                let rc = unsafe { libc::unlinkat(dest_dir_fd.as_raw_fd(), part_c.as_ptr(), 0) };
+                if rc != 0 && fstatat_nofollow(dest_dir_fd.as_raw_fd(), &part_c).is_ok() {
+                    return Err(format!("{e}; {} {part_name}", tr("неполная копия осталась:")));
+                }
+            }
+        }
+        return Err(e.to_string());
+    }
+
+    job.done_files.fetch_add(1, Ordering::Relaxed);
+    if replaced {
+        crate::history::invalidate_replaced(std::slice::from_ref(&target_path));
+    } else if let Ok(post_meta) = output.metadata() {
+        // Build `CopiedFile` directly from our open published `output` fd
+        // (zero post-publish path lookup; Undo checks `unix_identity`).
+        let copied = crate::history::CopiedFile::from_open_file(target_path, &post_meta, None);
+        crate::history::record_for_window(
+            job.window,
+            crate::history::UndoEntry::CopyManifest {
+                files: vec![copied],
+                dirs: created_dirs,
+            },
+        );
+    }
+    drop(output);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pin_real_dir_windows(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Strip trailing separators (except drive roots like `C:\`) so
+    // `FILE_FLAG_OPEN_REPARSE_POINT` inspects the directory itself rather
+    // than traversing a trailing-slash junction.
+    let s = path.as_os_str().to_string_lossy();
+    let clean = if s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
+        let trimmed = s.trim_end_matches(['\\', '/']);
+        if !trimmed.is_empty() && !trimmed.ends_with(':') {
+            std::borrow::Cow::Owned(PathBuf::from(trimmed))
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    // `FILE_LIST_DIRECTORY` (non-zero data access) enters NT share-access
+    // checking so omitting `FILE_SHARE_DELETE` blocks external rename/delete
+    // of this directory and its ancestors while the handle stays open.
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(clean.as_ref())?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{}: существует не папка", path.display()),
+        ));
+    }
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn run_relative_copy_impl(
+    job: &Job,
+    src_root: &Path,
+    dest_root: &Path,
+    rel_path: &str,
+    before_open_part: impl FnOnce(),
+    _before_exchange: impl FnOnce(),
+) -> Result<(), String> {
+    use sha2::Digest as _;
+    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
+        FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+        FILE_READ_DATA, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_READ,
+        FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
+        SetFileInformationByHandle,
+    };
+
+    fn rename_handle_windows(file: &std::fs::File, new_path: &Path, replace_if_exists: bool) -> std::io::Result<()> {
+        let wide: Vec<u16> = new_path.as_os_str().encode_wide().collect();
+        let byte_len = u32::try_from(wide.len().saturating_mul(2))
+            .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "path too long"))?;
+        let header_off = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let total_bytes = header_off
+            .checked_add(byte_len as usize)
+            .and_then(|n| n.checked_add(2))
+            .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "path too long"))?;
+        let words = total_bytes.div_ceil(std::mem::size_of::<u64>());
+        let mut storage = vec![0u64; words];
+        let ptr = storage.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let info = ptr.cast::<FILE_RENAME_INFO>();
+            (*info).Anonymous = FILE_RENAME_INFO_0 {
+                ReplaceIfExists: u8::from(replace_if_exists),
+            };
+            (*info).RootDirectory = HANDLE(std::ptr::null_mut());
+            (*info).FileNameLength = byte_len;
+            let dst = ptr.add(header_off).cast::<u16>();
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            *dst.add(wide.len()) = 0;
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileRenameInfo,
+                ptr.cast(),
+                total_bytes as u32,
+            )
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+        }
+    }
+
+    fn set_delete_on_close_windows(file: &std::fs::File) -> std::io::Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+        }
+    }
+
+    fn set_attributes_handle_windows(file: &std::fs::File, attrs: u32) -> std::io::Result<()> {
+        let attrs = if attrs == 0 { FILE_ATTRIBUTE_NORMAL.0 } else { attrs };
+        let info = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: attrs,
+        };
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileBasicInfo,
+                (&raw const info).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))
+        }
+    }
+
+    if rel_path.is_empty() || rel_path.contains('\0') || rel_path.contains('\\') {
+        return Err(tr("Недопустимый относительный путь").into());
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return Err(tr("Недопустимый относительный путь").into());
+    }
+
+    let mut pinned_dirs: Vec<std::fs::File> = Vec::new();
+    pinned_dirs.push(
+        pin_real_dir_windows(src_root)
+            .map_err(|_| tr("Исходная папка недоступна или является ссылкой").to_string())?,
+    );
+    pinned_dirs.push(
+        pin_real_dir_windows(dest_root)
+            .map_err(|_| tr("Целевая папка недоступна или является ссылкой").to_string())?,
+    );
+
+    let (parents, file_name) = parts.split_at(parts.len() - 1);
+    let file_name = file_name[0];
+
+    // Pin every source parent directory from `src_root` down to `src_dir`.
+    let mut src_dir = src_root.to_path_buf();
+    for part in parents {
+        src_dir.push(part);
+        pinned_dirs.push(
+            pin_real_dir_windows(&src_dir)
+                .map_err(|_| tr("Нельзя копировать через символическую ссылку").to_string())?,
+        );
+    }
+    let src_file_path = src_dir.join(file_name);
+    let mut src_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&src_file_path)
+        .map_err(|e| e.to_string())?;
+    let src_meta = src_file.metadata().map_err(|e| e.to_string())?;
+    if is_link_or_reparse(&src_meta) || !src_meta.is_file() {
+        return Err(tr("Исходный файл недоступен или является ссылкой").into());
+    }
+    job.total_bytes.store(src_meta.len(), Ordering::Relaxed);
+    job.total_files.store(1, Ordering::Relaxed);
+    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = file_name.to_string();
+
+    // Walk/create and pin every destination parent directory without delete sharing.
+    let mut dest_dir = dest_root.to_path_buf();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    for part in parents {
+        dest_dir.push(part);
+        match pin_real_dir_windows(&dest_dir) {
+            Ok(h) => pinned_dirs.push(h),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                match std::fs::create_dir(&dest_dir) {
+                    Ok(()) => created_dirs.push(dest_dir.clone()),
+                    Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {}
+                    Err(ce) => return Err(format!("{}: {ce}", dest_dir.display())),
+                }
+                pinned_dirs.push(
+                    pin_real_dir_windows(&dest_dir)
+                        .map_err(|_| tr("Нельзя копировать через символическую ссылку").to_string())?,
+                );
+            }
+            Err(_) => return Err(tr("Нельзя копировать через символическую ссылку").into()),
+        }
+    }
+
+    let mut target = dest_dir.join(file_name);
+    let mut replace_expected: Option<FileStamp> = None;
+    let mut replaced = false;
+    let new_ver = Some((src_meta.len(), src_meta.modified().ok()));
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if is_link_or_reparse(&meta) {
+                return Err(tr("Нельзя копировать поверх символической ссылки").into());
+            }
+            if meta.is_dir() {
+                return Err(trf("«{}» — это папка: заменить её файлом нельзя", &[&file_name]));
+            }
+            let old_ver = Some((meta.len(), meta.modified().ok()));
+            let rename_candidate = super::imp::unique_name(&target);
+            match job.decide_with_prefetched_versions(
+                &src_file_path,
+                &target,
+                new_ver,
+                old_ver,
+                rename_candidate.clone(),
+            ) {
+                Conflict::Skip => {
+                    job.record_skipped(file_name.to_string());
+                    return Ok(());
+                }
+                Conflict::Rename => {
+                    target = rename_candidate;
+                }
+                Conflict::Replace => {
+                    replace_expected = Some(FileStamp::of(&meta));
+                    replaced = true;
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", target.display())),
+    }
+    before_open_part();
+    if !job.proceed() {
+        return Err(tr("отменено").into());
+    }
+
+    // Open `.part` exclusively (`share_mode(0)`) with `DELETE` access so it can
+    // never be modified/swapped and is published directly by its open handle.
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = dest_dir.join(format!(".folderfox-{}-{seq}.part", std::process::id()));
+    let write = |e| step_error(e, tr("запись копии"), &target);
+    let mut output = std::fs::OpenOptions::new()
+        .access_mode((FILE_GENERIC_WRITE | DELETE).0)
+        .share_mode(0)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&part)
+        .map_err(|e| write(e).to_string())?;
+    let modified = src_meta.modified().ok();
+    let mut bytes_copied = 0u64;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+
+    let publish_res = (|| -> std::io::Result<()> {
+        loop {
+            if !job.proceed() {
+                return Err(std::io::Error::other(tr("отменено")));
+            }
+            let n = src_file.read(&mut buf).map_err(|e| step_error(e, tr("чтение"), &src_file_path))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            output.write_all(&buf[..n]).map_err(write)?;
+            bytes_copied = bytes_copied.saturating_add(n as u64);
+            job.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        if let Some(t) = modified {
+            let _ = output.set_modified(t);
+        }
+
+        if let Some(expected) = replace_expected.as_ref() {
+            // Lock `target` against external writes/renames/deletes (`share_mode(FILE_SHARE_READ)`),
+            // verify its exact stamp on the locked handle, move it aside by handle,
+            // publish `output` by handle, then delete the moved-aside handle on close.
+            let target_open = std::fs::OpenOptions::new()
+                .access_mode((FILE_READ_DATA | FILE_WRITE_ATTRIBUTES | DELETE).0)
+                .share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+                .open(&target);
+            match target_open {
+                Ok(target_handle) => {
+                    let tm = target_handle
+                        .metadata()
+                        .map_err(|e| step_error(e, tr("замена (прежний файл сохранён)"), &target))?;
+                    if is_link_or_reparse(&tm) {
+                        return Err(std::io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            tr("Нельзя копировать поверх символической ссылки"),
+                        ));
+                    }
+                    if FileStamp::of(&tm) != *expected {
+                        return Err(std::io::Error::new(
+                            ErrorKind::AlreadyExists,
+                            tr("целевой файл изменился во время копирования"),
+                        ));
+                    }
+                    let orig_attrs = tm.file_attributes();
+                    let cleared_ro = (orig_attrs & FILE_ATTRIBUTE_READONLY.0) != 0
+                        && set_attributes_handle_windows(
+                            &target_handle,
+                            orig_attrs & !FILE_ATTRIBUTE_READONLY.0,
+                        )
+                        .is_ok();
+                    let bak_seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let backup = dest_dir.join(format!(".folderfox-{}-{bak_seq}.old", std::process::id()));
+                    if let Err(e) = rename_handle_windows(&target_handle, &backup, false) {
+                        if cleared_ro {
+                            let _ = set_attributes_handle_windows(&target_handle, orig_attrs);
+                        }
+                        return Err(step_error(e, tr("замена (прежний файл сохранён)"), &target));
+                    }
+                    if let Err(e) = rename_handle_windows(&output, &target, false) {
+                        let restore_res = rename_handle_windows(&target_handle, &target, false);
+                        if cleared_ro {
+                            let _ = set_attributes_handle_windows(&target_handle, orig_attrs);
+                        }
+                        if let Err(re) = restore_res {
+                            return Err(std::io::Error::new(
+                                e.kind(),
+                                format!(
+                                    "{}; {}: {} ({re})",
+                                    step_error(e, tr("замена (прежний файл сохранён)"), &target),
+                                    backup.display(),
+                                    tr("неполная копия осталась:"),
+                                ),
+                            ));
+                        }
+                        return Err(step_error(e, tr("замена (прежний файл сохранён)"), &target));
+                    }
+                    let _ = set_delete_on_close_windows(&target_handle);
+                    drop(target_handle);
+                    crate::history::invalidate_replaced(std::slice::from_ref(&target));
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    rename_handle_windows(&output, &target, false)
+                        .map_err(|e| step_error(e, tr("сохранение под своим именем"), &target))?;
+                }
+                Err(e) => return Err(step_error(e, tr("замена (прежний файл сохранён)"), &target)),
+            }
+        } else {
+            rename_handle_windows(&output, &target, false)
+                .map_err(|e| step_error(e, tr("сохранение под своим именем"), &target))?;
+        }
+
+        if src_meta.permissions().readonly()
+            && let Ok(om) = output.metadata()
+        {
+            let _ = set_attributes_handle_windows(&output, om.file_attributes() | FILE_ATTRIBUTE_READONLY.0);
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = publish_res {
+        if e.kind() == ErrorKind::AlreadyExists && bytes_copied > 0 {
+            let _ = job.done_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |done| {
+                Some(done.saturating_sub(bytes_copied))
+            });
+        }
+        let marked = set_delete_on_close_windows(&output).is_ok();
+        drop(output);
+        if !marked && std::fs::remove_file(&part).is_err() && std::fs::symlink_metadata(&part).is_ok() {
+            return Err(format!("{e}; {} {}", tr("неполная копия осталась:"), part.display()));
+        }
+        return Err(e.to_string());
+    }
+
+    job.done_files.fetch_add(1, Ordering::Relaxed);
+    if replaced {
+        crate::history::invalidate_replaced(std::slice::from_ref(&target));
+    } else if let Ok(post_meta) = output.metadata() {
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&hasher.finalize());
+        let copied = crate::history::CopiedFile::from_open_file(target, &post_meta, Some(digest));
+        crate::history::record_for_window(
+            job.window,
+            crate::history::UndoEntry::CopyManifest {
+                files: vec![copied],
+                dirs: created_dirs,
+            },
+        );
+    }
+    drop(output);
+    drop(pinned_dirs);
+    Ok(())
+}
+
 /// Creates `dir` (which must be `base` or below it) and any missing ancestors
 /// via `create_dir`, refusing to traverse symlinks or junctions *inside*
 /// `base`. `base` itself and its ancestors may be symlinks (for example a
@@ -1648,7 +2669,7 @@ fn ensure_dir_no_symlink(base: &Path, dir: &Path, created: &mut Vec<PathBuf>) ->
         cur.push(seg);
         match std::fs::symlink_metadata(&cur) {
             Ok(m) => {
-                if m.file_type().is_symlink() || !m.is_dir() {
+                if is_link_or_reparse(&m) || !m.is_dir() {
                     return Err(std::io::Error::new(
                         ErrorKind::AlreadyExists,
                         format!("{}: существует не папка", cur.display()),
@@ -1659,7 +2680,7 @@ fn ensure_dir_no_symlink(base: &Path, dir: &Path, created: &mut Vec<PathBuf>) ->
                 Ok(()) => created.push(cur.clone()),
                 Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
                     let m = std::fs::symlink_metadata(&cur)?;
-                    if m.file_type().is_symlink() || !m.is_dir() {
+                    if is_link_or_reparse(&m) || !m.is_dir() {
                         return Err(std::io::Error::new(
                             ErrorKind::AlreadyExists,
                             format!("{}: существует не папка", cur.display()),
@@ -2340,6 +3361,28 @@ impl FileStamp {
             created: m.creation_time(),
             #[cfg(windows)]
             written: m.last_write_time(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_stat(st: &libc::stat) -> Self {
+        let mtime_sec = st.st_mtime as i64;
+        let mtime_nsec = st.st_mtime_nsec as i64;
+        let nsec = mtime_nsec.clamp(0, 999_999_999) as u32;
+        let modified = if mtime_sec >= 0 {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(mtime_sec as u64, nsec))
+        } else {
+            std::time::UNIX_EPOCH
+                .checked_sub(std::time::Duration::from_secs(mtime_sec.unsigned_abs()))
+                .and_then(|t| t.checked_add(std::time::Duration::from_nanos(u64::from(nsec))))
+        };
+        Self {
+            len: st.st_size.max(0) as u64,
+            modified,
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            ctime: (st.st_ctime as i64, st.st_ctime_nsec as i64),
+            mtime_ns: (mtime_sec, mtime_nsec),
         }
     }
 
@@ -3718,5 +4761,153 @@ mod linux_copy_fast_tests {
         let recorded = job.result_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(recorded, Some(expected));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_copy_rejects_symlink_roots_and_survives_toctou_swap() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = scratch("relcopy-toctou");
+        let real_src = dir.join("real_src");
+        let real_dst = dir.join("real_dst");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(real_src.join("sub")).unwrap();
+        std::fs::create_dir_all(real_dst.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(real_src.join("sub/file.txt"), b"payload").unwrap();
+
+        // 0) `FileStamp::from_stat` matches `FileStamp::of` identically.
+        let sample = real_src.join("sub/file.txt");
+        let meta = std::fs::symlink_metadata(&sample).unwrap();
+        let c = std::ffi::CString::new(sample.as_os_str().as_bytes()).unwrap();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstatat(libc::AT_FDCWD, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }, 0);
+        assert_eq!(FileStamp::from_stat(&st), FileStamp::of(&meta));
+
+        // 1) Symlinked `dest_root` or `src_root` (even with trailing slash) is rejected.
+        let link_dst = dir.join("link_dst");
+        let link_src = dir.join("link_src");
+        std::os::unix::fs::symlink(&real_dst, &link_dst).unwrap();
+        std::os::unix::fs::symlink(&real_src, &link_src).unwrap();
+        let job = new_job(FileOp::Copy, &[], link_dst.clone());
+        assert!(run_relative_copy(&job, &real_src, &link_dst, "sub/file.txt").is_err());
+        assert!(run_relative_copy(&job, &real_src, Path::new(&format!("{}/", link_dst.display())), "sub/file.txt").is_err());
+        assert!(run_relative_copy(&job, &link_src, &real_dst, "sub/file.txt").is_err());
+
+        // 2) Live TOCTOU simulation: swap `real_dst/sub` to a symlink pointing at `outside`
+        // right before `.part` creation. Because `dest_dir_fd` is pinned, the write stays
+        // inside the original moved directory inode and NEVER escapes into `outside/`.
+        let moved_sub = dir.join("moved_sub");
+        let swap_target = real_dst.join("sub");
+        let job2 = new_job(FileOp::Copy, &[], real_dst.clone());
+        run_relative_copy_impl(
+            &job2,
+            &real_src,
+            &real_dst,
+            "sub/file.txt",
+            || {
+                std::fs::rename(&swap_target, &moved_sub).unwrap();
+                std::os::unix::fs::symlink(&outside, &swap_target).unwrap();
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(!outside.join("file.txt").exists(), "must never write through swapped symlink");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "outside dir must stay empty");
+        assert_eq!(std::fs::read(moved_sub.join("file.txt")).unwrap(), b"payload");
+
+        // 3a) Pre-check catches concurrent target modification before staging.
+        let r_dst = dir.join("replace_dst");
+        std::fs::create_dir_all(r_dst.join("sub")).unwrap();
+        let target_file = r_dst.join("sub/file.txt");
+        std::fs::write(&target_file, b"version A").unwrap();
+        let job3a = new_job(FileOp::Copy, &[], r_dst.clone());
+        *job3a.policy.lock().unwrap() = Some(Conflict::Replace);
+        let err = run_relative_copy_impl(
+            &job3a,
+            &real_src,
+            &r_dst,
+            "sub/file.txt",
+            || {
+                std::fs::write(&target_file, b"concurrent version B").unwrap();
+            },
+            || {},
+        );
+        assert!(err.is_err(), "concurrent target change must fail replace");
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"concurrent version B");
+        assert_eq!(std::fs::read_dir(r_dst.join("sub")).unwrap().count(), 1, "no leftover .part files");
+
+        // 3b) Direct `RENAME_EXCHANGE` rollback: target changes AFTER the pre-check
+        // passes and right before `RENAME_EXCHANGE`. The swap detects the displaced
+        // mismatch, atomically restores version C, and removes `.part`.
+        let job3b = new_job(FileOp::Copy, &[], r_dst.clone());
+        *job3b.policy.lock().unwrap() = Some(Conflict::Replace);
+        let err = run_relative_copy_impl(
+            &job3b,
+            &real_src,
+            &r_dst,
+            "sub/file.txt",
+            || {},
+            || {
+                std::fs::write(&target_file, b"raced version C after precheck").unwrap();
+            },
+        );
+        assert!(err.is_err(), "post-precheck concurrent edit must roll back via RENAME_EXCHANGE");
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"raced version C after precheck");
+        assert_eq!(std::fs::read_dir(r_dst.join("sub")).unwrap().count(), 1, "no leftover .part files");
+
+        // 3c) Direct `RENAME_EXCHANGE` rollback on symlink swap right before exchange.
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let job3c = new_job(FileOp::Copy, &[], r_dst.clone());
+        *job3c.policy.lock().unwrap() = Some(Conflict::Replace);
+        let err = run_relative_copy_impl(
+            &job3c,
+            &real_src,
+            &r_dst,
+            "sub/file.txt",
+            || {},
+            || {
+                std::fs::remove_file(&target_file).unwrap();
+                std::os::unix::fs::symlink(&victim, &target_file).unwrap();
+            },
+        );
+        assert!(err.is_err(), "post-precheck symlink swap must roll back via RENAME_EXCHANGE");
+        assert!(std::fs::symlink_metadata(&target_file).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(std::fs::read_dir(r_dst.join("sub")).unwrap().count(), 1, "no leftover .part files");
+        std::fs::remove_file(&target_file).unwrap();
+        std::fs::write(&target_file, b"version D").unwrap();
+
+        // 4) Unmodified target Replace succeeds cleanly with no leftover `.part`.
+        let job4 = new_job(FileOp::Copy, &[], r_dst.clone());
+        *job4.policy.lock().unwrap() = Some(Conflict::Replace);
+        run_relative_copy(&job4, &real_src, &r_dst, "sub/file.txt").unwrap();
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"payload");
+        let entries: Vec<_> = std::fs::read_dir(r_dst.join("sub")).unwrap().collect();
+        assert_eq!(entries.len(), 1, "no leftover .part files after replace");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_relative_copy_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn pin_real_dir_blocks_ntfs_rename_while_held() {
+        let base = std::env::temp_dir().join(format!("folderfox-winpin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        let moved = base.join("moved");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pin = pin_real_dir_windows(&sub).expect("pin directory");
+        assert!(
+            std::fs::rename(&sub, &moved).is_err(),
+            "FILE_LIST_DIRECTORY without FILE_SHARE_DELETE must block NTFS rename"
+        );
+        drop(pin);
+        std::fs::rename(&sub, &moved).expect("rename succeeds after releasing pin");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

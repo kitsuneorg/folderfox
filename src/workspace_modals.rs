@@ -275,7 +275,7 @@ impl Render for WorkspacesModal {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct JumpRow {
     path: PathBuf,
     is_file: bool,
@@ -283,6 +283,46 @@ struct JumpRow {
     kind: String,
     snippet: String,
     location: String,
+}
+
+/// Rows sharing the same parent folder, in first-appearance folder order.
+#[derive(Clone, Debug)]
+struct JumpGroup {
+    folder: PathBuf,
+    folder_label: String,
+    rows: Vec<JumpRow>,
+}
+
+/// Groups jump rows by their parent folder while preserving the folder's
+/// first-appearance order and the relative ranking order inside each group.
+fn group_jump_rows(rows: &[JumpRow]) -> Vec<JumpGroup> {
+    let mut groups: Vec<JumpGroup> = Vec::new();
+    for row in rows {
+        let folder = row
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| row.path.clone());
+        if let Some(group) = groups.iter_mut().find(|group| group.folder == folder) {
+            group.rows.push(row.clone());
+        } else {
+            let folder_label = folder.to_string_lossy().into_owned();
+            groups.push(JumpGroup {
+                folder,
+                folder_label,
+                rows: vec![row.clone()],
+            });
+        }
+    }
+    groups
+}
+
+/// Flattens grouped rows back into the exact top-to-bottom visual order.
+fn ordered_jump_rows(rows: &[JumpRow]) -> Vec<JumpRow> {
+    group_jump_rows(rows)
+        .into_iter()
+        .flat_map(|group| group.rows)
+        .collect()
 }
 
 #[derive(Clone)]
@@ -296,6 +336,7 @@ struct JumpPeek {
     snippet: Option<String>,
     dimensions: Option<(u32, u32)>,
     folder_stats: Option<(usize, usize)>,
+    sibling_count: Option<usize>,
 }
 
 /// Reads the small preview facts of a Quick Jump row off the UI thread.
@@ -312,6 +353,7 @@ fn load_jump_peek(path: PathBuf, is_file: bool) -> JumpPeek {
         snippet: None,
         dimensions: None,
         folder_stats: None,
+        sibling_count: None,
     };
     if meta.is_none() {
         peek.error = Some(tr("Не удалось открыть").to_string());
@@ -330,6 +372,21 @@ fn load_jump_peek(path: PathBuf, is_file: bool) -> JumpPeek {
             peek.folder_stats = Some((folders, files));
         }
         return peek;
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(read) = std::fs::read_dir(parent) {
+            let mut count = 0usize;
+            for entry in read {
+                if entry.is_err() {
+                    continue;
+                }
+                count += 1;
+                if count > 500 {
+                    break;
+                }
+            }
+            peek.sibling_count = Some(count);
+        }
     }
     let ext = path
         .extension()
@@ -587,6 +644,7 @@ pub(super) struct QuickJump {
     _search_task: Option<Task<()>>,
     peek: Option<JumpPeek>,
     _peek_task: Option<Task<()>>,
+    group_by_folder: bool,
     keyboard_nav: bool,
     selected: usize,
     scroll: ScrollHandle,
@@ -628,6 +686,7 @@ impl QuickJump {
             _search_task: None,
             peek: None,
             _peek_task: None,
+            group_by_folder: false,
             keyboard_nav: false,
             selected: 0,
             scroll: ScrollHandle::new(),
@@ -794,8 +853,31 @@ impl QuickJump {
         (out, folder_count)
     }
 
-    fn highlighted_row(&self, cx: &App) -> Option<JumpRow> {
+    /// Rows in the exact visual top-to-bottom order. Folders stay above file
+    /// results; when `group_by_folder` is enabled, file/semantic rows are
+    /// flattened in the same folder-grouped order they are rendered in.
+    fn display_rows(&self, cx: &App) -> Vec<JumpRow> {
         let (rows, _) = self.rows(cx);
+        if !self.group_by_folder {
+            return rows;
+        }
+        let mut out: Vec<JumpRow> = rows.iter().filter(|row| !row.is_file).cloned().collect();
+        let file_rows: Vec<JumpRow> = rows.into_iter().filter(|row| row.is_file).collect();
+        out.extend(ordered_jump_rows(&file_rows));
+        out
+    }
+
+    fn toggle_group_by_folder(&mut self, cx: &mut Context<Self>) {
+        self.group_by_folder = !self.group_by_folder;
+        self.selected = 0;
+        self.keyboard_nav = false;
+        self.scroll.scroll_to_item(0);
+        self.refresh_peek_for_selection(cx);
+        cx.notify();
+    }
+
+    fn highlighted_row(&self, cx: &App) -> Option<JumpRow> {
+        let rows = self.display_rows(cx);
         rows.get(self.selected).cloned()
     }
 
@@ -819,6 +901,7 @@ impl QuickJump {
             snippet: None,
             dimensions: None,
             folder_stats: None,
+            sibling_count: None,
         });
         let loaded_path = path.clone();
         self._peek_task = Some(cx.spawn(async move |this, cx| {
@@ -861,7 +944,7 @@ impl QuickJump {
         if self.semantic_mode && self.semantic_loading {
             return;
         }
-        let (rows, _) = self.rows(cx);
+        let rows = self.display_rows(cx);
         let Some(row) = rows.get(self.selected).cloned() else { return };
         window.close_dialog(cx);
         let _ = self.workspace.update(cx, |ws, cx| {
@@ -922,6 +1005,13 @@ impl Render for QuickJump {
             }
             if let Some((folders, files)) = peek.folder_stats {
                 meta_parts.push(trf("Папок: {} · файлов: {}", &[&folders, &files]));
+            }
+            if let Some(siblings) = peek.sibling_count {
+                if siblings > 500 {
+                    meta_parts.push(tr("В папке: >500 эл.").to_string());
+                } else {
+                    meta_parts.push(trf("В папке: {} эл.", &[&siblings]));
+                }
             }
             let meta_line = if peek.loading {
                 tr("Загрузка…").to_string()
@@ -1043,91 +1133,214 @@ impl Render for QuickJump {
                     .into_any_element(),
             );
         }
-        for (i, row) in rows.into_iter().enumerate() {
-            if !self.semantic_mode && i == folder_count && row.is_file {
-                list_children.push(
-                    div()
-                        .px_2()
-                        .pt_2()
-                        .text_size(crate::ui::s(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(muted)
-                        .child(tr("Файлы"))
-                        .into_any_element(),
-                );
-            }
-            let label = fs::display_name(&row.path);
-            let full = row
-                .path
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| row.path.to_string_lossy().into_owned());
-            let icon = if !row.is_file {
-                Lucide::Folder
-            } else {
-                match row.kind.as_str() {
-                    "code" => Lucide::Code,
-                    "text" | "doc" | "pdf" => Lucide::FileText,
-                    "image" | "video" => Lucide::Image,
-                    "audio" => Lucide::Music,
-                    _ => Lucide::File,
+        enum JumpEntry {
+            Section(&'static str),
+            GroupHeader { folder: PathBuf, label: String, count: usize },
+            Row { row: JumpRow, index: usize, indented: bool },
+        }
+        let mut entries: Vec<JumpEntry> = Vec::with_capacity(rows.len() + 4);
+        if self.semantic_mode {
+            if self.group_by_folder {
+                let mut index = 0usize;
+                for group in group_jump_rows(&rows) {
+                    let group_count = group.rows.len();
+                    entries.push(JumpEntry::GroupHeader {
+                        folder: group.folder,
+                        label: group.folder_label,
+                        count: group_count,
+                    });
+                    for row in group.rows {
+                        entries.push(JumpEntry::Row { row, index, indented: true });
+                        index += 1;
+                    }
                 }
-            };
-            let score_badge = row.score.map(|s| format!("{}%", (s * 100.0).round() as u32));
-            let peek_open = self
-                .peek
-                .as_ref()
-                .is_some_and(|peek| peek.path == row.path);
-            let loc = row.location;
-            let snippet = row.snippet;
-            let item = v_flex()
-                .id(("jump", i))
-                .px_2()
-                .py_1()
-                .gap_0p5()
-                .rounded_md()
-                .cursor_pointer()
-                .when(i == self.selected, |d| d.bg(active))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(Icon::new(icon).size_3p5().text_color(if row.is_file { muted } else { primary }))
-                        .child(div().text_sm().flex_shrink_0().child(label))
-                        .when_some(score_badge, |d, pct| {
-                            d.child(div().text_xs().text_color(primary).flex_shrink_0().child(pct))
-                        })
-                        .when(!loc.is_empty(), |d| {
-                            d.child(div().text_xs().text_color(muted).flex_shrink_0().child(loc))
-                        })
-                        .child(div().text_xs().text_color(muted).truncate().child(full))
-                        .when(i == self.selected, |d| {
-                            d.child(
-                                div()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(
-                                        Button::new(("jump-peek", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(if peek_open { Lucide::ScanEye } else { Lucide::Eye })
-                                            .named_tooltip(format!("{}  Ctrl+Space", tr("Просмотр")))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.selected = i;
-                                                this.toggle_peek(cx);
-                                            })),
-                                    ),
+            } else {
+                for (index, row) in rows.iter().cloned().enumerate() {
+                    entries.push(JumpEntry::Row { row, index, indented: false });
+                }
+            }
+        } else {
+            let folder_rows: Vec<JumpRow> = rows.iter().take(folder_count).cloned().collect();
+            let file_rows: Vec<JumpRow> = rows.iter().skip(folder_count).cloned().collect();
+            for (index, row) in folder_rows.into_iter().enumerate() {
+                entries.push(JumpEntry::Row { row, index, indented: false });
+            }
+            if !file_rows.is_empty() {
+                entries.push(JumpEntry::Section(tr("Файлы")));
+                if self.group_by_folder {
+                    let mut index = folder_count;
+                    for group in group_jump_rows(&file_rows) {
+                        let group_count = group.rows.len();
+                        entries.push(JumpEntry::GroupHeader {
+                            folder: group.folder,
+                            label: group.folder_label,
+                            count: group_count,
+                        });
+                        for row in group.rows {
+                            entries.push(JumpEntry::Row { row, index, indented: true });
+                            index += 1;
+                        }
+                    }
+                } else {
+                    for (offset, row) in file_rows.into_iter().enumerate() {
+                        entries.push(JumpEntry::Row {
+                            row,
+                            index: folder_count + offset,
+                            indented: false,
+                        });
+                    }
+                }
+            }
+        }
+        let mut group_header_index = 0usize;
+        let mut row_child_indices: Vec<usize> = vec![0; count];
+        for entry in entries {
+            match entry {
+                JumpEntry::Section(title) => {
+                    list_children.push(
+                        div()
+                            .px_2()
+                            .pt_2()
+                            .text_size(crate::ui::s(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(title)
+                            .into_any_element(),
+                    );
+                }
+                JumpEntry::GroupHeader { folder, label, count: group_count } => {
+                    let group_id = group_header_index;
+                    group_header_index += 1;
+                    let open_folder = folder;
+                    list_children.push(
+                        h_flex()
+                            .id(("jump-group", group_id))
+                            .px_2()
+                            .pt_2()
+                            .pb_0p5()
+                            .gap_1p5()
+                            .items_center()
+                            .cursor_pointer()
+                            .child(
+                                Icon::new(Lucide::Folder)
+                                    .size_3p5()
+                                    .flex_shrink_0()
+                                    .text_color(muted),
                             )
-                        }),
-                )
-                .when(!snippet.is_empty(), |d| {
-                    d.child(div().pl_5().text_xs().text_color(muted).truncate().child(snippet))
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.selected = i;
-                    this.accept(window.modifiers().control, window, cx);
-                }));
-            list_children.push(item.into_any_element());
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .bg(primary.opacity(0.14))
+                                    .text_size(crate::ui::s(10.))
+                                    .text_color(primary)
+                                    .flex_shrink_0()
+                                    .child(group_count.to_string()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.semantic_mode && this.semantic_loading {
+                                    return;
+                                }
+                                window.close_dialog(cx);
+                                let folder = open_folder.clone();
+                                let _ = this
+                                    .workspace
+                                    .update(cx, |ws, cx| ws.navigate(folder, window, cx));
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                JumpEntry::Row { row, index, indented } => {
+                    if let Some(slot) = row_child_indices.get_mut(index) {
+                        *slot = list_children.len();
+                    }
+                    let label = fs::display_name(&row.path);
+                    let full = row
+                        .path
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| row.path.to_string_lossy().into_owned());
+                    let icon = if !row.is_file {
+                        Lucide::Folder
+                    } else {
+                        match row.kind.as_str() {
+                            "code" => Lucide::Code,
+                            "text" | "doc" | "pdf" => Lucide::FileText,
+                            "image" | "video" => Lucide::Image,
+                            "audio" => Lucide::Music,
+                            _ => Lucide::File,
+                        }
+                    };
+                    let score_badge = row.score.map(|s| format!("{}%", (s * 100.0).round() as u32));
+                    let peek_open = self
+                        .peek
+                        .as_ref()
+                        .is_some_and(|peek| peek.path == row.path);
+                    let loc = row.location;
+                    let snippet = row.snippet;
+                    let item = v_flex()
+                        .id(("jump", index))
+                        .px_2()
+                        .py_1()
+                        .gap_0p5()
+                        .rounded_md()
+                        .when(indented, |d| d.pl_4())
+                        .cursor_pointer()
+                        .when(index == self.selected, |d| d.bg(active))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::new(icon).size_3p5().text_color(if row.is_file { muted } else { primary }))
+                                .child(div().text_sm().flex_shrink_0().child(label))
+                                .when_some(score_badge, |d, pct| {
+                                    d.child(div().text_xs().text_color(primary).flex_shrink_0().child(pct))
+                                })
+                                .when(!loc.is_empty(), |d| {
+                                    d.child(div().text_xs().text_color(muted).flex_shrink_0().child(loc))
+                                })
+                                .when(!indented, |d| {
+                                    d.child(div().text_xs().text_color(muted).truncate().child(full))
+                                })
+                                .when(index == self.selected, |d| {
+                                    d.child(
+                                        div()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .child(
+                                                Button::new(("jump-peek", index))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(if peek_open { Lucide::ScanEye } else { Lucide::Eye })
+                                                    .named_tooltip(format!("{}  Ctrl+Space", tr("Просмотр")))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.selected = index;
+                                                        this.toggle_peek(cx);
+                                                    })),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .when(!snippet.is_empty(), |d| {
+                            d.child(div().pl_5().text_xs().text_color(muted).truncate().child(snippet))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.selected = index;
+                            this.accept(window.modifiers().control, window, cx);
+                        }));
+                    list_children.push(item.into_any_element());
+                }
+            }
         }
         let semantic_mode = self.semantic_mode;
         let has_semantic = self.has_semantic;
@@ -1165,7 +1378,8 @@ impl Render for QuickJump {
                         cx.stop_propagation();
                         this.keyboard_nav = true;
                         this.selected = (this.selected + 1).min(count.saturating_sub(1));
-                        this.scroll.scroll_to_item(this.selected);
+                        let child_ix = row_child_indices.get(this.selected).copied().unwrap_or(this.selected);
+                        this.scroll.scroll_to_item(child_ix);
                         this.refresh_peek_for_selection(cx);
                         cx.notify();
                     }
@@ -1173,7 +1387,8 @@ impl Render for QuickJump {
                         cx.stop_propagation();
                         this.keyboard_nav = true;
                         this.selected = this.selected.saturating_sub(1);
-                        this.scroll.scroll_to_item(this.selected);
+                        let child_ix = row_child_indices.get(this.selected).copied().unwrap_or(this.selected);
+                        this.scroll.scroll_to_item(child_ix);
                         this.refresh_peek_for_selection(cx);
                         cx.notify();
                     }
@@ -1227,7 +1442,15 @@ impl Render for QuickJump {
                             .flex_shrink_0()
                             .text_color(if semantic_mode { primary } else { muted }),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.input))),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                    .child(
+                        Button::new("jump-group-folder")
+                            .xsmall()
+                            .selected(self.group_by_folder)
+                            .icon(Lucide::FolderTree)
+                            .label(tr("По папкам"))
+                            .on_click(cx.listener(|this, _, _window, cx| this.toggle_group_by_folder(cx))),
+                    ),
             )
             .child(
                 v_flex()
@@ -1243,5 +1466,69 @@ impl Render for QuickJump {
             } else {
                 tr("↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит")
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn file_row(path: &str) -> JumpRow {
+        JumpRow {
+            path: PathBuf::from(path),
+            is_file: true,
+            score: None,
+            kind: String::new(),
+            snippet: String::new(),
+            location: String::new(),
+        }
+    }
+
+    #[test]
+    fn group_jump_rows_preserves_first_appearance_order_and_ranking() {
+        let rows = vec![
+            file_row("/b/one.txt"),
+            file_row("/a/first.md"),
+            file_row("/c/other.rs"),
+            file_row("/b/two.txt"),
+            file_row("/a/second.md"),
+        ];
+        let groups = group_jump_rows(&rows);
+        let folders: Vec<String> = groups
+            .iter()
+            .map(|g| g.folder.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(folders, vec!["/b".to_string(), "/a".to_string(), "/c".to_string()]);
+        let counts: Vec<usize> = groups.iter().map(|g| g.rows.len()).collect();
+        assert_eq!(counts, vec![2, 2, 1]);
+        let b_paths: Vec<&str> = groups[0].rows.iter().map(|r| r.path.to_str().unwrap()).collect();
+        assert_eq!(b_paths, vec!["/b/one.txt", "/b/two.txt"]);
+        let a_paths: Vec<&str> = groups[1].rows.iter().map(|r| r.path.to_str().unwrap()).collect();
+        assert_eq!(a_paths, vec!["/a/first.md", "/a/second.md"]);
+        assert_eq!(groups[0].folder_label, "/b");
+    }
+
+    #[test]
+    fn ordered_jump_rows_flattens_in_grouped_visual_order() {
+        let rows = vec![
+            file_row("/b/one.txt"),
+            file_row("/a/first.md"),
+            file_row("/b/two.txt"),
+        ];
+        let ordered = ordered_jump_rows(&rows);
+        let paths: Vec<&str> = ordered.iter().map(|r| r.path.to_str().unwrap()).collect();
+        assert_eq!(paths, vec!["/b/one.txt", "/b/two.txt", "/a/first.md"]);
+    }
+
+    #[test]
+    fn group_jump_rows_handles_empty_and_root_paths() {
+        assert!(group_jump_rows(&[]).is_empty());
+
+        let root_rows = vec![file_row("/"), file_row("/file.txt")];
+        let groups = group_jump_rows(&root_rows);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].folder, PathBuf::from("/"));
+        assert_eq!(groups[0].rows.len(), 2);
     }
 }

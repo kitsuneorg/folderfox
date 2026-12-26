@@ -397,6 +397,36 @@ pub fn run(
     run_for_window(crate::ui::active_window(), op, sources, dest)
 }
 
+/// Copies one relative file path (`rel_path`, forward-slash separated) from
+/// `src_root` into `dest_root` inside the disk queue worker, checking every
+/// path component against symlinks/reparse points right before directory
+/// creation and file write.
+pub fn copy_relative_for_window(
+    win: u64,
+    src_root: PathBuf,
+    dest_root: PathBuf,
+    rel_path: String,
+) -> futures::channel::oneshot::Receiver<Result<(), String>> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        let mut dest_dir = dest_root.clone();
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            dest_dir.push(part);
+        }
+        queue::start_relative_copy_job(win, src_root, dest_root.clone(), rel_path, done_tx);
+        let result = futures::executor::block_on(done_rx);
+        let touched = Touched { dirs: vec![dest_root, dest_dir], trees: Vec::new() };
+        note_touched(touched.clone());
+        if let Ok(res) = result {
+            let _ = tx.send(res);
+        }
+        crate::folder_sizes::after_operation(&touched.dirs, &touched.trees);
+    });
+    rx
+}
+
 /// Like [`run`], tagging the job and its resulting Undo record with an explicit
 /// `window_id` instead of reading the process-global active window fallback.
 pub fn run_for_window(

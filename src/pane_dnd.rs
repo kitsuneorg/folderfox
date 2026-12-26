@@ -33,6 +33,108 @@ impl DraggedFiles {
     }
 }
 
+/// One row of the Ghost Drop Preview: a name the drop would bring into the
+/// destination folder, and whether it would collide with an existing name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GhostDropEntry {
+    pub name: String,
+    pub conflict: bool,
+}
+
+/// Pure preview of dropping `sources` into `dest_dir`: what would be copied,
+/// which names collide and (filled asynchronously) their combined size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GhostDropPreview {
+    pub dest_dir: PathBuf,
+    pub incoming_count: usize,
+    pub conflict_count: usize,
+    pub total_bytes: Option<u64>,
+    pub entries: Vec<GhostDropEntry>,
+    pub overflow: usize,
+    pub sources: Arc<[PathBuf]>,
+    /// Only the accepted (non-same-folder, non-into-itself) source paths.
+    pub accepted_sources: Vec<PathBuf>,
+}
+
+/// Computes the Ghost Drop Preview without touching the disk.
+///
+/// Sources already in `dest_dir` or containing `dest_dir` are no-ops and are
+/// skipped. Incoming names are deduplicated by `crate::util::name_key`;
+/// duplicate incoming names and names already in `existing` count as conflicts.
+pub(super) fn compute_ghost_drop(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    existing: &[Entry],
+    max_rows: usize,
+) -> Option<GhostDropPreview> {
+    if sources.is_empty() {
+        return None;
+    }
+    let mut valid: Vec<(PathBuf, String, String)> = Vec::new();
+    for src in sources {
+        if src.parent().is_some_and(|parent| crate::util::path_eq(parent, dest_dir)) {
+            continue;
+        }
+        if crate::util::path_starts_with(dest_dir, src) {
+            continue;
+        }
+        let name = match crate::location::Location::parse(src) {
+            // Shell device names ask the device on lookup; keep `compute_ghost_drop` pure.
+            crate::location::Location::Shell(_) => src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| src.to_string_lossy().into_owned()),
+            _ => fs::display_name(src),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let key = crate::util::name_key(&name);
+        valid.push((src.clone(), name, key));
+    }
+    if valid.is_empty() {
+        return None;
+    }
+    let existing_keys: HashSet<String> = existing
+        .iter()
+        .map(|e| crate::util::name_key(&e.name))
+        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (_, _, key) in &valid {
+        *counts.entry(key.clone()).or_default() += 1;
+    }
+    let incoming_count = valid.len();
+    let accepted_sources: Vec<PathBuf> = valid.iter().map(|(src, _, _)| src.clone()).collect();
+    let mut conflict_count = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut rows: Vec<(String, GhostDropEntry)> = Vec::new();
+    for (_, name, key) in valid {
+        let conflict = existing_keys.contains(&key) || counts.get(&key).copied().unwrap_or(0) > 1;
+        if conflict {
+            conflict_count += 1;
+        }
+        if seen.insert(key) {
+            let lower = name.to_lowercase();
+            rows.push((lower, GhostDropEntry { name, conflict }));
+        }
+    }
+    rows.sort_by(|a, b| b.1.conflict.cmp(&a.1.conflict).then_with(|| a.0.cmp(&b.0)));
+    rows.truncate(max_rows);
+    let entries: Vec<GhostDropEntry> = rows.into_iter().map(|(_, entry)| entry).collect();
+    let overflow = incoming_count.saturating_sub(entries.len());
+    Some(GhostDropPreview {
+        dest_dir: dest_dir.to_path_buf(),
+        incoming_count,
+        conflict_count,
+        total_bytes: None,
+        entries,
+        overflow,
+        sources: Arc::from(sources),
+        accepted_sources,
+    })
+}
+
 /// A column header being dragged to another place.
 pub(super) struct DraggedColumn(pub(super) usize);
 
@@ -398,8 +500,26 @@ impl Render for DragPreview {
     }
 }
 
+/// Live OS Alt key state on Windows (for external OLE drops where GPUI's
+/// cached `window.modifiers()` may lag behind the real keyboard state).
+pub(crate) fn os_alt_key_down() -> bool {
+    #[cfg(windows)]
+    {
+        folderfox_win::alt_key_down()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Copies or moves dropped files into `dest`, following Explorer's rules.
 pub fn drop_files(paths: Vec<PathBuf>, dest: PathBuf, window: &mut Window, cx: &mut App) {
+    // Alt-drop is strictly read-only Ghost Drop Preview across all targets
+    // (panes, rows, tabs, breadcrumbs, sidebar) — never start a write.
+    if window.modifiers().alt || os_alt_key_down() {
+        return;
+    }
     // A drop changes the destination folder (or archive listing).
     read_ahead_invalidate_with_children(&dest);
     for p in &paths {
@@ -536,4 +656,77 @@ pub(super) fn drag_source(el: Stateful<Div>, dragged: DraggedFiles, visual: Drag
         }
         guard.clone().flatten()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn entry(name: &str) -> Entry {
+        Entry::new(name.to_string(), false, false, 0, None)
+    }
+
+    #[test]
+    fn ghost_drop_normal_drop_sorts_conflicts_first() {
+        let sources = vec![PathBuf::from("/src/zebra.txt"), PathBuf::from("/src/alpha.txt")];
+        let preview = compute_ghost_drop(&sources, Path::new("/dest"), &[entry("zebra.txt")], 5).unwrap();
+        assert_eq!(preview.incoming_count, 2);
+        assert_eq!(preview.conflict_count, 1);
+        assert_eq!(preview.total_bytes, None);
+        assert_eq!(preview.dest_dir, PathBuf::from("/dest"));
+        assert_eq!(
+            preview.entries,
+            vec![
+                GhostDropEntry { name: "zebra.txt".into(), conflict: true },
+                GhostDropEntry { name: "alpha.txt".into(), conflict: false },
+            ]
+        );
+        assert_eq!(preview.overflow, 0);
+        assert_eq!(preview.sources.as_ref(), sources.as_slice());
+    }
+
+    #[test]
+    fn ghost_drop_duplicate_incoming_names_conflict_and_dedupe() {
+        let sources =
+            vec![PathBuf::from("/one/a.txt"), PathBuf::from("/two/a.txt"), PathBuf::from("/one/b.txt")];
+        let preview = compute_ghost_drop(&sources, Path::new("/dest"), &[], 5).unwrap();
+        assert_eq!(preview.incoming_count, 3);
+        assert_eq!(preview.conflict_count, 2);
+        assert_eq!(
+            preview.entries,
+            vec![
+                GhostDropEntry { name: "a.txt".into(), conflict: true },
+                GhostDropEntry { name: "b.txt".into(), conflict: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn ghost_drop_filters_same_folder_and_into_itself() {
+        let same_folder = vec![PathBuf::from("/dest/inside.txt")];
+        assert!(compute_ghost_drop(&same_folder, Path::new("/dest"), &[], 5).is_none());
+        let into_itself = vec![PathBuf::from("/dest")];
+        assert!(compute_ghost_drop(&into_itself, Path::new("/dest/sub"), &[], 5).is_none());
+        let mixed = vec![PathBuf::from("/dest/inside.txt"), PathBuf::from("/other/ok.txt")];
+        let preview = compute_ghost_drop(&mixed, Path::new("/dest"), &[], 5).unwrap();
+        assert_eq!(preview.incoming_count, 1);
+        assert_eq!(preview.entries[0].name, "ok.txt");
+    }
+
+    #[test]
+    fn ghost_drop_caps_entries_and_reports_overflow() {
+        let sources: Vec<PathBuf> = (0..7).map(|i| PathBuf::from(format!("/src/f{i}.txt"))).collect();
+        let preview = compute_ghost_drop(&sources, Path::new("/dest"), &[], 5).unwrap();
+        assert_eq!(preview.incoming_count, 7);
+        assert_eq!(preview.entries.len(), 5);
+        assert_eq!(preview.overflow, 2);
+        assert_eq!(preview.entries[0].name, "f0.txt");
+        assert_eq!(preview.entries[4].name, "f4.txt");
+    }
+
+    #[test]
+    fn ghost_drop_empty_sources_is_none() {
+        assert!(compute_ghost_drop(&[], Path::new("/dest"), &[], 5).is_none());
+    }
 }

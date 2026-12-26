@@ -739,6 +739,10 @@ pub struct FilePane {
     spring_hover_at: Option<Instant>,
     /// Where a spring-open drag came from, to restore when the drag is cancelled.
     spring_back: Option<SpringBackState>,
+    /// Ghost Drop Preview shown while Alt-dragging files over the pane.
+    ghost_drop: Option<GhostDropPreview>,
+    /// Background byte-size estimate for the active Ghost Drop Preview.
+    _ghost_drop_task: Option<Task<()>>,
     /// Monotonic counter incremented on folder change to bind `SpringRestore`
     /// to its intended load.
     load_gen: u64,
@@ -1013,6 +1017,8 @@ impl FilePane {
             spring_target: None,
             spring_hover_at: None,
             spring_back: None,
+            ghost_drop: None,
+            _ghost_drop_task: None,
             load_gen: 0,
             pending_spring_restore: None,
             last_dropped_selection: None,
@@ -1379,6 +1385,7 @@ impl FilePane {
 
     /// Opens `path` as a new history step.
     pub fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_ghost_drop(cx);
         // Leaving the folder abandons any inline rename of a just-created item.
         self.inline_rename = None;
         self.clear_hover_card(cx);
@@ -2178,6 +2185,7 @@ impl FilePane {
     }
 
     fn load(&mut self, path: PathBuf, fresh: bool, cx: &mut Context<Self>) {
+        self.clear_ghost_drop(cx);
         self.hovered_tag = None;
         let folder_changed = !crate::util::path_eq(&self.path, &path);
         if folder_changed {
@@ -4072,6 +4080,7 @@ impl FilePane {
     }
 
     fn on_clear_selection(&mut self, _: &ClearSelection, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_ghost_drop(cx);
         if self.inline_rename.is_some() {
             self.cancel_inline_rename(window, cx);
             return;
@@ -4945,6 +4954,7 @@ impl FilePane {
         cx.stop_active_drag(window);
         clear_drag_hint(cx);
         self.clear_spring();
+        self.clear_ghost_drop(cx);
         // The button is still down: its release must not count as a click.
         self.pending_collapse = None;
         if let Some(back) = self.spring_back.take() {
@@ -5102,6 +5112,163 @@ impl FilePane {
         }));
         cx.notify();
         cx.stop_propagation();
+    }
+
+    /// Shows or updates the Ghost Drop Preview when Alt-dragging files over
+    /// the pane. Pure apart from spawning the off-thread byte-size estimate.
+    fn update_ghost_drop(&mut self, sources: Arc<[PathBuf]>, active: bool, cx: &mut Context<Self>) {
+        if !active || !self.loc.caps().has(crate::location::LocationCaps::PASTE) {
+            self.clear_ghost_drop(cx);
+            return;
+        }
+        if let Some(cur) = &self.ghost_drop
+            && crate::util::path_eq(&cur.dest_dir, &self.path)
+            && (Arc::ptr_eq(&cur.sources, &sources) || cur.sources.as_ref() == sources.as_ref())
+        {
+            return;
+        }
+        let Some(preview) = compute_ghost_drop(&sources, &self.path, &self.listing.entries, 5) else {
+            self.clear_ghost_drop(cx);
+            return;
+        };
+        let accepted = preview.accepted_sources.clone();
+        let estimate_bytes = !accepted.is_empty()
+            && accepted.len() <= 200
+            && accepted
+                .iter()
+                .all(|p| crate::location::Location::parse(p).is_on_disk());
+        self._ghost_drop_task = None;
+        self.ghost_drop = Some(preview);
+        cx.notify();
+        if !estimate_bytes {
+            return;
+        }
+        let dest = self.path.clone();
+        let task_sources = sources;
+        self._ghost_drop_task = Some(cx.spawn(async move |this, cx| {
+            let total = cx
+                .background_spawn(async move {
+                    let mut sum = 0u64;
+                    for p in &accepted {
+                        if fs::archive::is_inside(p) {
+                            return None;
+                        }
+                        let meta = std::fs::symlink_metadata(p).ok()?;
+                        if !meta.is_file() {
+                            // Directories / special entries have unknown recursive size: hide total rather than showing 0 B.
+                            return None;
+                        }
+                        sum = sum.saturating_add(meta.len());
+                    }
+                    Some(sum)
+                })
+                .await;
+            let Some(total) = total else { return };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(cur) = &mut this.ghost_drop
+                    && crate::util::path_eq(&cur.dest_dir, &dest)
+                    && cur.sources.as_ref() == task_sources.as_ref()
+                    && cur.total_bytes.is_none()
+                {
+                    cur.total_bytes = Some(total);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Hides the Ghost Drop Preview and cancels its byte-size estimate.
+    pub(crate) fn clear_ghost_drop(&mut self, cx: &mut Context<Self>) {
+        self._ghost_drop_task = None;
+        if self.ghost_drop.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Live OS Alt key state on Windows (for external OLE drops where GPUI's
+    /// cached `window.modifiers()` may lag behind the real keyboard state).
+    fn os_alt_key_down() -> bool {
+        dnd::os_alt_key_down()
+    }
+
+    /// Whether a drop right now is a read-only Alt preview drop (never writes).
+    /// Checks live OS Alt state on Windows as well because GPUI's cached
+    /// `window.modifiers()` can be stale during external OLE drops.
+    fn is_alt_preview_drop(&self, window: &Window) -> bool {
+        self.ghost_drop.is_some() || window.modifiers().alt || Self::os_alt_key_down()
+    }
+
+    /// Translucent non-interactive preview of what an Alt-drop would do.
+    fn render_ghost_drop(&self, cx: &App) -> Option<AnyElement> {
+        if !cx.has_active_drag() {
+            return None;
+        }
+        let preview = self.ghost_drop.as_ref()?;
+        let theme = cx.theme();
+        let (fg, muted, primary, warning, border, bg) = (
+            theme.foreground,
+            theme.muted_foreground,
+            theme.primary,
+            theme.warning,
+            theme.border,
+            theme.popover,
+        );
+        let mut header = h_flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .child(div().text_color(primary).child(trf("+{} файлов", &[&preview.incoming_count])));
+        if preview.conflict_count > 0 {
+            header =
+                header.child(div().text_color(warning).child(trf("· {} конфл.", &[&preview.conflict_count])));
+        }
+        if let Some(bytes) = preview.total_bytes {
+            header = header.child(div().text_color(muted).child(format!("· {}", fs::format_list_size(bytes))));
+        }
+        header = header.child(div().text_color(muted).child(tr("Alt — примерка (без записи)")));
+        let rows = preview.entries.iter().map(|entry| {
+            let (color, badge) = if entry.conflict {
+                (warning, tr("заменит?"))
+            } else {
+                (primary, tr("новый"))
+            };
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_dashed()
+                .border_color(color.opacity(0.5))
+                .bg(color.opacity(0.08))
+                .opacity(0.75)
+                .child(div().min_w_0().truncate().text_color(fg).child(entry.name.clone()))
+                .child(div().flex_shrink_0().text_color(color).child(badge))
+        });
+        Some(
+            v_flex()
+                .absolute()
+                .left_2()
+                .right_2()
+                .bottom_2()
+                .p_2()
+                .gap_1()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(bg.opacity(0.88))
+                .shadow_md()
+                .text_xs()
+                .child(header)
+                .children(rows)
+                .when(preview.overflow > 0, |d| {
+                    d.child(div().text_color(muted).child(trf("+ ещё {}", &[&preview.overflow])))
+                })
+                .into_any_element(),
+        )
     }
 
     /// Bottom-right badge with the type-ahead prefix being typed.
@@ -5764,8 +5931,9 @@ impl FilePane {
                 })
                 // Runs after the listener of the pane's background, which has
                 // set the hint of the pane's folder or dropped the old one.
-                .on_drag_move(cx.listener(move |_, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
+                .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
                     if ev.bounds.contains(&ev.event.position) {
+                        this.clear_ghost_drop(cx);
                         let mods = window.modifiers();
                         let paths = ev.drag(cx).paths.clone();
                         show_drag_hint(&paths, &hint_dir, Some(cx.entity_id()), mods.shift, mods.control, cx);
@@ -5774,6 +5942,7 @@ impl FilePane {
                 .when(is_dir, |d| {
                     d.on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<DraggedFiles>, window, cx| {
                         if ev.bounds.contains(&ev.event.position) {
+                            this.clear_ghost_drop(cx);
                             if !ev.drag(cx).paths.iter().any(|p| crate::util::path_eq(p, &spring_dir1)) {
                                 this.arm_spring_folder(spring_dir1.clone(), window, cx);
                             }
@@ -5783,6 +5952,7 @@ impl FilePane {
                     }))
                     .on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
                         if ev.bounds.contains(&ev.event.position) {
+                            this.clear_ghost_drop(cx);
                             this.arm_spring_folder(spring_dir2.clone(), window, cx);
                         } else if this.spring_target.as_ref() == Some(&spring_dir2) {
                             this.clear_spring();
@@ -5791,17 +5961,27 @@ impl FilePane {
                 })
                 .on_drop(cx.listener(move |this, d: &DraggedFiles, window, cx| {
                     cx.stop_propagation();
+                    let preview_only = this.is_alt_preview_drop(window);
                     this.pending_collapse = None;
                     this.clear_spring();
                     this.spring_back = None;
+                    this.clear_ghost_drop(cx);
                     clear_drag_hint(cx);
+                    if preview_only {
+                        return;
+                    }
                     drop_files(d.paths.to_vec(), drop_dir.clone(), window, cx);
                 }))
                 .on_drop(cx.listener(move |this, d: &ExternalPaths, window, cx| {
                     cx.stop_propagation();
+                    let preview_only = this.is_alt_preview_drop(window);
                     this.pending_collapse = None;
                     this.clear_spring();
                     this.spring_back = None;
+                    this.clear_ghost_drop(cx);
+                    if preview_only {
+                        return;
+                    }
                     drop_files(d.paths().to_vec(), ext_dir.clone(), window, cx);
                 }))
         })
@@ -6915,6 +7095,9 @@ impl Render for FilePane {
                 self.clear_spring();
             }
             self.spring_back = None;
+            if self.ghost_drop.take().is_some() {
+                self._ghost_drop_task = None;
+            }
         }
         self.row_height_scale = crate::design::resolve::ResolvedDesign::get(cx).row_height_scale;
         self.list_w.set(f32::from(self.scroll.0.borrow().base_handle.bounds().size.width));
@@ -6925,6 +7108,7 @@ impl Render for FilePane {
             window.request_animation_frame();
         }
         let restore_pill = self.render_restore_selection_pill(cx);
+        let ghost_drop = self.render_ghost_drop(cx);
         // Evicted thumbnails are freed directly across all windows via `App::drop_image`.
         let level = self.level();
         let grid = level.kind != ViewKind::Details;
@@ -7152,6 +7336,7 @@ impl Render for FilePane {
                     this.hovered_row = None;
                     this.hovered_tag = None;
                     this.clear_hover_card(cx);
+                    this.clear_ghost_drop(cx);
                 }
             }))
             // Column resizing follows the mouse anywhere over the pane; moving
@@ -7210,22 +7395,52 @@ impl Render for FilePane {
                 if ev.bounds.contains(&ev.event.position) {
                     let mods = window.modifiers();
                     let paths = ev.drag(cx).paths.clone();
+                    if mods.alt {
+                        this.update_ghost_drop(paths.clone(), true, cx);
+                    } else {
+                        this.clear_ghost_drop(cx);
+                    }
                     show_drag_hint(&paths, &this.path, Some(pane), mods.shift, mods.control, cx);
                 } else {
+                    this.clear_ghost_drop(cx);
                     leave_pane_drag_hint(pane, cx);
                 }
             }))
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, window, cx| {
+                let alt = window.modifiers().alt || Self::os_alt_key_down();
+                if ev.bounds.contains(&ev.event.position) && alt {
+                    let paths: Arc<[PathBuf]> = Arc::from(ev.drag(cx).paths());
+                    this.update_ghost_drop(paths, true, cx);
+                } else {
+                    this.clear_ghost_drop(cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+                if !ev.modifiers.alt {
+                    this.clear_ghost_drop(cx);
+                }
+            }))
             .on_drop(cx.listener(|this, d: &DraggedFiles, window, cx| {
+                let preview_only = this.is_alt_preview_drop(window);
                 this.pending_collapse = None;
                 this.clear_spring();
                 this.spring_back = None;
+                this.clear_ghost_drop(cx);
                 clear_drag_hint(cx);
+                if preview_only {
+                    return;
+                }
                 drop_files(d.paths.to_vec(), this.path.clone(), window, cx);
             }))
             .on_drop(cx.listener(|this, d: &ExternalPaths, window, cx| {
+                let preview_only = this.is_alt_preview_drop(window);
                 this.clear_spring();
                 this.spring_back = None;
+                this.clear_ghost_drop(cx);
                 clear_drag_hint(cx);
+                if preview_only {
+                    return;
+                }
                 drop_files(d.paths().to_vec(), this.path.clone(), window, cx);
             }))
             // Windows: a drag that leaves the window becomes a native OLE drag,
@@ -7244,6 +7459,7 @@ impl Render for FilePane {
                 }
                 this.clear_spring();
                 this.spring_back = None;
+                this.clear_ghost_drop(cx);
                 let (pos, size) = (ev.event.position, window.viewport_size());
                 let paths = ev.drag(cx).paths.to_vec();
                 let archive = !paths.is_empty() && paths.iter().all(|p| fs::archive::is_inside(p));
@@ -7340,7 +7556,8 @@ impl Render for FilePane {
                         .child(self.smooth.layer(&self.scroll.0.borrow().base_handle))
                         .child(empty_area(list, cx))
                         .children(empty_hint)
-                        .child(self.render_list_scrollbar()),
+                        .child(self.render_list_scrollbar())
+                        .children(ghost_drop),
                 },
             ))
             .when_some(restore_pill, |d, pill| d.child(pill))

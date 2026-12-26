@@ -3066,3 +3066,49 @@ WebDAV PUT не удалось создать временный файл	WebDAV
 ошибка multi-status WebDAV MOVE: пустой статус	WebDAV-MOVE-Multi-Status-Fehler: leerer Status
 ошибка чтения multi-status WebDAV MOVE: {}	WebDAV-MOVE-Multi-Status-Lesefehler: {}
 ответ multi-status WebDAV MOVE слишком большой	WebDAV-MOVE-Multi-Status-Antwort ist zu groß
+Совпадает (метаданные)	Übereinstimmung (Metadaten)
+Проверено SHA-256	SHA-256 geprüft
+Копирование прервано	Kopiervorgang unterbrochen
+Копировать слева направо	Von links nach rechts kopieren
+Копировать справа налево	Von rechts nach links kopieren
+Ошибка копирования: {}	Kopierfehler: {}
+Слева: {}	Links: {}
+Статус и действия	Status & Aktionen
+Справа: {}	Rechts: {}
++{} файлов	+{} Dateien
+· {} конфл.	· {} Konfl.
+Alt — примерка (без записи)	Alt — Ablagevorschau (schreibgeschützt)
+заменит?	ersetzen?
+новый	neu
++ ещё {}	+ {} weitere
+Слишком длинный путь в репозитории	Repository-Pfad ist zu lang
+Недопустимый путь в репозитории	Ungültiger Repository-Pfad
+Недопустимый идентификатор коммита	Ungültige Commit-Kennung
+Нужно указать путь к файлу	Dateipfad erforderlich
+В папке: >500 эл.	Im Ordner: >500 Elemente
+В папке: {} эл.	Im Ordner: {} Elemente
+По папкам	Nach Ordnern
+Только чтение · без git checkout	Schreibgeschützt · ohne git checkout
+Загрузка истории…	Verlauf wird geladen…
+В репозитории пока нет коммитов	Dieses Repository enthält noch keine Commits
+← Новее	← Neuer
+Старее →	Älter →
+Корень репозитория	Repository-Stammordner
+↑ Вверх	↑ Hoch
+Загрузка папки…	Ordner wird geladen…
+Папка пуста в этом коммите	Ordner ist in diesem Commit leer
+Отличия от текущего	Unterschiede zur aktuellen Datei
+Выберите файл слева, чтобы посмотреть его версию в этом коммите	Wählen Sie links eine Datei aus, um ihre Version in diesem Commit anzuzeigen
+(нет отличий от текущего файла)	(keine Unterschiede zur aktuellen Datei)
+(пустой файл)	(leere Datei)
+Показано начало файла (256 КБ).	Dateianfang wird angezeigt (256 KB).
+Посмотреть файлы на момент этого коммита (только чтение)	Dateien zu diesem Commit durchsuchen (schreibgeschützt)
+Недопустимый относительный путь	Ungültiger relativer Pfad
+Исходная папка недоступна или является ссылкой	Quellordner ist nicht verfügbar oder ein Symlink
+Целевая папка недоступна или является ссылкой	Zielordner ist nicht verfügbar oder ein Symlink
+Нельзя копировать через символическую ссылку	Kopieren über einen symbolischen Link ist nicht zulässig
+Исходный файл недоступен или является ссылкой	Quelldatei ist nicht verfügbar oder ein Symlink
+Нельзя копировать поверх символической ссылки	Überschreiben eines symbolischen Links ist nicht zulässig
+подмодуль	Submodul
+Список папки обрезан по лимиту.	Ordnerliste am Limit abgeschnitten.
+Показано начало отличий (обрезано по лимиту).	Anfang der Unterschiede angezeigt (am Limit abgeschnitten).

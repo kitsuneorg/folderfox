@@ -5913,6 +5913,20 @@ impl Render for Workspace {
                     this.pane().clone().update(cx, |pane, cx| pane.go_forward(window, cx));
                 }),
             )
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+                if !ev.modifiers.alt {
+                    for tab in &this.tabs {
+                        for pane in tab.layout.all_panes() {
+                            pane.update(cx, |p, cx| p.clear_ghost_drop(cx));
+                        }
+                    }
+                    for side in &this.side_tabs {
+                        for pane in side {
+                            pane.update(cx, |p, cx| p.clear_ghost_drop(cx));
+                        }
+                    }
+                }
+            }))
             .on_mouse_move(cx.listener(Self::on_drag_splitter))
             // A tab dragged anywhere (fires in the capture phase, also while
             // the cursor is outside the window).

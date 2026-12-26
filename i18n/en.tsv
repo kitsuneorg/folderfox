@@ -3066,3 +3066,49 @@ WebDAV PUT не удалось создать временный файл	WebDAV
 ошибка multi-status WebDAV MOVE: пустой статус	WebDAV MOVE multi-status error: empty status
 ошибка чтения multi-status WebDAV MOVE: {}	WebDAV MOVE multi-status read error: {}
 ответ multi-status WebDAV MOVE слишком большой	WebDAV MOVE multi-status response too large
+Совпадает (метаданные)	Matches (metadata)
+Проверено SHA-256	Verified SHA-256
+Копирование прервано	Copy interrupted
+Копировать слева направо	Copy left to right
+Копировать справа налево	Copy right to left
+Ошибка копирования: {}	Copy failed: {}
+Слева: {}	Left: {}
+Статус и действия	Status & actions
+Справа: {}	Right: {}
++{} файлов	+{} files
+· {} конфл.	· {} conflicts
+Alt — примерка (без записи)	Alt — preview drop (read-only)
+заменит?	replace?
+новый	new
++ ещё {}	+ {} more
+Слишком длинный путь в репозитории	Repository path is too long
+Недопустимый путь в репозитории	Invalid repository path
+Недопустимый идентификатор коммита	Invalid commit identifier
+Нужно указать путь к файлу	A file path is required
+В папке: >500 эл.	In folder: >500 items
+В папке: {} эл.	In folder: {} items
+По папкам	By folder
+Только чтение · без git checkout	Read-only · no git checkout
+Загрузка истории…	Loading history…
+В репозитории пока нет коммитов	This repository has no commits yet
+← Новее	← Newer
+Старее →	Older →
+Корень репозитория	Repository root
+↑ Вверх	↑ Up
+Загрузка папки…	Loading folder…
+Папка пуста в этом коммите	Folder is empty at this commit
+Отличия от текущего	Diff with working tree
+Выберите файл слева, чтобы посмотреть его версию в этом коммите	Select a file on the left to inspect its version at this commit
+(нет отличий от текущего файла)	(no differences from current file)
+(пустой файл)	(empty file)
+Показано начало файла (256 КБ).	Showing start of file (256 KB).
+Посмотреть файлы на момент этого коммита (только чтение)	Browse files at this commit (read-only)
+Недопустимый относительный путь	Invalid relative path
+Исходная папка недоступна или является ссылкой	Source folder is unavailable or is a symlink
+Целевая папка недоступна или является ссылкой	Destination folder is unavailable or is a symlink
+Нельзя копировать через символическую ссылку	Cannot copy through a symbolic link
+Исходный файл недоступен или является ссылкой	Source file is unavailable or is a symlink
+Нельзя копировать поверх символической ссылки	Cannot copy over a symbolic link
+подмодуль	submodule
+Список папки обрезан по лимиту.	Folder listing truncated at limit.
+Показано начало отличий (обрезано по лимиту).	Showing start of diff (truncated at limit).
