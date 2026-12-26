@@ -34,6 +34,8 @@ pub struct CatalogIconPack {
     pub count: Option<u32>,
     #[allow(dead_code)]
     pub preview: Option<String>,
+    /// Optional ISO-8601 publish timestamp from `index.json` (at most 32 chars).
+    pub published_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -54,6 +56,8 @@ struct RawEntry {
     count: Option<u32>,
     #[serde(default)]
     preview: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
 }
 
 fn custom_catalog_url() -> Option<String> {
@@ -63,8 +67,25 @@ fn custom_catalog_url() -> Option<String> {
         .filter(|s| is_allowed_custom_url(s))
 }
 
+/// Likes and sort metadata belong to the official catalog only; custom test
+/// catalog URLs never talk to the likes backend.
+pub fn is_official_catalog() -> bool {
+    custom_catalog_url().is_none()
+}
+
 fn catalog_url() -> String {
     custom_catalog_url().unwrap_or_else(|| DEFAULT_CATALOG_URL.to_string())
+}
+
+fn parse_published_at(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty()
+        || s.chars().count() > 32
+        || s.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -138,6 +159,7 @@ fn parse_catalog_with(json: &str, custom_catalog: Option<&str>) -> Result<Vec<Ca
             sha256: e.sha256.to_ascii_lowercase(),
             count: e.count,
             preview: e.preview.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            published_at: parse_published_at(e.published_at.as_deref()),
         });
     }
     Ok(out)
@@ -880,5 +902,32 @@ mod tests {
         assert_eq!(std::fs::read(base.join("catalog-foo/icons/folder.svg")).unwrap(), b"new".to_vec());
         assert_eq!(std::fs::read(unowned.join("keep.txt")).unwrap(), b"keep".to_vec());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_published_at_and_rejects_invalid_values() {
+        let sha = sha256_hex(b"pack");
+        let base = "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/icons/packs/";
+        let too_long = "2026-01-01T00:00:00.000000000Z-extra";
+        assert!(too_long.len() > 32);
+        let raw = format!(
+            r##"{{
+              "packs": [
+                {{"id":"valid","name":"Valid","url":"{base}valid.zip","sha256":"{sha}","published_at":"  2026-12-26T10:00:00Z  "}},
+                {{"id":"missing","name":"Missing","url":"{base}missing.zip","sha256":"{sha}"}},
+                {{"id":"long","name":"Long","url":"{base}long.zip","sha256":"{sha}","published_at":"{too_long}"}},
+                {{"id":"control","name":"Control","url":"{base}control.zip","sha256":"{sha}","published_at":"2026-12-26\n10:00:00Z"}},
+                {{"id":"blank","name":"Blank","url":"{base}blank.zip","sha256":"{sha}","published_at":"   "}}
+              ]
+            }}"##
+        );
+        let list = parse_catalog_with(&raw, None).unwrap();
+        assert_eq!(list.len(), 5);
+        let by_id = |id: &str| list.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(by_id("valid").published_at.as_deref(), Some("2026-12-26T10:00:00Z"));
+        assert_eq!(by_id("missing").published_at, None);
+        assert_eq!(by_id("long").published_at, None);
+        assert_eq!(by_id("control").published_at, None);
+        assert_eq!(by_id("blank").published_at, None);
     }
 }

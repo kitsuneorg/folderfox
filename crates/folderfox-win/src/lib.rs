@@ -64,6 +64,8 @@ pub mod vault;
 pub mod vfiles;
 pub mod vss;
 #[cfg(windows)]
+pub mod wallpaper;
+#[cfg(windows)]
 pub mod wide;
 #[cfg(windows)]
 pub mod win_extras;

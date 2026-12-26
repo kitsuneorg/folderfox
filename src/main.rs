@@ -74,6 +74,7 @@ mod index_changes;
 mod instance;
 mod keymap;
 mod lang_store;
+mod likes_store;
 #[cfg(target_os = "linux")]
 mod linux_ext;
 mod linux_vault;
@@ -131,6 +132,7 @@ mod ui_stall;
 mod updater;
 mod updater_ui;
 mod util;
+mod wallpaper;
 #[cfg(windows)]
 mod winutil;
 mod shellmenu;
@@ -360,6 +362,7 @@ fn main() {
                     index::release_memory();
                     icons::IconCache::global(cx).update(cx, |c, cx| c.clear_cache(cx));
                     preview::ThumbCache::global(cx).update(cx, |c, cx| c.clear_all(cx));
+                    glass::release_gpu_memory(cx);
                     #[cfg(windows)]
                     folderfox_win::memory::trim_working_set();
                     #[cfg(target_os = "linux")]

@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::keymap;
+use crate::likes_store::{CatalogSort, LikeKind};
 
 #[path = "settings_schema.rs"]
 mod schema;
@@ -125,6 +126,7 @@ fn surface_from_glass(g: &crate::glass::Glass, dark: bool) -> crate::design::sty
     if g.on {
         surface.mode = match g.effective_preset() {
             "mica" => SurfaceMode::Mica,
+            "wallpaper" => SurfaceMode::Wallpaper,
             "chrome" | "aluminium" => SurfaceMode::Solid,
             _ => SurfaceMode::Blur,
         };
@@ -1100,6 +1102,10 @@ pub struct SettingsView {
     icon_catalog_error: Option<SharedString>,
     icon_catalog: Vec<crate::icon_store::CatalogIconPack>,
     icon_installing: Option<String>,
+    theme_sort: crate::likes_store::CatalogSort,
+    icon_sort: crate::likes_store::CatalogSort,
+    accent_extracting: bool,
+    accent_note: Option<SharedString>,
     lang_catalog_open: bool,
     lang_catalog_loading: bool,
     lang_catalog_error: Option<SharedString>,
@@ -1395,6 +1401,10 @@ impl SettingsView {
             icon_catalog_error: None,
             icon_catalog: Vec::new(),
             icon_installing: None,
+            theme_sort: CatalogSort::default(),
+            icon_sort: CatalogSort::default(),
+            accent_extracting: false,
+            accent_note: None,
             lang_catalog_open: false,
             lang_catalog_loading: false,
             lang_catalog_error: None,
@@ -1926,6 +1936,243 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Fetches aggregate likes and the local liked-ID set off the UI thread.
+    /// Fetches remote like counts AND loads local liked IDs independently into
+    /// the process-wide `LikesState` global so heart buttons unlock as soon as
+    /// the fast local file finishes, and slow GET responses never clobber newer
+    /// confirmed POST results. Network errors are silent for offline use.
+    fn refresh_likes(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<crate::likes_store::LikesState>() {
+            cx.set_global(crate::likes_store::LikesState::default());
+        }
+        let (need_local, remote_start_gen) = cx.update_global::<
+            crate::likes_store::LikesState,
+            (bool, Option<u64>),
+        >(|state, _| {
+            let need_local = if !state.local_loaded && !state.local_loading {
+                state.local_loading = true;
+                true
+            } else {
+                false
+            };
+            let remote_gen = if !state.remote_loading {
+                state.remote_loading = true;
+                Some(state.mutation_gen)
+            } else {
+                None
+            };
+            (need_local, remote_gen)
+        });
+        if need_local {
+            cx.spawn(async move |_, cx| {
+                let local = cx
+                    .background_spawn(async { crate::likes_store::load_local_likes() })
+                    .await;
+                let _ = cx.update(|cx| {
+                    cx.update_global::<crate::likes_store::LikesState, _>(|state, _| {
+                        state.local_loading = false;
+                        if !state.local_loaded {
+                            state.local = local;
+                            state.local_loaded = true;
+                        }
+                    });
+                    cx.refresh_windows();
+                });
+            })
+            .detach();
+        }
+        if let Some(start_gen) = remote_start_gen {
+            cx.spawn(async move |_, cx| {
+                let remote = cx
+                    .background_spawn(async { crate::likes_store::fetch_likes() })
+                    .await;
+                let _ = cx.update(|cx| {
+                    cx.update_global::<crate::likes_store::LikesState, _>(|state, _| {
+                        match remote {
+                            Ok(counts) => state.apply_remote_snapshot(counts, start_gen),
+                            Err(_) => {
+                                state.remote_loading = false;
+                            }
+                        }
+                    });
+                    cx.refresh_windows();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Sends one like/unlike request off the UI thread using the shared
+    /// `LikesState` global lock so two windows can never send duplicate `+1`.
+    fn toggle_like(&mut self, kind: LikeKind, id: String, cx: &mut Context<Self>) {
+        if !cx.has_global::<crate::likes_store::LikesState>() {
+            return;
+        }
+        let key = (kind, id.clone());
+        let like = cx.update_global::<crate::likes_store::LikesState, Option<bool>>(|state, _| {
+            if !state.local_loaded || state.busy.contains(&key) {
+                return None;
+            }
+            let was_liked = state.local.contains(kind, &id);
+            state.busy.insert(key.clone());
+            Some(!was_liked)
+        });
+        let Some(like) = like else {
+            return;
+        };
+        cx.refresh_windows();
+        cx.spawn(async move |this, cx| {
+            let remote_id = id.clone();
+            let res = cx
+                .background_spawn(async move {
+                    let count = crate::likes_store::toggle_like_remote(kind, &remote_id, like)?;
+                    let save_res = crate::likes_store::update_local_like(kind, &remote_id, like);
+                    Ok::<(u64, Result<crate::likes_store::LocalLikes, String>), String>((
+                        count, save_res,
+                    ))
+                })
+                .await;
+            let _ = cx.update(|cx| {
+                let mut note_err: Option<String> = None;
+                cx.update_global::<crate::likes_store::LikesState, _>(|state, _| {
+                    state.busy.remove(&key);
+                    match res {
+                        Ok((count, save_res)) => {
+                            // Always keep confirmed state in shared process memory even if
+                            // persisting `catalog-likes.json` fails.
+                            state.record_confirmed(kind, &id, like, count);
+                            match save_res {
+                                Ok(disk_local) => state.merge_disk_local(disk_local),
+                                Err(e) => note_err = Some(e),
+                            }
+                        }
+                        Err(e) => note_err = Some(e),
+                    }
+                });
+                if let Some(e) = note_err {
+                    let msg: SharedString = crate::i18n::say(&e).into();
+                    let _ = this.update(cx, |this, cx| {
+                        match kind {
+                            LikeKind::Theme => this.theme_catalog_error = Some(msg),
+                            LikeKind::Icon => this.icon_catalog_error = Some(msg),
+                        }
+                        cx.notify();
+                    });
+                }
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+
+    fn like_button(&self, kind: LikeKind, id: &str, cx: &mut Context<Self>) -> Button {
+        let (local_loaded, liked, busy, count) = cx
+            .try_global::<crate::likes_store::LikesState>()
+            .map_or((false, false, false, 0), |s| {
+                (
+                    s.local_loaded,
+                    s.local.contains(kind, id),
+                    s.busy.contains(&(kind, id.to_string())),
+                    if s.remote_loaded || s.confirmed_at.contains_key(&(kind, id.to_string())) {
+                        s.counts.get(kind, id)
+                    } else {
+                        0
+                    },
+                )
+            });
+        let color = if liked {
+            cx.theme().danger
+        } else {
+            cx.theme().muted_foreground
+        };
+        let tip = if liked { tr("Убрать лайк") } else { tr("Нравится") };
+        let id_owned = id.to_string();
+        let mut button = Button::new(ElementId::Name(format!("like-{}-{id}", kind.as_str()).into()))
+            .xsmall()
+            .ghost()
+            .icon(Lucide::Heart)
+            .disabled(!local_loaded || busy)
+            .text_color(color)
+            .named_tooltip(tip)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_like(kind, id_owned.clone(), cx);
+            }));
+        if count > 0 {
+            button = button.label(count.to_string());
+        }
+        button
+    }
+
+    fn catalog_sort_row(theme_catalog: bool, current: CatalogSort, cx: &mut Context<Self>) -> Div {
+        let mut row = h_flex().gap_1().items_center();
+        for (i, (sort, label)) in [
+            (CatalogSort::Popular, tr("Популярные")),
+            (CatalogSort::Newest, tr("Новые")),
+            (CatalogSort::Name, tr("По имени")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = if theme_catalog { "theme-sort" } else { "icon-sort" };
+            row = row.child(
+                Button::new((id, i))
+                    .xsmall()
+                    .ghost()
+                    .label(label)
+                    .selected(current == sort)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if theme_catalog {
+                            this.theme_sort = sort;
+                        } else {
+                            this.icon_sort = sort;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        row
+    }
+
+    fn extract_accent_from_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accent_extracting {
+            return;
+        }
+        let current = cx.try_global::<Appearance>().cloned().unwrap_or_default();
+        let custom_path = current.glass.wallpaper_path.as_deref().map(std::path::PathBuf::from);
+        let dark = cx.theme().mode.is_dark();
+        self.accent_extracting = true;
+        self.accent_note = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    crate::wallpaper::extract_accent_from_wallpaper(custom_path.as_deref(), dark)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.accent_extracting = false;
+                match res {
+                    Ok(rgb) => {
+                        let hex = format!("{rgb:06x}");
+                        let mut next = cx.try_global::<Appearance>().cloned().unwrap_or_default();
+                        next.accent = Some(hex);
+                        this.pickers.clear();
+                        this.accent_note = None;
+                        apply_appearance(next, Some(window), cx);
+                    }
+                    Err(e) => {
+                        this.accent_note = Some(
+                            trf("Не удалось подобрать акцент: {}", &[&crate::i18n::say(&e)])
+                                .into(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn refresh_theme_catalog(&mut self, cx: &mut Context<Self>) {
         if self.theme_catalog_loading {
             return;
@@ -1937,6 +2184,9 @@ impl SettingsView {
         }
         self.theme_catalog_loading = true;
         self.theme_catalog_error = None;
+        if crate::theme_store::is_official_catalog() {
+            self.refresh_likes(cx);
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx.background_spawn(async { crate::theme_store::fetch_catalog() }).await;
@@ -1988,6 +2238,9 @@ impl SettingsView {
         let load_cache = self.icon_catalog.is_empty();
         self.icon_catalog_loading = true;
         self.icon_catalog_error = None;
+        if crate::icon_store::is_official_catalog() {
+            self.refresh_likes(cx);
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             if load_cache {
@@ -2184,7 +2437,7 @@ impl SettingsView {
             .into_iter()
             .flat_map(|d| crate::themes::user_themes(d).into_iter().map(move |t| (t.name, d)))
             .collect();
-        let catalog_items: Vec<crate::theme_store::CatalogTheme> = self
+        let mut catalog_items: Vec<crate::theme_store::CatalogTheme> = self
             .theme_catalog
             .iter()
             .filter(|t| {
@@ -2194,6 +2447,26 @@ impl SettingsView {
             })
             .cloned()
             .collect();
+        let official = crate::theme_store::is_official_catalog();
+        let sort = self.theme_sort;
+        let (likes_ready, like_counts) = cx
+            .try_global::<crate::likes_store::LikesState>()
+            .map_or((false, crate::likes_store::LikeCounts::default()), |s| {
+                (s.remote_loaded || !s.confirmed_at.is_empty(), s.counts.clone())
+            });
+        catalog_items.sort_by(|a, b| {
+            let a_likes = if official && likes_ready { like_counts.get(LikeKind::Theme, &a.id) } else { 0 };
+            let b_likes = if official && likes_ready { like_counts.get(LikeKind::Theme, &b.id) } else { 0 };
+            crate::likes_store::compare_catalog_items(
+                sort,
+                a_likes,
+                b_likes,
+                a.published_at.as_deref(),
+                b.published_at.as_deref(),
+                &a.name,
+                &b.name,
+            )
+        });
         let installing = self.theme_installing.clone();
 
         v_flex()
@@ -2353,6 +2626,7 @@ impl SettingsView {
                                 .items_center()
                                 .gap_2()
                                 .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).child(tr("Каталог тем сообщества")))
+                                .child(Self::catalog_sort_row(true, self.theme_sort, cx))
                                 .child(
                                     Button::new("theme-catalog-refresh")
                                         .ghost()
@@ -2405,21 +2679,29 @@ impl SettingsView {
                                                 )
                                                 .child(div().text_xs().text_color(muted).truncate().child(item.author.clone()))
                                                 .child(
-                                                    Button::new(btn_id)
-                                                        .xsmall()
-                                                        .when(!is_installed, |b| b.primary())
-                                                        .when(is_installed, |b| b.ghost())
-                                                        .disabled(busy)
-                                                        .label(if busy {
-                                                            tr("Установка…")
-                                                        } else if is_installed {
-                                                            tr("Переустановить")
-                                                        } else {
-                                                            tr("Установить")
-                                                        })
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.install_catalog_theme(item_clone.clone(), window, cx);
-                                                        })),
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new(btn_id)
+                                                                .xsmall()
+                                                                .when(!is_installed, |b| b.primary())
+                                                                .when(is_installed, |b| b.ghost())
+                                                                .disabled(busy)
+                                                                .label(if busy {
+                                                                    tr("Установка…")
+                                                                } else if is_installed {
+                                                                    tr("Переустановить")
+                                                                } else {
+                                                                    tr("Установить")
+                                                                })
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    this.install_catalog_theme(item_clone.clone(), window, cx);
+                                                                })),
+                                                        )
+                                                        .when(official, |row| {
+                                                            row.child(self.like_button(LikeKind::Theme, &item.id, cx))
+                                                        }),
                                                 ),
                                         ),
                                 );
@@ -2445,6 +2727,27 @@ impl SettingsView {
         let loading = self.icon_catalog_loading;
         let err = self.icon_catalog_error.clone();
         let installing = self.icon_installing.clone();
+        let official = crate::icon_store::is_official_catalog();
+        let sort = self.icon_sort;
+        let (likes_ready, like_counts) = cx
+            .try_global::<crate::likes_store::LikesState>()
+            .map_or((false, crate::likes_store::LikeCounts::default()), |s| {
+                (s.remote_loaded || !s.confirmed_at.is_empty(), s.counts.clone())
+            });
+        let mut items = self.icon_catalog.clone();
+        items.sort_by(|a, b| {
+            let a_likes = if official && likes_ready { like_counts.get(LikeKind::Icon, &a.id) } else { 0 };
+            let b_likes = if official && likes_ready { like_counts.get(LikeKind::Icon, &b.id) } else { 0 };
+            crate::likes_store::compare_catalog_items(
+                sort,
+                a_likes,
+                b_likes,
+                a.published_at.as_deref(),
+                b.published_at.as_deref(),
+                &a.name,
+                &b.name,
+            )
+        });
         let mut panel = v_flex()
             .gap_2()
             .p_3()
@@ -2463,6 +2766,7 @@ impl SettingsView {
                             .text_color(fg)
                             .child(tr("Каталог иконок сообщества")),
                     )
+                    .child(Self::catalog_sort_row(false, self.icon_sort, cx))
                     .child(
                         Button::new("icon-catalog-refresh")
                             .ghost()
@@ -2476,12 +2780,12 @@ impl SettingsView {
             .when_some(err, |box_d, e| {
                 box_d.child(div().text_xs().text_color(danger).child(e))
             })
-            .when(self.icon_catalog.is_empty() && !loading && self.icon_catalog_error.is_none(), |box_d| {
+            .when(items.is_empty() && !loading && self.icon_catalog_error.is_none(), |box_d| {
                 box_d.child(div().text_xs().text_color(muted).child(tr("Наборов иконок не найдено")))
             });
-        if !self.icon_catalog.is_empty() {
+        if !items.is_empty() {
             let mut list = v_flex().gap_1();
-            for item in self.icon_catalog.clone() {
+            for item in items {
                 let folder = format!("catalog-{}", item.id);
                 let is_installed = self.icon_packs.iter().any(|p| p == &folder);
                 let busy = installing.as_deref() == Some(item.id.as_str());
@@ -2514,6 +2818,9 @@ impl SettingsView {
                             )
                             .child(div().text_xs().text_color(muted).truncate().child(item.author.clone())),
                     )
+                    .when(official, |row| {
+                        row.child(self.like_button(LikeKind::Icon, &item.id, cx))
+                    })
                     .child(
                         Button::new(ElementId::Name(format!("icon-cat-install-{}", item.id).into()))
                             .xsmall()
@@ -3123,10 +3430,22 @@ impl SettingsView {
             );
         }
         let accent_state = self.picker("accent", primary, window, cx);
+        let accent_extracting = self.accent_extracting;
         accents = accents
             .child(div().w(crate::ui::s(8.)))
             .child(ColorPicker::new(&accent_state))
-            .child(div().text_xs().text_color(muted).child(tr("любой цвет")));
+            .child(div().text_xs().text_color(muted).child(tr("любой цвет")))
+            .child(
+                Button::new("accent-from-wallpaper")
+                    .small()
+                    .ghost()
+                    .icon(Lucide::Image)
+                    .disabled(accent_extracting)
+                    .label(tr("Акцент из обоев"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.extract_accent_from_wallpaper(window, cx);
+                    })),
+            );
 
         let resolved_radius = crate::design::resolve::ResolvedDesign::from_appearance(&current, dark).radius;
         let has_radius_override = current.radius.is_some()
@@ -3404,6 +3723,9 @@ impl SettingsView {
                     })
                     .child(div().text_xs().text_color(muted).child(tr("Акцентный цвет")))
                     .child(accents)
+                    .when_some(self.accent_note.clone(), |d, note| {
+                        d.child(div().text_xs().text_color(muted).child(note))
+                    })
                     .child(div().text_xs().text_color(muted).child(tr("Скругление углов")))
                     .child(radii),
                 cx,
@@ -3734,8 +4056,8 @@ impl SettingsView {
             }
         }
         let theme = cx.theme();
-        let (muted, border, primary, warning) =
-            (theme.muted_foreground, theme.border, theme.primary, theme.warning);
+        let (muted, border, primary, warning, danger) =
+            (theme.muted_foreground, theme.border, theme.primary, theme.warning, theme.danger);
         let dark = theme.mode.is_dark();
         let g = current.glass.clone();
         let effective_surface = current.effective_design(dark).surface;
@@ -3851,6 +4173,99 @@ impl SettingsView {
             )
             .into_any_element()
         };
+
+        let wallpaper_active = g.effective_preset() == "wallpaper"
+            || effective_surface
+                .as_ref()
+                .is_some_and(|s| s.mode == crate::design::style::SurfaceMode::Wallpaper);
+        let wallpaper = wallpaper_active.then(|| {
+            let blur_value = (g.wallpaper_blur as f32 / 48.0).clamp(0.0, 1.0);
+            let set_blur = Rc::new(move |a: &mut Appearance, v: f32| {
+                a.glass.wallpaper_blur = (v * 48.0).round().clamp(0.0, 48.0) as u32;
+            });
+            let sat_value = (g.wallpaper_saturation / 2.5).clamp(0.0, 1.0);
+            let set_sat = Rc::new(move |a: &mut Appearance, v: f32| {
+                a.glass.wallpaper_saturation = (v * 2.5).clamp(0.0, 2.5);
+            });
+            let mut section = v_flex()
+                .gap_2()
+                .child(div().text_xs().text_color(muted).child(tr(
+                    "Экспериментально: размытые обои рабочего стола.",
+                )))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .items_center()
+                        .child(label("Размытие обоев"))
+                        .child(slider("wallpaper-blur", blur_value, set_blur, cx))
+                        .child(div().text_sm().child(format!("{} px", g.wallpaper_blur))),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .items_center()
+                        .child(label("Насыщенность обоев"))
+                        .child(slider("wallpaper-saturation", sat_value, set_sat, cx))
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("{}%", (g.wallpaper_saturation * 100.).round())),
+                        ),
+                );
+            let mut picker_row = h_flex().flex_wrap().gap_2().items_center().child(
+                Button::new("wallpaper-pick")
+                    .small()
+                    .label(tr("Выбрать картинку…"))
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some(tr("Выбрать").into()),
+                        });
+                        cx.spawn_in(window, async move |this, cx| {
+                            let Ok(Ok(Some(paths))) = rx.await else { return };
+                            let Some(path) = paths.into_iter().next() else { return };
+                            let path = path.to_string_lossy().into_owned();
+                            let _ = this.update_in(cx, |_, window, cx| {
+                                let mut next =
+                                    cx.try_global::<Appearance>().cloned().unwrap_or_default();
+                                next.glass.wallpaper_path = Some(path);
+                                apply_appearance(next, Some(window), cx);
+                            });
+                        })
+                        .detach();
+                    })),
+            );
+            if g.wallpaper_path.is_some() {
+                let reset = {
+                    let mut next = current.clone();
+                    next.glass.wallpaper_path = None;
+                    next
+                };
+                picker_row = picker_row.child(
+                    Button::new("wallpaper-system")
+                        .small()
+                        .ghost()
+                        .label(tr("Системные обои"))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            apply_appearance(reset.clone(), Some(window), cx)
+                        })),
+                );
+            }
+            section = section.child(picker_row);
+            let loading = crate::wallpaper::is_loading(cx);
+            let err = crate::wallpaper::current_error(cx);
+            section
+                .when(loading, |d| {
+                    d.child(div().text_xs().text_color(muted).child(tr("Загрузка обоев…")))
+                })
+                .when_some(err, |d, e| {
+                    d.child(div().text_xs().text_color(danger).child(crate::i18n::say(&e)))
+                })
+        });
 
         let opacity = (!glass::is_metal(g.effective_preset())).then(|| {
             let (real, wanted, warning_ratio) = glass::look(cx).map_or((1., 1., None), |l| {
@@ -4028,6 +4443,7 @@ impl SettingsView {
             .gap_3()
             .child(switch)
             .child(samples)
+            .children(wallpaper)
             .children(opacity)
             .child(policy_section)
             .child(rim_row)

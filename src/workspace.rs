@@ -6440,6 +6440,7 @@ fn open_window_tabs(tabs: Vec<TabSpec>, cx: &mut App) {
 fn open_workspace(tabs: Option<Vec<TabSpec>>, cx: &mut App) {
     use std::sync::atomic::Ordering::Relaxed;
     crate::cancel_quit_wait();
+    crate::glass::ensure_gpu_ready(cx);
     let options = window_options(cx);
     OPENING.fetch_add(1, Relaxed);
     let opened = gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Workspace::build(tabs, window, cx)));

@@ -2990,3 +2990,30 @@ JSON темы должен быть объектом	Theme-JSON muss ein Objekt 
 неизвестное поле states "{}"	Unbekanntes states-Feld "{}"
 неизвестное поле темы "{}"	Unbekanntes Theme-Feld "{}"
 неподдерживаемая версия design_version	Nicht unterstützte design_version
+Обои (эксп.)	Hintergrundbild (exp.)
+не удалось найти обои рабочего стола	Desktop-Hintergrundbild nicht gefunden
+не удалось декодировать обои: {}	Hintergrundbild konnte nicht dekodiert werden: {}
+файл обоев пуст	Hintergrundbilddatei ist leer
+не удалось открыть файл обоев	Hintergrundbilddatei konnte nicht geöffnet werden
+файл обоев не найден	Hintergrundbilddatei nicht gefunden
+файл обоев недоступен: облачный плейсхолдер	Hintergrundbilddatei nicht verfügbar: Cloud-Platzhalter
+не удалось определить акцент из обоев	Akzentfarbe konnte nicht aus dem Hintergrundbild ermittelt werden
+Недопустимый URL сервера лайков	Ungültige URL des Likes-Servers
+некорректный JSON ответа с лайками: {}	Ungültiges JSON in der Likes-Antwort: {}
+некорректный формат ответа с лайками	Ungültiges Format der Likes-Antwort
+недопустимый идентификатор лайка	Ungültige Like-ID
+Слишком много запросов, попробуйте позже	Zu viele Anfragen, bitte später erneut versuchen
+некорректный ответ сервера	Ungültige Serverantwort
+Нравится	Gefällt mir
+Убрать лайк	Like entfernen
+Популярные	Beliebt
+Новые	Neueste
+По имени	Name
+Не удалось подобрать акцент: {}	Akzent konnte nicht ermittelt werden: {}
+Акцент из обоев	Akzent vom Hintergrundbild
+Экспериментально: размытые обои рабочего стола.	Experimentell: weichgezeichnetes Desktop-Hintergrundbild.
+Размытие обоев	Hintergrund-Unschärfe
+Насыщенность обоев	Hintergrund-Sättigung
+Выбрать картинку…	Bild auswählen…
+Системные обои	System-Hintergrundbild
+Загрузка обоев…	Hintergrundbild wird geladen…

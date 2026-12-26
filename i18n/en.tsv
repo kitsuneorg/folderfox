@@ -2990,3 +2990,30 @@ JSON темы должен быть объектом	theme json must be an objec
 неизвестное поле states "{}"	unknown states field "{}"
 неизвестное поле темы "{}"	unknown theme field "{}"
 неподдерживаемая версия design_version	unsupported design_version
+Обои (эксп.)	Wallpaper (exp.)
+не удалось найти обои рабочего стола	could not find desktop wallpaper
+не удалось декодировать обои: {}	could not decode wallpaper: {}
+файл обоев пуст	wallpaper file is empty
+не удалось открыть файл обоев	could not open wallpaper file
+файл обоев не найден	wallpaper file not found
+файл обоев недоступен: облачный плейсхолдер	wallpaper file is unavailable: cloud placeholder
+не удалось определить акцент из обоев	could not extract an accent color from the wallpaper
+Недопустимый URL сервера лайков	Invalid likes server URL
+некорректный JSON ответа с лайками: {}	invalid likes response JSON: {}
+некорректный формат ответа с лайками	invalid likes response format
+недопустимый идентификатор лайка	invalid like item ID
+Слишком много запросов, попробуйте позже	Too many requests, please try again later
+некорректный ответ сервера	invalid server response
+Нравится	Like
+Убрать лайк	Remove like
+Популярные	Popular
+Новые	Newest
+По имени	Name
+Не удалось подобрать акцент: {}	Could not pick accent: {}
+Акцент из обоев	Accent from wallpaper
+Экспериментально: размытые обои рабочего стола.	Experimental: blurred desktop wallpaper backdrop.
+Размытие обоев	Wallpaper blur
+Насыщенность обоев	Wallpaper saturation
+Выбрать картинку…	Choose image…
+Системные обои	System wallpaper
+Загрузка обоев…	Loading wallpaper…

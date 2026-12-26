@@ -36,6 +36,24 @@ pub struct Glass {
     pub tint_bottom: Option<String>,
     /// Strength of the 1px lit top rim highlight, 0..1.
     pub rim: f32,
+    /// Custom wallpaper image for the experimental Wallpaper Glass preset
+    /// (local-only path; shared theme export must omit it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_path: Option<String>,
+    /// Blur radius applied to the wallpaper, 0..=48.
+    #[serde(default = "default_wallpaper_blur")]
+    pub wallpaper_blur: u32,
+    /// Saturation boost applied to the wallpaper, 0..=2.5.
+    #[serde(default = "default_wallpaper_saturation")]
+    pub wallpaper_saturation: f32,
+}
+
+fn default_wallpaper_blur() -> u32 {
+    18
+}
+
+fn default_wallpaper_saturation() -> f32 {
+    1.35
 }
 
 impl Default for Glass {
@@ -51,6 +69,9 @@ impl Default for Glass {
             contrast_policy: crate::design::style::ContrastPolicy::Warn,
             tint_bottom: None,
             rim: 0.0,
+            wallpaper_path: None,
+            wallpaper_blur: default_wallpaper_blur(),
+            wallpaper_saturation: default_wallpaper_saturation(),
         }
     }
 }
@@ -113,13 +134,16 @@ struct Material {
     behind: WindowBackgroundAppearance,
     sheens: Vec<Sheen>,
     brushed: bool,
+    /// Blurred wallpaper image is painted under the tint overlay.
+    use_wallpaper: bool,
 }
 
 /// (key, name); "mica" only where Windows has it.
-pub const PRESETS: [(&str, &str); 3] = [
+pub const PRESETS: [(&str, &str); 4] = [
     ("frosted", "Системное размытие"),
     ("clear", "Прозрачное стекло"),
     ("mica", "Mica"),
+    ("wallpaper", "Обои (эксп.)"),
 ];
 
 /// The presets this system can show.
@@ -153,7 +177,15 @@ fn material(g: &Glass, dark: bool) -> Material {
     // Shine is white on dark glass and stronger on light glass, where white
     // hardly shows.
     let lit = |a: f32| if dark { a } else { (a * 3.).min(0.9) };
-    let plain = |tint, weight, opacity, behind| Material { tint, weight, opacity, behind, sheens: Vec::new(), brushed: false };
+    let plain = |tint, weight, opacity, behind| Material {
+        tint,
+        weight,
+        opacity,
+        behind,
+        sheens: Vec::new(),
+        brushed: false,
+        use_wallpaper: false,
+    };
     match g.effective_preset() {
         "clear" => plain(WHITE, 0., 0.55, Transparent),
         "liquid" => Material {
@@ -213,6 +245,10 @@ fn material(g: &Glass, dark: bool) -> Material {
             0.55,
             if mica_available() { MicaBackdrop } else { Blurred },
         ),
+        "wallpaper" => Material {
+            use_wallpaper: true,
+            ..plain(WHITE, 0., 0.72, Opaque)
+        },
         "custom" => {
             let shine = g.shine.clamp(0., 1.);
             Material {
@@ -238,6 +274,8 @@ pub struct Look {
     /// Final opacity: raised only under `ContrastPolicy::Protect`.
     pub opacity: f32,
     pub solid_files: bool,
+    /// The blurred wallpaper image is painted under the tint overlay.
+    pub use_wallpaper: bool,
     pub contrast_policy: crate::design::style::ContrastPolicy,
     /// Worst-case contrast ratio of the main text over white and black desktops.
     pub min_contrast: f32,
@@ -406,12 +444,14 @@ fn resolve_with(
                     behind: WindowBackgroundAppearance::Opaque,
                     sheens: Vec::new(),
                     brushed: false,
+                    use_wallpaper: false,
                 };
             }
             SurfaceMode::Blur => {
                 if !(g.on && g.effective_preset() == "clear") {
                     m.behind = WindowBackgroundAppearance::Blurred;
                 }
+                m.use_wallpaper = false;
                 if let Some(top) = top {
                     m.tint = top;
                     m.weight = 0.25;
@@ -423,20 +463,35 @@ fn resolve_with(
                 } else {
                     WindowBackgroundAppearance::Blurred
                 };
+                m.use_wallpaper = false;
                 if let Some(top) = top {
                     m.tint = top;
                     m.weight = 0.25;
                 }
             }
             SurfaceMode::Wallpaper => {
-                // Wave 3 adds the real wallpaper-glass engine; use blur meanwhile.
-                m.behind = WindowBackgroundAppearance::Blurred;
+                // Wallpaper glass paints the blurred wallpaper over an opaque window;
+                // only the tint overlay's opacity (0..=1) comes from the surface.
+                m.behind = WindowBackgroundAppearance::Opaque;
+                m.opacity = 0.72;
+                m.use_wallpaper = true;
                 if let Some(top) = top {
                     m.tint = top;
                     m.weight = 0.25;
                 }
             }
         }
+    }
+
+    // The experimental wallpaper preset triggers the same engine unless an
+    // explicit Solid surface replaced the material.
+    if g.on
+        && g.effective_preset() == "wallpaper"
+        && !matches!(surface.map(|s| s.mode), Some(SurfaceMode::Solid))
+    {
+        m.behind = WindowBackgroundAppearance::Opaque;
+        m.opacity = 0.72;
+        m.use_wallpaper = true;
     }
 
     if policy == ContrastPolicy::HighContrast {
@@ -447,13 +502,15 @@ fn resolve_with(
         m.opacity = 1.0;
         m.sheens.clear();
         m.brushed = false;
+        m.use_wallpaper = false;
         opacity_pref = Some(1.0);
         raw_bottom = None;
         rim = 0.0;
     }
 
-    let opaque = m.behind == WindowBackgroundAppearance::Opaque;
-    let wanted = if opaque {
+    let use_wallpaper = m.use_wallpaper;
+    let opaque_solid = m.behind == WindowBackgroundAppearance::Opaque && !use_wallpaper;
+    let wanted = if opaque_solid {
         1.
     } else {
         opacity_pref.unwrap_or(m.opacity).clamp(0., 1.)
@@ -521,6 +578,7 @@ fn resolve_with(
         requested_opacity: wanted,
         opacity,
         solid_files,
+        use_wallpaper,
         contrast_policy: policy,
         min_contrast,
         contrast_warning,
@@ -585,7 +643,60 @@ pub fn apply_surface(
         (t.secondary_active, t.button_active, t.button_secondary_active) = (chosen, chosen, chosen);
         (t.accent, t.list_hover, t.sidebar_accent) = (fg.opacity(0.11), fg.opacity(ROW_HOVER), fg.opacity(0.11));
     }
+    if let Some(look) = &look {
+        if look.use_wallpaper {
+            let custom = g
+                .wallpaper_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from);
+            crate::wallpaper::ensure_loaded(
+                custom,
+                look.dark,
+                g.wallpaper_blur,
+                g.wallpaper_saturation,
+                cx,
+            );
+        } else {
+            crate::wallpaper::release_gpu_memory(cx);
+        }
+    } else {
+        crate::wallpaper::release_gpu_memory(cx);
+    }
     cx.set_global(Current { look, base, samples: OnceCell::new() });
+}
+
+/// Frees the wallpaper GPU texture (e.g. when hiding to the tray).
+pub fn release_gpu_memory(cx: &mut App) {
+    crate::wallpaper::release_gpu_memory(cx);
+}
+
+/// Restores the wallpaper GPU texture if Wallpaper Glass is active and its
+/// texture was released (e.g. when reopening a window from the system tray).
+pub fn ensure_gpu_ready(cx: &mut App) {
+    let Some(active) = look(cx) else { return };
+    if !active.use_wallpaper {
+        return;
+    }
+    let dark = active.dark;
+    let Some(appearance) = cx.try_global::<crate::settings::Appearance>().cloned() else {
+        return;
+    };
+    let g = &appearance.glass;
+    let custom = g
+        .wallpaper_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from);
+    crate::wallpaper::ensure_loaded(
+        custom,
+        dark,
+        g.wallpaper_blur,
+        g.wallpaper_saturation,
+        cx,
+    );
 }
 
 /// The theme's base colours without the changes made for the material.
@@ -651,11 +762,28 @@ pub fn layer(window: &Window, cx: &App) -> Option<Div> {
             .rounded_bl(r.bottom_left)
             .rounded_br(r.bottom_right)
     };
-    Some(whole().overflow_hidden().child(picture(look, look.opacity, window.viewport_size(), &whole)))
+    let wallpaper = if look.use_wallpaper {
+        crate::wallpaper::current_image(cx)
+    } else {
+        None
+    };
+    Some(whole().overflow_hidden().child(picture(
+        look,
+        look.opacity,
+        window.viewport_size(),
+        &whole,
+        wallpaper,
+    )))
 }
 
 /// Tint, reflections and a lit upper edge, each the shape of `whole`.
-fn picture(look: &Look, opacity: f32, area: Size<Pixels>, whole: &dyn Fn() -> Div) -> Div {
+fn picture(
+    look: &Look,
+    opacity: f32,
+    area: Size<Pixels>,
+    whole: &dyn Fn() -> Div,
+    wallpaper: Option<Arc<RenderImage>>,
+) -> Div {
     let sheens = look.sheens.iter().map(|s| {
         let part = if s.top == 0. && s.bottom == 1. {
             whole()
@@ -690,8 +818,16 @@ fn picture(look: &Look, opacity: f32, area: Size<Pixels>, whole: &dyn Fn() -> Di
         )),
         None => whole().bg(paint(look.tint, opacity)),
     };
-    whole()
-        .child(base)
+    let root = whole().when_some(wallpaper, |d, image| {
+        d.child(
+            img(ImageSource::Render(image))
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover),
+        )
+    });
+    root.child(base)
         .children(sheens)
         .when(look.brushed, |d| {
             d.child(whole().overflow_hidden().children(strokes(look.dark, area)))
@@ -867,7 +1003,17 @@ pub fn sample(name: &'static str, look: &Look, cx: &App) -> Div {
         .relative()
         .overflow_hidden()
         .child(backdrop)
-        .child(picture(look, look.opacity, size(px(TILE.0 as f32), px(TILE.1 as f32)), &whole))
+        .child(picture(
+            look,
+            look.opacity,
+            size(px(TILE.0 as f32), px(TILE.1 as f32)),
+            &whole,
+            if look.use_wallpaper {
+                crate::wallpaper::current_image(cx)
+            } else {
+                None
+            },
+        ))
         .child(
             div()
                 .relative()
@@ -1037,6 +1183,90 @@ mod tests {
             crate::themes::color(0xe5714a).opacity(0.18),
         );
         assert_eq!(solid_look.opacity, 1.0);
+    }
+
+    #[test]
+    fn wallpaper_preset_and_surface_use_opaque_backdrop_and_honor_opacity() {
+        use crate::design::style::{DesignSurface, SurfaceMode};
+        let (bg, fg, muted) = (hex3(0x111111), hex3(0xE7E7E7), hex3(0xA1A1AA));
+        let selected = crate::themes::color(0xe5714a).opacity(0.18);
+        let g = Glass {
+            on: true,
+            preset: "wallpaper".into(),
+            opacity: Some(0.4),
+            contrast_policy: ContrastPolicy::Warn,
+            ..Default::default()
+        };
+        let look = resolve(&g, bg, fg, muted, true, selected);
+        assert_eq!(look.behind, gpui_kit::WindowBackgroundAppearance::Opaque);
+        assert!(look.use_wallpaper);
+        assert_eq!(look.opacity, 0.4);
+        assert_eq!(look.requested_opacity, 0.4);
+
+        let default_look = resolve(
+            &Glass { opacity: None, ..g.clone() },
+            bg,
+            fg,
+            muted,
+            true,
+            selected,
+        );
+        assert_eq!(default_look.behind, gpui_kit::WindowBackgroundAppearance::Opaque);
+        assert!(default_look.use_wallpaper);
+        assert_eq!(default_look.opacity, 0.72);
+
+        let surface = DesignSurface {
+            mode: SurfaceMode::Wallpaper,
+            opacity: 0.35,
+            tint_top: Some("#102030".into()),
+            tint_bottom: None,
+            rim: 0.0,
+            solid_files: false,
+            contrast_policy: ContrastPolicy::Warn,
+        };
+        let look = super::resolve_with(
+            &Glass { on: false, ..Default::default() },
+            Some(&surface),
+            bg,
+            fg,
+            muted,
+            true,
+            selected,
+        );
+        assert_eq!(look.behind, gpui_kit::WindowBackgroundAppearance::Opaque);
+        assert!(look.use_wallpaper);
+        assert_eq!(look.opacity, 0.35);
+        assert_eq!(look.requested_opacity, 0.35);
+
+        let hc = Glass {
+            contrast_policy: ContrastPolicy::HighContrast,
+            ..g
+        };
+        let look = resolve(&hc, bg, fg, muted, true, selected);
+        assert_eq!(look.behind, gpui_kit::WindowBackgroundAppearance::Opaque);
+        assert!(!look.use_wallpaper);
+        assert_eq!(look.opacity, 1.0);
+        assert_eq!(look.requested_opacity, 1.0);
+        assert_eq!(look.tint, bg);
+
+        let hc_surface = DesignSurface {
+            contrast_policy: ContrastPolicy::HighContrast,
+            ..surface
+        };
+        let look = super::resolve_with(
+            &Glass { on: false, ..Default::default() },
+            Some(&hc_surface),
+            bg,
+            fg,
+            muted,
+            true,
+            selected,
+        );
+        assert_eq!(look.behind, gpui_kit::WindowBackgroundAppearance::Opaque);
+        assert!(!look.use_wallpaper);
+        assert_eq!(look.opacity, 1.0);
+        assert_eq!(look.requested_opacity, 1.0);
+        assert_eq!(look.tint, bg);
     }
 
     #[test]
