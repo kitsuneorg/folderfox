@@ -18,10 +18,13 @@ const MAX_LONG_EDGE: u32 = 1280;
 /// A wallpaper image prepared (decoded, downscaled, blurred, swizzled) for GPU use.
 #[derive(Clone, Debug)]
 pub struct PreparedWallpaper {
+    #[allow(dead_code)]
     pub source_path: PathBuf,
     pub image: Arc<gpui_kit::RenderImage>,
     pub accent: Option<u32>,
+    #[allow(dead_code)]
     pub blur_radius: u32,
+    #[allow(dead_code)]
     pub saturation: f32,
 }
 

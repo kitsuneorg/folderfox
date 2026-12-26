@@ -3232,13 +3232,17 @@ impl SettingsView {
         self.settings_card("Стиль интерфейса", body, cx)
     }
 
-    fn render_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = cx.try_global::<Appearance>().cloned().unwrap_or_default();
+    #[inline(never)]
+    fn render_palette_card(
+        &mut self,
+        current: &Appearance,
+        dark: bool,
+        base: [Hsla; 6],
+        mode_key: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
-        let (muted, border, primary, fg) = (theme.muted_foreground, theme.border, theme.primary, theme.foreground);
-        let dark = theme.mode.is_dark();
-        let base = crate::glass::base_of(cx);
-        let mode_key = if dark { "dark" } else { "light" };
+        let (muted, border, primary) = (theme.muted_foreground, theme.border, theme.primary);
         let mut modes = h_flex().flex_wrap().gap_1();
         for (i, (mode, label)) in [("system", tr("Как в системе")), ("light", tr("Светлая")), ("dark", tr("Тёмная"))]
             .into_iter()
@@ -3254,7 +3258,6 @@ impl SettingsView {
             )));
         }
 
-        // Ready palettes of the mode shown, the theme's own first.
         let own_colors = |a: &Appearance| {
             let mut a = a.clone();
             a.colors.retain(|k, _| !k.starts_with(&format!("{mode_key}.")));
@@ -3311,7 +3314,7 @@ impl SettingsView {
                 let i = idx;
                 idx += 1;
                 let on = current.preset_of(dark) == key.as_deref();
-                let mut next = own_colors(&current);
+                let mut next = own_colors(current);
                 if dark {
                     next.dark_preset = key;
                 } else {
@@ -3366,8 +3369,33 @@ impl SettingsView {
             .gap_2()
             .items_center()
             .child(div().w(crate::ui::s(240.)).child(Input::new(&self.theme_filter)));
+        let theme_files = self.render_theme_files(dark, cx).into_any_element();
 
-        // Own colours over the palette, with a full colour picker each.
+        self.settings_card(
+            "Тема и палитра",
+            v_flex()
+                .gap_3()
+                .child(modes)
+                .child(palette_filter)
+                .child(palettes)
+                .child(theme_files),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_colors_card(
+        &mut self,
+        current: &Appearance,
+        dark: bool,
+        base: [Hsla; 6],
+        mode_key: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border, primary, fg) = (theme.muted_foreground, theme.border, theme.primary, theme.foreground);
         let mut own = v_flex().gap_1();
         for (i, (role, label)) in crate::themes::ROLES.iter().enumerate() {
             let state = self.picker(role, base[i], window, cx);
@@ -3380,7 +3408,8 @@ impl SettingsView {
                     .when(set, |d| d.child(div().text_xs().text_color(muted).child(tr("свой")))),
             );
         }
-        let reset = own_colors(&current);
+        let mut reset = current.clone();
+        reset.colors.retain(|k, _| !k.starts_with(&format!("{mode_key}.")));
         let has_own = reset.colors.len() != current.colors.len();
 
         let mut accents = h_flex().gap_2().flex_wrap().items_center();
@@ -3447,7 +3476,7 @@ impl SettingsView {
                     })),
             );
 
-        let resolved_radius = crate::design::resolve::ResolvedDesign::from_appearance(&current, dark).radius;
+        let resolved_radius = crate::design::resolve::ResolvedDesign::from_appearance(current, dark).radius;
         let has_radius_override = current.radius.is_some()
             || current.design.as_ref().and_then(|d| d.layout.as_ref()).is_some();
         let mut radii = h_flex().flex_wrap().gap_1();
@@ -3489,6 +3518,58 @@ impl SettingsView {
             );
         }
 
+        let ratio = crate::design::tokens::contrast_ratio(
+            crate::themes::rgb_u32(base[2]),
+            crate::themes::rgb_u32(base[0]),
+        );
+        let ok = ratio >= 4.5;
+
+        self.settings_card(
+            "Цвета и скругление",
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(div().text_xs().text_color(muted).child(if dark {
+                            tr("Свои цвета для тёмной темы")
+                        } else {
+                            tr("Свои цвета для светлой темы")
+                        }))
+                        .when(has_own, |d| {
+                            d.child(Button::new("own-reset").xsmall().ghost().label(tr("Сбросить")).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.pickers.clear();
+                                    apply_appearance(reset.clone(), Some(window), cx)
+                                }),
+                            ))
+                        }),
+                )
+                .child(own)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if ok { cx.theme().success } else { cx.theme().warning })
+                        .child(trf(
+                            "Текст на основном фоне: {}:1 ({})",
+                            &[&format!("{ratio:.1}"), &(if ok { "AA" } else { "< AA" })],
+                        )),
+                )
+                .child(div().text_xs().text_color(muted).child(tr("Акцентный цвет")))
+                .child(accents)
+                .when_some(self.accent_note.clone(), |d, note| {
+                    d.child(div().text_xs().text_color(muted).child(note))
+                })
+                .child(div().text_xs().text_color(muted).child(tr("Скругление углов")))
+                .child(radii),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_fonts_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_fonts(window, cx);
         let font_row = |label: &'static str, state: &FontSelect| {
             h_flex()
@@ -3511,7 +3592,13 @@ impl SettingsView {
                 .child(font_row("Моноширинный шрифт", &f.mono)),
             None => v_flex(),
         };
+        self.settings_card("Шрифты", fonts_body, cx).into_any_element()
+    }
 
+    #[inline(never)]
+    fn render_scale_and_icons_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border) = (theme.muted_foreground, theme.border);
         let scale_card = v_flex()
             .gap_3()
             .child(
@@ -3572,7 +3659,6 @@ impl SettingsView {
             self.ensure_pack_preview(&shown, cx);
             let preview = self.render_pack_preview(&shown, cx);
             let mut row = h_flex().gap_1().flex_wrap();
-            // (stored value, label)
             let mut choices: Vec<(String, String)> = vec![("builtin".into(), tr("Встроенные").to_string())];
             if cfg!(all(unix, not(target_os = "macos"))) {
                 choices.push(("system".into(), tr("Системная тема").to_string()));
@@ -3614,136 +3700,95 @@ impl SettingsView {
                         ),
                 );
             }
-            let list = row.child(
-                Button::new("icon-pack-dir")
-                    .small()
-                    .ghost()
-                    .label(tr("Открыть папку пакетов"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let dir = if cfg!(all(unix, not(target_os = "macos"))) {
-                            crate::icon_theme::user_icons_dir()
-                        } else {
-                            crate::icon_theme::icons_dir()
-                        };
-                        this.open_folder(dir, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("icon-pack-rescan")
-                    .small()
-                    .ghost()
-                    .label(tr("Обновить список"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        crate::icon_theme::rescan();
-                        this.icon_packs = crate::icon_theme::list_packs();
-                        crate::icons::IconCache::global(cx).update(cx, |c, cx| {
-                            c.clear_cache(cx);
+            let list = row
+                .child(
+                    Button::new("icon-pack-dir")
+                        .small()
+                        .ghost()
+                        .label(tr("Открыть папку пакетов"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let dir = if cfg!(all(unix, not(target_os = "macos"))) {
+                                crate::icon_theme::user_icons_dir()
+                            } else {
+                                crate::icon_theme::icons_dir()
+                            };
+                            this.open_folder(dir, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("icon-pack-rescan")
+                        .small()
+                        .ghost()
+                        .label(tr("Обновить список"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            crate::icon_theme::rescan();
+                            this.icon_packs = crate::icon_theme::list_packs();
+                            crate::icons::IconCache::global(cx).update(cx, |c, cx| {
+                                c.clear_cache(cx);
+                                cx.notify();
+                            });
                             cx.notify();
-                        });
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("icon-catalog-toggle")
-                    .small()
-                    .icon(Lucide::Globe)
-                    .selected(self.icon_catalog_open)
-                    .label(tr("Каталог иконок"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.icon_catalog_open = !this.icon_catalog_open;
-                        if this.icon_catalog_open && this.icon_catalog.is_empty() {
-                            this.refresh_icon_catalog(cx);
-                        } else {
-                            cx.notify();
-                        }
-                    })),
-            )
-            ;
+                        })),
+                )
+                .child(
+                    Button::new("icon-catalog-toggle")
+                        .small()
+                        .icon(Lucide::Globe)
+                        .selected(self.icon_catalog_open)
+                        .label(tr("Каталог иконок"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.icon_catalog_open = !this.icon_catalog_open;
+                            if this.icon_catalog_open && this.icon_catalog.is_empty() {
+                                this.refresh_icon_catalog(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        })),
+                );
             (list, preview)
         };
         let mut icon_section = v_flex().gap_2().child(icon_packs).child(preview);
         if self.icon_catalog_open {
             icon_section = icon_section.child(self.render_icon_catalog(cx));
         }
-        let icon_packs = icon_section;
 
-        let theme_files = self.render_theme_files(dark, cx).into_any_element();
+        self.settings_card(
+            "Масштаб и набор иконок",
+            v_flex()
+                .gap_3()
+                .child(scale_card)
+                .child(div().h(px(1.)).bg(border))
+                .child(div().text_xs().text_color(muted).child(tr("Набор иконок")))
+                .child(icon_section),
+            cx,
+        )
+        .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = cx.try_global::<Appearance>().cloned().unwrap_or_default();
+        let dark = cx.theme().mode.is_dark();
+        let base = crate::glass::base_of(cx);
+        let mode_key = if dark { "dark" } else { "light" };
+
+        let palette_card = self.render_palette_card(&current, dark, base, mode_key, cx);
+        let colors_card = self.render_colors_card(&current, dark, base, mode_key, window, cx);
         let design_body = self.render_design_studio(&current, dark, cx);
         let glass_body = self.render_glass(&current, window, cx);
+        let fonts_card = self.render_fonts_card(window, cx);
         let motion_body = self.render_motion(cx);
+        let scale_icons_card = self.render_scale_and_icons_card(cx);
 
         v_flex()
             .gap_4()
-            .child(self.settings_card(
-                "Тема и палитра",
-                v_flex()
-                    .gap_3()
-                    .child(modes)
-                    .child(palette_filter)
-                    .child(palettes)
-                    .child(theme_files),
-                cx,
-            ))
-            .child(self.settings_card(
-                "Цвета и скругление",
-                v_flex()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(div().text_xs().text_color(muted).child(if dark {
-                                tr("Свои цвета для тёмной темы")
-                            } else {
-                                tr("Свои цвета для светлой темы")
-                            }))
-                            .when(has_own, |d| {
-                                d.child(Button::new("own-reset").xsmall().ghost().label(tr("Сбросить")).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.pickers.clear();
-                                        apply_appearance(reset.clone(), Some(window), cx)
-                                    }),
-                                ))
-                            }),
-                    )
-                    .child(own)
-                    .child({
-                        let ratio = crate::design::tokens::contrast_ratio(
-                            crate::themes::rgb_u32(base[2]),
-                            crate::themes::rgb_u32(base[0]),
-                        );
-                        let ok = ratio >= 4.5;
-                        div()
-                            .text_xs()
-                            .text_color(if ok { cx.theme().success } else { cx.theme().warning })
-                            .child(trf(
-                                "Текст на основном фоне: {}:1 ({})",
-                                &[&format!("{ratio:.1}"), &(if ok { "AA" } else { "< AA" })],
-                            ))
-                    })
-                    .child(div().text_xs().text_color(muted).child(tr("Акцентный цвет")))
-                    .child(accents)
-                    .when_some(self.accent_note.clone(), |d, note| {
-                        d.child(div().text_xs().text_color(muted).child(note))
-                    })
-                    .child(div().text_xs().text_color(muted).child(tr("Скругление углов")))
-                    .child(radii),
-                cx,
-            ))
+            .child(palette_card)
+            .child(colors_card)
             .child(self.settings_card("Стиль интерфейса", design_body, cx))
             .child(self.settings_card("Стекло и металл", glass_body, cx))
-            .child(self.settings_card("Шрифты", fonts_body, cx))
+            .child(fonts_card)
             .child(self.settings_card("Движение", motion_body, cx))
-            .child(self.settings_card(
-                "Масштаб и набор иконок",
-                v_flex()
-                    .gap_3()
-                    .child(scale_card)
-                    .child(div().h(px(1.)).bg(border))
-                    .child(div().text_xs().text_color(muted).child(tr("Набор иконок")))
-                    .child(icon_packs),
-                cx,
-            ))
+            .child(scale_icons_card)
     }
 
     /// A row of sample icons drawn with icon pack `value` (see `icon_theme::SAMPLES`).

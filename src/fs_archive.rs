@@ -1416,6 +1416,7 @@ pub fn add_observed(
 /// Like [`add_observed`], capturing the pre-write archive stamp and recording the
 /// resulting `ArchiveAdd` history entry while still holding the per-archive lock
 /// so a concurrent Undo in another window can never race with this add.
+#[cfg(test)]
 pub fn add_observed_and_record(
     window_id: u64,
     arc: &Path,

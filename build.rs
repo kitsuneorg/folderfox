@@ -11,6 +11,13 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // Match Linux's 8 MiB main-thread stack on Windows (MSVC defaults to 1 MiB,
+    // which debug GPUI render trees like Settings -> Look and Git History can exceed).
+    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => println!("cargo:rustc-link-arg=/STACK:8388608"),
+        Ok("gnu") => println!("cargo:rustc-link-arg=-Wl,--stack,8388608"),
+        _ => {}
+    }
     let version = std::env::var("CARGO_PKG_VERSION").unwrap();
     let core_ver = version.split('-').next().unwrap_or(&version);
     let mut parts: Vec<u32> = core_ver.split('.').map(|p| p.parse().unwrap_or(0)).collect();

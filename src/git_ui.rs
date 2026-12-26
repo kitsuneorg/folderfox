@@ -1217,6 +1217,494 @@ fn status_color(c: char, cx: &App) -> Hsla {
     }
 }
 
+impl GitModal {
+    #[inline(never)]
+    fn render_changes_tab(
+        &self,
+        repo: &RepoSummary,
+        diff: Option<&DiffView>,
+        room: f32,
+        layout: LayoutMode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border, hover, danger) = (theme.muted_foreground, theme.border, theme.list_hover, theme.danger);
+        let staged = &repo.staged;
+        let unstaged = &repo.unstaged;
+        let (staged_visible, staged_more) = capped_window(staged.len(), self.shown_staged);
+        let (unstaged_visible, unstaged_more) = capped_window(unstaged.len(), self.shown_unstaged);
+        let list_h = px(if diff.is_some() {
+            (room * 0.36).max(crate::ui::sf(110.))
+        } else {
+            (room - crate::ui::sf(56.)).max(crate::ui::sf(120.))
+        });
+        let has_staged = !staged.is_empty();
+        let no_conflicts = self.more.lists.conflicts.is_empty();
+        let has_unstaged = !unstaged.is_empty();
+
+        let files_box = v_flex()
+            .id("git-files-list")
+            .h(list_h)
+            .overflow_y_scroll()
+            .border_1()
+            .border_color(border)
+            .rounded_md()
+            .p_2()
+            .gap_2()
+            .when(!has_staged && !has_unstaged, |d| {
+                d.child(
+                    v_flex().gap_1().py_4().items_center().child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(tr("Рабочее дерево чистое — нет локальных изменений")),
+                    ),
+                )
+            })
+            .when(has_staged, |d| {
+                d.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child(format!("{} ({})", tr("Индексировано"), staged.len())),
+                                )
+                                .child(
+                                    Button::new("git-unstage-all")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(tr("Снять все"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_git(&["reset", "HEAD"], false, cx);
+                                        })),
+                                ),
+                        )
+                        .children(staged.iter().take(staged_visible).enumerate().map(|(i, ch)| {
+                            let p_diff = ch.path.clone();
+                            let p_unstage = ch.path.clone();
+                            h_flex()
+                                .id(("git-st", i))
+                                .px_2()
+                                .py(crate::ui::s(2.))
+                                .rounded_sm()
+                                .gap_2()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_file_diff(p_diff.clone(), true, false, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(crate::ui::s(16.))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_color(ch.status, cx))
+                                        .child(ch.status.to_string()),
+                                )
+                                .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path.clone()))
+                                .child(
+                                    Button::new(("git-unstage", i))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Minus)
+                                        .named_tooltip(tr("Убрать из индекса"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.run_owned(
+                                                vec!["reset".into(), "HEAD".into(), "--".into(), git_data::literal(&p_unstage)],
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                        }))
+                        .when(staged_more > 0, |d| {
+                            d.child(
+                                h_flex().justify_center().py_1().child(
+                                    Button::new("git-st-more")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(trf("Показать ещё: {}", &[&staged_more.min(CHANGED_PAGE)]))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shown_staged += CHANGED_PAGE;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+            })
+            .when(has_unstaged, |d| {
+                d.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child(format!("{} ({})", tr("Не индексировано"), unstaged.len())),
+                                )
+                                .when(no_conflicts, |d| {
+                                    d.child(
+                                        Button::new("git-stage-all")
+                                            .xsmall()
+                                            .ghost()
+                                            .label(tr("Добавить все"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.run_git(&["add", "-A"], false, cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .children(unstaged.iter().take(unstaged_visible).enumerate().map(|(i, ch)| {
+                            let p_diff = ch.path.clone();
+                            let p_stage = ch.path.clone();
+                            let p_disc = ch.path.clone();
+                            let untracked = ch.untracked;
+                            h_flex()
+                                .id(("git-us", i))
+                                .px_2()
+                                .py(crate::ui::s(2.))
+                                .rounded_sm()
+                                .gap_2()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_file_diff(p_diff.clone(), false, untracked, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(crate::ui::s(16.))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_color(ch.status, cx))
+                                        .child(if ch.status == '?' { "U".into() } else { ch.status.to_string() }),
+                                )
+                                .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path.clone()))
+                                .when(!untracked, |row| {
+                                    row.child(
+                                        Button::new(("git-disc", i))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(Lucide::Undo2)
+                                            .named_tooltip(tr("Откатить изменения"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let path = p_disc.clone();
+                                                this.ask_first(
+                                                    trf("Отменить несохранённые в Git изменения файла {}?", &[&path]),
+                                                    move |this, cx| {
+                                                        let spec = git_data::literal(&path);
+                                                        this.run_owned(vec!["checkout".into(), "--".into(), spec], false, cx)
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new(("git-stage", i))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Plus)
+                                        .named_tooltip(tr("Добавить в индекс"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.run_owned(
+                                                vec!["add".into(), "--".into(), git_data::literal(&p_stage)],
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                        }))
+                        .when(unstaged_more > 0, |d| {
+                            d.child(
+                                h_flex().justify_center().py_1().child(
+                                    Button::new("git-us-more")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(trf("Показать ещё: {}", &[&unstaged_more.min(CHANGED_PAGE)]))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.shown_unstaged += CHANGED_PAGE;
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+            });
+
+        let resolving = diff.is_some_and(|d| d.conflict.is_some());
+        let amend = self.more.amend;
+        // Its replacement would differ from what others already have.
+        let sent = amend && repo.ahead == 0 && repo.branches.iter().any(|b| b.current && !b.upstream.is_empty());
+        let amend_and_commit_btns = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(
+                Button::new("git-amend")
+                    .small()
+                    .ghost()
+                    .selected(amend)
+                    .label(tr("Исправить последний"))
+                    .tooltip(tr("Заменить последний коммит вместо нового (git commit --amend)"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_amend(window, cx))),
+            )
+            .when(amend && !has_staged, |d| {
+                d.child(Button::new("git-commit-amend").small().primary().label(tr("Коммит")).on_click(
+                    cx.listener(|this, _, window, cx| this.commit(false, window, cx)),
+                ))
+            })
+            .when(has_staged, |d| {
+                d.child(Button::new("git-commit").small().primary().label(tr("Коммит")).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.commit(false, window, cx);
+                    },
+                )))
+            })
+            .when(!amend && !has_staged && has_unstaged, |d| {
+                d.child(
+                    Button::new("git-commit-all")
+                        .small()
+                        .primary()
+                        .label(tr("Добавить все и коммит"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit(true, window, cx);
+                        })),
+                )
+            });
+        let commit_bar: AnyElement = if layout == LayoutMode::Narrow {
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .child(div().w_full().min_w_0().child(Input::new(&self.commit_input)))
+                .child(amend_and_commit_btns)
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().min_w(crate::ui::s(180.)).child(Input::new(&self.commit_input)))
+                .child(amend_and_commit_btns)
+                .into_any_element()
+        };
+
+        let narrow_diff_only = layout == LayoutMode::Narrow && diff.is_some();
+        v_flex()
+            .gap_2()
+            .when(!resolving && !narrow_diff_only, |d| d.child(files_box))
+            .when(narrow_diff_only && !resolving, |d| d.child(self.render_diff_back_bar(cx)))
+            .when_some(diff, |d, dv| {
+                let panel = if narrow_diff_only {
+                    let h = (self.more.room - crate::ui::sf(36.)).max(crate::ui::sf(200.));
+                    self.render_diff_panel_sized(dv, h, cx)
+                } else {
+                    self.render_diff_panel(dv, cx)
+                };
+                d.child(panel)
+            })
+            .when(no_conflicts, |d| d.child(commit_bar))
+            .when(sent, |d| {
+                d.child(div().text_xs().text_color(danger).child(tr(
+                    "Последний коммит уже отправлен: после исправления обычная отправка не пройдёт.",
+                )))
+            })
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_branches_tab(&self, repo: &RepoSummary, room: f32, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border, secondary) = (theme.muted_foreground, theme.border, theme.secondary);
+        let local_names: Vec<String> = repo.branches.iter().map(|b| b.name.clone()).collect();
+        let extra_remotes: Vec<String> = repo
+            .remotes
+            .iter()
+            .filter(|r| {
+                let short = r.split_once('/').map(|(_, s)| s).unwrap_or(r);
+                !local_names.iter().any(|l| l == short)
+            })
+            .cloned()
+            .collect();
+
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.branch_input)))
+                    .child(
+                        Button::new("git-new-branch")
+                            .small()
+                            .primary()
+                            .label(tr("Создать ветку"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.create_branch(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("git-branches-list")
+                    .h(px(room - crate::ui::sf(40.)))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_md()
+                    .p_2()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(tr("Локальные ветки")),
+                    )
+                    .children(repo.branches.iter().enumerate().map(|(i, b)| {
+                        let name_sw = b.name.clone();
+                        let name_mg = b.name.clone();
+                        let name_dl = b.name.clone();
+                        h_flex()
+                            .id(("git-br", i))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .gap_2()
+                            .items_center()
+                            .when(b.current, |d| d.bg(secondary))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(if b.current { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                    .child(if b.current { format!("● {}", b.name) } else { b.name.clone() }),
+                            )
+                            .when(!b.upstream.is_empty(), |row| {
+                                row.child(div().text_xs().text_color(muted).child(b.upstream.clone()))
+                            })
+                            .when(!b.current, |row| {
+                                row.child(
+                                    Button::new(("git-sw", i))
+                                        .xsmall()
+                                        .label(tr("Переключить"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_owned(vec!["checkout".into(), name_sw.clone()], false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("git-mg", i))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(tr("Слить"))
+                                        .tooltip("git merge")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_owned(vec!["merge".into(), name_mg.clone()], false, cx);
+                                        })),
+                                )
+                                .child(
+                                    crate::ui::icon_close_btn(("git-dl", i), tr("Удалить ветку")).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.run_owned(vec!["branch".into(), "-d".into(), name_dl.clone()], false, cx);
+                                        }),
+                                    ),
+                                )
+                            })
+                    }))
+                    .when(!extra_remotes.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .pt_2()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child(tr("Удалённые ветки")),
+                        )
+                        .children(extra_remotes.into_iter().enumerate().map(|(i, r)| {
+                            let r_tr = r.clone();
+                            h_flex()
+                                .id(("git-rm", i))
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(r))
+                                .child(
+                                    Button::new(("git-track", i))
+                                        .xsmall()
+                                        .label(tr("Отслеживать"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.run_owned(
+                                                vec!["checkout".into(), "--track".into(), r_tr.clone()],
+                                                false,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                        }))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    fn render_output_tab(&self, out: String, room: f32, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex().gap_2().child(
+                    Button::new("git-status-sb")
+                        .xsmall()
+                        .label("git status -sb")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run_git(&["status", "-sb", crate::gitcmd::IGNORE_SUBMODULES], true, cx);
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .id("git-out")
+                    .h(px(room - crate::ui::sf(30.)))
+                    .overflow_y_scroll()
+                    .border_1()
+                    .border_color(border)
+                    .rounded_md()
+                    .p_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(if out.is_empty() {
+                        tr("Здесь отображается вывод выполненных Git-команд.").to_string()
+                    } else {
+                        out
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for GitModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().mode.is_dark();
@@ -1262,11 +1750,10 @@ impl Render for GitModal {
         self.more.room = (panel_h - crate::ui::sf(taken)).max(crate::ui::sf(180.));
         let room = self.more.room;
         let theme = cx.theme();
-        let (fg, muted, border, hover, secondary, primary, danger, warning) = (
+        let (fg, muted, border, secondary, primary, danger, warning) = (
             theme.foreground,
             theme.muted_foreground,
             theme.border,
-            theme.list_hover,
             theme.secondary,
             theme.primary,
             theme.danger,
@@ -1590,512 +2077,15 @@ impl Render for GitModal {
             .child(tab_btn("git-tab-output", tr("Вывод"), None, Tab::Output, self.tab == Tab::Output, cx));
 
         let body: AnyElement = match self.tab {
-            Tab::Changes => {
-                let staged = &repo.staged;
-                let unstaged = &repo.unstaged;
-                let (staged_visible, staged_more) = capped_window(staged.len(), self.shown_staged);
-                let (unstaged_visible, unstaged_more) = capped_window(unstaged.len(), self.shown_unstaged);
-                let list_h = px(if diff.is_some() {
-                    (room * 0.36).max(crate::ui::sf(110.))
-                } else {
-                    (room - crate::ui::sf(56.)).max(crate::ui::sf(120.))
-                });
-                let has_staged = !staged.is_empty();
-                let no_conflicts = self.more.lists.conflicts.is_empty();
-                let has_unstaged = !unstaged.is_empty();
-
-                let files_box = v_flex()
-                    .id("git-files-list")
-                    .h(list_h)
-                    .overflow_y_scroll()
-                    .border_1()
-                    .border_color(border)
-                    .rounded_md()
-                    .p_2()
-                    .gap_2()
-                    .when(!has_staged && !has_unstaged, |d| {
-                        d.child(
-                            v_flex()
-                                .gap_1()
-                                .py_4()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .child(tr("Рабочее дерево чистое — нет локальных изменений")),
-                                )
-                        )
-                    })
-                    .when(has_staged, |d| {
-                        d.child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(muted)
-                                                .child(format!("{} ({})", tr("Индексировано"), staged.len())),
-                                        )
-                                        .child(
-                                            Button::new("git-unstage-all")
-                                                .xsmall()
-                                                .ghost()
-                                                .label(tr("Снять все"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.run_git(&["reset", "HEAD"], false, cx);
-                                                })),
-                                        ),
-                                )
-                                .children(staged.iter().take(staged_visible).enumerate().map(|(i, ch)| {
-                                    let p_diff = ch.path.clone();
-                                    let p_unstage = ch.path.clone();
-                                    h_flex()
-                                        .id(("git-st", i))
-                                        .px_2()
-                                        .py(crate::ui::s(2.))
-                                        .rounded_sm()
-                                        .gap_2()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(hover))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.show_file_diff(p_diff.clone(), true, false, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .w(crate::ui::s(16.))
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(status_color(ch.status, cx))
-                                                .child(ch.status.to_string()),
-                                        )
-                                        .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path.clone()))
-                                        .child(
-                                            Button::new(("git-unstage", i))
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::Minus)
-                                                .named_tooltip(tr("Убрать из индекса"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.run_owned(
-                                                        vec!["reset".into(), "HEAD".into(), "--".into(), git_data::literal(&p_unstage)],
-                                                        false,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                }))
-                                .when(staged_more > 0, |d| {
-                                    d.child(
-                                        h_flex().justify_center().py_1().child(
-                                            Button::new("git-st-more")
-                                                .xsmall()
-                                                .ghost()
-                                                .label(trf(
-                                                    "Показать ещё: {}",
-                                                    &[&staged_more.min(CHANGED_PAGE)],
-                                                ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.shown_staged += CHANGED_PAGE;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(has_unstaged, |d| {
-                        d.child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(muted)
-                                                .child(format!(
-                                                    "{} ({})",
-                                                    tr("Не индексировано"),
-                                                    unstaged.len()
-                                                )),
-                                        )
-                                        .when(no_conflicts, |d| d.child(
-                                            Button::new("git-stage-all")
-                                                .xsmall()
-                                                .ghost()
-                                                .label(tr("Добавить все"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.run_git(&["add", "-A"], false, cx);
-                                                })),
-                                        )),
-                                )
-                                .children(unstaged.iter().take(unstaged_visible).enumerate().map(|(i, ch)| {
-                                    let p_diff = ch.path.clone();
-                                    let p_stage = ch.path.clone();
-                                    let p_disc = ch.path.clone();
-                                    let untracked = ch.untracked;
-                                    h_flex()
-                                        .id(("git-us", i))
-                                        .px_2()
-                                        .py(crate::ui::s(2.))
-                                        .rounded_sm()
-                                        .gap_2()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(hover))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.show_file_diff(p_diff.clone(), false, untracked, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .w(crate::ui::s(16.))
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(status_color(ch.status, cx))
-                                                .child(if ch.status == '?' { "U".into() } else { ch.status.to_string() }),
-                                        )
-                                        .child(div().flex_1().min_w_0().truncate().text_xs().child(ch.path.clone()))
-                                        .when(!untracked, |row| {
-                                            row.child(
-                                                Button::new(("git-disc", i))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(Lucide::Undo2)
-                                                    .named_tooltip(tr("Откатить изменения"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        let path = p_disc.clone();
-                                                        this.ask_first(
-                                                            trf("Отменить несохранённые в Git изменения файла {}?", &[&path]),
-                                                            move |this, cx| {
-                                                                let spec = git_data::literal(&path);
-                                                                this.run_owned(vec!["checkout".into(), "--".into(), spec], false, cx)
-                                                            },
-                                                            cx,
-                                                        );
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new(("git-stage", i))
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::Plus)
-                                                .named_tooltip(tr("Добавить в индекс"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.run_owned(
-                                                        vec!["add".into(), "--".into(), git_data::literal(&p_stage)],
-                                                        false,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                }))
-                                .when(unstaged_more > 0, |d| {
-                                    d.child(
-                                        h_flex().justify_center().py_1().child(
-                                            Button::new("git-us-more")
-                                                .xsmall()
-                                                .ghost()
-                                                .label(trf(
-                                                    "Показать ещё: {}",
-                                                    &[&unstaged_more.min(CHANGED_PAGE)],
-                                                ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.shown_unstaged += CHANGED_PAGE;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                    )
-                                }),
-                        )
-                    });
-
-                let resolving = diff.as_deref().is_some_and(|d| d.conflict.is_some());
-                let amend = self.more.amend;
-                // Its replacement would differ from what others already have.
-                let sent = amend && repo.ahead == 0 && repo.branches.iter().any(|b| b.current && !b.upstream.is_empty());
-                let amend_and_commit_btns = h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Button::new("git-amend")
-                            .small()
-                            .ghost()
-                            .selected(amend)
-                            .label(tr("Исправить последний"))
-                            .tooltip(tr("Заменить последний коммит вместо нового (git commit --amend)"))
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_amend(window, cx))),
-                    )
-                    .when(amend && !has_staged, |d| {
-                        d.child(Button::new("git-commit-amend").small().primary().label(tr("Коммит")).on_click(
-                            cx.listener(|this, _, window, cx| this.commit(false, window, cx)),
-                        ))
-                    })
-                    .when(has_staged, |d| {
-                        d.child(
-                            Button::new("git-commit")
-                                .small()
-                                .primary()
-                                .label(tr("Коммит"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit(false, window, cx);
-                                })),
-                        )
-                    })
-                    .when(!amend && !has_staged && has_unstaged, |d| {
-                        d.child(
-                            Button::new("git-commit-all")
-                                .small()
-                                .primary()
-                                .label(tr("Добавить все и коммит"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit(true, window, cx);
-                                })),
-                        )
-                    });
-                let commit_bar: AnyElement = if layout == LayoutMode::Narrow {
-                    v_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .child(div().w_full().min_w_0().child(Input::new(&self.commit_input)))
-                        .child(amend_and_commit_btns)
-                        .into_any_element()
-                } else {
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child(div().flex_1().min_w(crate::ui::s(180.)).child(Input::new(&self.commit_input)))
-                        .child(amend_and_commit_btns)
-                        .into_any_element()
-                };
-
-                let narrow_diff_only = layout == LayoutMode::Narrow && diff.is_some();
-                v_flex()
-                    .gap_2()
-                    .when(!resolving && !narrow_diff_only, |d| d.child(files_box))
-                    .when(narrow_diff_only && !resolving, |d| d.child(self.render_diff_back_bar(cx)))
-                    .when_some(diff.as_deref(), |d, dv| {
-                        let panel = if narrow_diff_only {
-                            let h = (self.more.room - crate::ui::sf(36.)).max(crate::ui::sf(200.));
-                            self.render_diff_panel_sized(dv, h, cx)
-                        } else {
-                            self.render_diff_panel(dv, cx)
-                        };
-                        d.child(panel)
-                    })
-                    .when(no_conflicts, |d| d.child(commit_bar))
-                    .when(sent, |d| {
-                        d.child(div().text_xs().text_color(danger).child(tr(
-                            "Последний коммит уже отправлен: после исправления обычная отправка не пройдёт.",
-                        )))
-                    })
-                    .into_any_element()
-            }
-
+            Tab::Changes => self.render_changes_tab(&repo, diff.as_deref(), room, layout, cx),
             Tab::History => self.render_history(diff.as_deref(), cx),
             Tab::TimeMachine => self.render_time_machine(cx),
             Tab::Stashes => self.render_stashes(diff.as_deref(), cx),
             Tab::Tags => self.render_tags(cx),
             Tab::Trees => self.render_trees(cx),
             Tab::Blame => self.render_blame(diff.as_deref(), cx),
-
-            Tab::Branches => {
-                let local_names: Vec<String> = repo.branches.iter().map(|b| b.name.clone()).collect();
-                let extra_remotes: Vec<String> = repo
-                    .remotes
-                    .iter()
-                    .filter(|r| {
-                        let short = r.split_once('/').map(|(_, s)| s).unwrap_or(r);
-                        !local_names.iter().any(|l| l == short)
-                    })
-                    .cloned()
-                    .collect();
-
-                v_flex()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.branch_input)))
-                            .child(
-                                Button::new("git-new-branch")
-                                    .small()
-                                    .primary()
-                                    .label(tr("Создать ветку"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.create_branch(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .id("git-branches-list")
-                            .h(px(room - crate::ui::sf(40.)))
-                            .overflow_y_scroll()
-                            .border_1()
-                            .border_color(border)
-                            .rounded_md()
-                            .p_2()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(tr("Локальные ветки")),
-                            )
-                            .children(repo.branches.iter().enumerate().map(|(i, b)| {
-                                let name_sw = b.name.clone();
-                                let name_mg = b.name.clone();
-                                let name_dl = b.name.clone();
-                                h_flex()
-                                    .id(("git-br", i))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .gap_2()
-                                    .items_center()
-                                    .when(b.current, |d| d.bg(secondary))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .font_weight(if b.current { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                            .child(if b.current {
-                                                format!("● {}", b.name)
-                                            } else {
-                                                b.name.clone()
-                                            }),
-                                    )
-                                    .when(!b.upstream.is_empty(), |row| {
-                                        row.child(div().text_xs().text_color(muted).child(b.upstream.clone()))
-                                    })
-                                    .when(!b.current, |row| {
-                                        row.child(
-                                            Button::new(("git-sw", i))
-                                                .xsmall()
-                                                .label(tr("Переключить"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.run_owned(
-                                                        vec!["checkout".into(), name_sw.clone()],
-                                                        false,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(("git-mg", i))
-                                                .xsmall()
-                                                .ghost()
-                                                .label(tr("Слить"))
-                                                .tooltip("git merge")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.run_owned(
-                                                        vec!["merge".into(), name_mg.clone()],
-                                                        false,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(
-                                            crate::ui::icon_close_btn(("git-dl", i), tr("Удалить ветку")).on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.run_owned(
-                                                        vec!["branch".into(), "-d".into(), name_dl.clone()],
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ),
-                                        )
-                                    })
-                            }))
-                            .when(!extra_remotes.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .pt_2()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(muted)
-                                        .child(tr("Удалённые ветки")),
-                                )
-                                .children(extra_remotes.into_iter().enumerate().map(|(i, r)| {
-                                    let r_tr = r.clone();
-                                    h_flex()
-                                        .id(("git-rm", i))
-                                        .px_2()
-                                        .py_1()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(r))
-                                        .child(
-                                            Button::new(("git-track", i))
-                                                .xsmall()
-                                                .label(tr("Отслеживать"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.run_owned(
-                                                        vec!["checkout".into(), "--track".into(), r_tr.clone()],
-                                                        false,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                }))
-                            }),
-                    )
-                    .into_any_element()
-            }
-
-            Tab::Output => v_flex()
-                .gap_2()
-                .child(
-                    h_flex().gap_2().child(
-                        Button::new("git-status-sb")
-                            .xsmall()
-                            .label("git status -sb")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_git(&["status", "-sb", crate::gitcmd::IGNORE_SUBMODULES], true, cx);
-                            })),
-                    ),
-                )
-                .child(
-                    div()
-                        .id("git-out")
-                        .h(px(room - crate::ui::sf(30.)))
-                        .overflow_y_scroll()
-                        .border_1()
-                        .border_color(border)
-                        .rounded_md()
-                        .p_2()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(if out.is_empty() {
-                            tr("Здесь отображается вывод выполненных Git-команд.").to_string()
-                        } else {
-                            out
-                        }),
-                )
-                .into_any_element(),
+            Tab::Branches => self.render_branches_tab(&repo, room, cx),
+            Tab::Output => self.render_output_tab(out, room, cx),
         };
 
         let root = v_flex()

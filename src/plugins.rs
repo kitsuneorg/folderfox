@@ -117,6 +117,7 @@ pub struct Installed {
 
 impl Installed {
     /// Can be run by this FolderFox as a signed official plugin.
+    #[cfg(test)]
     pub fn usable(&self) -> bool {
         self.sound && fits(&self.manifest) && !self.revoked()
     }
@@ -676,6 +677,7 @@ fn install_dev_local_files_into(
 
 /// Installs an unsigned local plugin into `root/<id>` and writes `.dev-local`.
 /// Refuses to replace an already-installed signed plugin (`.package.minisig` / `.package.zip`).
+#[cfg(test)]
 pub fn install_dev_local_into(root: &Path, source: &Path) -> Result<Manifest, String> {
     let (manifest, files) = read_dev_local_package(source)?;
     install_dev_local_files_into(root, &manifest, &files)?;

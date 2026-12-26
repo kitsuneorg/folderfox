@@ -894,6 +894,9 @@ fn publish_copy(fresh: &Path, dest: &Path, keep_edits: bool) -> Result<Option<Pa
     // Inspect `fresh` before touching `dest` so an early error never leaves
     // `dest` writable or moved aside.
     let made = std::fs::metadata(fresh).map_err(|e| e.to_string())?;
+    if !made.is_file() {
+        return Err(format!("{}: {}", fresh.display(), tr("это папка, а не файл")));
+    }
     let mut kept = None;
     #[cfg(windows)]
     let mut dest_was_read_only = false;
@@ -3285,14 +3288,44 @@ mod tests {
         let old_stamp = std::fs::read_to_string(stamp_path(&dest)).unwrap();
         assert!(!copy_edited(&dest));
 
-        // A directory cannot replace the file, so `rename(fresh, dest)` fails
-        // after the old copy was prepared for replacement.
-        let fresh = d.path().join("fresh-dir");
-        std::fs::create_dir(&fresh).unwrap();
-        assert!(publish_copy(&fresh, &dest, true).is_err());
+        // 1) A directory source is rejected on all platforms (Windows `MoveFileExW`
+        // would otherwise allow replacing a file with a directory).
+        let fresh_dir = d.path().join("fresh-dir");
+        std::fs::create_dir(&fresh_dir).unwrap();
+        assert!(publish_copy(&fresh_dir, &dest, true).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(stamp_path(&dest)).unwrap(), old_stamp);
+        assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
+
+        // 2) An actual `std::fs::rename` failure after preparing `dest` must
+        // restore read-only and leave both the old file and its stamp intact.
+        let fresh_file = downloaded(d.path(), "two", 2000);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&dest)
+                .unwrap();
+            assert!(publish_copy(&fresh_file, &dest, true).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if unsafe { libc::geteuid() } != 0 {
+                let prev_mode = std::fs::metadata(d.path()).unwrap().permissions().mode();
+                std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+                let res = publish_copy(&fresh_file, &dest, true);
+                std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(prev_mode)).unwrap();
+                assert!(res.is_err());
+            }
+        }
 
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one");
         assert_eq!(std::fs::read_to_string(stamp_path(&dest)).unwrap(), old_stamp);
+        assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
         assert!(!copy_edited(&dest), "failed publish must leave the old copy valid");
     }
 

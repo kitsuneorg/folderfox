@@ -138,6 +138,7 @@ fn load_appearance_with_meta(
     (resolved, raw_json, recovered)
 }
 
+#[cfg(test)]
 fn load_appearance_from(path: &std::path::Path) -> Appearance {
     load_appearance_with_meta(path).0
 }

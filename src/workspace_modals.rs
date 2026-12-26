@@ -643,6 +643,7 @@ pub(super) struct QuickJump {
     semantic_results: Vec<folderfox_plugin::SearchHit>,
     _search_task: Option<Task<()>>,
     peek: Option<JumpPeek>,
+    peek_hold_space: bool,
     _peek_task: Option<Task<()>>,
     group_by_folder: bool,
     keyboard_nav: bool,
@@ -661,6 +662,7 @@ impl QuickJump {
                 this.selected = 0;
                 this.keyboard_nav = false;
                 this.peek = None;
+                this.peek_hold_space = false;
                 this._peek_task = None;
                 this.scroll.scroll_to_item(0);
                 this.schedule_search(cx);
@@ -685,6 +687,7 @@ impl QuickJump {
             semantic_results: Vec::new(),
             _search_task: None,
             peek: None,
+            peek_hold_space: false,
             _peek_task: None,
             group_by_folder: false,
             keyboard_nav: false,
@@ -930,6 +933,7 @@ impl QuickJump {
     }
 
     fn close_peek(&mut self, cx: &mut Context<Self>) -> bool {
+        self.peek_hold_space = false;
         if self.peek.take().is_some() {
             self._peek_task = None;
             cx.notify();
@@ -1363,15 +1367,32 @@ impl Render for QuickJump {
                 let key = ev.keystroke.key.as_str();
                 let mods = ev.keystroke.modifiers;
                 if (key == "space" || ev.keystroke.key_char.as_deref() == Some(" "))
-                    && (mods.control || this.input.read(cx).value().is_empty())
                     && !mods.alt
                     && !mods.platform
                     && !mods.shift
                 {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    this.toggle_peek(cx);
-                    return;
+                    if mods.control {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if !ev.is_held {
+                            this.peek_hold_space = false;
+                            this.toggle_peek(cx);
+                        }
+                        return;
+                    }
+                    if this.input.read(cx).value().is_empty() {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        if !ev.is_held {
+                            if this.peek.is_none() {
+                                this.toggle_peek(cx);
+                                this.peek_hold_space = true;
+                            } else {
+                                this.close_peek(cx);
+                            }
+                        }
+                        return;
+                    }
                 }
                 match key {
                     "down" => {
@@ -1393,6 +1414,11 @@ impl Render for QuickJump {
                         cx.notify();
                     }
                     _ => {}
+                }
+            }))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _window, cx| {
+                if this.peek_hold_space && ev.keystroke.key.as_str() == "space" {
+                    this.close_peek(cx);
                 }
             }))
             .when(has_semantic, |d| {
