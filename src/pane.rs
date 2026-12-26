@@ -858,9 +858,10 @@ pub struct FilePane {
     sel_rev: u64,
     /// Shortcuts and archives being looked up off the window's thread.
     links_opening: HashSet<PathBuf>,
-    /// Lazily loaded Windows Property System column values keyed by full path.
+    /// Lazily loaded property/plugin column values keyed by full path.
     prop_cache: HashMap<PathBuf, Vec<folderfox_core::propcols::PropValue>>,
     prop_pending: HashSet<PathBuf>,
+    prop_cache_key: (Vec<String>, crate::plugins::Prefs, u64),
     _name_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
@@ -1067,6 +1068,7 @@ impl FilePane {
             name_mode: NameMode::NewFolder,
             prop_cache: HashMap::new(),
             prop_pending: HashSet::new(),
+            prop_cache_key: (Vec::new(), crate::plugins::Prefs::default(), 0),
             rebuild_rev: 0,
             rows_rev: 0,
             timeline: Default::default(),
@@ -6327,6 +6329,14 @@ impl FilePane {
         let full_row = Self::details_row_fills_width(name_w);
         let prop_cols = if only_names { Vec::new() } else { crate::prop_chooser::active_columns(cx) };
         if !prop_cols.is_empty() {
+            let canonicals: Vec<String> = prop_cols.iter().map(|c| c.canonical.clone()).collect();
+            let plugin_prefs = general_cfg.as_ref().map(|g| g.plugins.clone()).unwrap_or_default();
+            let cache_key = (canonicals.clone(), plugin_prefs.clone(), crate::plugins::list_generation());
+            if self.prop_cache_key != cache_key {
+                self.prop_cache.clear();
+                self.prop_pending.clear();
+                self.prop_cache_key = cache_key.clone();
+            }
             let mut to_fetch: Vec<PathBuf> = Vec::new();
             for d in range.clone() {
                 if let Some(Disp::Item(row)) = self.listing.display.get(d).copied()
@@ -6340,23 +6350,49 @@ impl FilePane {
                 }
             }
             if !to_fetch.is_empty() {
-                let canonicals: Vec<String> = prop_cols.iter().map(|c| c.canonical.clone()).collect();
+                let has_plugin_cols = canonicals.iter().any(|c| c.starts_with("plugin:"));
+                let has_builtin_cols = canonicals.iter().any(|c| !c.starts_with("plugin:"));
                 cx.spawn(async move |this, cx| {
                     let fetched: Vec<(PathBuf, Vec<folderfox_core::propcols::PropValue>)> = cx
                         .background_spawn(async move {
+                            let plugin_vals = if has_plugin_cols {
+                                crate::plugins::request_columns(&to_fetch, &canonicals, &plugin_prefs)
+                            } else {
+                                HashMap::new()
+                            };
                             to_fetch
                                 .into_iter()
                                 .map(|p| {
-                                    #[cfg(windows)]
-                                    let vals = folderfox_win::propcols::read_file_properties(&p, &canonicals);
-                                    #[cfg(not(windows))]
-                                    let vals = crate::portable_props::read_portable_properties(&p, &canonicals);
+                                    let mut vals = if has_builtin_cols {
+                                        #[cfg(windows)]
+                                        {
+                                            folderfox_win::propcols::read_file_properties(&p, &canonicals)
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            crate::portable_props::read_portable_properties(&p, &canonicals)
+                                        }
+                                    } else {
+                                        vec![folderfox_core::propcols::PropValue::Empty; canonicals.len()]
+                                    };
+                                    if let Some(pairs) = plugin_vals.get(&p) {
+                                        for (idx, canon) in canonicals.iter().enumerate() {
+                                            if let Some((_, v)) = pairs.iter().find(|(k, _)| k == canon)
+                                                && idx < vals.len()
+                                            {
+                                                vals[idx] = folderfox_core::propcols::PropValue::Text(v.clone());
+                                            }
+                                        }
+                                    }
                                     (p, vals)
                                 })
                                 .collect()
                         })
                         .await;
                     let _ = this.update(cx, |pane, cx| {
+                        if pane.prop_cache_key != cache_key {
+                            return;
+                        }
                         const MAX_PROP_CACHE: usize = 6_000;
                         if pane.prop_cache.len().saturating_add(fetched.len()) > MAX_PROP_CACHE {
                             pane.prop_cache.clear();

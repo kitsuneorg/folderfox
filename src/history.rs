@@ -556,6 +556,14 @@ fn remember_entry_stamp(entry_id: u64, entry: &UndoEntry) {
     }
 }
 
+/// Invalidates pending `ArchiveAdd` undo stamps for `archive` after a
+/// destructive/replacing edit so an earlier `ArchiveAdd` can never roll back
+/// across a replacement.
+pub(crate) fn invalidate_archive_undo(archive: &Path) {
+    let key = archive_key(archive);
+    archive_stamps().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+}
+
 /// Records an `ArchiveAdd` together with its pre-write archive stamp (must be
 /// called while holding the per-archive lock so stamp recording and undo checks
 /// are strictly serialized).

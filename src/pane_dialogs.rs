@@ -748,7 +748,7 @@ impl FilePane {
         .detach();
     }
 
-    fn prompt_archive_password(
+    pub(crate) fn prompt_archive_password(
         &mut self,
         archives: Vec<PathBuf>,
         dest: PathBuf,

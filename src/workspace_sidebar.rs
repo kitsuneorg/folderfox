@@ -411,8 +411,32 @@ impl Workspace {
 
         if ui.home_clouds {
             let cloud_profiles = crate::cloud_ui::load_profiles_light().profiles;
-            if !cloud_profiles.is_empty() || !self.sync_roots.is_empty() {
+            let plugin_vfs = crate::cloud_vfs::plugin_vfs_accounts();
+            if !cloud_profiles.is_empty() || !plugin_vfs.is_empty() || !self.sync_roots.is_empty() {
                 let mut cloud_list = v_flex().gap_0p5();
+                for (i, acc) in plugin_vfs.into_iter().enumerate() {
+                    let id_open = acc.id.clone();
+                    cloud_list = cloud_list.child(
+                        h_flex()
+                            .id(("home-plugin-vfs", tag + i))
+                            .role(Role::Button)
+                            .aria_label(acc.name.clone())
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(accent))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let root = crate::cloud_vfs::root_of(&id_open);
+                                this.pane().update(cx, |p, cx| p.navigate(root, window, cx));
+                            }))
+                            .child(Icon::new(Lucide::Plug).size_4().text_color(muted))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(acc.name))
+                            .child(div().text_xs().text_color(muted).child(tr("Плагин"))),
+                    );
+                }
                 for (i, prof) in cloud_profiles.into_iter().enumerate() {
                     let id_open = prof.id.clone();
                     let (id_del, name_del) = (prof.id.clone(), prof.name.clone());
@@ -2123,10 +2147,37 @@ impl Workspace {
             list = list.child(tags_section);
         }
 
-        // Cloud sync roots (OneDrive, Google Drive, Nextcloud Desktop, Dropbox...) + connected Cloud/FTP profiles
+        // Cloud sync roots (OneDrive, Google Drive, Nextcloud Desktop, Dropbox...) + connected Cloud/FTP profiles + VFS plugins
         let cloud_profiles = crate::cloud_ui::load_profiles_light().profiles;
-        if !self.sync_roots.is_empty() || !cloud_profiles.is_empty() {
+        let plugin_vfs = crate::cloud_vfs::plugin_vfs_accounts();
+        if !self.sync_roots.is_empty() || !cloud_profiles.is_empty() || !plugin_vfs.is_empty() {
             list = list.child(heading(tr("Облака и сеть")));
+            for (i, acc) in plugin_vfs.into_iter().enumerate() {
+                let id_open = acc.id.clone();
+                list = list.child(
+                    h_flex()
+                        .id(("sb-plugin-vfs", i))
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .rounded_md()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(accent))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let root = crate::cloud_vfs::root_of(&id_open);
+                            this.pane().update(cx, |p, cx| p.navigate(root, window, cx));
+                        }))
+                        .child(Icon::new(Lucide::Plug).size_4().text_color(muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{} ({})", acc.name, tr("Плагин"))),
+                        ),
+                );
+            }
             for (i, prof) in cloud_profiles.into_iter().enumerate() {
                 let id_open = prof.id.clone();
                 let (id_del, name_del) = (prof.id.clone(), prof.name.clone());

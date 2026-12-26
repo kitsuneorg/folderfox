@@ -3017,3 +3017,52 @@ JSON темы должен быть объектом	theme json must be an objec
 Выбрать картинку…	Choose image…
 Системные обои	System wallpaper
 Загрузка обоев…	Loading wallpaper…
+помещает текст в буфер обмена	puts text on the clipboard
+работает с файлами на удалённом или виртуальном хранилище	works with files on remote or virtual storage
+Локальный (без подписи)	Local (unsigned)
+Отключён: включите режим разработчика	Disabled: turn on Developer Mode
+Режим разработчика плагинов	Plugin Developer Mode
+Позволяет устанавливать и запускать свои локальные плагины без подписи KitsuneOrg. Используйте только для собственного или проверенного кода.	Allows installing and running your own local plugins without a KitsuneOrg signature. Use only for your own or trusted code.
+Локальный плагин без подписи KitsuneOrg. Запускается с правами вашего пользователя.	Local plugin unsigned by KitsuneOrg. Runs with your user's permissions.
+Установить локальный плагин?	Install local plugin?
+Установить локальный плагин (папка)…	Install local plugin (folder)…
+Установить локальный плагин (.zip)…	Install local plugin (.zip)…
+Официальный подписанный плагин нельзя заменить неподписанным локальным	A signed official plugin cannot be replaced by an unsigned local one
+Локальные плагины выключены в настройках	Local plugins are turned off in settings
+Плагин не может быть запущен	The plugin cannot be started
+Плагин не поддерживает эту возможность	The plugin does not support this capability
+Недопустимый путь	Invalid path
+Плагин не выполнил операцию	The plugin did not complete the operation
+{} эл.	{} items
+Распаковать в другую панель	Extract to other pane
+Сжать в другую панель	Compress to other pane
+Плагин VFS недоступен	VFS plugin is unavailable
+Текущие вкладки	Current tabs
+Вернуть предыдущие вкладки ({})	Restore previous tabs ({})
+Предыдущие вкладки восстановлены	Previous tabs restored
+Открыто рабочее пространство «{}». Предыдущие вкладки можно вернуть в меню «Рабочие пространства».	Opened workspace "{}". You can restore your previous tabs from the Workspaces menu.
+Скопировано в буфер обмена	Copied to clipboard
+Примечание	Note
+Плагин показал только начало файла	The plugin showed only the beginning of the file
+недопустимый идентификатор колонки: {}	bad column id: {}
+недопустимая схема VFS: {}	bad vfs scheme: {}
+дубликат {} в папке плагина	duplicate {} in the plugin folder
+в локальном плагине отсутствует plugin.json	no plugin.json in the local plugin
+локальный плагин не является ни папкой, ни ZIP-архивом	the local plugin is neither a folder nor a zip archive
+папка плагина слишком велика	the plugin folder is too large
+слишком много файлов в папке плагина	too many files in the plugin folder
+неожиданный элемент в папке плагина: {}	unexpected entry in the plugin folder: {}
+в локальном плагине отсутствует {}	{} is not in the local plugin
+Плагин вернул недопустимый файл	Plugin returned an invalid file
+Файл превышает допустимый размер	File exceeds the allowed size
+«{}»: скачано {} байт вместо {}	"{}": downloaded {} bytes instead of {}
+повторяющийся идентификатор колонки: {}	duplicate column id: {}
+Пустые папки в плагине оставлены (нет безопасного удаления только пустой папки)	Empty folders in the plugin were left intact (safe empty-folder deletion is not supported)
+файл plugin.json слишком большой	plugin.json is too large
+ошибка multi-status WebDAV MOVE: {}	WebDAV MOVE multi-status error: {}
+ответ multi-status WebDAV MOVE не содержит статусов	WebDAV MOVE multi-status had no status entries
+ошибка разбора multi-status WebDAV MOVE: {}	WebDAV MOVE multi-status parse error: {}
+WebDAV PUT не удалось создать временный файл	WebDAV PUT failed to allocate temporary file
+ошибка multi-status WebDAV MOVE: пустой статус	WebDAV MOVE multi-status error: empty status
+ошибка чтения multi-status WebDAV MOVE: {}	WebDAV MOVE multi-status read error: {}
+ответ multi-status WebDAV MOVE слишком большой	WebDAV MOVE multi-status response too large

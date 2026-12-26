@@ -164,6 +164,7 @@ impl Plugin {
             ToPlugin::Forget { item } => self.queue.forget(&item),
             ToPlugin::Wake => self.inbox(),
             ToPlugin::Search { .. } => {}
+            _ => {}
         }
     }
 

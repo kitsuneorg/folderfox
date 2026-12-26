@@ -82,6 +82,8 @@ gpui_kit::actions!(
         QuickJumpClosePeek,
         CopyOrRefresh,
         MoveToOther,
+        ExtractToOtherPane,
+        CompressToOtherPane,
         TogglePreview,
         FocusSearch,
         OpenSettings,
@@ -641,6 +643,10 @@ pub struct Workspace {
     /// Reveal the current tab on a switch or resize, without fighting the wheel.
     tab_position: Cell<Option<(usize, usize, TabStripLayout)>>,
     closed_tabs: Vec<TabSpec>,
+    /// Tabs shown before the last named-workspace switch (in-memory only).
+    previous_workspace_snapshot: Option<crate::session::WorkspaceSnapshot>,
+    /// Name of the named workspace applied last, for snapshot labels.
+    current_workspace_name: Option<String>,
     active: usize,
     /// Cached background counts for tab / breadcrumb hover cards.
     hover_summaries: HashMap<PathBuf, FolderSummaryState>,
@@ -933,6 +939,7 @@ impl Workspace {
     /// `initial`: tabs of a secondary window (None = the main window, which
     /// restores the session).
     fn build(initial: Option<Vec<TabSpec>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::cloud_vfs::set_plugin_prefs(crate::settings::General::get(cx).plugins.clone());
         // Only the first window of a normal run owns the session. A run with
         // a command line does not, unless it is the primary instance (then
         // the folders are extra tabs on top of the restored session).
@@ -983,6 +990,7 @@ impl Workspace {
             }),
             // Input hints and sidebar places follow the interface language & engine.
             cx.observe_global_in::<crate::settings::General>(window, |this, window, cx| {
+                crate::cloud_vfs::set_plugin_prefs(crate::settings::General::get(cx).plugins.clone());
                 this.address.update(cx, |a, cx| a.set_placeholder(tr("Путь"), window, cx));
                 this.search_scope = (
                     PathBuf::new(),
@@ -1145,6 +1153,8 @@ impl Workspace {
             crumbs_path: None,
             tab_position: Cell::new(None),
             closed_tabs: Vec::new(),
+            previous_workspace_snapshot: None,
+            current_workspace_name: None,
             active: 0,
             hover_summaries: HashMap::new(),
             address,
@@ -1582,6 +1592,82 @@ impl Workspace {
         }
     }
 
+    fn capture_pane_view(pane: &Entity<FilePane>, cx: &App) -> crate::session::PaneViewSpec {
+        let p = pane.read(cx);
+        let (sort_col, sort_desc) = p.sort_state();
+        crate::session::PaneViewSpec {
+            zoom_f: p.zoom(),
+            view: match p.view_mode() {
+                crate::pane::ViewMode::List => Some("list".into()),
+                crate::pane::ViewMode::Columns => Some("columns".into()),
+                crate::pane::ViewMode::Timeline => Some(p.timeline_state()),
+                _ => None,
+            },
+            sort_col,
+            sort_desc,
+        }
+    }
+
+    fn apply_pane_view(pane: &Entity<FilePane>, spec: &crate::session::PaneViewSpec, cx: &mut Context<Self>) {
+        let view = match spec.view.as_deref() {
+            Some("list") => Some(crate::pane::ViewMode::List),
+            Some("columns") => Some(crate::pane::ViewMode::Columns),
+            Some(v) if v.starts_with("timeline") => Some(crate::pane::ViewMode::Timeline),
+            _ => None,
+        };
+        let timeline = spec.view.clone().unwrap_or_default();
+        pane.update(cx, |p, cx| {
+            p.set_zoom(spec.zoom_f, cx);
+            if view == Some(crate::pane::ViewMode::Timeline) {
+                p.restore_timeline(&timeline, cx);
+            } else if let Some(v) = view {
+                p.set_view_mode(v, cx);
+            }
+            p.set_sort_state(spec.sort_col, spec.sort_desc, cx);
+        });
+    }
+
+    fn capture_workspace_snapshot(&self, label: String, cx: &App) -> crate::session::WorkspaceSnapshot {
+        let tab_pane_views = self
+            .tabs
+            .iter()
+            .map(|t| t.layout.all_panes().into_iter().map(|p| Self::capture_pane_view(p, cx)).collect())
+            .collect();
+        let side_pane_views = [0, 1].map(|s| {
+            self.side_tabs[s]
+                .iter()
+                .map(|p| Self::capture_pane_view(p, cx))
+                .collect()
+        });
+        crate::session::WorkspaceSnapshot {
+            workspace: self.capture_named_workspace(&label, cx),
+            label,
+            tab_pane_views,
+            side_pane_views,
+        }
+    }
+
+    /// Restores the workspace shown before the last named-workspace switch and
+    /// swaps the current workspace into the snapshot so the user can toggle back.
+    pub(super) fn restore_previous_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(snap) = self.previous_workspace_snapshot.take() else { return false };
+        let current_label = self
+            .current_workspace_name
+            .clone()
+            .unwrap_or_else(|| tr("Текущие вкладки").to_string());
+        let current = self.capture_workspace_snapshot(current_label, cx);
+        self.previous_workspace_snapshot = Some(current);
+        self.current_workspace_name = Some(snap.label.clone());
+        self.apply_named_workspace_layout(
+            &snap.workspace,
+            Some((&snap.tab_pane_views, &snap.side_pane_views)),
+            window,
+            cx,
+        );
+        window.push_notification(tr("Предыдущие вкладки восстановлены"), cx);
+        true
+    }
+
     fn apply_saved_tab_view(pane: &Entity<FilePane>, tab: &SessionTab, cx: &mut Context<Self>) {
         let (zoom, sort_col, sort_desc) = (tab.zoom_level(), tab.sort_col, tab.sort_desc);
         let view = match tab.view.as_deref() {
@@ -1611,6 +1697,29 @@ impl Workspace {
 
     /// Replaces the current tabs/panes with a named workspace snapshot.
     fn apply_named_workspace(&mut self, saved: &NamedWorkspace, window: &mut Window, cx: &mut Context<Self>) {
+        let previous_label = self
+            .current_workspace_name
+            .clone()
+            .unwrap_or_else(|| tr("Текущие вкладки").to_string());
+        self.previous_workspace_snapshot = Some(self.capture_workspace_snapshot(previous_label, cx));
+        self.current_workspace_name = Some(saved.name.clone());
+        self.apply_named_workspace_layout(saved, None, window, cx);
+        window.push_notification(
+            trf(
+                "Открыто рабочее пространство «{}». Предыдущие вкладки можно вернуть в меню «Рабочие пространства».",
+                &[&saved.name],
+            ),
+            cx,
+        );
+    }
+
+    fn apply_named_workspace_layout(
+        &mut self,
+        saved: &NamedWorkspace,
+        pane_views: Option<(&[Vec<crate::session::PaneViewSpec>], &[Vec<crate::session::PaneViewSpec>; 2])>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let existing = |p: PathBuf| {
             let loc = crate::location::Location::parse(&p);
             if loc.caps().has(crate::location::LocationCaps::RESTORE_AS_IS)
@@ -1654,14 +1763,19 @@ impl Workspace {
 
         if saved.per_pane && saved.side_tabs.iter().all(|side| !side.is_empty()) {
             for side in 0..2 {
-                for path in &saved.side_tabs[side] {
+                for (i, path) in saved.side_tabs[side].iter().enumerate() {
                     let pane = self.new_pane(existing(path.clone()), window, cx);
+                    if let Some((_, side_views)) = pane_views
+                        && let Some(spec) = side_views[side].get(i)
+                    {
+                        Self::apply_pane_view(&pane, spec, cx);
+                    }
                     self.side_tabs[side].push(pane);
                 }
                 self.side_active[side] = saved.side_active[side].min(self.side_tabs[side].len() - 1);
             }
             self.per_pane = true;
-            if saved.tabs.len() == 1 {
+            if pane_views.is_none() && saved.tabs.len() == 1 {
                 let tab = &saved.tabs[0];
                 if let Some(pane) = self.side_tabs[0].get(self.side_active[0]) {
                     Self::apply_saved_tab_view(pane, tab, cx);
@@ -1673,13 +1787,23 @@ impl Workspace {
             self.show_sides(saved.tabs.get(saved.active).is_some_and(|t| t.right_active));
             self.forget_closed_panes();
             self.activate(0, window, cx);
+            self.update_preview(cx);
+            cx.notify();
             return;
         }
 
-        for tab in &saved.tabs {
+        for (ti, tab) in saved.tabs.iter().enumerate() {
             let layout = self.open_layout(&tab.layout_or_pair(self.split), existing, window, cx);
-            for pane in layout.all_panes() {
-                Self::apply_saved_tab_view(pane, tab, cx);
+            if let Some((tab_views, _)) = pane_views
+                && let Some(views) = tab_views.get(ti)
+            {
+                for (pane, spec) in layout.all_panes().into_iter().zip(views.iter()) {
+                    Self::apply_pane_view(pane, spec, cx);
+                }
+            } else {
+                for pane in layout.all_panes() {
+                    Self::apply_saved_tab_view(pane, tab, cx);
+                }
             }
             self.tabs.push(TabPanes {
                 layout,
@@ -2280,6 +2404,25 @@ impl Workspace {
         for p in self.all_panes() {
             let cur = p.read(cx).path.clone();
             if dirs.is_empty() || dirs.iter().any(|d| crate::util::path_eq(&cur, d)) {
+                p.update(cx, |pane, cx| pane.reload(cx));
+            }
+        }
+    }
+
+    /// Reloads panes showing `path`, or the folder holding `path` when it is a file.
+    fn reload_panes_for(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let parent = if crate::cloud_vfs::is_cloud(path) {
+            crate::cloud_vfs::parent(path)
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        };
+        for p in self.all_panes() {
+            let cur = p.read(cx).path.clone();
+            let matches = crate::util::path_eq(&cur, path)
+                || parent.as_ref().is_some_and(|par| crate::util::path_eq(&cur, par));
+            if matches {
                 p.update(cx, |pane, cx| pane.reload(cx));
             }
         }
@@ -5631,6 +5774,12 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_switch_side_prev))
             .on_action(cx.listener(Self::on_copy_or_refresh))
             .on_action(cx.listener(Self::on_move_to_other))
+            .on_action(cx.listener(|this, _: &ExtractToOtherPane, window, cx| {
+                this.extract_to_other_pane(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CompressToOtherPane, window, cx| {
+                this.compress_to_other_pane(window, cx);
+            }))
             .on_action(cx.listener(Self::on_toggle_preview))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_open_settings))
@@ -6560,19 +6709,48 @@ pub fn show_folder(dir: &Path, cx: &mut App) {
     handle_request(crate::instance::Request { paths: vec![dir.to_path_buf()], ..Default::default() }, cx);
 }
 
-/// Shows the messages of the plugins in the window used last.
+/// Handles plugin events on the UI thread.
 pub fn serve_plugins(cx: &mut App) {
     let mut rx = crate::plugins::events();
     cx.spawn(async move |cx| {
         while let Some(event) = rx.next().await {
-            cx.update(|cx| {
-                let Some((handle, ws)) = Mains::latest(cx) else { return };
-                let _ = handle.update(cx, |_, window, cx| match event {
-                    crate::plugins::Event::Say(name, text) => window.push_notification(format!("{name}: {text}"), cx),
-                    crate::plugins::Event::Open(dir) => {
-                        let _ = ws.update(cx, |ws, cx| ws.open_tab(dir, window, cx));
+            cx.update(|cx| match event {
+                crate::plugins::Event::Say(name, text) => {
+                    if let Some((handle, _)) = Mains::latest(cx) {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.push_notification(format!("{name}: {text}"), cx);
+                        });
                     }
-                });
+                }
+                crate::plugins::Event::Open(dir) => {
+                    if let Some((handle, ws)) = Mains::latest(cx) {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = ws.update(cx, |ws, cx| ws.open_tab(dir, window, cx));
+                        });
+                    }
+                }
+                crate::plugins::Event::Refresh(path) => {
+                    let mains = cx.default_global::<Mains>().0.clone();
+                    for (handle, ws) in mains {
+                        let path = path.clone();
+                        let _ = handle.update(cx, |_, _, cx| {
+                            let _ = ws.update(cx, |ws, cx| ws.reload_panes_for(&path, cx));
+                        });
+                    }
+                }
+                crate::plugins::Event::CopyText(text) => {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                    if let Some((handle, _)) = Mains::latest(cx) {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.push_notification(tr("Скопировано в буфер обмена"), cx);
+                        });
+                    }
+                }
+                crate::plugins::Event::OpenUrl(url) => {
+                    if url.starts_with("https://") {
+                        cx.open_url(&url);
+                    }
+                }
             });
         }
     })

@@ -781,9 +781,25 @@ fn selection_menu(
         if enabled("ExtractToFolder", ctx) {
             rows.action("extract", "Распаковать в папку", Lucide::FolderInput, ExtractToFolder);
         }
+        if enabled("ExtractToOtherPane", ctx) {
+            rows.action(
+                "extract",
+                "Распаковать в другую панель",
+                Lucide::ArrowRight,
+                crate::workspace::ExtractToOtherPane,
+            );
+        }
     }
     if (spec.pack || spec.archives) && enabled("CreateArchive", ctx) {
         rows.action("pack", "Создать архив…", Lucide::Package, CreateArchive);
+    }
+    if (spec.pack || spec.archives) && enabled("CompressToOtherPane", ctx) {
+        rows.action(
+            "pack",
+            "Сжать в другую панель",
+            Lucide::PackagePlus,
+            crate::workspace::CompressToOtherPane,
+        );
     }
     if enabled("CompareFiles", ctx) && files.len() == 2 && !any_dir {
         rows.action("compare-files", "Сравнить файлы", Lucide::Columns2, crate::workspace::CompareFiles);

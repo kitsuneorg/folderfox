@@ -3,7 +3,7 @@
 use super::*;
 use crate::i18n::{tr, trf};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -263,6 +263,10 @@ pub struct Job {
     pub kind: JobKind,
     pub op: FileOp,
     pub dest: PathBuf,
+    /// Compact source summary for the operation card ("a.txt", "Downloads (3)").
+    pub source_label: String,
+    /// Destination folder display name; empty for delete/recycle jobs.
+    pub dest_label: String,
     pub total_bytes: AtomicU64,
     pub done_bytes: AtomicU64,
     pub total_files: AtomicU64,
@@ -359,6 +363,17 @@ impl Job {
 
     /// [`Job::decide`] for `from` that would land on the existing `to`.
     pub(crate) fn decide_between(&self, from: &Path, to: &Path) -> Conflict {
+        let read = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+        self.decide_with_versions(from, to, read(to), super::imp::unique_name(to))
+    }
+
+    pub(crate) fn decide_with_versions(
+        &self,
+        from: &Path,
+        to: &Path,
+        old: Option<(u64, Option<std::time::SystemTime>)>,
+        both: PathBuf,
+    ) -> Conflict {
         if let Some(p) = *self.policy.lock().unwrap_or_else(|e| e.into_inner()) {
             return p;
         }
@@ -367,8 +382,8 @@ impl Job {
             from: from.to_path_buf(),
             to: to.to_path_buf(),
             new: read(from),
-            old: read(to),
-            both: super::imp::unique_name(to),
+            old,
+            both,
         };
         *self.asking_versions.lock().unwrap_or_else(|e| e.into_inner()) = Some(versions);
         let choice = self.decide(&crate::fs::display_name(to));
@@ -566,14 +581,65 @@ pub(super) fn with_window<R>(win: u64, f: impl FnOnce() -> R) -> R {
     })
 }
 
+/// Leaf name of `path`, or its full display name for roots.
+fn job_path_label(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return String::new();
+    }
+    match path.file_name() {
+        Some(name) if !name.is_empty() => name.to_string_lossy().into_owned(),
+        _ => crate::fs::display_name(path),
+    }
+}
+
+/// Compact source summary: one file/folder name, shared parent + count, or
+/// just the item count when the sources come from different places.
+fn job_source_label(sources: &[PathBuf]) -> String {
+    match sources {
+        [] => String::new(),
+        [one] => match one.file_name() {
+            Some(name) if !name.is_empty() => name.to_string_lossy().into_owned(),
+            _ => match one.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(parent) => job_path_label(parent),
+                None => job_path_label(one),
+            },
+        },
+        many => {
+            if let Some(parent) = many[0].parent().filter(|p| !p.as_os_str().is_empty())
+                && many.iter().all(|p| p.parent() == Some(parent))
+            {
+                format!("{} ({})", job_path_label(parent), many.len())
+            } else {
+                crate::i18n::trf("{} эл.", &[&many.len()])
+            }
+        }
+    }
+}
+
+fn job_dest_label(dest: &Path) -> String {
+    if dest.as_os_str().is_empty() {
+        String::new()
+    } else {
+        crate::fs::display_name(dest)
+    }
+}
+
 pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
     let window = JOB_WINDOW_OVERRIDE.with(|c| c.get()).unwrap_or_else(crate::ui::active_window);
+    let source_label = job_source_label(sources);
+    let dest_label = if matches!(op, FileOp::Recycle | FileOp::DeletePermanently) {
+        String::new()
+    } else {
+        job_dest_label(&dest)
+    };
     Job {
         id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
         window,
         kind: JobKind::Transfer,
         op,
         dest: dest.clone(),
+        source_label,
+        dest_label,
         total_bytes: AtomicU64::new(0),
         done_bytes: AtomicU64::new(0),
         total_files: AtomicU64::new(0),
@@ -641,8 +707,28 @@ pub fn run_task_job<F>(
 where
     F: FnOnce(&Job) -> Result<(), String> + Send + 'static,
 {
+    run_task_job_labeled(kind, op, dest, None, None, work)
+}
+
+fn run_task_job_labeled<F>(
+    kind: JobKind,
+    op: FileOp,
+    dest: PathBuf,
+    source_label: Option<String>,
+    dest_label: Option<String>,
+    work: F,
+) -> futures::channel::oneshot::Receiver<Result<(), String>>
+where
+    F: FnOnce(&Job) -> Result<(), String> + Send + 'static,
+{
     let mut job = new_job(op, &[], dest);
     job.kind = kind;
+    if let Some(label) = source_label {
+        job.source_label = label;
+    }
+    if let Some(label) = dest_label {
+        job.dest_label = label;
+    }
     let job = Arc::new(job);
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     let (tx, rx) = futures::channel::oneshot::channel();
@@ -687,7 +773,8 @@ pub(super) fn start_delete_job(
         .and_then(|s| s.parent())
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    run_task_job(JobKind::Delete, op, dest.clone(), move |job| {
+    let source_label = job_source_label(&sources);
+    run_task_job_labeled(JobKind::Delete, op, dest.clone(), Some(source_label), Some(String::new()), move |job| {
         if op == FileOp::DeletePermanently
             && let Some(bad) = sources.iter().find(|p| super::is_protected_delete_target(p))
         {
@@ -712,7 +799,8 @@ pub(super) fn start_cloud_delete_job(
     sources: Vec<PathBuf>,
 ) -> futures::channel::oneshot::Receiver<Result<(), String>> {
     let dest = sources.first().and_then(|s| crate::cloud_vfs::parent(s)).unwrap_or_default();
-    run_task_job(JobKind::Delete, FileOp::DeletePermanently, dest, move |job| {
+    let source_label = job_source_label(&sources);
+    run_task_job_labeled(JobKind::Delete, FileOp::DeletePermanently, dest, Some(source_label), Some(String::new()), move |job| {
         job.total_files.store(sources.len() as u64, Ordering::Relaxed);
         crate::cloud_vfs::delete_paths_with(&sources, &|name| match name {
             Some(n) => {
@@ -801,7 +889,10 @@ fn empty_recycle_bin(job: &Job) -> Result<(), String> {
 /// it shows bytes and can be cancelled); `done` gets the local path.
 pub(super) fn start_fetch_job(path: PathBuf, done: futures::channel::oneshot::Sender<Result<PathBuf, String>>) {
     let dest = path.parent().map(Path::to_path_buf).unwrap_or_else(|| path.clone());
-    let job = Arc::new(new_job(FileOp::Copy, &[], dest));
+    let source_label = job_source_label(std::slice::from_ref(&path));
+    let mut job = new_job(FileOp::Copy, &[], dest);
+    job.source_label = source_label;
+    let job = Arc::new(job);
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     std::thread::spawn(move || {
         let _guard = FinishGuard(job.clone());
@@ -925,6 +1016,7 @@ pub(super) fn start_extract_job(
 ) {
     let mut job = new_job(FileOp::Copy, &[], dest.clone());
     job.kind = JobKind::Extract;
+    job.source_label = job_source_label(&archives);
     let job = Arc::new(job);
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     std::thread::spawn(move || {
@@ -1017,6 +1109,8 @@ pub(super) fn start_pack_job(
     let dest = arc.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut job = new_job(FileOp::Copy, &[], dest.clone());
     job.kind = JobKind::Pack;
+    job.source_label = job_source_label(&sources);
+    job.dest_label = job_dest_label(&dest);
     let job = Arc::new(job);
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     std::thread::spawn(move || {
@@ -1146,6 +1240,37 @@ fn archive_delete(job: &Job, sources: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// Next free `stem (2).ext`, `stem (3).ext`... not in `taken` (exact archive
+/// member names, which are case-sensitive on every platform). Folders keep dots
+/// intact (`v1.0` → `v1.0 (2)`).
+fn unique_archive_name(name: &str, is_dir: bool, taken: &HashSet<String>) -> String {
+    let (stem, ext) = if is_dir {
+        (name, "")
+    } else {
+        match name.rfind('.') {
+            Some(i) if i > 0 => (&name[..i], &name[i..]),
+            _ => (name, ""),
+        }
+    };
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{stem} ({n}){ext}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+fn archive_inner_path(inner: &str, name: &str) -> String {
+    let base = inner.trim_matches(['/', '\\']);
+    if base.is_empty() {
+        name.to_string()
+    } else {
+        format!("{base}/{name}")
+    }
+}
+
 /// Copy into the folder `inner` of the writable archive `arc`. Sources inside
 /// other archives are unpacked to a staging folder in the user cache first
 /// (not /tmp: often in RAM); that work counts as progress too.
@@ -1181,7 +1306,105 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
                 None => paths.push(src.clone()),
             }
         }
-        let _added = crate::fs::archive::add_observed_and_record(job.window, arc, inner, &paths, job)?;
+        let existing = if arc.exists() {
+            crate::fs::archive::list(arc, inner).map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
+        // Archive member paths are exact and case-sensitive even on Windows,
+        // so `Readme.txt` and `README.txt` stay distinct and replacing one
+        // never deletes the other.
+        let mut existing_meta: HashMap<String, (u64, Option<std::time::SystemTime>)> = HashMap::new();
+        for entry in existing {
+            existing_meta.entry(entry.name).or_insert((entry.size, entry.modified));
+        }
+        let mut taken: HashSet<String> = existing_meta.keys().cloned().collect();
+        let mut planned: Vec<Option<(PathBuf, String)>> = Vec::new();
+        let mut planned_by_name: HashMap<String, usize> = HashMap::new();
+        let mut replaces: Vec<String> = Vec::new();
+        let mut replaced_paths: HashSet<String> = HashSet::new();
+        let base_dir = inner.trim_matches(['/', '\\']);
+        let virtual_path = |name: &str| {
+            if base_dir.is_empty() {
+                arc.join(name)
+            } else {
+                arc.join(base_dir).join(name)
+            }
+        };
+        for path in &paths {
+            let orig = match path.file_name() {
+                Some(name) if !name.is_empty() => name.to_string_lossy().into_owned(),
+                _ => return Err(tr("не архив").to_string()),
+            };
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(folderfox_archive::CANCELLED.into());
+            }
+            if !taken.contains(&orig) {
+                taken.insert(orig.clone());
+                let ix = planned.len();
+                planned.push(Some((path.clone(), orig.clone())));
+                planned_by_name.insert(orig, ix);
+                continue;
+            }
+            let is_dir = path.is_dir();
+            let preview_candidate = unique_archive_name(&orig, is_dir, &taken);
+            let old_meta = existing_meta.get(&orig).copied().or_else(|| {
+                planned_by_name
+                    .get(&orig)
+                    .and_then(|&ix| planned.get(ix))
+                    .and_then(|slot| slot.as_ref())
+                    .and_then(|(p, _)| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok())))
+            });
+            let decision = job.decide_with_versions(
+                path,
+                &virtual_path(&orig),
+                old_meta,
+                virtual_path(&preview_candidate),
+            );
+            if job.cancel.load(Ordering::Relaxed) {
+                return Err(folderfox_archive::CANCELLED.into());
+            }
+            match decision {
+                Conflict::Skip => job.record_skipped(orig),
+                Conflict::Replace => {
+                    if existing_meta.contains_key(&orig) {
+                        let target = archive_inner_path(inner, &orig);
+                        if replaced_paths.insert(target.clone()) {
+                            replaces.push(target);
+                        }
+                    }
+                    if let Some(prev) = planned_by_name.remove(&orig)
+                        && let Some(slot) = planned.get_mut(prev)
+                    {
+                        *slot = Some((path.clone(), orig.clone()));
+                        planned_by_name.insert(orig, prev);
+                    } else {
+                        let ix = planned.len();
+                        planned.push(Some((path.clone(), orig.clone())));
+                        planned_by_name.insert(orig, ix);
+                    }
+                }
+                Conflict::Rename => {
+                    let candidate = unique_archive_name(&orig, is_dir, &taken);
+                    taken.insert(candidate.clone());
+                    let ix = planned.len();
+                    planned.push(Some((path.clone(), candidate.clone())));
+                    planned_by_name.insert(candidate, ix);
+                }
+            }
+        }
+        let planned: Vec<(PathBuf, String)> = planned.into_iter().flatten().collect();
+        if planned.is_empty() {
+            return Ok(());
+        }
+        let _added = crate::fs::archive::add_observed_with_names_and_record(
+            job.window,
+            arc,
+            inner,
+            &planned,
+            &replaces,
+            job,
+        )?;
         Ok(())
     })();
     if let Some(d) = staging {
@@ -2606,6 +2829,159 @@ mod archive_job_tests {
         assert_eq!(totals(&job), (10, 10, 2, 2));
         assert!(crate::fs::archive::list(&to, "").unwrap().iter().any(|e| e.name == "f"));
         let _ = (dest, std::fs::remove_dir_all(&dir));
+    }
+
+    fn archive_with_readme(dir: &Path, name: &str) -> PathBuf {
+        let zip = dir.join(name);
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("readme.txt", b"old")]).unwrap();
+        zip
+    }
+
+    fn readme_source(dir: &Path) -> PathBuf {
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("readme.txt");
+        std::fs::write(&file, b"new").unwrap();
+        file
+    }
+
+    fn archive_contents(zip: &Path, name: &str) -> Vec<u8> {
+        let out = zip.with_file_name(format!("out-{}", name.replace(['(', ')', ' '], "_")));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let got = crate::fs::archive::extract(zip, name, &out).unwrap();
+        let data = std::fs::read(&got).unwrap();
+        let _ = std::fs::remove_dir_all(&out);
+        data
+    }
+
+    #[test]
+    fn archive_paste_conflict_skip_keeps_archive_untouched() {
+        let dir = scratch("paste-skip");
+        let src = readme_source(&dir);
+        let zip = archive_with_readme(&dir, "skip.zip");
+        let before = std::fs::read(&zip).unwrap();
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&src), zip.clone());
+        *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Skip);
+        run_archive_job(&job, std::slice::from_ref(&src), &zip).unwrap();
+        assert_eq!(std::fs::read(&zip).unwrap(), before, "skipped paste must not rewrite the archive");
+        assert_eq!(job.skipped_count.load(Ordering::Relaxed), 1);
+        let skipped = job.skipped_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(skipped, vec!["readme.txt".to_string()]);
+        assert_eq!(archive_contents(&zip, "readme.txt"), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_paste_conflict_replace_updates_single_entry() {
+        let dir = scratch("paste-replace");
+        let src = readme_source(&dir);
+        let zip = archive_with_readme(&dir, "replace.zip");
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&src), zip.clone());
+        *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Replace);
+        run_archive_job(&job, std::slice::from_ref(&src), &zip).unwrap();
+        assert_eq!(job.skipped_count.load(Ordering::Relaxed), 0);
+        let names: Vec<String> =
+            folderfox_archive::zip_arc::list(&zip).unwrap().into_iter().map(|i| i.path).collect();
+        assert_eq!(names.iter().filter(|n| *n == "readme.txt").count(), 1, "no duplicate zip entries: {names:?}");
+        assert_eq!(archive_contents(&zip, "readme.txt"), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_paste_conflict_rename_keeps_both() {
+        let dir = scratch("paste-rename");
+        let src = readme_source(&dir);
+        let zip = archive_with_readme(&dir, "rename.zip");
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&src), zip.clone());
+        *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Rename);
+        run_archive_job(&job, std::slice::from_ref(&src), &zip).unwrap();
+        assert_eq!(job.skipped_count.load(Ordering::Relaxed), 0);
+        let names: Vec<String> =
+            folderfox_archive::zip_arc::list(&zip).unwrap().into_iter().map(|i| i.path).collect();
+        assert!(names.contains(&"readme.txt".to_string()), "{names:?}");
+        assert!(names.contains(&"readme (2).txt".to_string()), "{names:?}");
+        assert_eq!(archive_contents(&zip, "readme.txt"), b"old");
+        assert_eq!(archive_contents(&zip, "readme (2).txt"), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_paste_replace_preserves_case_distinct_siblings() {
+        let dir = scratch("paste-case");
+        let zip = dir.join("case.zip");
+        folderfox_archive::zip_arc::write_memory_entries(
+            &zip,
+            &[("Readme.txt", b"old-mixed"), ("README.txt", b"keep-upper")],
+        )
+        .unwrap();
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let incoming = src_dir.join("Readme.txt");
+        std::fs::write(&incoming, b"new-mixed").unwrap();
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&incoming), zip.clone());
+        *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Replace);
+        run_archive_job(&job, std::slice::from_ref(&incoming), &zip).unwrap();
+        let names: Vec<String> =
+            folderfox_archive::zip_arc::list(&zip).unwrap().into_iter().map(|i| i.path).collect();
+        assert!(names.contains(&"Readme.txt".to_string()), "{names:?}");
+        assert!(names.contains(&"README.txt".to_string()), "{names:?}");
+        assert_eq!(archive_contents(&zip, "Readme.txt"), b"new-mixed");
+        assert_eq!(archive_contents(&zip, "README.txt"), b"keep-upper");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_paste_replace_skipped_symlink_keeps_existing_entry() {
+        let dir = scratch("paste-symlink");
+        let zip = archive_with_readme(&dir, "symlink.zip");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let target = dir.join("secret.txt");
+        std::fs::write(&target, b"secret").unwrap();
+        let link = src_dir.join("readme.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let normal = src_dir.join("extra.txt");
+        std::fs::write(&normal, b"extra").unwrap();
+        let sources = vec![link, normal];
+        let job = new_job(FileOp::Copy, &sources, zip.clone());
+        *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Replace);
+        run_archive_job(&job, &sources, &zip).unwrap();
+        assert_eq!(archive_contents(&zip, "readme.txt"), b"old", "skipped symlink must never delete existing member");
+        assert_eq!(archive_contents(&zip, "extra.txt"), b"extra");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_source_and_destination_labels_format_compactly() {
+        let dir = scratch("labels");
+        let src_a = dir.join("Downloads");
+        let src_b = dir.join("Other");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        let dest = dir.join("Backups");
+        std::fs::create_dir_all(&dest).unwrap();
+        let one = src_a.join("file.txt");
+        let two = src_a.join("second.txt");
+        let three = src_b.join("third.txt");
+
+        let single = new_job(FileOp::Copy, std::slice::from_ref(&one), dest.clone());
+        assert_eq!(single.source_label, "file.txt");
+        assert_eq!(single.dest_label, "Backups");
+
+        let same_parent = new_job(FileOp::Copy, &[one.clone(), two.clone()], dest.clone());
+        assert_eq!(same_parent.source_label, "Downloads (2)");
+        assert_eq!(same_parent.dest_label, "Backups");
+
+        let mixed = new_job(FileOp::Copy, &[one.clone(), three.clone()], dest.clone());
+        assert_eq!(mixed.source_label, crate::i18n::trf("{} эл.", &[&2]));
+        assert_eq!(mixed.dest_label, "Backups");
+
+        let delete = new_job(FileOp::DeletePermanently, &[one, two], dest);
+        assert_eq!(delete.source_label, "Downloads (2)");
+        assert_eq!(delete.dest_label, "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

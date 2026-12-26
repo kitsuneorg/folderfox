@@ -349,6 +349,25 @@ pub fn availability(id: &str, ctx: &CommandCtx) -> Availability {
         | "RotateImageCcw" => {
             check(require_local_dir(ctx).and_then(|_| require_rows_and_selection(ctx)))
         }
+        "ExtractToOtherPane" | "CompressToOtherPane" => {
+            if !ctx.has_other_pane {
+                return Availability::Disabled(REASON_NEED_DUAL);
+            }
+            if !ctx.caps.has(LocationCaps::ROWS) {
+                return Availability::Disabled(REASON_LIST_ONLY);
+            }
+            if !(ctx.caps.has(LocationCaps::ON_DISK) || matches!(ctx.loc, Location::Recent)) {
+                return Availability::Disabled(REASON_NEED_LOCAL_FOLDER);
+            }
+            let transfer_target = ctx.transfer_other_loc.as_ref().or(ctx.other_loc.as_ref());
+            if !transfer_target.is_some_and(|l| matches!(l, Location::Local(_))) {
+                return Availability::Disabled(REASON_OTHER_NO_TRANSFER);
+            }
+            if ctx.in_trash {
+                return Availability::Disabled(REASON_NEED_LOCAL_FOLDER);
+            }
+            check(require_rows_and_selection(ctx))
+        }
 
         "DeleteToTrash" | "DeletePermanently" => {
             if matches!(ctx.loc, Location::DiskUsage(_)) {

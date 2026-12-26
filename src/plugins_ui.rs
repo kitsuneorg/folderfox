@@ -5,6 +5,7 @@ use crate::ui::CenteredDialog as _;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use folderfox_plugin::{Action, Field, Kind, Permission, Place, Values};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -46,7 +47,7 @@ pub fn actions(g: &General, place: Place, files: &[PathBuf]) -> Vec<Offered> {
     };
     plugins::list()
         .iter()
-        .filter(|p| p.usable() && g.plugins.active(&p.manifest.id))
+        .filter(|p| p.usable_for(&g.plugins) && g.plugins.active(&p.manifest.id))
         .flat_map(|p| p.manifest.actions.iter().map(move |a| (p, a)))
         .filter(|(_, a)| a.places.contains(&place) && takes(a))
         .map(|(p, a)| Offered {
@@ -62,7 +63,7 @@ pub fn menu_actions(g: &General) -> Vec<Offered> {
     let in_menu = |a: &Action| a.places.iter().any(|p| matches!(p, Place::Background | Place::Files | Place::Folders));
     plugins::list()
         .iter()
-        .filter(|p| p.sound && g.plugins.active(&p.manifest.id))
+        .filter(|p| p.usable_for(&g.plugins) && g.plugins.active(&p.manifest.id))
         .flat_map(|p| p.manifest.actions.iter().map(move |a| (p, a)))
         .filter(|(_, a)| in_menu(a))
         .map(|(p, a)| Offered {
@@ -299,6 +300,8 @@ fn permission_text(p: Permission) -> &'static str {
         Permission::Files => tr("сохраняет файлы в выбранные вами папки"),
         Permission::Programs => tr("скачивает и запускает свои программы"),
         Permission::Browser => tr("принимает ссылки из браузера, а cookies — если разрешите"),
+        Permission::Clipboard => tr("помещает текст в буфер обмена"),
+        Permission::Vfs => tr("работает с файлами на удалённом или виртуальном хранилище"),
         Permission::Unknown => tr("использует дополнительные возможности"),
     }
 }
@@ -353,6 +356,113 @@ impl Page {
             }
         })
         .detach();
+    }
+
+    fn pick_dev_local(&mut self, archive: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: archive,
+            directories: !archive,
+            multiple: false,
+            prompt: Some(tr("Выбрать").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(source) = paths.into_iter().next()
+            {
+                let staged = cx
+                    .background_spawn(async move { plugins::read_dev_local_staged(&source).map(Arc::new) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = this.update(cx, |this, cx| match staged {
+                        Ok(pkg) => this.confirm_dev_local(pkg, window, cx),
+                        Err(e) => {
+                            this.note = Some((false, e.into()));
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_dev_local(
+        &mut self,
+        pkg: Arc<plugins::DevLocalPackage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        let lang = General::get(cx).language;
+        window.open_centered(cx, move |dialog, _, cx| {
+            let manifest = &pkg.manifest;
+            let muted = cx.theme().muted_foreground;
+            let warning = cx.theme().warning;
+            let name = manifest.name.get(&lang).to_string();
+            let about = manifest.about.get(&lang).to_string();
+            let mut body = v_flex().gap_3().child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_baseline()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
+                            .child(div().text_xs().text_color(muted).child(manifest.version.clone())),
+                    )
+                    .when(!about.is_empty(), |d| d.child(div().text_sm().child(about))),
+            );
+            if let Some(perms) = Self::permissions(&manifest.permissions, cx) {
+                body = body.child(perms);
+            }
+            body = body.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(warning.opacity(0.14))
+                    .border_1()
+                    .border_color(warning.opacity(0.35))
+                    .text_sm()
+                    .text_color(warning)
+                    .child(tr(
+                        "Локальный плагин без подписи KitsuneOrg. Запускается с правами вашего пользователя.",
+                    )),
+            );
+            let view = view.clone();
+            let pkg = pkg.clone();
+            dialog.title(tr("Установить локальный плагин?")).w(crate::ui::s(520.)).child(body).footer(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("plugin-dev-no")
+                            .label(tr("Отмена"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(Button::new("plugin-dev-yes").primary().label(tr("Установить")).on_click(
+                        move |_, window, cx| {
+                            window.close_dialog(cx);
+                            if !General::get(cx).plugins.allow_unsigned_local {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.note = Some((false, tr("Локальные плагины выключены в настройках").into()));
+                                    cx.notify();
+                                });
+                                return;
+                            }
+                            let pkg = pkg.clone();
+                            let _ = view.update(cx, |this, cx| {
+                                this.work(
+                                    "dev-local",
+                                    tr("Плагин установлен"),
+                                    move || plugins::install_dev_local_staged(&pkg).map(|_| ()),
+                                    cx,
+                                );
+                            });
+                        },
+                    )),
+            )
+        });
     }
 
     /// Asks `[title, text, yes]` and runs `go` on "yes".
@@ -413,8 +523,9 @@ impl Page {
     }
 
     /// Name, version and what it is.
-    fn heading(name: String, version: Option<&str>, about: String, cx: &App) -> Div {
+    fn heading(name: String, version: Option<&str>, about: String, badge: Option<&'static str>, cx: &App) -> Div {
         let muted = cx.theme().muted_foreground;
+        let warning = cx.theme().warning;
         v_flex()
             .flex_1()
             .min_w_0()
@@ -423,8 +534,21 @@ impl Page {
                 h_flex()
                     .gap_2()
                     .items_baseline()
+                    .flex_wrap()
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(name))
-                    .children(version.map(|v| div().text_xs().text_color(muted).child(v.to_string()))),
+                    .children(version.map(|v| div().text_xs().text_color(muted).child(v.to_string())))
+                    .children(badge.map(|b| {
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(warning)
+                            .bg(warning.opacity(0.14))
+                            .border_1()
+                            .border_color(warning.opacity(0.35))
+                            .child(tr(b))
+                    })),
             )
             .child(div().text_sm().child(about))
     }
@@ -471,28 +595,50 @@ impl Page {
     }
 
     fn installed(&mut self, p: &Installed, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
         let g = General::get(cx);
         let (m, lang) = (&p.manifest, g.language.clone());
         let id = m.id.clone();
         let on = g.plugins.active(&id);
-        let (sound, usable) = (p.sound, p.usable());
+        let (sound, usable) = (p.sound, p.usable_for(&g.plugins));
+        let dev_off = p.dev_local && !g.plugins.allow_unsigned_local;
         let busy = self.busy.is_some();
         let offer = CATALOG.iter().find(|o| o.id == id);
         let newer = if sound { crate::plugin_updates::available(&id, &m.version) } else { None };
         let revoked = sound && p.revoked();
-        let outdated = offer.is_some() && (!sound || newer.is_some() || revoked);
+        let outdated = !p.dev_local && offer.is_some() && (!sound || newer.is_some() || revoked);
         let open = self.expanded.contains(&id);
-        let (heading, permissions) = match offer {
-            // Files that are not ours do not describe themselves.
-            Some(o) if !sound => (
-                Self::heading(tr(o.name).into(), None, tr(o.about).into(), cx),
-                Self::permissions(o.permissions, cx),
-            ),
-            None if !sound => (Self::heading(id.clone(), None, String::new(), cx), None),
-            _ => (
-                Self::heading(m.name.get(&lang).into(), Some(&m.version), m.about.get(&lang).into(), cx),
+        let badge = p.dev_local.then_some("Локальный (без подписи)");
+        let (heading, permissions) = if p.dev_local {
+            (
+                Self::heading(
+                    m.name.get(&lang).into(),
+                    Some(&m.version),
+                    m.about.get(&lang).into(),
+                    badge,
+                    cx,
+                ),
                 Self::permissions(&m.permissions, cx),
-            ),
+            )
+        } else {
+            match offer {
+                // Files that are not ours do not describe themselves.
+                Some(o) if !sound => (
+                    Self::heading(tr(o.name).into(), None, tr(o.about).into(), None, cx),
+                    Self::permissions(o.permissions, cx),
+                ),
+                None if !sound => (Self::heading(id.clone(), None, String::new(), None, cx), None),
+                _ => (
+                    Self::heading(
+                        m.name.get(&lang).into(),
+                        Some(&m.version),
+                        m.about.get(&lang).into(),
+                        None,
+                        cx,
+                    ),
+                    Self::permissions(&m.permissions, cx),
+                ),
+            }
         };
         let name = |what: &str| SharedString::from(format!("plugin-{what}-{id}"));
         let mut buttons = h_flex().gap_2().flex_wrap();
@@ -564,15 +710,25 @@ impl Page {
                         .gap_2()
                         .flex_shrink_0()
                         .items_center()
-                        .children(sound.then_some(switch))
+                        .children((sound || p.dev_local).then_some(switch))
                         .child(fold),
                 ),
         );
+        if dev_off {
+            card = card
+                .child(div().text_sm().text_color(muted).child(tr("Отключён: включите режим разработчика")));
+        }
         if open {
             card = card
                 .children(permissions)
-                .when(!usable, |d| {
-                    let text = if !sound {
+                .when(!usable && !dev_off, |d| {
+                    let text = if p.dev_local {
+                        if m.api == folderfox_plugin::API {
+                            trf("Плагину нужна FolderFox {} или новее.", &[&m.min_app])
+                        } else {
+                            tr("Плагин сделан для другой версии FolderFox").to_string()
+                        }
+                    } else if !sound {
                         tr("Файлы плагина изменены или не подписаны, поэтому он не запускается.").to_string()
                     } else if revoked {
                         tr("В этой версии плагина нашлась уязвимость, она не запускается. Обновите плагин.").to_string()
@@ -581,7 +737,7 @@ impl Page {
                     } else {
                         tr("Плагин сделан для другой версии FolderFox").to_string()
                     };
-                    d.child(div().text_sm().text_color(cx.theme().danger).child(text))
+                    d.child(div().text_sm().text_color(danger).child(text))
                 })
                 .children(fields)
                 .child(buttons);
@@ -592,19 +748,41 @@ impl Page {
 
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !General::get(cx).plugins.on {
+        let g = General::get(cx);
+        if !g.plugins.on {
             return v_flex();
         }
         let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        let dev_mode = g.plugins.allow_unsigned_local;
+        let dev_toggle = h_flex()
+            .id("plugin-dev-mode")
+            .gap_3()
+            .items_start()
+            .cursor_pointer()
+            .child(div().pt(crate::ui::s(2.)).child(Checkbox::new("plugin-dev-mode-box").checked(dev_mode)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().child(tr("Режим разработчика плагинов")))
+                    .child(div().text_xs().text_color(muted).child(tr(
+                        "Позволяет устанавливать и запускать свои локальные плагины без подписи KitsuneOrg. Используйте только для собственного или проверенного кода.",
+                    ))),
+            )
+            .on_click(cx.listener(|_: &mut Self, _: &ClickEvent, _, cx| {
+                let mut g = General::get(cx);
+                g.plugins.allow_unsigned_local = !g.plugins.allow_unsigned_local;
+                set_general(g, cx);
+            }));
         let list = plugins::list();
-        let mut out = v_flex().gap_4();
+        let mut out = v_flex().gap_4().child(self.card(cx).child(dev_toggle));
         for p in list.iter() {
             out = out.child(self.installed(p, window, cx));
         }
         for o in CATALOG.iter().filter(|o| !list.iter().any(|p| p.manifest.id == o.id)) {
             let installing = self.busy.as_deref() == Some(o.id);
             let open = self.expanded.contains(o.id);
-            let heading = Self::heading(tr(o.name).into(), None, tr(o.about).into(), cx);
+            let heading = Self::heading(tr(o.name).into(), None, tr(o.about).into(), None, cx);
             let permissions = Self::permissions(o.permissions, cx);
             let get = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 let mirror = General::get(cx).update_mirror;
@@ -637,13 +815,10 @@ impl Render for Page {
             }
             out = out.child(card);
         }
-        out.children(
-            self.note
-                .clone()
-                .map(|(good, text)| div().px_1().text_sm().text_color(if good { muted } else { danger }).child(text)),
-        )
-        .child(
-            h_flex().gap_2().child(
+        let mut tools = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child(
                 Button::new("plugin-check")
                     .small()
                     .ghost()
@@ -654,15 +829,40 @@ impl Render for Page {
                         let check = move || crate::plugin_updates::fetch(&mirror).map(|_| ());
                         this.work("check", tr("Список версий плагинов получен"), check, cx)
                     })),
-            ).child(
+            )
+            .child(
                 Button::new("plugin-file")
                     .small()
                     .ghost()
                     .label(tr("Установить из файла…"))
                     .disabled(self.busy.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.pick_package(cx))),
-            ),
+            );
+        if dev_mode {
+            tools = tools
+                .child(
+                    Button::new("plugin-dev-folder")
+                        .small()
+                        .ghost()
+                        .label(tr("Установить локальный плагин (папка)…"))
+                        .disabled(self.busy.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_dev_local(false, window, cx))),
+                )
+                .child(
+                    Button::new("plugin-dev-zip")
+                        .small()
+                        .ghost()
+                        .label(tr("Установить локальный плагин (.zip)…"))
+                        .disabled(self.busy.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_dev_local(true, window, cx))),
+                );
+        }
+        out.children(
+            self.note
+                .clone()
+                .map(|(good, text)| div().px_1().text_sm().text_color(if good { muted } else { danger }).child(text)),
         )
+        .child(tools)
     }
 }
 

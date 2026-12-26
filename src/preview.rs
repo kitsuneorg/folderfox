@@ -154,6 +154,9 @@ struct StreamView {
 /// to the start; smaller ones keep syntax highlighting.
 const STREAM_MIN: u64 = 256 * 1024;
 
+/// Largest file slice passed to a plugin preview handler.
+const PLUGIN_PREVIEW_BYTES: usize = 256 * 1024;
+
 const MODEL_PX: u32 = 384;
 
 /// A video playing through libmpv and its newest frame.
@@ -1616,6 +1619,14 @@ impl Preview {
             return;
         }
         let unpack = packed.filter(|_| settings.archive_files && !entry.is_dir && entry.full().is_none());
+        if !entry.is_dir && !virtual_path {
+            let plugin_prefs = crate::settings::General::get(cx).plugins.clone();
+            if crate::plugins::has_preview_plugin_for(&path, &plugin_prefs) {
+                self.load_plugin_preview(path, entry, kind, plugin_prefs, cx);
+                cx.notify();
+                return;
+            }
+        }
         if virtual_path && unpack.is_none() && !matches!(kind, Kind::Folder | Kind::Shell) {
             kind = Kind::Shell;
         }
@@ -2160,6 +2171,72 @@ impl Preview {
             },
             cx,
         );
+    }
+
+    /// Shows the preview a plugin renders for a file extension it handles,
+    /// falling back to the built-in preview on any plugin error.
+    fn load_plugin_preview(
+        &mut self,
+        path: PathBuf,
+        entry: Entry,
+        kind: Kind,
+        prefs: crate::plugins::Prefs,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.shown.clone();
+        let request_path = path.clone();
+        self.load(
+            true,
+            move || crate::plugins::request_preview(&request_path, PLUGIN_PREVIEW_BYTES, &prefs),
+            move |this, loaded, cx| {
+                if this.shown != key {
+                    return;
+                }
+                match loaded {
+                    Some(Ok(preview)) => {
+                        let crate::plugins::PluginPreview { plugin_name, title, body, properties, truncated } = preview;
+                        let mut text = String::new();
+                        let title = title.trim();
+                        if !title.is_empty() {
+                            text.push_str(title);
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(&body);
+                        let mut info = properties;
+                        info.push((tr("Плагин").into(), plugin_name));
+                        if truncated {
+                            info.push((tr("Примечание").into(), tr("Плагин показал только начало файла").into()));
+                        }
+                        this.info = info;
+                        this.set_content(Content::Text { text: text.into(), truncated, spans: None });
+                        this.refresh_find(cx, false);
+                    }
+                    Some(Err(_)) | None => this.show_builtin_or_skip(path, entry, kind, cx),
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Runs the built-in preview for `kind` while still honoring the user's
+    /// enabled-type toggles and per-kind size limit.
+    fn show_builtin_or_skip(&mut self, path: PathBuf, entry: Entry, kind: Kind, cx: &mut Context<Self>) {
+        let settings = PreviewSettings::get(cx);
+        if !settings.on(kind.key()) {
+            self.set_content(Content::None);
+            return;
+        }
+        let base_limit = settings.max_mb.saturating_mul(1 << 20);
+        if let Some(limit) = kind.size_limit(base_limit)
+            && entry.size > limit
+        {
+            self.set_content(Content::Note(
+                trf("Файл больше {} — предпросмотр пропущен (Настройки → Предпросмотр)", &[&fs::format_size(limit)])
+                    .into(),
+            ));
+            return;
+        }
+        self.show_kind(path, entry, kind, false, cx);
     }
 
     /// Loads the start of the current local file as a hex + ASCII dump.

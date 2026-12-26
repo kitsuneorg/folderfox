@@ -107,9 +107,63 @@ pub struct Account {
 
 static ACCOUNTS: Mutex<Option<(Instant, Vec<Account>)>> = Mutex::new(None);
 
+/// Plugin VFS accounts use `plugin:<plugin-id>` as their account id.
+pub fn plugin_vfs_id(account: &str) -> Option<&str> {
+    account.strip_prefix("plugin:")
+}
+
+static PLUGIN_PREFS: std::sync::RwLock<Option<crate::plugins::Prefs>> = std::sync::RwLock::new(None);
+
+/// Stores the plugin preferences that background cloud operations need.
+pub fn set_plugin_prefs(prefs: crate::plugins::Prefs) {
+    let mut guard = PLUGIN_PREFS.write().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref() == Some(&prefs) {
+        return;
+    }
+    *guard = Some(prefs);
+    drop(guard);
+    invalidate_accounts();
+}
+
+fn plugin_prefs() -> crate::plugins::Prefs {
+    PLUGIN_PREFS.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn plugin_vfs_for(key: &str) -> Option<String> {
+    let id = canonical(key);
+    plugin_vfs_id(&id).map(str::to_string)
+}
+
+fn current_lang() -> &'static str {
+    match crate::i18n::language() {
+        0 => "ru",
+        2 => "de",
+        3 => "zh",
+        _ => "en",
+    }
+}
+
 /// Forgets the cached account list (after adding or removing one).
 pub fn invalidate_accounts() {
     *ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Active plugin VFS accounts (without touching `clouds.json` or the keychain).
+pub fn plugin_vfs_accounts() -> Vec<Account> {
+    let prefs = plugin_prefs();
+    let lang = current_lang();
+    let mut seen = HashSet::new();
+    crate::plugins::vfs_plugins(&prefs)
+        .into_iter()
+        .filter_map(|plugin| {
+            let id = format!("plugin:{}", plugin.manifest.id);
+            seen.insert(id.clone()).then(|| Account {
+                id,
+                name: plugin.manifest.name.get(lang).to_string(),
+                kind: CloudKind::WebDav,
+            })
+        })
+        .collect()
 }
 
 /// Accounts from `clouds.json` without touching the keychain; cached briefly.
@@ -126,6 +180,11 @@ pub fn accounts() -> Vec<Account> {
         .map(|p| Account { id: p.id, name: p.name, kind: p.kind })
         .collect();
     list.extend(ADHOC.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|p| Account { id: p.id.clone(), name: p.name.clone(), kind: p.kind }));
+    for acc in plugin_vfs_accounts() {
+        if !list.iter().any(|a| a.id == acc.id) {
+            list.push(acc);
+        }
+    }
     *g = Some((Instant::now(), list.clone()));
     list
 }
@@ -134,8 +193,12 @@ fn pick<'a>(list: &'a [Account], key: &str) -> Option<&'a Account> {
     list.iter().find(|a| a.id == key).or_else(|| list.iter().find(|a| a.name.eq_ignore_ascii_case(key)))
 }
 
-/// The account for an id or a name.
+/// The account for an id or a name. Reserved `plugin:` keys never touch
+/// `clouds.json` or match ordinary cloud profiles.
 pub fn account(key: &str) -> Option<Account> {
+    if plugin_vfs_id(key).is_some() {
+        return plugin_vfs_accounts().into_iter().find(|a| a.id == key);
+    }
     pick(&accounts(), key).cloned()
 }
 
@@ -143,8 +206,12 @@ fn account_label(key: &str) -> String {
     account(key).map(|a| a.name).unwrap_or_else(|| key.to_string())
 }
 
-/// The account id for a typed id or name.
+/// The account id for a typed id or name. Reserved `plugin:` keys stay
+/// isolated from ordinary profiles even when the plugin is absent or disabled.
 fn canonical(key: &str) -> String {
+    if plugin_vfs_id(key).is_some() {
+        return key.to_string();
+    }
     account(key).map(|a| a.id).unwrap_or_else(|| key.to_string())
 }
 
@@ -152,6 +219,9 @@ fn canonical(key: &str) -> String {
 /// and new folder, the item for delete and rename). No network access.
 pub fn allows(path: &Path, op: Op) -> bool {
     let Some((acc, rel)) = parse(path) else { return false };
+    if plugin_vfs_id(&canonical(&acc)).is_some() {
+        return true;
+    }
     account(&acc).is_none_or(|a| folderfox_cloud::supports(a.kind, op, &rel))
 }
 
@@ -175,6 +245,10 @@ pub fn is_photo_folder(path: &Path) -> bool {
 
 /// Full profile with its secret (reads the keychain: call off the UI thread).
 fn profile(key: &str) -> Result<CloudProfile, String> {
+    if plugin_vfs_id(key).is_some() || plugin_vfs_id(&canonical(key)).is_some() {
+        // Plugin VFS accounts never read clouds.json credentials or keychain secrets.
+        return Err(tr("Плагин VFS недоступен").into());
+    }
     if let Some(p) = adhoc_find(key) {
         return usable(p);
     }
@@ -568,13 +642,82 @@ fn to_entry(account: &str, e: &RemoteEntry) -> Entry {
     entry
 }
 
+fn valid_plugin_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains('\0')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
+/// Ensures a file written by a VFS plugin is a regular file (never a symlink)
+/// and obeys an optional size cap.
+fn verify_downloaded_regular_file(path: &Path, max_bytes: Option<u64>) -> Result<u64, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(tr("Плагин вернул недопустимый файл").into());
+    }
+    if let Some(limit) = max_bytes
+        && meta.len() > limit
+    {
+        return Err(tr("Файл превышает допустимый размер").into());
+    }
+    Ok(meta.len())
+}
+
 /// Lists a cloud folder for the pane. Blocks.
 pub fn list(path: &Path) -> io::Result<Vec<Entry>> {
     let (key, rel) = parse(path).ok_or_else(|| io::Error::other(tr("Некорректный адрес облака")))?;
+    if let Some(pid) = plugin_vfs_for(&key) {
+        let prefs = plugin_prefs();
+        let rel = rel.trim_matches('/');
+        let entries = crate::plugins::vfs_list(&pid, rel, &prefs).map_err(|e| io::Error::other(describe_err(&e)))?;
+        let account = canonical(&key);
+        return Ok(entries
+            .iter()
+            .filter(|e| valid_plugin_entry_name(&e.name))
+            .map(|e| vfs_to_entry(&account, rel, e))
+            .collect());
+    }
     let prof = profile(&key).map_err(io::Error::other)?;
     let entries = folderfox_cloud::list(&prof, &rel).map_err(|e| io::Error::other(describe_err(&e)))?;
     remember(&prof.id, &rel, &entries);
     Ok(entries.iter().map(|e| to_entry(&prof.id, e)).collect())
+}
+
+fn vfs_to_entry(account: &str, dir: &str, e: &folderfox_plugin::VfsEntry) -> Entry {
+    let modified = e.modified.filter(|&t| t > 0).map(|t| UNIX_EPOCH + Duration::from_secs(t as u64));
+    let rel_path = join_rel(dir, &e.name);
+    let mut entry = Entry::new(e.name.clone(), e.is_dir, e.name.starts_with('.'), if e.is_dir { 0 } else { e.size }, modified);
+    entry.set_full(Some(make(account, &rel_path)));
+    entry
+}
+
+fn vfs_remote(dir: &str, e: &folderfox_plugin::VfsEntry) -> RemoteEntry {
+    RemoteEntry {
+        name: e.name.clone(),
+        rel_path: join_rel(dir, &e.name),
+        is_dir: e.is_dir,
+        size: if e.is_dir { 0 } else { e.size },
+        modified_unix: e.modified,
+        remote_id: None,
+        thumbnail_url: None,
+        parent_id: None,
+        media: None,
+    }
+}
+
+fn plugin_find(pid: &str, rel: &str, prefs: &crate::plugins::Prefs) -> Result<folderfox_plugin::VfsEntry, String> {
+    let rel = crate::plugins::normalize_remote_path(rel, false).map_err(|e| describe_err(&e))?;
+    let (dir, name) = folderfox_cloud::split_rel(&rel);
+    if name.is_empty() {
+        return Err(tr("Это папка").into());
+    }
+    let list = crate::plugins::vfs_list(pid, dir, prefs).map_err(|e| describe_err(&e))?;
+    list.into_iter().find(|e| e.name == name).ok_or_else(|| trf("Не найдено: {}", &[&name]))
 }
 
 // ----------------------------------------------------------------- cache
@@ -985,11 +1128,101 @@ fn verify_remote_entry_size(found: Option<&RemoteEntry>, name: &str, expected: u
     }
 }
 
+fn plugin_thumbnail_source(key: &str, pid: &str, rel: &str) -> Option<PathBuf> {
+    let account = canonical(key);
+    let prefs = plugin_prefs();
+    let (dir, _) = folderfox_cloud::split_rel(rel.trim_matches('/'));
+    let found = plugin_find(pid, rel, &prefs).ok()?;
+    if found.is_dir {
+        return None;
+    }
+    let remote = vfs_remote(dir, &found);
+    let dest = cache_path_in(&cache_root(), &account, &remote.rel_path);
+    if usable_copy(&dest, &remote) {
+        return Some(dest);
+    }
+    if !thumb_size_ok(remote.size) || (dest.exists() && copy_edited(&dest)) {
+        return None;
+    }
+    prune_cache_once();
+    let fresh = dest.with_file_name(part_name());
+    if let Some(parent) = fresh.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    if crate::plugins::vfs_download(pid, &remote.rel_path, &fresh, &prefs).is_err()
+        || verify_downloaded_regular_file(&fresh, Some(THUMB_MAX_BYTES)).is_err()
+    {
+        let _ = std::fs::remove_file(&fresh);
+        return None;
+    }
+    match publish_copy(&fresh, &dest, false) {
+        Ok(_) => Some(dest),
+        Err(_) => {
+            let _ = std::fs::remove_file(&fresh);
+            None
+        }
+    }
+}
+
+fn plugin_fetch(job: &Job, key: &str, pid: &str, rel: &str) -> Result<PathBuf, String> {
+    let account = canonical(key);
+    let prefs = plugin_prefs();
+    let (dir, _name) = folderfox_cloud::split_rel(rel.trim_matches('/'));
+    let found = plugin_find(pid, rel, &prefs)?;
+    if found.is_dir {
+        return Err(tr("Это папка").into());
+    }
+    let remote = vfs_remote(dir, &found);
+    *job.current.lock().unwrap_or_else(|e| e.into_inner()) = found.name.clone();
+    job.total_bytes.store(remote.size, Ordering::Relaxed);
+    job.total_files.store(1, Ordering::Relaxed);
+    let dest = cache_path_in(&cache_root(), &account, &remote.rel_path);
+    if usable_copy(&dest, &remote) {
+        job.done_bytes.store(remote.size, Ordering::Relaxed);
+        return Ok(dest);
+    }
+    prune_cache_once();
+    let fresh = dest.with_file_name(part_name());
+    if let Some(parent) = fresh.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let got = match crate::plugins::vfs_download(pid, &remote.rel_path, &fresh, &prefs)
+        .and_then(|()| verify_downloaded_regular_file(&fresh, None))
+    {
+        Ok(got) => got,
+        Err(e) => {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(describe_err(&e));
+        }
+    };
+    if got != remote.size {
+        let _ = std::fs::remove_file(&fresh);
+        return Err(trf("«{}»: скачано {} байт вместо {}", &[&found.name, &got, &remote.size]));
+    }
+    let kept = match publish_copy(&fresh, &dest, true) {
+        Ok(kept) => kept,
+        Err(e) => {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(describe_err(&e));
+        }
+    };
+    job.done_bytes.store(remote.size, Ordering::Relaxed);
+    job.done_files.fetch_add(1, Ordering::Relaxed);
+    if let Some(kept) = kept {
+        *job.error.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(trf("Правки «{}» не попали в облако, они сохранены в файле {}", &[&found.name, &kept.display()]));
+    }
+    Ok(dest)
+}
+
 /// Downloads the file at `path` into the cache (unless a fresh copy is there)
 /// and returns the local path, a read-only file. A copy the user edited is
 /// kept next to it, which the job tells. Sets the job's total and name. Blocks.
 pub fn run_fetch(job: &Job, path: &Path) -> Result<PathBuf, String> {
     let (key, rel) = parse(path).ok_or_else(|| tr("Некорректный адрес облака").to_string())?;
+    if let Some(pid) = plugin_vfs_for(&key) {
+        return plugin_fetch(job, &key, &pid, &rel);
+    }
     let prof = profile(&key)?;
     let entry = resolve_entry(&prof, &rel)?;
     if entry.is_dir {
@@ -1138,6 +1371,9 @@ static THUMB_GATE: Gate = Gate::new(THUMB_PARALLEL);
 pub fn thumbnail_source(path: &Path) -> Option<PathBuf> {
     let (key, rel) = parse(path)?;
     let _slot = THUMB_GATE.enter();
+    if let Some(pid) = plugin_vfs_for(&key) {
+        return plugin_thumbnail_source(&key, &pid, &rel);
+    }
     let prof = profile(&key).ok()?;
     let entry = resolve_entry(&prof, &rel).ok()?;
     if entry.is_dir {
@@ -1241,6 +1477,21 @@ pub fn delete_paths_with(paths: &[PathBuf], step: &dyn Fn(Option<&str>) -> bool)
         let mut profs: HashMap<String, CloudProfile> = HashMap::new();
         for p in paths {
             let (key, rel) = parse(p).ok_or_else(|| tr("Некорректный адрес облака").to_string())?;
+            if let Some(pid) = plugin_vfs_for(&key) {
+                let account = canonical(&key);
+                let name = folderfox_cloud::split_rel(&rel).1.to_string();
+                if !step(Some(&name)) {
+                    return Err(tr("отменено").to_string());
+                }
+                let prefs = plugin_prefs();
+                crate::plugins::vfs_delete(&pid, rel.trim_matches('/'), &prefs)
+                    .map_err(|e| format!("{name}: {}", describe_err(&e)))?;
+                if !touched.contains(&account) {
+                    touched.push(account);
+                }
+                step(None);
+                continue;
+            }
             if !profs.contains_key(&key) {
                 profs.insert(key.clone(), profile(&key)?);
             }
@@ -1268,6 +1519,14 @@ pub fn rename_path(path: &Path, new_name: &str) -> Result<(), String> {
         return Err(tr("Недопустимое имя").into());
     }
     let (key, rel) = parse(path).ok_or_else(|| tr("Некорректный адрес облака").to_string())?;
+    if let Some(pid) = plugin_vfs_for(&key) {
+        let account = canonical(&key);
+        let prefs = plugin_prefs();
+        let result = crate::plugins::vfs_rename(&pid, rel.trim_matches('/'), new_name, &prefs)
+            .map_err(|e| describe_err(&e));
+        mark_dirty_accounts(std::slice::from_ref(&account));
+        return result;
+    }
     let prof = profile(&key)?;
     let result = resolve_entry(&prof, &rel)
         .and_then(|entry| folderfox_cloud::rename(&prof, &entry, new_name))
@@ -1282,6 +1541,14 @@ pub fn new_folder(dir: &Path, name: &str) -> Result<(), String> {
         return Err(tr("Недопустимое имя").into());
     }
     let (key, rel) = parse(dir).ok_or_else(|| tr("Некорректный адрес облака").to_string())?;
+    if let Some(pid) = plugin_vfs_for(&key) {
+        let account = canonical(&key);
+        let prefs = plugin_prefs();
+        let result = crate::plugins::vfs_mkdir(&pid, rel.trim_matches('/'), name, &prefs)
+            .map_err(|e| describe_err(&e));
+        mark_dirty_accounts(std::slice::from_ref(&account));
+        return result;
+    }
     let prof = profile(&key)?;
     let result = folderfox_cloud::mkdir(&prof, &rel, name).map_err(|e| describe_err(&e));
     mark_dirty_accounts(std::slice::from_ref(&prof.id));
@@ -1931,9 +2198,687 @@ impl Ctx<'_> {
     }
 }
 
+// --------------------------------------------------------- plugin transfers
+
+enum PSrc {
+    Local(PathBuf),
+    Plugin { pid: String, acc: String, rel: String },
+    Cloud { acc: String, entry: RemoteEntry },
+}
+
+enum PStep {
+    Dir { to: Place, name: String },
+    File { from: PSrc, to: Place, name: String, size: u64 },
+}
+
+struct PluginTf<'a> {
+    job: &'a Job,
+    moving: bool,
+    profs: HashMap<String, CloudProfile>,
+    names: HashMap<(String, String), HashMap<String, bool>>,
+    notes: Vec<String>,
+    skipped: bool,
+    local_src_dirs: Vec<PathBuf>,
+    plugin_src_dirs: Vec<(String, String)>,
+    cloud_src_dirs: Vec<(String, RemoteEntry)>,
+    visited: HashSet<(String, String)>,
+}
+
+fn dest_name(notes: &mut Vec<String>, skipped: &mut bool, name: &str, dest: &Place) -> Option<String> {
+    match fix_name(name, matches!(dest, Place::Local(_))) {
+        NameFix::Same => Some(name.to_string()),
+        NameFix::Changed(n) => {
+            notes.push(format!("{name} → {n}"));
+            Some(n)
+        }
+        NameFix::Skip => {
+            notes.push(trf("{} (пропущено)", &[&name.escape_debug().to_string()]));
+            *skipped = true;
+            None
+        }
+    }
+}
+
+impl PluginTf<'_> {
+    fn prof(&mut self, acc: &str) -> Result<CloudProfile, String> {
+        if let Some(p) = self.profs.get(acc) {
+            return Ok(p.clone());
+        }
+        let p = profile(acc)?;
+        self.profs.insert(acc.to_string(), p.clone());
+        Ok(p)
+    }
+
+    fn names_for(&mut self, to: &Place) -> Result<&mut HashMap<String, bool>, String> {
+        let Place::Remote { acc, rel } = to else {
+            return Err(tr("сюда нельзя копировать: это не папка").into());
+        };
+        let rel = rel.trim_matches('/').to_string();
+        let key = (acc.clone(), rel.clone());
+        if !self.names.contains_key(&key) {
+            let mut map = HashMap::new();
+            if let Some(pid) = plugin_vfs_id(acc) {
+                let prefs = plugin_prefs();
+                let list = crate::plugins::vfs_list(pid, &rel, &prefs).map_err(|e| describe_err(&e))?;
+                for e in list {
+                    map.insert(e.name, e.is_dir);
+                }
+            } else {
+                let prof = self.prof(acc)?;
+                if let Some(list) = folderfox_cloud::list_existing(&prof, &rel).map_err(|e| describe_err(&e))? {
+                    remember(acc, &rel, &list);
+                    for e in list {
+                        map.insert(e.name, e.is_dir);
+                    }
+                }
+            }
+            self.names.insert(key.clone(), map);
+        }
+        match self.names.get_mut(&key) {
+            Some(map) => Ok(map),
+            None => Err(tr("сюда нельзя копировать: это не папка").into()),
+        }
+    }
+
+    fn dest_kind(&mut self, to: &Place, name: &str) -> Result<Option<bool>, String> {
+        match to {
+            Place::Local(dir) => Ok(std::fs::symlink_metadata(dir.join(name)).ok().map(|m| m.is_dir())),
+            Place::Remote { .. } => Ok(self.names_for(to)?.get(name).copied()),
+        }
+    }
+
+    fn free_name(&mut self, to: &Place, name: &str) -> Result<String, String> {
+        match to {
+            Place::Local(dir) => Ok(unique_name(|n| std::fs::symlink_metadata(dir.join(n)).is_ok(), name)),
+            Place::Remote { .. } => {
+                let taken = self.names_for(to)?.clone();
+                Ok(unique_name(|n| taken.contains_key(n), name))
+            }
+        }
+    }
+
+    fn ensure_dir(&mut self, to: &Place, name: &str) -> Result<(), String> {
+        match to {
+            Place::Local(dir) => {
+                let p = dir.join(name);
+                match std::fs::symlink_metadata(&p) {
+                    Ok(m) if m.is_dir() => Ok(()),
+                    Ok(_) => Err(trf("«{}» уже существует и это не папка", &[&name])),
+                    Err(_) => std::fs::create_dir_all(&p).map_err(|e| format!("{}: {e}", p.display())),
+                }
+            }
+            Place::Remote { acc, rel } => {
+                match self.dest_kind(to, name)? {
+                    Some(true) => return Ok(()),
+                    Some(false) => return Err(trf("«{}» уже существует и это не папка", &[&name])),
+                    None => {}
+                }
+                if let Some(pid) = plugin_vfs_id(acc) {
+                    let prefs = plugin_prefs();
+                    crate::plugins::vfs_mkdir(pid, rel.trim_matches('/'), name, &prefs)
+                        .map_err(|e| format!("{name}: {}", describe_err(&e)))?;
+                } else {
+                    let prof = self.prof(acc)?;
+                    folderfox_cloud::mkdir(&prof, rel, name)
+                        .map_err(|e| format!("{name}: {}", describe_err(&e)))?;
+                }
+                self.names_for(to)?.insert(name.to_string(), true);
+                self.names.insert((acc.clone(), join_rel(rel, name)), HashMap::new());
+                Ok(())
+            }
+        }
+    }
+
+    fn plan_local(&mut self, path: &Path, dest: &Place, steps: &mut Vec<PStep>) -> Result<(), String> {
+        if !self.job.proceed() {
+            return Err(tr("отменено").into());
+        }
+        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if meta.file_type().is_symlink() {
+            if self.notes.len() < 50 {
+                self.notes.push(trf("{} (ссылка пропущена)", &[&raw.escape_debug().to_string()]));
+            }
+            self.skipped = true;
+            return Ok(());
+        }
+        if !meta.is_dir() && !meta.is_file() {
+            if self.notes.len() < 50 {
+                self.notes.push(trf("{} (спецфайл пропущен)", &[&raw.escape_debug().to_string()]));
+            }
+            self.skipped = true;
+            return Ok(());
+        }
+        let Some(name) = dest_name(&mut self.notes, &mut self.skipped, &raw, dest) else { return Ok(()) };
+        if meta.is_dir() {
+            self.local_src_dirs.push(path.to_path_buf());
+            steps.push(PStep::Dir { to: dest.clone(), name: name.clone() });
+            let sub = dest.child(&name);
+            for item in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
+                let item = item.map_err(|e| e.to_string())?;
+                self.plan_local(&item.path(), &sub, steps)?;
+            }
+        } else {
+            steps.push(PStep::File {
+                from: PSrc::Local(path.to_path_buf()),
+                to: dest.clone(),
+                name,
+                size: meta.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn plan_plugin(
+        &mut self,
+        pid: &str,
+        acc: &str,
+        rel: &str,
+        entry: folderfox_plugin::VfsEntry,
+        dest: &Place,
+        steps: &mut Vec<PStep>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if !self.job.proceed() {
+            return Err(tr("отменено").into());
+        }
+        let rel = rel.trim_matches('/').to_string();
+        if entry.is_dir {
+            let key = (acc.to_string(), rel.clone());
+            if depth >= 64 || !self.visited.insert(key) {
+                if self.notes.len() < 50 {
+                    self.notes.push(trf("{} (пропущено)", &[&entry.name.escape_debug().to_string()]));
+                }
+                self.skipped = true;
+                return Ok(());
+            }
+        }
+        if !valid_plugin_entry_name(&entry.name) {
+            if self.notes.len() < 50 {
+                self.notes.push(trf("{} (пропущено)", &[&entry.name.escape_debug().to_string()]));
+            }
+            self.skipped = true;
+            return Ok(());
+        }
+        let Some(name) = dest_name(&mut self.notes, &mut self.skipped, &entry.name, dest) else { return Ok(()) };
+        if entry.is_dir {
+            self.plugin_src_dirs.push((pid.to_string(), rel.clone()));
+            steps.push(PStep::Dir { to: dest.clone(), name: name.clone() });
+            let sub = dest.child(&name);
+            let prefs = plugin_prefs();
+            let children = crate::plugins::vfs_list(pid, &rel, &prefs)
+                .map_err(|e| format!("{}: {}", entry.name, describe_err(&e)))?;
+            for child in children {
+                if !valid_plugin_entry_name(&child.name) {
+                    self.skipped = true;
+                    continue;
+                }
+                let child_rel = join_rel(&rel, &child.name);
+                self.plan_plugin(pid, acc, &child_rel, child, &sub, steps, depth + 1)?;
+            }
+        } else {
+            steps.push(PStep::File {
+                from: PSrc::Plugin { pid: pid.to_string(), acc: acc.to_string(), rel },
+                to: dest.clone(),
+                name,
+                size: entry.size,
+            });
+        }
+        Ok(())
+    }
+
+    fn plan_cloud(
+        &mut self,
+        acc: &str,
+        entry: RemoteEntry,
+        dest: &Place,
+        steps: &mut Vec<PStep>,
+        depth: usize,
+    ) -> Result<(), String> {
+        if !self.job.proceed() {
+            return Err(tr("отменено").into());
+        }
+        if entry.is_dir {
+            let key = (acc.to_string(), entry.rel_path.trim_matches('/').to_string());
+            if depth >= 64 || !self.visited.insert(key) {
+                if self.notes.len() < 50 {
+                    self.notes.push(trf("{} (пропущено)", &[&entry.name.escape_debug().to_string()]));
+                }
+                self.skipped = true;
+                return Ok(());
+            }
+        }
+        let Some(name) = dest_name(&mut self.notes, &mut self.skipped, &entry.name, dest) else { return Ok(()) };
+        if entry.is_dir {
+            self.cloud_src_dirs.push((acc.to_string(), entry.clone()));
+            steps.push(PStep::Dir { to: dest.clone(), name: name.clone() });
+            let sub = dest.child(&name);
+            let prof = self.prof(acc)?;
+            let children = folderfox_cloud::list(&prof, &entry.rel_path)
+                .map_err(|e| format!("{}: {}", entry.name, describe_err(&e)))?;
+            for child in children {
+                self.plan_cloud(acc, child, &sub, steps, depth + 1)?;
+            }
+        } else {
+            let size = entry.size;
+            steps.push(PStep::File {
+                from: PSrc::Cloud { acc: acc.to_string(), entry },
+                to: dest.clone(),
+                name,
+                size,
+            });
+        }
+        Ok(())
+    }
+
+    fn do_file(&mut self, from: PSrc, to: &Place, name: &str, size: u64) -> Result<(), String> {
+        let job = self.job;
+        let prefs = plugin_prefs();
+        if let PSrc::Plugin { pid: spid, acc: sacc, rel: srel } = &from
+            && let Place::Remote { acc: dacc, rel: drel } = to
+            && plugin_vfs_id(dacc) == Some(spid.as_str())
+            && sacc == dacc
+            && srel.trim_matches('/') == join_rel(drel, name).as_str()
+            && self.moving
+        {
+            job.done_files.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if let PSrc::Cloud { acc: sacc, entry } = &from
+            && let Place::Remote { acc: dacc, rel: drel } = to
+            && plugin_vfs_id(dacc).is_none()
+            && self.moving
+        {
+            let ci = self.prof(dacc).is_ok_and(|p| p.kind == CloudKind::Ftp);
+            if same_remote_for(sacc, &entry.rel_path, dacc, drel, name, ci) {
+                job.done_files.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        let mut target = name.to_string();
+        let mut overwrite = false;
+        if let Some(is_folder) = self.dest_kind(to, name)? {
+            match job.decide(name) {
+                Conflict::Skip if job.cancel.load(Ordering::Relaxed) => return Err(tr("отменено").into()),
+                Conflict::Skip => {
+                    job.done_files.fetch_add(1, Ordering::Relaxed);
+                    self.skipped = true;
+                    return Ok(());
+                }
+                Conflict::Rename => target = self.free_name(to, name)?,
+                Conflict::Replace if is_folder => {
+                    return Err(trf("«{}» — это папка: заменить её файлом нельзя", &[&name]));
+                }
+                Conflict::Replace => overwrite = true,
+            }
+        }
+        *job.current.lock().unwrap_or_else(|e| e.into_inner()) = name.to_string();
+        let progress = JobProgress(job);
+        let fail = |e: String| format!("{name}: {}", describe_err(&e));
+        let local_before = match &from {
+            PSrc::Local(p) if self.moving => Some(local_file_stamp(p).map_err(|e| format!("{}: {e}", p.display()))?),
+            _ => None,
+        };
+        let mut published_local: Option<(PathBuf, LocalFileStamp)> = None;
+        let bytes: u64;
+        match (&from, to) {
+            (PSrc::Local(p), Place::Remote { acc, rel }) => {
+                let expected = std::fs::metadata(p).map(|m| m.len()).unwrap_or(size);
+                if let Some(pid) = plugin_vfs_id(acc) {
+                    crate::plugins::vfs_upload(pid, p, rel.trim_matches('/'), &target, overwrite, &prefs)
+                        .map_err(fail)?;
+                } else {
+                    let prof = self.prof(acc)?;
+                    folderfox_cloud::put_to(&prof, p, rel, dest_id(&prof, rel).as_deref(), &target, overwrite, &progress)
+                        .map_err(fail)?;
+                }
+                bytes = expected;
+            }
+            (PSrc::Plugin { pid, rel: srel, .. }, Place::Local(dir)) => {
+                let dest_path = dir.join(&target);
+                if let Some(parent) = dest_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                let tmp = dest_path.with_file_name(part_name());
+                let got = match crate::plugins::vfs_download(pid, srel, &tmp, &prefs)
+                    .and_then(|()| verify_downloaded_regular_file(&tmp, None))
+                {
+                    Ok(got) => got,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(fail(e));
+                    }
+                };
+                if got != size {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(trf("«{}»: скачано {} байт вместо {}", &[&target, &got, &size]));
+                }
+                if self.moving
+                    && let Err(e) = std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all())
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("{}: {e}", target));
+                }
+                let part_stamp = if self.moving {
+                    match local_file_stamp(&tmp) {
+                        Ok(stamp) => Some(stamp),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(format!("{}: {e}", target));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let placed = if overwrite {
+                    std::fs::rename(&tmp, &dest_path).map_err(|e| e.to_string())
+                } else {
+                    folderfox_core::fsmove::rename_no_replace(&tmp, &dest_path).map_err(|e| e.to_string())
+                };
+                if let Err(e) = placed {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("{}: {e}", target));
+                }
+                if self.moving {
+                    sync_parent_dir(&dest_path).map_err(|e| format!("{}: {e}", target))?;
+                    let dest_stamp =
+                        local_file_stamp(&dest_path).map_err(|e| format!("{}: {e}", dest_path.display()))?;
+                    if !part_stamp.as_ref().is_some_and(|pre| pre.same_published_file(&dest_stamp)) {
+                        return Err(tr("файл изменился сразу после сохранения").into());
+                    }
+                    published_local = Some((dest_path.clone(), dest_stamp));
+                }
+                if overwrite {
+                    crate::history::invalidate_replaced(std::slice::from_ref(&dest_path));
+                }
+                bytes = got;
+            }
+            (PSrc::Plugin { pid: spid, rel: srel, .. }, Place::Remote { acc: dacc, rel: drel }) => {
+                let tmp = cache_root().join(".tmp").join(part_name());
+                if let Some(parent) = tmp.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                let got = match crate::plugins::vfs_download(spid, srel, &tmp, &prefs)
+                    .and_then(|()| verify_downloaded_regular_file(&tmp, None))
+                {
+                    Ok(got) => got,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(fail(e));
+                    }
+                };
+                if got != size {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(trf("«{}»: скачано {} байт вместо {}", &[&target, &got, &size]));
+                }
+                bytes = got;
+                if let Some(dpid) = plugin_vfs_id(dacc) {
+                    let up = crate::plugins::vfs_upload(dpid, &tmp, drel.trim_matches('/'), &target, overwrite, &prefs);
+                    let _ = std::fs::remove_file(&tmp);
+                    up.map_err(fail)?;
+                } else {
+                    let prof = self.prof(dacc)?;
+                    let up = folderfox_cloud::put_to(
+                        &prof,
+                        &tmp,
+                        drel,
+                        dest_id(&prof, drel).as_deref(),
+                        &target,
+                        overwrite,
+                        &progress,
+                    );
+                    let _ = std::fs::remove_file(&tmp);
+                    up.map_err(fail)?;
+                }
+            }
+            (PSrc::Cloud { acc: sacc, entry }, Place::Local(dir)) => {
+                let prof = self.prof(sacc)?;
+                let dest_path = dir.join(&target);
+                let (got, stamp) = download_to(&prof, entry, &dest_path, overwrite, self.moving, None, &progress)
+                    .map_err(|e| format!("{name}: {}", describe_err(&e)))?;
+                if self.moving {
+                    published_local = Some((dest_path, stamp));
+                }
+                bytes = got;
+            }
+            (PSrc::Cloud { acc: sacc, entry }, Place::Remote { acc: dacc, rel: drel }) => {
+                let prof = self.prof(sacc)?;
+                let tmp = cache_root().join(".tmp").join(part_name());
+                if let Some(parent) = tmp.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                if let Some(dpid) = plugin_vfs_id(dacc) {
+                    let dl = download_to(&prof, entry, &tmp, true, false, None, &progress);
+                    let got = match dl {
+                        Ok((got, _)) => got,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(fail(e));
+                        }
+                    };
+                    let up = crate::plugins::vfs_upload(dpid, &tmp, drel.trim_matches('/'), &target, overwrite, &prefs);
+                    let _ = std::fs::remove_file(&tmp);
+                    up.map_err(fail)?;
+                    bytes = got;
+                } else {
+                    let dprof = self.prof(dacc)?;
+                    let res = download_to(&prof, entry, &tmp, true, false, None, &progress).and_then(|(got, _)| {
+                        folderfox_cloud::put_to(
+                            &dprof,
+                            &tmp,
+                            drel,
+                            dest_id(&dprof, drel).as_deref(),
+                            &target,
+                            overwrite,
+                            &progress,
+                        )?;
+                        Ok(got)
+                    });
+                    let _ = std::fs::remove_file(&tmp);
+                    bytes = res.map_err(fail)?;
+                }
+            }
+            (PSrc::Local(_), Place::Local(_)) => return Err(tr("для облака это действие недоступно").into()),
+        }
+        if matches!(to, Place::Remote { .. }) {
+            if let Ok(map) = self.names_for(to) {
+                map.insert(target.clone(), false);
+            }
+        }
+        job.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+        job.done_files.fetch_add(1, Ordering::Relaxed);
+        if self.moving {
+            if !job.proceed() {
+                return Err(tr("отменено").into());
+            }
+            // Verify uploaded size on remote destination before deleting the source.
+            if let Place::Remote { acc: dacc, rel: drel } = to {
+                if let Some(dpid) = plugin_vfs_id(dacc) {
+                    let list = crate::plugins::vfs_list(dpid, drel.trim_matches('/'), &prefs)
+                        .map_err(|e| format!("{target}: {}", describe_err(&e)))?;
+                    let found = list
+                        .iter()
+                        .find(|e| !e.is_dir && e.name == target)
+                        .map(|e| vfs_remote(drel.trim_matches('/'), e));
+                    verify_remote_entry_size(found.as_ref(), &target, bytes)?;
+                } else {
+                    let dprof = self.prof(dacc)?;
+                    let list = folderfox_cloud::list(&dprof, drel)
+                        .map_err(|e| format!("{target}: {}", describe_err(&e)))?;
+                    verify_remote_entry_size(list.iter().find(|e| e.name == target), &target, bytes)?;
+                }
+            }
+            match &from {
+                PSrc::Local(p) => {
+                    let unchanged = local_before
+                        .as_ref()
+                        .is_some_and(|b| local_file_stamp(p).ok().as_ref() == Some(b));
+                    if !unchanged {
+                        return Err(trf(
+                            "«{}» изменился во время переноса: исходник сохранён",
+                            &[&crate::fs::display_name(p)],
+                        ));
+                    }
+                    std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                PSrc::Plugin { pid, rel, .. } => {
+                    if let Some((dest_p, expected)) = &published_local
+                        && local_file_stamp(dest_p).ok().as_ref() != Some(expected)
+                    {
+                        return Err(trf("«{}» изменился после сохранения: исходник в облаке сохранён", &[&name]));
+                    }
+                    crate::plugins::vfs_delete(pid, rel.trim_matches('/'), &prefs)
+                        .map_err(|e| format!("{name}: {}", describe_err(&e)))?;
+                }
+                PSrc::Cloud { acc, entry } => {
+                    if let Some((dest_p, expected)) = &published_local
+                        && local_file_stamp(dest_p).ok().as_ref() != Some(expected)
+                    {
+                        return Err(trf("«{}» изменился после сохранения: исходник в облаке сохранён", &[&name]));
+                    }
+                    let prof = self.prof(acc)?;
+                    folderfox_cloud::delete(&prof, entry).map_err(|e| format!("{name}: {}", describe_err(&e)))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_sources(&mut self) -> Result<(), String> {
+        for dir in self.local_src_dirs.clone().iter().rev() {
+            if !self.job.proceed() {
+                return Err(tr("отменено").into());
+            }
+            let _ = std::fs::remove_dir(dir);
+        }
+        // VFS plugins expose only recursive `vfs_delete`, not an atomic
+        // delete-empty-directory RPC; leave source folders intact rather than
+        // risking a TOCTOU deletion of concurrently created files.
+        let plugin_dirs = std::mem::take(&mut self.plugin_src_dirs);
+        if !plugin_dirs.is_empty() && self.notes.len() < 50 {
+            self.notes.push(
+                tr("Пустые папки в плагине оставлены (нет безопасного удаления только пустой папки)")
+                    .into(),
+            );
+        }
+        let cloud_dirs = std::mem::take(&mut self.cloud_src_dirs);
+        let mut dav_noted = false;
+        for (acc, entry) in cloud_dirs.into_iter().rev() {
+            if !self.job.proceed() {
+                return Err(tr("отменено").into());
+            }
+            let prof = self.prof(&acc)?;
+            if prof.kind == CloudKind::Immich {
+                continue;
+            }
+            if !folderfox_cloud::can_prune_empty_dir(prof.kind) {
+                if !dav_noted {
+                    dav_noted = true;
+                    self.notes.push(
+                        tr("Пустые папки на сервере оставлены (WebDAV не поддерживает безопасное удаление только пустой папки)")
+                            .into(),
+                    );
+                }
+                continue;
+            }
+            if folderfox_cloud::delete_empty_dir(&prof, &entry).is_err() && self.notes.len() < 50 {
+                self.notes.push(trf("Папка «{}» не пуста и оставлена", &[&entry.name]));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn transfer_with_plugin_vfs(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
+    let mut tf = PluginTf {
+        job,
+        moving: job.op == FileOp::Move,
+        profs: HashMap::new(),
+        names: HashMap::new(),
+        notes: Vec::new(),
+        skipped: false,
+        local_src_dirs: Vec::new(),
+        plugin_src_dirs: Vec::new(),
+        cloud_src_dirs: Vec::new(),
+        visited: HashSet::new(),
+    };
+    let to = Place::of(dest);
+    let mut steps: Vec<PStep> = Vec::new();
+    for s in sources {
+        if !job.proceed() {
+            return Err(tr("отменено").into());
+        }
+        match Place::of(s) {
+            Place::Local(path) => tf.plan_local(&path, &to, &mut steps)?,
+            Place::Remote { acc, rel } => {
+                if let Some(pid) = plugin_vfs_id(&acc) {
+                    let prefs = plugin_prefs();
+                    let rel = crate::plugins::normalize_remote_path(&rel, false)
+                        .map_err(|e| describe_err(&e))?;
+                    let (dir, name) = folderfox_cloud::split_rel(&rel);
+                    if name.is_empty() {
+                        return Err(tr("Это папка").into());
+                    }
+                    let list = crate::plugins::vfs_list(pid, dir, &prefs).map_err(|e| describe_err(&e))?;
+                    let entry = list
+                        .into_iter()
+                        .find(|e| e.name == name)
+                        .ok_or_else(|| trf("Не найдено: {}", &[&name]))?;
+                    let entry_rel = join_rel(dir, &entry.name);
+                    tf.plan_plugin(pid, &acc, &entry_rel, entry, &to, &mut steps, 0)?;
+                } else {
+                    let prof = tf.prof(&acc)?;
+                    let entry = resolve_entry(&prof, &rel).map_err(|e| describe_err(&e))?;
+                    tf.plan_cloud(&acc, entry, &to, &mut steps, 0)?;
+                }
+            }
+        }
+    }
+    let (mut bytes, mut files) = (0u64, 0u64);
+    for step in &steps {
+        if let PStep::File { from, to, size, .. } = step {
+            let remote_src = matches!(from, PSrc::Plugin { .. } | PSrc::Cloud { .. });
+            let remote_dst = matches!(to, Place::Remote { .. });
+            let hops = if remote_src && remote_dst { 2 } else { 1 };
+            bytes = bytes.saturating_add(size.saturating_mul(hops));
+            files += 1;
+        }
+    }
+    job.total_bytes.store(bytes, Ordering::Relaxed);
+    job.total_files.store(files, Ordering::Relaxed);
+    for step in steps {
+        if !job.proceed() {
+            return Err(tr("отменено").into());
+        }
+        match step {
+            PStep::Dir { to, name } => tf.ensure_dir(&to, &name)?,
+            PStep::File { from, to, name, size } => tf.do_file(from, &to, &name, size)?,
+        }
+    }
+    if tf.moving && !tf.skipped {
+        tf.prune_sources()?;
+    }
+    if tf.notes.is_empty() {
+        Ok(())
+    } else {
+        let shown: Vec<&str> = tf.notes.iter().take(5).map(String::as_str).collect();
+        let more = tf.notes.len().saturating_sub(5);
+        let tail = if more > 0 { format!(" (+{more})") } else { String::new() };
+        Err(trf("Готово, но: {}{}", &[&shown.join("; "), &tail]))
+    }
+}
+
 /// Copies or moves between local folders and clouds as the job's work.
 pub fn run_transfer(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(), String> {
-    let result = transfer(job, sources, dest);
+    let plugin_involved = parse(dest).is_some_and(|(a, _)| plugin_vfs_for(&a).is_some())
+        || sources
+            .iter()
+            .any(|s| parse(s).is_some_and(|(a, _)| plugin_vfs_for(&a).is_some()));
+    let result = if plugin_involved {
+        transfer_with_plugin_vfs(job, sources, dest)
+    } else {
+        transfer(job, sources, dest)
+    };
     let mut touched = Vec::new();
     for p in sources.iter().map(|p| p.as_path()).chain(std::iter::once(dest)) {
         if let Some((acc, _)) = parse(p) {
@@ -2168,6 +3113,25 @@ mod tests {
         assert_eq!(parse(Path::new("cloud://cloud-1/")), Some(("cloud-1".into(), String::new())));
         assert_eq!(parse(Path::new("cloud://")), None);
         assert_eq!(parse(Path::new("/tmp/x")), None);
+    }
+
+    #[test]
+    fn plugin_vfs_paths_parse_as_cloud_accounts() {
+        let p = PathBuf::from("cloud://plugin:rclone/gdrive/docs");
+        assert!(is_cloud(&p));
+        let (acc, rel) = parse(&p).unwrap();
+        assert_eq!((acc.as_str(), rel.as_str()), ("plugin:rclone", "gdrive/docs"));
+        assert_eq!(plugin_vfs_id(&acc), Some("rclone"));
+        assert_eq!(plugin_vfs_id("cloud-1"), None);
+        assert_eq!(parent(&p), Some(PathBuf::from("cloud://plugin:rclone/gdrive")));
+        let crumbs = crumbs_with(&p, "Rclone");
+        let names: Vec<&str> = crumbs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Rclone", "gdrive", "docs"]);
+        assert_eq!(crumbs[0].1, PathBuf::from("cloud://plugin:rclone"));
+        assert_eq!(crumbs[2].1, p);
+        let root = PathBuf::from("cloud://plugin:rclone");
+        assert_eq!(parse(&root), Some(("plugin:rclone".into(), String::new())));
+        assert_eq!(parent(&root), None);
     }
 
     #[test]
@@ -2569,6 +3533,13 @@ mod tests {
             "zero server size must not validate a non-empty move"
         );
         assert!(verify_remote_entry_size(None, "a.bin", 0).is_err());
+    }
+
+    #[test]
+    fn missing_plugin_vfs_prefix_stays_isolated_from_cloud_profiles() {
+        assert_eq!(canonical("plugin:nonexistent-vfs"), "plugin:nonexistent-vfs");
+        assert!(account("plugin:nonexistent-vfs").is_none());
+        assert!(profile("plugin:nonexistent-vfs").is_err());
     }
 
     #[test]

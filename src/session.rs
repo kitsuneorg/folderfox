@@ -110,6 +110,28 @@ impl NamedWorkspace {
     }
 }
 
+/// Per-pane view settings captured in an in-memory [`WorkspaceSnapshot`].
+#[derive(Clone, Debug)]
+pub struct PaneViewSpec {
+    pub zoom_f: f32,
+    pub view: Option<String>,
+    pub sort_col: usize,
+    pub sort_desc: bool,
+}
+
+/// In-memory snapshot of the workspace shown before a switch (including
+/// `per_pane` side tabs, splits, preview, and per-pane view settings), kept so
+/// the previous workspace can be restored in one click.
+#[derive(Clone, Debug)]
+pub struct WorkspaceSnapshot {
+    pub label: String,
+    pub workspace: NamedWorkspace,
+    /// Per-tab, per-pane view specs in `all_panes()` order (for normal tabs).
+    pub tab_pane_views: Vec<Vec<PaneViewSpec>>,
+    /// Per-side, per-pane view specs (for `per_pane` mode).
+    pub side_pane_views: [Vec<PaneViewSpec>; 2],
+}
+
 /// File body of `workspaces.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct WorkspacesFile {

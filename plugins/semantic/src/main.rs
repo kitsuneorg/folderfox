@@ -179,6 +179,7 @@ fn main() {
                 st.search_wake.notify_one();
             }
             ToPlugin::Again { .. } | ToPlugin::Forget { .. } | ToPlugin::Wake => {}
+            _ => {}
         }
     });
 

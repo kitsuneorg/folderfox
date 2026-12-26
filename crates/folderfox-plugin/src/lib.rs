@@ -14,7 +14,15 @@ use serde::{Deserialize, Serialize};
 /// Raised when an older plugin could no longer work with the program.
 pub const API: u32 = 1;
 /// Optional host features advertised to plugins in [`ToPlugin::Hello`].
-pub const HOST_FEATURES: &[&str] = &["search", "jobs", "forms"];
+pub const HOST_FEATURES: &[&str] = &[
+    "search",
+    "jobs",
+    "forms",
+    "preview",
+    "columns",
+    "vfs",
+    "host_actions",
+];
 /// Longest line either side reads.
 pub const MAX_LINE: usize = 1024 * 1024;
 /// A file of this name in the data folder of a plugin: it has unfinished
@@ -49,6 +57,10 @@ pub enum Permission {
     Programs,
     /// Takes links and, if allowed, cookies from a browser.
     Browser,
+    /// Puts text into the user's clipboard (through a validated host action).
+    Clipboard,
+    /// Reads and writes files on a remote or virtual storage backend.
+    Vfs,
     /// Forward-compatibility fallback for permissions added in newer versions.
     #[serde(other)]
     Unknown,
@@ -125,9 +137,37 @@ pub struct Field {
 pub enum Capability {
     /// Answers semantic/content search queries (`ToPlugin::Search` -> `FromPlugin::SearchResults`).
     Search,
+    /// Provides previews for matching extensions (`ToPlugin::Preview` -> `FromPlugin::PreviewResult`).
+    Preview,
+    /// Provides extra columns for file listings (`ToPlugin::Columns` -> `FromPlugin::ColumnsResult`).
+    Columns,
+    /// Exposes a virtual file system backend (`ToPlugin::Vfs*` -> `FromPlugin::Vfs*Result`).
+    Vfs,
     /// Forward-compatibility fallback for capabilities added in newer versions.
     #[serde(other)]
     Unknown,
+}
+
+/// A declarative extra column offered by a plugin with [`Capability::Columns`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnDef {
+    pub id: String,
+    pub title: Text,
+    /// Lowercase extensions this column applies to; empty = every file.
+    #[serde(default)]
+    pub ext: Vec<String>,
+    #[serde(default)]
+    pub right_align: bool,
+}
+
+/// One directory entry returned by a plugin with [`Capability::Vfs`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VfsEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<i64>,
 }
 
 /// One search match returned by a plugin with [`Capability::Search`].
@@ -177,6 +217,15 @@ pub struct Manifest {
     pub actions: Vec<Action>,
     #[serde(default)]
     pub settings: Vec<Field>,
+    /// Lowercase file extensions this plugin previews (`Capability::Preview`).
+    #[serde(default)]
+    pub preview_ext: Vec<String>,
+    /// Extra columns this plugin provides (`Capability::Columns`).
+    #[serde(default)]
+    pub columns: Vec<ColumnDef>,
+    /// Optional short scheme slug for this virtual file system (`Capability::Vfs`).
+    #[serde(default)]
+    pub vfs_scheme: String,
 }
 
 impl Manifest {
@@ -214,6 +263,20 @@ impl Manifest {
         if let Some(a) = m.actions.iter().find(|a| !valid_id(&a.id)) {
             return Err(format!("bad action id: {}", a.id));
         }
+        if let Some(c) = m.columns.iter().find(|c| !valid_id(&c.id)) {
+            return Err(format!("bad column id: {}", c.id));
+        }
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            for c in &m.columns {
+                if !seen.insert(c.id.as_str()) {
+                    return Err(format!("duplicate column id: {}", c.id));
+                }
+            }
+        }
+        if !m.vfs_scheme.is_empty() && !valid_id(&m.vfs_scheme) {
+            return Err(format!("bad vfs scheme: {}", m.vfs_scheme));
+        }
         Ok(m)
     }
 
@@ -222,22 +285,30 @@ impl Manifest {
     }
 }
 
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    matches!(lower.as_str(), "con" | "prn" | "aux" | "nul")
+        || (lower.len() == 4
+            && (lower.starts_with("com") || lower.starts_with("lpt"))
+            && lower.as_bytes()[3].is_ascii_digit())
+}
+
 /// Ids name folders and settings: "a-z0-9-" only.
 pub fn valid_id(id: &str) -> bool {
     (2..=40).contains(&id.len())
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !id.starts_with('-')
-        // Names of devices on Windows.
-        && !matches!(id, "con" | "prn" | "aux" | "nul")
-        && !(id.len() == 4 && (id.starts_with("com") || id.starts_with("lpt")) && id.ends_with(|c: char| c.is_ascii_digit()))
+        && !is_windows_reserved_stem(id)
 }
 
 /// A file name that stays in its folder on every system.
 pub fn plain_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("");
     !name.is_empty()
         && name.len() <= 100
         && !name.starts_with('.')
         && !name.ends_with('.')
+        && !is_windows_reserved_stem(stem)
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
@@ -291,6 +362,57 @@ pub enum ToPlugin {
         root: Option<PathBuf>,
         #[serde(default)]
         limit: usize,
+    },
+    /// Ask a plugin with [`Capability::Preview`] to describe a file.
+    Preview {
+        id: u64,
+        path: PathBuf,
+        #[serde(default)]
+        max_bytes: usize,
+    },
+    /// Ask a plugin with [`Capability::Columns`] for extra columns of files.
+    Columns {
+        id: u64,
+        paths: Vec<PathBuf>,
+        #[serde(default)]
+        columns: Vec<String>,
+    },
+    /// List a directory on a virtual file system backend.
+    VfsList {
+        id: u64,
+        remote_path: String,
+    },
+    /// Copy a remote file to `local_dest`.
+    VfsDownload {
+        id: u64,
+        remote_path: String,
+        local_dest: PathBuf,
+    },
+    /// Upload a local file into `remote_dir` as `name`.
+    VfsUpload {
+        id: u64,
+        local_src: PathBuf,
+        remote_dir: String,
+        name: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Create a directory `name` under `parent_path`.
+    VfsMkdir {
+        id: u64,
+        parent_path: String,
+        name: String,
+    },
+    /// Rename `remote_path` to `new_name` in the same folder.
+    VfsRename {
+        id: u64,
+        remote_path: String,
+        new_name: String,
+    },
+    /// Delete `remote_path` (file or folder).
+    VfsDelete {
+        id: u64,
+        remote_path: String,
     },
 }
 
@@ -364,6 +486,50 @@ pub enum FromPlugin {
         id: u64,
         #[serde(default)]
         items: Vec<SearchHit>,
+        #[serde(default)]
+        error: String,
+    },
+    /// Ask the host to refresh a folder view.
+    Refresh { path: PathBuf },
+    /// Put text into the user's clipboard (validated and capped by the host).
+    CopyText { text: String },
+    /// Open an `https://` URL in the user's default browser.
+    OpenUrl { url: String },
+    /// Reply to [`ToPlugin::Preview`].
+    PreviewResult {
+        id: u64,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        properties: Vec<(String, String)>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        error: String,
+    },
+    /// Reply to [`ToPlugin::Columns`].
+    ColumnsResult {
+        id: u64,
+        #[serde(default)]
+        rows: BTreeMap<String, BTreeMap<String, String>>,
+        #[serde(default)]
+        error: String,
+    },
+    /// Reply to [`ToPlugin::VfsList`].
+    VfsListResult {
+        id: u64,
+        #[serde(default)]
+        entries: Vec<VfsEntry>,
+        #[serde(default)]
+        error: String,
+    },
+    /// Reply to any [`ToPlugin::Vfs*`] mutation or transfer request.
+    VfsOpResult {
+        id: u64,
+        #[serde(default)]
+        ok: bool,
         #[serde(default)]
         error: String,
     },
@@ -580,7 +746,7 @@ mod tests {
             ]
         }"#;
         let m = Manifest::parse(future_manifest).unwrap();
-        assert_eq!(m.permissions, vec![Permission::Network, Permission::Unknown, Permission::Unknown]);
+        assert_eq!(m.permissions, vec![Permission::Network, Permission::Clipboard, Permission::Unknown]);
         assert_eq!(m.capabilities, vec![Capability::Search, Capability::Unknown]);
         assert_eq!(m.actions[0].places, vec![Place::Background, Place::Unknown]);
         assert_eq!(m.actions[0].form[0].kind, Kind::Unknown);
@@ -624,7 +790,10 @@ mod tests {
         assert_eq!(decoded, msg);
         match decoded {
             ToPlugin::Hello { features, .. } => {
-                assert_eq!(features, vec!["search", "jobs", "forms"]);
+                assert_eq!(
+                    features,
+                    vec!["search", "jobs", "forms", "preview", "columns", "vfs", "host_actions"]
+                );
             }
             other => panic!("expected Hello, got {other:?}"),
         }
@@ -638,5 +807,156 @@ mod tests {
             }
             other => panic!("expected Hello, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rich_manifest_fields_roundtrip_and_validate_column_ids() {
+        let raw = r#"{
+            "api": 1,
+            "id": "rich",
+            "version": "1.2.3",
+            "name": { "en": "Rich", "ru": "Богатый" },
+            "about": { "en": "Preview, columns and VFS" },
+            "program": "rich",
+            "permissions": ["network", "clipboard", "vfs"],
+            "capabilities": ["search", "preview", "columns", "vfs"],
+            "preview_ext": ["md", "log"],
+            "columns": [
+                { "id": "size-human", "title": { "en": "Human size" } },
+                { "id": "kind", "title": { "en": "Kind", "ru": "Тип" }, "ext": ["txt", "md"], "right_align": true }
+            ],
+            "vfs_scheme": "my-vfs"
+        }"#;
+        let m = Manifest::parse(raw).unwrap();
+        assert_eq!(m.permissions, vec![Permission::Network, Permission::Clipboard, Permission::Vfs]);
+        assert_eq!(
+            m.capabilities,
+            vec![Capability::Search, Capability::Preview, Capability::Columns, Capability::Vfs]
+        );
+        assert_eq!(m.preview_ext, vec!["md", "log"]);
+        assert_eq!(m.vfs_scheme, "my-vfs");
+        assert_eq!(
+            m.columns[0],
+            ColumnDef {
+                id: "size-human".into(),
+                title: Text(BTreeMap::from([("en".into(), "Human size".into())])),
+                ext: Vec::new(),
+                right_align: false,
+            }
+        );
+        assert_eq!(m.columns[1].ext, vec!["txt", "md"]);
+        assert!(m.columns[1].right_align);
+
+        let encoded = serde_json::to_string(&m).unwrap();
+        let decoded: Manifest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, m);
+
+        for bad in [
+            raw.replace("\"id\": \"size-human\"", "\"id\": \"../bad\""),
+            raw.replace("\"id\": \"size-human\"", "\"id\": \"Bad\""),
+            raw.replace("\"id\": \"size-human\"", "\"id\": \"x\""),
+            raw.replace("\"vfs_scheme\": \"my-vfs\"", "\"vfs_scheme\": \"bad scheme\""),
+            raw.replace("\"vfs_scheme\": \"my-vfs\"", "\"vfs_scheme\": \".\""),
+        ] {
+            assert!(Manifest::parse(&bad).is_err(), "should reject: {bad}");
+        }
+
+        // Old manifests without the new fields still parse with empty defaults.
+        let legacy = r#"{"api":1,"id":"legacy","version":"1","name":{"en":"Legacy"},"about":{},"program":"legacy"}"#;
+        let legacy_m = Manifest::parse(legacy).unwrap();
+        assert!(legacy_m.preview_ext.is_empty() && legacy_m.columns.is_empty() && legacy_m.vfs_scheme.is_empty());
+    }
+
+    #[test]
+    fn rich_protocol_messages_roundtrip() {
+        let to_plugin = [
+            ToPlugin::Preview { id: 1, path: "/tmp/a.md".into(), max_bytes: 4096 },
+            ToPlugin::Columns {
+                id: 2,
+                paths: vec!["/tmp/a.txt".into(), "/tmp/b.md".into()],
+                columns: vec!["size-human".into(), "kind".into()],
+            },
+            ToPlugin::VfsList { id: 3, remote_path: "/photos".into() },
+            ToPlugin::VfsDownload { id: 4, remote_path: "/photos/a.jpg".into(), local_dest: "/tmp/a.jpg".into() },
+            ToPlugin::VfsUpload {
+                id: 5,
+                local_src: "/tmp/b.jpg".into(),
+                remote_dir: "/photos".into(),
+                name: "b.jpg".into(),
+                overwrite: true,
+            },
+            ToPlugin::VfsMkdir { id: 6, parent_path: "/photos".into(), name: "2026".into() },
+            ToPlugin::VfsRename { id: 7, remote_path: "/photos/a.jpg".into(), new_name: "c.jpg".into() },
+            ToPlugin::VfsDelete { id: 8, remote_path: "/photos/c.jpg".into() },
+        ];
+        for msg in to_plugin {
+            let line = serde_json::to_string(&msg).unwrap();
+            assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+            assert_eq!(serde_json::from_str::<ToPlugin>(&line).unwrap(), msg);
+        }
+
+        let from_plugin = [
+            FromPlugin::Refresh { path: "/tmp".into() },
+            FromPlugin::CopyText { text: "hello".into() },
+            FromPlugin::OpenUrl { url: "https://example.com/x".into() },
+            FromPlugin::PreviewResult {
+                id: 1,
+                title: "a.md".into(),
+                body: "# Hi".into(),
+                properties: vec![("Size".into(), "2 KiB".into())],
+                truncated: true,
+                error: String::new(),
+            },
+            FromPlugin::ColumnsResult {
+                id: 2,
+                rows: BTreeMap::from([(
+                    "/tmp/a.txt".into(),
+                    BTreeMap::from([("kind".into(), "text".into())]),
+                )]),
+                error: String::new(),
+            },
+            FromPlugin::VfsListResult {
+                id: 3,
+                entries: vec![
+                    VfsEntry { name: "a.jpg".into(), is_dir: false, size: 10, modified: Some(123) },
+                    VfsEntry { name: "2026".into(), is_dir: true, size: 0, modified: None },
+                ],
+                error: String::new(),
+            },
+            FromPlugin::VfsOpResult { id: 5, ok: true, error: String::new() },
+        ];
+        for msg in from_plugin {
+            let line = serde_json::to_string(&msg).unwrap();
+            assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+            assert_eq!(serde_json::from_str::<FromPlugin>(&line).unwrap(), msg);
+        }
+
+        // Defaults for optional fields on the wire.
+        let minimal: FromPlugin = serde_json::from_str(r#"{"type":"previewresult","id":9}"#).unwrap();
+        assert_eq!(
+            minimal,
+            FromPlugin::PreviewResult {
+                id: 9,
+                title: String::new(),
+                body: String::new(),
+                properties: Vec::new(),
+                truncated: false,
+                error: String::new(),
+            }
+        );
+        let minimal: ToPlugin = serde_json::from_str(r#"{"type":"preview","id":9,"path":"/a"}"#).unwrap();
+        assert_eq!(minimal, ToPlugin::Preview { id: 9, path: "/a".into(), max_bytes: 0 });
+        let minimal: ToPlugin =
+            serde_json::from_str(r#"{"type":"vfsupload","id":9,"local_src":"/a","remote_dir":"/r","name":"a"}"#).unwrap();
+        assert_eq!(
+            minimal,
+            ToPlugin::VfsUpload {
+                id: 9,
+                local_src: "/a".into(),
+                remote_dir: "/r".into(),
+                name: "a".into(),
+                overwrite: false,
+            }
+        );
     }
 }

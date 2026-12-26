@@ -1158,9 +1158,11 @@ pub fn set_general(g: General, cx: &mut App) {
     crate::report::set_enabled(g.keep_log);
     crate::download_list::switch(g.ui.record_downloads);
     crate::plugins::apply(&g);
+    crate::cloud_vfs::set_plugin_prefs(g.plugins.clone());
     crate::motion::apply(&g.motion, cx);
     crate::folder_sizes::set_enabled(g.folder_sizes);
     crate::i18n::set_language(&g.language);
+    crate::cloud_vfs::invalidate_accounts();
     crate::pane::configure_list_features(g.smooth_zoom, g.list_scrollbar, g.middle_autoscroll);
     crate::icon_theme::set_active(&g.icon_pack);
     crate::ops::configure_queue(

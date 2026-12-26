@@ -1,5 +1,13 @@
 # Developing FolderFox
 
+## Plugins
+
+FolderFox plugins are out-of-process JSON-lines programs. The wire protocol
+crate is `crates/folderfox-plugin`; the host runtime and local Developer Mode
+live in `src/plugins.rs`, and the settings UI in `src/plugins_ui.rs`. See
+[PLUGINS.md](PLUGINS.md) for the manifest reference, protocol messages,
+preview/columns/VFS bridges, local sideloading, and the community PR checklist.
+
 ## Test data (`dev` feature)
 
 ```

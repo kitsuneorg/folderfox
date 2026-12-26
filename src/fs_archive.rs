@@ -458,6 +458,7 @@ pub fn overview(arc: &Path) -> io::Result<Overview> {
 /// Children of `inner` inside the archive.
 pub fn list(arc: &Path, inner: &str) -> io::Result<Vec<Entry>> {
     let idx = index(arc).map_err(io::Error::other)?;
+    let inner = clean(inner);
     let prefix = if inner.is_empty() { String::new() } else { format!("{inner}/") };
     let mut seen = HashMap::new();
     for it in idx.iter() {
@@ -1422,7 +1423,28 @@ pub fn add_observed_and_record(
     sources: &[PathBuf],
     obs: &dyn Observer,
 ) -> Result<Vec<String>, String> {
-    add_with(arc, inner_dir, sources, Level::Normal, None, obs, Some(window_id))
+    let items: Vec<(PathBuf, String)> = sources
+        .iter()
+        .map(|s| {
+            let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            (s.clone(), name)
+        })
+        .collect();
+    add_observed_with_names_and_record(window_id, arc, inner_dir, &items, &[], obs)
+}
+
+/// Adds explicit `(source path, target name in inner_dir)` pairs, removing any
+/// existing archive entries whose archive-relative paths are listed in
+/// `replaces` (a top-level name also drops its subtree) before appending.
+pub fn add_observed_with_names_and_record(
+    window_id: u64,
+    arc: &Path,
+    inner_dir: &str,
+    items: &[(PathBuf, String)],
+    replaces: &[String],
+    obs: &dyn Observer,
+) -> Result<Vec<String>, String> {
+    add_with_named(arc, inner_dir, items, replaces, Level::Normal, None, obs, Some(window_id))
 }
 
 /// (bytes, files) that adding `sources` (files and folders on disk) writes.
@@ -1490,11 +1512,32 @@ fn plan_of(
     base: &str,
     sources: &[PathBuf],
 ) -> Result<(Vec<(PathBuf, String)>, Vec<String>), String> {
+    let items: Vec<(PathBuf, String)> = sources
+        .iter()
+        .map(|s| {
+            let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            (s.clone(), name)
+        })
+        .collect();
+    plan_of_named(taken, base, &items)
+}
+
+/// Like [`plan_of`] with explicit top-level target names. Empty names fall
+/// back to the source filename; collisions get a free name.
+fn plan_of_named(
+    taken: &mut BTreeSet<String>,
+    base: &str,
+    items: &[(PathBuf, String)],
+) -> Result<(Vec<(PathBuf, String)>, Vec<String>), String> {
     let mut plan: Vec<(PathBuf, String)> = Vec::new();
     let mut tops: Vec<String> = Vec::new();
     let skipped = SkipCounts::default();
-    for src in sources {
-        let name = src.file_name().ok_or_else(|| tr("не архив").to_string())?.to_string_lossy().into_owned();
+    for (src, name) in items {
+        let name = if name.is_empty() {
+            src.file_name().ok_or_else(|| tr("не архив").to_string())?.to_string_lossy().into_owned()
+        } else {
+            name.clone()
+        };
         let target = free_inner(taken, base, &name);
         let first = plan.len();
         collect(src, &target, &mut plan, 0, &skipped)?;
@@ -1520,6 +1563,29 @@ fn add_with(
     obs: &dyn Observer,
     record_window: Option<u64>,
 ) -> Result<Vec<String>, String> {
+    let items: Vec<(PathBuf, String)> = sources
+        .iter()
+        .map(|s| {
+            let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            (s.clone(), name)
+        })
+        .collect();
+    add_with_named(arc, inner_dir, &items, &[], level, password, obs, record_window)
+}
+
+/// `add_with` with explicit top-level target names for each source and full
+/// archive-relative paths (`replaces`) whose existing entries (and subtrees)
+/// must be removed before the new entries are appended.
+fn add_with_named(
+    arc: &Path,
+    inner_dir: &str,
+    items: &[(PathBuf, String)],
+    replaces: &[String],
+    level: Level,
+    password: Option<&str>,
+    obs: &dyn Observer,
+    record_window: Option<u64>,
+) -> Result<Vec<String>, String> {
     let kind = kind_of(arc);
     if !writable(arc) {
         return Err(tr("в архив этого формата добавлять нельзя: только zip и tar").into());
@@ -1535,29 +1601,92 @@ fn add_with(
     {
         return Err(tr("архив защищён паролем").into());
     }
-    if sources.iter().any(|s| crate::util::path_starts_with(arc, s)) {
+    if items.iter().any(|(s, _)| crate::util::path_starts_with(arc, s)) {
         return Err(tr("нельзя добавить архив в самого себя").into());
     }
-    let tops = if kind == Kind::SevenZ {
-        add_sevenz(arc, inner_dir, sources, level, password, obs)?
+    let replaces: Vec<String> = replaces.iter().map(|r| clean(r)).filter(|r| !r.is_empty()).collect();
+    let (tops, effective_replaces) = if kind == Kind::SevenZ {
+        add_sevenz(arc, inner_dir, items, &replaces, level, password, obs)?
     } else {
         // A missing archive is a new, empty one (see `create`).
-        let mut taken: BTreeSet<String> =
-            if arc.exists() { index(arc)?.iter().map(|i| i.path.clone()).collect() } else { BTreeSet::new() };
-        let (plan, tops) = plan_of(&mut taken, &clean(inner_dir), sources)?;
+        let is_requested_replace = |path: &str| replaces.iter().any(|r| is_under(path, r));
+        let existing = if arc.exists() { Some(index(arc)?) } else { None };
+        let mut taken: BTreeSet<String> = existing
+            .as_ref()
+            .map(|items| {
+                items.iter().filter(|i| !is_requested_replace(&i.path)).map(|i| i.path.clone()).collect()
+            })
+            .unwrap_or_default();
+        let (plan, tops) = plan_of_named(&mut taken, &clean(inner_dir), items)?;
+        // Only drop existing archive entries whose replacement source actually
+        // produced entries in `plan` (e.g. a skipped symlink must never wipe
+        // out the existing member).
+        let planned_tops: BTreeSet<&str> = tops.iter().map(String::as_str).collect();
+        let effective_replaces: Vec<String> = replaces
+            .iter()
+            .filter(|r| planned_tops.contains(r.as_str()))
+            .cloned()
+            .collect();
+        let is_replaced = |path: &str| effective_replaces.iter().any(|r| is_under(path, r));
+        // A replaced archive is first rewritten without the old entries so the
+        // append below leaves exactly one entry per path.
+        let filtered = if let Some(existing) = &existing
+            && existing.iter().any(|i| is_replaced(&i.path))
+        {
+            let filter_tmp = part_of(arc, "filter");
+            let edit = |raw: &str| {
+                let c = clean(raw);
+                if safe_archive_rel(&c).is_some() && is_replaced(&c) {
+                    folderfox_archive::Edit::Drop
+                } else {
+                    folderfox_archive::Edit::Keep
+                }
+            };
+            let result = match kind {
+                Kind::Zip => {
+                    folderfox_archive::zip_arc::rewrite_observed(arc, &filter_tmp, &edit, &CancelOnly(obs))
+                }
+                Kind::Tar(comp) => folderfox_archive::tar_arc::rewrite_observed(
+                    arc,
+                    &filter_tmp,
+                    &part_of(arc, "filtertar"),
+                    comp,
+                    level.number(),
+                    &edit,
+                    &CancelOnly(obs),
+                ),
+                _ => unreachable!(),
+            };
+            Some(result?)
+        } else {
+            None
+        };
+        let source_arc = filtered.as_deref().unwrap_or(arc);
         let tmp = part_of(arc, "part");
         let result = match kind {
-            Kind::Zip => add_zip(arc, &tmp, &plan, level, password, obs),
-            Kind::Tar(comp) => add_tar(arc, &tmp, comp, &plan, level, obs),
+            Kind::Zip => add_zip(source_arc, &tmp, &plan, level, password, obs),
+            Kind::Tar(comp) => add_tar(source_arc, &tmp, comp, &plan, level, obs),
             _ => unreachable!(),
         };
-        replace_archive(arc, result)?;
-        tops
+        let replaced = replace_archive(arc, result);
+        if let Some(path) = filtered {
+            let _ = std::fs::remove_file(path);
+        }
+        replaced?;
+        (tops, effective_replaces)
     };
+    if !effective_replaces.is_empty() {
+        crate::history::invalidate_archive_undo(arc);
+    }
+    let undoable_tops: Vec<String> = tops
+        .iter()
+        .filter(|t| !effective_replaces.iter().any(|r| is_under(t, r)))
+        .cloned()
+        .collect();
     if let Some(win_id) = record_window
-        && !tops.is_empty()
+        && !undoable_tops.is_empty()
     {
-        crate::history::record_archive_add(win_id, arc, before_stamp, tops.clone());
+        crate::history::record_archive_add(win_id, arc, before_stamp, undoable_tops);
     }
     Ok(tops)
 }
@@ -1631,15 +1760,16 @@ impl Observer for CancelOnly<'_> {
 fn add_sevenz(
     arc: &Path,
     inner_dir: &str,
-    sources: &[PathBuf],
+    items: &[(PathBuf, String)],
+    replaces: &[String],
     level: Level,
     password: Option<&str>,
     obs: &dyn Observer,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, Vec<String>), String> {
     if obs.cancelled() {
         return Err(folderfox_archive::CANCELLED.into());
     }
-    let existing = if arc.exists() {
+    let raw_existing = if arc.exists() {
         let raw = folderfox_archive::sevenz::list(arc).map_err(archive_err_plain)?;
         let skipped = SkipCounts::default();
         for item in &raw {
@@ -1654,19 +1784,40 @@ fn add_sevenz(
         if let Some(err) = skipped.unpack_error() {
             return Err(err);
         }
-        Some(index(arc).map_err(|e| {
+        let items = index(arc).map_err(|e| {
             if is_password_error(&e) { tr("архив защищён паролем").to_string() } else { e }
-        })?)
+        })?;
+        Some(items)
     } else {
         None
     };
+    let is_requested_replace = |path: &str| replaces.iter().any(|r| is_under(path, r));
+    let mut taken: BTreeSet<String> = raw_existing
+        .as_ref()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| !is_requested_replace(&i.path))
+                .map(|i| i.path.trim_end_matches('/').to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let (new_plan, new_tops) = plan_of_named(&mut taken, &clean(inner_dir), items)?;
+    let planned_tops: BTreeSet<&str> = new_tops.iter().map(String::as_str).collect();
+    let effective_replaces: Vec<String> = replaces
+        .iter()
+        .filter(|r| planned_tops.contains(r.as_str()))
+        .cloned()
+        .collect();
+    let existing = raw_existing.map(|items| {
+        items
+            .iter()
+            .filter(|i| !effective_replaces.iter().any(|r| is_under(&i.path, r)))
+            .cloned()
+            .collect::<Vec<Item>>()
+    });
     let staging = part_of(arc, "sevenzadd");
-    let result = (|| -> Result<Vec<String>, String> {
-        let mut taken: BTreeSet<String> = existing
-            .as_ref()
-            .map(|items| items.iter().map(|i| i.path.trim_end_matches('/').to_string()).collect())
-            .unwrap_or_default();
-        let (new_plan, new_tops) = plan_of(&mut taken, &clean(inner_dir), sources)?;
+    let result = (|| -> Result<(Vec<String>, Vec<String>), String> {
         let new_names: std::collections::HashSet<String> =
             new_plan.iter().filter(|(_, n)| !n.ends_with('/')).map(|(_, n)| n.clone()).collect();
         let mut plan: Vec<(PathBuf, String)> = Vec::new();
@@ -1678,6 +1829,9 @@ fn add_sevenz(
             let unpack_skipped = SkipCounts::default();
             let wanted = |raw: &str| {
                 let c = clean(raw);
+                if effective_replaces.iter().any(|r| is_under(&c, r)) {
+                    return None;
+                }
                 if let Some(why) = unsafe_reason(&c) {
                     unpack_skipped.note(why);
                     return None;
@@ -1756,7 +1910,7 @@ fn add_sevenz(
             return Err(e);
         }
         replace_archive(arc, Ok(created))?;
-        Ok(new_tops)
+        Ok((new_tops, effective_replaces))
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
@@ -3894,6 +4048,65 @@ mod tests {
         let err = extract_all(&arc, &flat, false).unwrap_err();
         assert!(is_password_error(&err), "{err}");
         assert!(flat.is_dir(), "pre-existing destination folder must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_with_names_replaces_and_renames_without_duplicates() {
+        let dir = scratch("named-add");
+        let zip = dir.join("t.zip");
+        folderfox_archive::zip_arc::write_memory_entries(&zip, &[("readme.txt", b"old")]).unwrap();
+        let src = dir.join("readme.txt");
+        std::fs::write(&src, b"new").unwrap();
+
+        // Explicit replace: old entry is dropped, new content appended once.
+        add_observed_with_names_and_record(
+            0,
+            &zip,
+            "",
+            &[(src.clone(), "readme.txt".to_string())],
+            &["readme.txt".to_string()],
+            &NoObserver,
+        )
+        .unwrap();
+        let names: Vec<String> = folderfox_archive::zip_arc::list(&zip).unwrap().into_iter().map(|i| i.path).collect();
+        assert_eq!(names.iter().filter(|n| *n == "readme.txt").count(), 1, "{names:?}");
+        let got = contents(&zip);
+        assert_eq!(got.get("readme.txt").map(Vec::as_slice), Some(&b"new"[..]));
+
+        // Explicit rename target: original stays, new entry gets the new name.
+        add_observed_with_names_and_record(
+            0,
+            &zip,
+            "",
+            &[(src.clone(), "readme (2).txt".to_string())],
+            &[],
+            &NoObserver,
+        )
+        .unwrap();
+        let got = contents(&zip);
+        assert_eq!(got.get("readme.txt").map(Vec::as_slice), Some(&b"new"[..]));
+        assert_eq!(got.get("readme (2).txt").map(Vec::as_slice), Some(&b"new"[..]));
+
+        // Replace inside an inner folder leaves sibling entries intact.
+        let nested = dir.join("nested.zip");
+        folderfox_archive::zip_arc::write_memory_entries(
+            &nested,
+            &[("in/readme.txt", b"old"), ("in/keep.txt", b"k")],
+        )
+        .unwrap();
+        add_observed_with_names_and_record(
+            0,
+            &nested,
+            "in",
+            &[(src.clone(), "readme.txt".to_string())],
+            &["in/readme.txt".to_string()],
+            &NoObserver,
+        )
+        .unwrap();
+        let got = contents(&nested);
+        assert_eq!(got.get("in/readme.txt").map(Vec::as_slice), Some(&b"new"[..]));
+        assert_eq!(got.get("in/keep.txt").map(Vec::as_slice), Some(&b"k"[..]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

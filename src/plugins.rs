@@ -19,7 +19,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use folderfox_plugin::{
-    API, Capability, Field, FromPlugin, MAX_LINE, Manifest, Permission, Phase, RESUME_FILE, SearchHit, ToPlugin, Values,
+    API, Capability, Field, FromPlugin, MAX_LINE, Manifest, Permission, Phase, RESUME_FILE, SearchHit, ToPlugin,
+    Values, VfsEntry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,13 @@ const MAX_FILES: usize = 64;
 /// Names in a package never start with a dot.
 const PACKAGE: &str = ".package.zip";
 const SIGNATURE: &str = ".package.minisig";
+/// Marks a plugin installed locally in Developer Mode (never signed by KitsuneOrg).
+const DEV_LOCAL: &str = ".dev-local";
+/// Caps for host actions and plugin bridge payloads.
+const MAX_COPY_TEXT: usize = 256 * 1024;
+const MAX_PREVIEW_BODY: usize = 256 * 1024;
+const MAX_PREVIEW_PROPERTIES: usize = 64;
+const MAX_OPEN_URL: usize = 2048;
 /// Time a plugin has to save its state after its input is closed.
 const LEAVE: Duration = Duration::from_secs(5);
 const MAX_JOBS: usize = 2000;
@@ -49,11 +57,20 @@ pub struct Prefs {
     pub values: BTreeMap<String, Values>,
     /// New versions are installed when the plugin has nothing to do.
     pub auto_update: bool,
+    /// Developer Mode: allows installing and running unsigned local plugins.
+    #[serde(default)]
+    pub allow_unsigned_local: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { on: true, off: BTreeSet::new(), values: BTreeMap::new(), auto_update: true }
+        Self {
+            on: true,
+            off: BTreeSet::new(),
+            values: BTreeMap::new(),
+            auto_update: true,
+            allow_unsigned_local: false,
+        }
     }
 }
 
@@ -94,12 +111,26 @@ pub struct Installed {
     /// The files are those of a package we signed. Checked again before every
     /// start; here for the interface.
     pub sound: bool,
+    /// Installed locally in Developer Mode (`.dev-local` marker, no signature).
+    pub dev_local: bool,
 }
 
 impl Installed {
-    /// Can be run by this FolderFox.
+    /// Can be run by this FolderFox as a signed official plugin.
     pub fn usable(&self) -> bool {
         self.sound && fits(&self.manifest) && !self.revoked()
+    }
+
+    /// Can be run with these settings: signed plugins need their signature,
+    /// local Developer Mode plugins need the unsigned-local toggle.
+    pub fn usable_for(&self, prefs: &Prefs) -> bool {
+        if self.sound {
+            fits(&self.manifest) && !self.revoked()
+        } else if self.dev_local {
+            prefs.allow_unsigned_local && fits(&self.manifest)
+        } else {
+            false
+        }
     }
 
     /// A version with a known hole: it waits for an update.
@@ -112,6 +143,9 @@ pub enum Event {
     /// A message of a plugin: its name and the text.
     Say(String, String),
     Open(PathBuf),
+    Refresh(PathBuf),
+    CopyText(String),
+    OpenUrl(String),
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -138,6 +172,12 @@ fn data_dir(id: &str) -> Option<PathBuf> {
 }
 
 static LIST: Mutex<Option<Arc<Vec<Installed>>>> = Mutex::new(None);
+static LIST_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic generation counter bumped whenever installed plugins change.
+pub fn list_generation() -> u64 {
+    LIST_GEN.load(Ordering::Relaxed)
+}
 
 /// Restores any `.old-<id>` plugin folder left behind by an interrupted or doubly-failed update.
 fn recover_old_plugins(root: &Path) {
@@ -155,6 +195,16 @@ fn recover_old_plugins(root: &Path) {
     }
 }
 
+/// True only for a real (non-symlink) folder carrying `.dev-local` and no
+/// official package or signature files.
+fn is_dev_local_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+        && std::fs::symlink_metadata(dir.join("plugin.json")).is_ok_and(|m| m.is_file())
+        && std::fs::symlink_metadata(dir.join(DEV_LOCAL)).is_ok_and(|m| m.is_file())
+        && std::fs::symlink_metadata(dir.join(SIGNATURE)).is_err()
+        && std::fs::symlink_metadata(dir.join(PACKAGE)).is_err()
+}
+
 fn scan() -> Vec<Installed> {
     let Some(root_dir) = root() else { return Vec::new() };
     recover_old_plugins(&root_dir);
@@ -163,15 +213,27 @@ fn scan() -> Vec<Installed> {
         .flatten()
         .filter_map(|e| {
             let dir = e.path();
-            let text = crate::util::read_limited(&dir.join("plugin.json"), MAX_LINE as u64).ok()?;
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                return None;
+            }
+            let manifest_path = dir.join("plugin.json");
+            if !std::fs::symlink_metadata(&manifest_path).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            let text = crate::util::read_limited(&manifest_path, MAX_LINE as u64).ok()?;
             let manifest = Manifest::parse(std::str::from_utf8(&text).ok()?).ok()?;
             if e.file_name().to_str() != Some(manifest.id.as_str()) {
                 return None;
             }
+            if is_dev_local_dir(&dir) {
+                return Some(Installed { manifest, dir, sound: false, dev_local: true });
+            }
             // What it says about itself is taken only from the signed package.
             Some(match check_files(&dir, &crate::updater::plugin_key()) {
-                Ok((signed, _)) if signed.id == manifest.id => Installed { manifest: signed, dir, sound: true },
-                _ => Installed { manifest, dir, sound: false },
+                Ok((signed, _)) if signed.id == manifest.id => {
+                    Installed { manifest: signed, dir, sound: true, dev_local: false }
+                }
+                _ => Installed { manifest, dir, sound: false, dev_local: false },
             })
         })
         .collect();
@@ -179,9 +241,14 @@ fn scan() -> Vec<Installed> {
     out
 }
 
-/// The installed plugins.
+/// The installed plugins. Scans outside the cache lock so concurrent callers
+/// do not stall behind zip/signature I/O.
 pub fn list() -> Arc<Vec<Installed>> {
-    lock(&LIST).get_or_insert_with(|| Arc::new(scan())).clone()
+    if let Some(cached) = lock(&LIST).clone() {
+        return cached;
+    }
+    let fresh = Arc::new(scan());
+    lock(&LIST).get_or_insert_with(|| fresh).clone()
 }
 
 fn find(id: &str) -> Option<Installed> {
@@ -191,6 +258,8 @@ fn find(id: &str) -> Option<Installed> {
 fn reload() {
     let fresh = Arc::new(scan());
     *lock(&LIST) = Some(fresh);
+    LIST_GEN.fetch_add(1, Ordering::Relaxed);
+    crate::cloud_vfs::invalidate_accounts();
 }
 
 /// A plugin this FolderFox can talk to.
@@ -454,6 +523,177 @@ fn install_into(
     made.map(|_| manifest.id.clone())
 }
 
+/// Reads the files of a local plugin source: a folder with `plugin.json` and
+/// the program, or an unsigned `.zip` with the same layout. Never accepts
+/// traversal, absolute paths, symlinks or oversized contents.
+fn read_dev_local_files(source: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let meta = std::fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut left = MAX_UNPACKED;
+        for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "unexpected entry in the plugin folder".to_string())?;
+            if !folderfox_plugin::plain_name(&name) {
+                return Err(format!("unexpected entry in the plugin folder: {name}"));
+            }
+            if out.len() >= MAX_FILES {
+                return Err("too many files in the plugin folder".into());
+            }
+            if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                return Err(format!("duplicate {name} in the plugin folder"));
+            }
+            let path = entry.path();
+            let kind = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !kind.is_file() {
+                return Err(format!("unexpected entry in the plugin folder: {name}"));
+            }
+            if kind.len() > left {
+                return Err("the plugin folder is too large".into());
+            }
+            let data = crate::util::read_limited(&path, left)?;
+            left = left.checked_sub(data.len() as u64).ok_or("the plugin folder is too large")?;
+            out.push((name, data));
+        }
+        return Ok(out);
+    }
+    if !meta.is_file() {
+        return Err("the local plugin is neither a folder nor a zip archive".into());
+    }
+    let zip = crate::util::read_limited(source, MAX_PACKAGE)?;
+    unpack(&zip)
+}
+
+/// Reads, parses and validates a local plugin source without installing it.
+fn read_dev_local_package(source: &Path) -> Result<(Manifest, Vec<(String, Vec<u8>)>), String> {
+    let files = read_dev_local_files(source)?;
+    let manifest_bytes = files
+        .iter()
+        .find(|(n, _)| n == "plugin.json")
+        .ok_or_else(|| "no plugin.json in the local plugin".to_string())?;
+    if manifest_bytes.1.len() > MAX_LINE {
+        return Err("plugin.json is too large".into());
+    }
+    let manifest =
+        Manifest::parse(std::str::from_utf8(&manifest_bytes.1).map_err(|e| e.to_string())?)?;
+    let program = manifest.program_file();
+    if !files.iter().any(|(n, _)| *n == program) {
+        return Err(format!("{program} is not in the local plugin"));
+    }
+    if manifest.id == "data" {
+        return Err(format!("unexpected plugin: {}", manifest.id));
+    }
+    if !fits(&manifest) {
+        return Err(if manifest.api == API && !manifest.min_app.is_empty() {
+            trf("Плагину нужна FolderFox {} или новее.", &[&manifest.min_app])
+        } else {
+            tr("Плагин сделан для другой версии FolderFox").into()
+        });
+    }
+    Ok((manifest, files))
+}
+
+/// Validated in-memory snapshot of an unsigned local plugin package, used so
+/// the exact bytes/permissions confirmed in the UI are installed without TOCTOU.
+pub struct DevLocalPackage {
+    pub manifest: Manifest,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+/// Reads and validates a local plugin source into memory for confirmation and install.
+pub fn read_dev_local_staged(source: &Path) -> Result<DevLocalPackage, String> {
+    let (manifest, files) = read_dev_local_package(source)?;
+    Ok(DevLocalPackage { manifest, files })
+}
+
+fn install_dev_local_files_into(
+    root: &Path,
+    manifest: &Manifest,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    let program = manifest.program_file();
+    let home = root.join(&manifest.id);
+    let signed_plugin = || {
+        std::fs::symlink_metadata(home.join(SIGNATURE)).is_ok()
+            || std::fs::symlink_metadata(home.join(PACKAGE)).is_ok()
+    };
+    if signed_plugin() {
+        return Err(tr("Официальный подписанный плагин нельзя заменить неподписанным локальным").into());
+    }
+    let io = |e: std::io::Error| e.to_string();
+    let (fresh, old) = (root.join(format!(".new-{}", manifest.id)), root.join(format!(".old-{}", manifest.id)));
+    if old.exists() && !home.exists() {
+        let _ = std::fs::rename(&old, &home);
+    }
+    if fresh.exists() {
+        std::fs::remove_dir_all(&fresh).map_err(io)?;
+    }
+    if old.exists() && home.exists() {
+        std::fs::remove_dir_all(&old).map_err(io)?;
+    }
+    let mut keep_old_backup = false;
+    let made = (|| {
+        std::fs::create_dir_all(&fresh).map_err(io)?;
+        for (name, data) in files {
+            let path = fresh.join(name);
+            std::fs::write(&path, data).map_err(io)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = if *name == program { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).map_err(io)?;
+            }
+        }
+        std::fs::write(fresh.join(DEV_LOCAL), b"").map_err(io)?;
+        if signed_plugin() {
+            return Err(tr("Официальный подписанный плагин нельзя заменить неподписанным локальным").into());
+        }
+        stop(&manifest.id);
+        let had_old = home.exists();
+        if had_old {
+            std::fs::rename(&home, &old).map_err(io)?;
+        }
+        if let Err(e) = std::fs::rename(&fresh, &home) {
+            if had_old
+                && let Err(rb_err) = std::fs::rename(&old, &home)
+            {
+                keep_old_backup = true;
+                return Err(format!("{e}; {rb_err}"));
+            }
+            return Err(e.to_string());
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&fresh);
+    if !keep_old_backup && (made.is_ok() || home.exists()) {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    made
+}
+
+/// Installs an unsigned local plugin into `root/<id>` and writes `.dev-local`.
+/// Refuses to replace an already-installed signed plugin (`.package.minisig` / `.package.zip`).
+pub fn install_dev_local_into(root: &Path, source: &Path) -> Result<Manifest, String> {
+    let (manifest, files) = read_dev_local_package(source)?;
+    install_dev_local_files_into(root, &manifest, &files)?;
+    Ok(manifest)
+}
+
+/// Installs a previously staged local plugin snapshot in Developer Mode.
+pub fn install_dev_local_staged(pkg: &DevLocalPackage) -> Result<Manifest, String> {
+    if !dev_local_allowed(None) {
+        return Err(tr("Локальные плагины выключены в настройках").into());
+    }
+    let root = root().ok_or("no folder for plugins")?;
+    install_dev_local_files_into(&root, &pkg.manifest, &pkg.files)?;
+    crate::report::note(format!("plugin {} installed (dev local)", pkg.manifest.id));
+    reload();
+    Ok(pkg.manifest.clone())
+}
+
 /// Removes a plugin with its own files. What it downloaded for the user stays.
 pub fn remove(id: &str) -> Result<(), String> {
     let plugin = find(id).ok_or("no such plugin")?;
@@ -513,7 +753,8 @@ static SESSIONS: Mutex<BTreeMap<String, Slot>> = Mutex::new(BTreeMap::new());
 static SESSION_CHANGE: Condvar = Condvar::new();
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 static SEARCH_SEQ: AtomicU64 = AtomicU64::new(1);
-static SEARCH_WAITERS: Mutex<BTreeMap<u64, mpsc::Sender<Result<Vec<SearchHit>, String>>>> = Mutex::new(BTreeMap::new());
+static SEARCH_WAITERS: Mutex<BTreeMap<(String, u64, u64), mpsc::Sender<Result<Vec<SearchHit>, String>>>> =
+    Mutex::new(BTreeMap::new());
 struct SearchWork {
     plugin_id: String,
     req_id: u64,
@@ -624,7 +865,7 @@ pub fn apply(g: &crate::settings::General) {
         let Some(Setup { prefs, .. }) = lock(&SETUP).clone() else { return };
         for p in list().iter() {
             let id = p.manifest.id.as_str();
-            if !prefs.active(id) || p.revoked() {
+            if !prefs.active(id) || !p.usable_for(&prefs) {
                 stop(id);
             } else if !tell(id, ToPlugin::Settings { settings: filled(&p.manifest.settings, prefs.values.get(id)) })
                 && data_dir(id).is_some_and(|d| d.join(RESUME_FILE).is_file())
@@ -637,10 +878,19 @@ pub fn apply(g: &crate::settings::General) {
 
 /// Sends to a plugin that is running.
 fn tell(id: &str, msg: ToPlugin) -> bool {
+    tell_with_serial(id, msg, |_| {}).is_some()
+}
+
+/// Sends to a live plugin session and invokes `before_send(serial)` while
+/// holding `SESSIONS` (before `tx.send`) so waiters are always registered with
+/// the exact session `serial` before the reply can arrive.
+fn tell_with_serial(id: &str, msg: ToPlugin, before_send: impl FnOnce(u64)) -> Option<u64> {
     let sessions = lock(&SESSIONS);
-    let Some(Slot::Live(s)) = sessions.get(id) else { return false };
+    let Some(Slot::Live(s)) = sessions.get(id) else { return None };
+    let serial = s.serial;
+    before_send(serial);
     s.sent.fetch_add(1, Ordering::SeqCst);
-    s.tx.send(msg).is_ok()
+    s.tx.send(msg).ok().map(|()| serial)
 }
 
 /// Sends to a plugin, starting it when needed. Not for the UI thread.
@@ -650,15 +900,34 @@ pub fn send(id: &str, msg: ToPlugin) -> Result<(), String> {
 }
 
 fn deliver(id: &str, msg: ToPlugin) -> Result<(), String> {
-    if tell(id, msg.clone()) {
-        return Ok(());
-    }
+    deliver_with_prefs(id, msg, None)
+}
+
+fn deliver_with_prefs(id: &str, msg: ToPlugin, prefs: Option<&Prefs>) -> Result<(), String> {
+    deliver_with_serial(id, msg, prefs, |_| {}).map(|_| ())
+}
+
+fn deliver_with_serial(
+    id: &str,
+    msg: ToPlugin,
+    prefs: Option<&Prefs>,
+    mut before_send: impl FnMut(u64),
+) -> Result<u64, String> {
     let plugin = find(id).ok_or_else(|| tr("Плагин не установлен").to_string())?;
-    if !lock(&SETUP).as_ref().is_some_and(|s| s.prefs.active(id)) {
+    if !prefs_active(prefs, id) {
         return Err(tr("Плагин выключен").into());
     }
-    start(&plugin)?;
-    if tell(id, msg) { Ok(()) } else { Err(tr("Плагин не отвечает").into()) }
+    if plugin.dev_local && !dev_local_allowed(prefs) {
+        return Err(tr("Локальные плагины выключены в настройках").into());
+    }
+    if !plugin.sound && !plugin.dev_local {
+        return Err(tr("Файлы плагина изменены или не подписаны. Установите его заново.").into());
+    }
+    if let Some(serial) = tell_with_serial(id, msg.clone(), |s| before_send(s)) {
+        return Ok(serial);
+    }
+    start_with(&plugin, prefs)?;
+    tell_with_serial(id, msg, |s| before_send(s)).ok_or_else(|| tr("Плагин не отвечает").into())
 }
 
 /// Runs an action; a failure is shown as a message.
@@ -685,7 +954,7 @@ pub fn search_plugin_id() -> Option<String> {
     list()
         .iter()
         .find(|p| {
-            p.usable()
+            p.usable_for(&setup.prefs)
                 && setup.prefs.active(&p.manifest.id)
                 && p.manifest.capabilities.contains(&Capability::Search)
         })
@@ -759,21 +1028,40 @@ fn search_worker() {
             continue;
         }
         let (tx, rx) = mpsc::channel();
-        lock(&SEARCH_WAITERS).insert(req_id, tx);
-        if let Err(e) = deliver(&plugin_id, ToPlugin::Search { id: req_id, query, root, limit }) {
-            lock(&SEARCH_WAITERS).remove(&req_id);
-            let _ = reply.send(Err(e));
-            continue;
-        }
+        let mut registered: Option<(String, u64, u64)> = None;
+        let serial = match deliver_with_serial(
+            &plugin_id,
+            ToPlugin::Search { id: req_id, query, root, limit },
+            None,
+            |s| {
+                if let Some(prev) = registered.take() {
+                    lock(&SEARCH_WAITERS).remove(&prev);
+                }
+                let k = (plugin_id.clone(), s, req_id);
+                lock(&SEARCH_WAITERS).insert(k.clone(), tx.clone());
+                registered = Some(k);
+            },
+        ) {
+            Ok(serial) => serial,
+            Err(e) => {
+                if let Some(k) = registered.take() {
+                    lock(&SEARCH_WAITERS).remove(&k);
+                }
+                let _ = reply.send(Err(e));
+                continue;
+            }
+        };
+        drop(tx);
+        let key = (plugin_id.clone(), serial, req_id);
         let deadline = Instant::now() + timeout;
         let result = loop {
             if lock(&SEARCH_PENDING).is_some() {
-                lock(&SEARCH_WAITERS).remove(&req_id);
+                lock(&SEARCH_WAITERS).remove(&key);
                 break Err(tr("поиск прерван").into());
             }
             let now = Instant::now();
             if now >= deadline {
-                lock(&SEARCH_WAITERS).remove(&req_id);
+                lock(&SEARCH_WAITERS).remove(&key);
                 break Err(tr("Превышено время ожидания поиска").into());
             }
             let slice = (deadline - now).min(Duration::from_millis(50));
@@ -800,6 +1088,522 @@ pub fn events() -> futures::channel::mpsc::UnboundedReceiver<Event> {
     let (tx, rx) = futures::channel::mpsc::unbounded();
     let _ = EVENTS.set(tx);
     rx
+}
+
+// ---- Runtime bridges (preview, columns, virtual file systems) ----
+
+/// A preview rendered by a plugin with [`Capability::Preview`].
+#[derive(Clone, Debug)]
+pub struct PluginPreview {
+    pub plugin_name: String,
+    pub title: String,
+    pub body: String,
+    pub properties: Vec<(String, String)>,
+    pub truncated: bool,
+}
+
+enum BridgeReply {
+    Preview(Result<PluginPreview, String>),
+    Columns(Result<BTreeMap<String, BTreeMap<String, String>>, String>),
+    VfsList(Result<Vec<VfsEntry>, String>),
+    VfsOp(Result<(), String>),
+}
+
+static BRIDGE_SEQ: AtomicU64 = AtomicU64::new(1);
+static BRIDGE_WAITERS: Mutex<BTreeMap<(String, u64, u64), mpsc::Sender<BridgeReply>>> =
+    Mutex::new(BTreeMap::new());
+
+fn drop_plugin_waiters(plugin_id: &str, serial: u64) {
+    lock(&BRIDGE_WAITERS).retain(|(pid, s, _), _| !(pid == plugin_id && *s == serial));
+    lock(&SEARCH_WAITERS).retain(|(pid, s, _), _| !(pid == plugin_id && *s == serial));
+}
+
+fn next_bridge_id() -> u64 {
+    BRIDGE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn call_bridge<T>(
+    plugin_id: &str,
+    req_id: u64,
+    msg: ToPlugin,
+    timeout: Duration,
+    prefs: &Prefs,
+    map: impl FnOnce(BridgeReply) -> Result<T, String>,
+) -> Result<T, String> {
+    let (tx, rx) = mpsc::channel();
+    let mut registered: Option<(String, u64, u64)> = None;
+    let serial = match deliver_with_serial(plugin_id, msg, Some(prefs), |s| {
+        if let Some(prev) = registered.take() {
+            lock(&BRIDGE_WAITERS).remove(&prev);
+        }
+        let k = (plugin_id.to_string(), s, req_id);
+        lock(&BRIDGE_WAITERS).insert(k.clone(), tx.clone());
+        registered = Some(k);
+    }) {
+        Ok(serial) => serial,
+        Err(e) => {
+            if let Some(k) = registered.take() {
+                lock(&BRIDGE_WAITERS).remove(&k);
+            }
+            return Err(e);
+        }
+    };
+    drop(tx);
+    let key = (plugin_id.to_string(), serial, req_id);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            lock(&BRIDGE_WAITERS).remove(&key);
+            return Err(tr("Плагин не отвечает").into());
+        }
+        let slice = (deadline - now).min(Duration::from_millis(50));
+        match rx.recv_timeout(slice) {
+            Ok(reply) => return map(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                lock(&BRIDGE_WAITERS).remove(&key);
+                return Err(tr("Плагин не отвечает").into());
+            }
+        }
+    }
+}
+
+fn capability_plugin(id: &str, prefs: &Prefs, capability: Capability) -> Result<Installed, String> {
+    let plugin = find(id).ok_or_else(|| tr("Плагин не установлен").to_string())?;
+    if !prefs_active(Some(prefs), id) {
+        return Err(tr("Плагин выключен").into());
+    }
+    if plugin.dev_local && !dev_local_allowed(Some(prefs)) {
+        return Err(tr("Локальные плагины выключены в настройках").into());
+    }
+    if !plugin.usable_for(prefs) {
+        return Err(tr("Плагин не может быть запущен").into());
+    }
+    if !plugin.manifest.capabilities.contains(&capability) {
+        return Err(tr("Плагин не поддерживает эту возможность").into());
+    }
+    if capability == Capability::Vfs && !plugin.manifest.permissions.contains(&Permission::Vfs) {
+        return Err(tr("Плагин не поддерживает эту возможность").into());
+    }
+    Ok(plugin)
+}
+
+fn expect_vfs_list(reply: BridgeReply) -> Result<Vec<VfsEntry>, String> {
+    match reply {
+        BridgeReply::VfsList(res) => res,
+        _ => Err(tr("Плагин не отвечает").into()),
+    }
+}
+
+fn expect_vfs_op(reply: BridgeReply) -> Result<(), String> {
+    match reply {
+        BridgeReply::VfsOp(res) => res,
+        _ => Err(tr("Плагин не отвечает").into()),
+    }
+}
+
+/// Normalizes and validates a VFS remote path component-by-component.
+/// Rejects NUL, control characters, backslashes, `.`, `..`, empty interior
+/// segments (`a//b`), and rejects the root path when `allow_root == false`.
+pub(crate) fn normalize_remote_path(path: &str, allow_root: bool) -> Result<String, String> {
+    if path.contains('\0') || path.contains('\\') || path.chars().any(char::is_control) {
+        return Err(tr("Недопустимый путь").into());
+    }
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return if allow_root {
+            Ok(String::new())
+        } else {
+            Err(tr("Недопустимый путь").into())
+        };
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if !valid_remote_name(seg) {
+            return Err(tr("Недопустимый путь").into());
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+fn valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains('\0')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
+/// Text the host accepts from [`FromPlugin::CopyText`].
+fn safe_copy_text(text: &str) -> bool {
+    text.len() <= MAX_COPY_TEXT && !text.contains('\0')
+}
+
+/// Path the host accepts from [`FromPlugin::Refresh`].
+fn safe_refresh_path(path: &Path) -> bool {
+    let raw = path.as_os_str();
+    if raw.is_empty() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        if raw.as_bytes().contains(&0) {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if raw.to_string_lossy().contains('\0') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Only `https://` URLs with a valid non-empty host, no userinfo (`@`), and
+/// no whitespace, control, or shell/HTML metacharacters may be opened.
+pub fn is_safe_open_url(url: &str) -> bool {
+    if url.len() > MAX_OPEN_URL {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\'))
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ip, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ip.is_empty() || !ip.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+            return false;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (ip, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(p) = port {
+        if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return false;
+    }
+    if !authority.starts_with('[')
+        && !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    true
+}
+
+fn preview_plugin_for(path: &Path, prefs: &Prefs) -> Option<Installed> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    list()
+        .iter()
+        .find(|p| {
+            p.usable_for(prefs)
+                && prefs.active(&p.manifest.id)
+                && p.manifest.capabilities.contains(&Capability::Preview)
+                && (p.manifest.preview_ext.is_empty()
+                    || ext.as_deref().is_some_and(|ext| {
+                        p.manifest.preview_ext.iter().any(|e| e.eq_ignore_ascii_case(ext))
+                    }))
+        })
+        .cloned()
+}
+
+/// Whether an active usable plugin provides a preview for `path`.
+pub fn has_preview_plugin_for(path: &Path, prefs: &Prefs) -> bool {
+    preview_plugin_for(path, prefs).is_some()
+}
+
+/// Requests a preview from the first matching preview plugin (5 s timeout).
+pub fn request_preview(path: &Path, max_bytes: usize, prefs: &Prefs) -> Option<Result<PluginPreview, String>> {
+    let plugin = preview_plugin_for(path, prefs)?;
+    let plugin_id = plugin.manifest.id;
+    let req_id = next_bridge_id();
+    let res = call_bridge(
+        &plugin_id,
+        req_id,
+        ToPlugin::Preview { id: req_id, path: path.to_path_buf(), max_bytes },
+        Duration::from_secs(5),
+        prefs,
+        |reply| match reply {
+            BridgeReply::Preview(res) => res,
+            _ => Err(tr("Плагин не отвечает").into()),
+        },
+    );
+    Some(res)
+}
+
+/// Active usable plugins that declare [`Capability::Columns`] with at least one column.
+pub fn column_plugins(prefs: &Prefs) -> Vec<Installed> {
+    list()
+        .iter()
+        .filter(|p| {
+            p.usable_for(prefs)
+                && prefs.active(&p.manifest.id)
+                && p.manifest.capabilities.contains(&Capability::Columns)
+                && !p.manifest.columns.is_empty()
+        })
+        .cloned()
+        .collect()
+}
+
+/// Extra columns for local `paths` from active usable `Capability::Columns`
+/// plugins whose columns are selected in `wanted_canonicals`, keyed by
+/// canonical `"plugin:<plugin-id>:<column-id>"`.
+pub fn request_columns(
+    paths: &[PathBuf],
+    wanted_canonicals: &[String],
+    prefs: &Prefs,
+) -> HashMap<PathBuf, Vec<(String, String)>> {
+    let mut out: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
+    let local_paths: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| matches!(crate::location::Location::parse(p), crate::location::Location::Local(_)))
+        .cloned()
+        .collect();
+    if local_paths.is_empty() || wanted_canonicals.is_empty() {
+        return out;
+    }
+    let wanted: BTreeSet<&str> = wanted_canonicals.iter().map(String::as_str).collect();
+    let plugins = column_plugins(prefs);
+    for plugin in plugins {
+        let mut seen_cols: BTreeSet<&str> = BTreeSet::new();
+        let unique_cols: Vec<&folderfox_plugin::ColumnDef> = plugin
+            .manifest
+            .columns
+            .iter()
+            .filter(|c| {
+                let canon = format!("plugin:{}:{}", plugin.manifest.id, c.id);
+                wanted.contains(canon.as_str()) && seen_cols.insert(c.id.as_str())
+            })
+            .collect();
+        if unique_cols.is_empty() {
+            continue;
+        }
+        let matching_paths: Vec<PathBuf> = local_paths
+            .iter()
+            .filter(|p| {
+                let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+                unique_cols.iter().any(|c| {
+                    c.ext.is_empty()
+                        || ext.as_deref().is_some_and(|e| c.ext.iter().any(|x| x.eq_ignore_ascii_case(e)))
+                })
+            })
+            .cloned()
+            .collect();
+        if matching_paths.is_empty() {
+            continue;
+        }
+        let col_ids: Vec<String> = unique_cols.iter().map(|c| c.id.clone()).collect();
+        let req_id = next_bridge_id();
+        let rows = match call_bridge(
+            &plugin.manifest.id,
+            req_id,
+            ToPlugin::Columns { id: req_id, paths: matching_paths.clone(), columns: col_ids },
+            Duration::from_secs(3),
+            prefs,
+            |reply| match reply {
+                BridgeReply::Columns(res) => res,
+                _ => Err(tr("Плагин не отвечает").into()),
+            },
+        ) {
+            Ok(rows) => rows,
+            Err(_) => continue,
+        };
+        for path in &matching_paths {
+            let key = path.to_string_lossy();
+            let Some(row) = rows.get(key.as_ref()) else { continue };
+            let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            for col in &unique_cols {
+                let ext_ok = col.ext.is_empty()
+                    || ext.as_deref().is_some_and(|e| col.ext.iter().any(|x| x.eq_ignore_ascii_case(e)));
+                if ext_ok && let Some(value) = row.get(&col.id) {
+                    pairs.push((format!("plugin:{}:{}", plugin.manifest.id, col.id), value.clone()));
+                }
+            }
+            if !pairs.is_empty() {
+                out.entry(path.clone()).or_default().extend(pairs);
+            }
+        }
+    }
+    out
+}
+
+/// Active usable plugins that declare both [`Capability::Vfs`] and [`Permission::Vfs`].
+pub fn vfs_plugins(prefs: &Prefs) -> Vec<Installed> {
+    list()
+        .iter()
+        .filter(|p| {
+            p.usable_for(prefs)
+                && prefs.active(&p.manifest.id)
+                && p.manifest.capabilities.contains(&Capability::Vfs)
+                && p.manifest.permissions.contains(&Permission::Vfs)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Lists a virtual directory (15 s timeout).
+pub fn vfs_list(plugin_id: &str, remote_path: &str, prefs: &Prefs) -> Result<Vec<VfsEntry>, String> {
+    capability_plugin(plugin_id, prefs, Capability::Vfs)?;
+    let remote_path = normalize_remote_path(remote_path, true)?;
+    let req_id = next_bridge_id();
+    let entries = call_bridge(
+        plugin_id,
+        req_id,
+        ToPlugin::VfsList { id: req_id, remote_path },
+        Duration::from_secs(15),
+        prefs,
+        expect_vfs_list,
+    )?;
+    Ok(entries.into_iter().filter(|e| valid_remote_name(&e.name)).collect())
+}
+
+/// Downloads a virtual file into `local_dest` (60 s timeout).
+pub fn vfs_download(
+    plugin_id: &str,
+    remote_path: &str,
+    local_dest: &Path,
+    prefs: &Prefs,
+) -> Result<(), String> {
+    capability_plugin(plugin_id, prefs, Capability::Vfs)?;
+    let remote_path = normalize_remote_path(remote_path, false)?;
+    let req_id = next_bridge_id();
+    call_bridge(
+        plugin_id,
+        req_id,
+        ToPlugin::VfsDownload {
+            id: req_id,
+            remote_path,
+            local_dest: local_dest.to_path_buf(),
+        },
+        Duration::from_secs(60),
+        prefs,
+        expect_vfs_op,
+    )
+}
+
+/// Uploads `local_src` as `name` into `remote_dir` (60 s timeout).
+pub fn vfs_upload(
+    plugin_id: &str,
+    local_src: &Path,
+    remote_dir: &str,
+    name: &str,
+    overwrite: bool,
+    prefs: &Prefs,
+) -> Result<(), String> {
+    capability_plugin(plugin_id, prefs, Capability::Vfs)?;
+    let remote_dir = normalize_remote_path(remote_dir, true)?;
+    if !valid_remote_name(name) {
+        return Err(tr("Недопустимый путь").into());
+    }
+    let req_id = next_bridge_id();
+    call_bridge(
+        plugin_id,
+        req_id,
+        ToPlugin::VfsUpload {
+            id: req_id,
+            local_src: local_src.to_path_buf(),
+            remote_dir,
+            name: name.to_string(),
+            overwrite,
+        },
+        Duration::from_secs(60),
+        prefs,
+        expect_vfs_op,
+    )
+}
+
+/// Creates a virtual directory (15 s timeout).
+pub fn vfs_mkdir(plugin_id: &str, parent_path: &str, name: &str, prefs: &Prefs) -> Result<(), String> {
+    capability_plugin(plugin_id, prefs, Capability::Vfs)?;
+    let parent_path = normalize_remote_path(parent_path, true)?;
+    if !valid_remote_name(name) {
+        return Err(tr("Недопустимый путь").into());
+    }
+    let req_id = next_bridge_id();
+    call_bridge(
+        plugin_id,
+        req_id,
+        ToPlugin::VfsMkdir { id: req_id, parent_path, name: name.to_string() },
+        Duration::from_secs(15),
+        prefs,
+        expect_vfs_op,
+    )
+}
+
+/// Renames a virtual file or folder inside its parent (15 s timeout).
+pub fn vfs_rename(
+    plugin_id: &str,
+    remote_path: &str,
+    new_name: &str,
+    prefs: &Prefs,
+) -> Result<(), String> {
+    capability_plugin(plugin_id, prefs, Capability::Vfs)?;
+    let remote_path = normalize_remote_path(remote_path, false)?;
+    if !valid_remote_name(new_name) {
+        return Err(tr("Недопустимый путь").into());
+    }
+    let req_id = next_bridge_id();
+    call_bridge(
+        plugin_id,
+        req_id,
+        ToPlugin::VfsRename {
+            id: req_id,
+            remote_path,
+            new_name: new_name.to_string(),
+        },
+        Duration::from_secs(15),
+        prefs,
+        expect_vfs_op,
+    )
+}
+
+/// Deletes a virtual file or folder, never the root itself (15 s timeout).
+pub fn vfs_delete(plugin_id: &str, remote_path: &str, prefs: &Prefs) -> Result<(), String> {
+    capability_plugin(plugin_id, prefs, Capability::Vfs)?;
+    let remote_path = normalize_remote_path(remote_path, false)?;
+    let req_id = next_bridge_id();
+    call_bridge(
+        plugin_id,
+        req_id,
+        ToPlugin::VfsDelete { id: req_id, remote_path },
+        Duration::from_secs(15),
+        prefs,
+        expect_vfs_op,
+    )
 }
 
 /// Validates `APPIMAGE` like the updater does: children inherit both `APPIMAGE`
@@ -834,8 +1638,36 @@ fn own_program() -> PathBuf {
 }
 
 fn start(plugin: &Installed) -> Result<(), String> {
-    if plugin.revoked() {
+    start_with(plugin, None)
+}
+
+fn prefs_active(prefs: Option<&Prefs>, id: &str) -> bool {
+    match (lock(&SETUP).as_ref(), prefs) {
+        (Some(s), Some(p)) => s.prefs.active(id) && p.active(id),
+        (Some(s), None) => s.prefs.active(id),
+        (None, Some(p)) => p.active(id),
+        (None, None) => false,
+    }
+}
+
+fn dev_local_allowed(prefs: Option<&Prefs>) -> bool {
+    match (lock(&SETUP).as_ref(), prefs) {
+        (Some(s), Some(p)) => s.prefs.allow_unsigned_local && p.allow_unsigned_local,
+        (Some(s), None) => s.prefs.allow_unsigned_local,
+        (None, Some(p)) => p.allow_unsigned_local,
+        (None, None) => false,
+    }
+}
+
+fn start_with(plugin: &Installed, prefs_override: Option<&Prefs>) -> Result<(), String> {
+    if plugin.sound && plugin.revoked() {
         return Err(tr("Эта версия плагина отозвана; обновите плагин").into());
+    }
+    if !prefs_active(prefs_override, &plugin.manifest.id) {
+        return Err(tr("Плагин выключен").into());
+    }
+    if plugin.dev_local && !dev_local_allowed(prefs_override) {
+        return Err(tr("Локальные плагины выключены в настройках").into());
     }
     if matches!(lock(&SESSIONS).get(&plugin.manifest.id), Some(Slot::Live(_))) {
         return Ok(());
@@ -843,14 +1675,41 @@ fn start(plugin: &Installed) -> Result<(), String> {
     // File checks read the package and its manifest; keep them outside the
     // shared sessions lock so other plugin operations are not blocked on I/O.
     // `held` keeps the files from being replaced until the program runs.
-    let (manifest, held) = check_files(&plugin.dir, &crate::updater::plugin_key())?;
+    let (manifest, held) = if plugin.sound && !plugin.dev_local {
+        let (manifest, held) = check_files(&plugin.dir, &crate::updater::plugin_key())?;
+        if manifest.id != plugin.manifest.id {
+            return Err(format!("unexpected plugin: {}", manifest.id));
+        }
+        if !fits(&manifest) {
+            return Err(tr("Плагин сделан для другой версии FolderFox").into());
+        }
+        (manifest, held)
+    } else if plugin.dev_local && !plugin.sound {
+        if !dev_local_allowed(prefs_override) {
+            return Err(tr("Локальные плагины выключены в настройках").into());
+        }
+        if !is_dev_local_dir(&plugin.dir) {
+            return Err(tr("Файлы плагина изменены или не подписаны. Установите его заново.").into());
+        }
+        let text = crate::util::read_limited(&plugin.dir.join("plugin.json"), MAX_LINE as u64)
+            .map_err(|e| e.to_string())?;
+        let manifest =
+            Manifest::parse(std::str::from_utf8(&text).map_err(|e| e.to_string())?)?;
+        if manifest.id != plugin.manifest.id {
+            return Err(format!("unexpected plugin: {}", manifest.id));
+        }
+        if !fits(&manifest) {
+            return Err(tr("Плагин сделан для другой версии FolderFox").into());
+        }
+        let program = plugin.dir.join(manifest.program_file());
+        if !std::fs::symlink_metadata(&program).is_ok_and(|m| m.is_file()) {
+            return Err(tr("Файлы плагина изменены или не подписаны. Установите его заново.").into());
+        }
+        (manifest, Vec::new())
+    } else {
+        return Err(tr("Файлы плагина изменены или не подписаны. Установите его заново.").into());
+    };
     let m = &manifest;
-    if m.id != plugin.manifest.id {
-        return Err(format!("unexpected plugin: {}", m.id));
-    }
-    if !fits(m) {
-        return Err(tr("Плагин сделан для другой версии FolderFox").into());
-    }
     let mut sessions = lock(&SESSIONS);
     loop {
         match sessions.get(&plugin.manifest.id) {
@@ -861,9 +1720,13 @@ fn start(plugin: &Installed) -> Result<(), String> {
             None => break,
         }
     }
-    // The plugin may have been disabled or revoked while the files were checked
-    // or while we waited for the previous process to stop.
-    if plugin.revoked() || !lock(&SETUP).as_ref().is_some_and(|s| s.prefs.active(&m.id)) {
+    // The plugin may have been disabled, dev mode turned off or a signed
+    // plugin revoked while the files were checked or while we waited for the
+    // previous process to stop.
+    if (plugin.sound && plugin.revoked())
+        || !prefs_active(prefs_override, &m.id)
+        || (plugin.dev_local && !dev_local_allowed(prefs_override))
+    {
         return Err(tr("Плагин выключен").into());
     }
     let data = data_dir(&m.id).ok_or("no data folder")?;
@@ -877,16 +1740,28 @@ fn start(plugin: &Installed) -> Result<(), String> {
         leave(&mut child);
         return Err("no pipes".into());
     };
-    let Some(Setup { language, prefs, convert }) = lock(&SETUP).clone() else {
+    let setup = match (lock(&SETUP).clone(), prefs_override) {
+        (Some(s), _) => Some(s),
+        (None, Some(p)) => {
+            Some(Setup { language: "en".into(), prefs: p.clone(), convert: Default::default() })
+        }
+        (None, None) => None,
+    };
+    let Some(Setup { language, prefs, convert }) = setup else {
         drop(stdin);
         drop(stdout);
         leave(&mut child);
         return Err("not set up yet".into());
     };
     // Re-check under `SESSIONS` after `spawn()` in case `apply()` disabled the
-    // plugin while `cmd.spawn()` was running; any later `apply()` will block on
-    // `SESSIONS` in `stop()` and tear down the inserted `Slot::Live`.
-    if plugin.revoked() || !prefs.active(&m.id) {
+    // plugin or turned off Developer Mode while `cmd.spawn()` was running; any
+    // later `apply()` will block on `SESSIONS` in `stop()` and tear down the
+    // inserted `Slot::Live`.
+    let allowed_now = prefs.active(&m.id)
+        && prefs_override.is_none_or(|p| p.active(&m.id))
+        && (!plugin.dev_local
+            || (prefs.allow_unsigned_local && prefs_override.is_none_or(|p| p.allow_unsigned_local)));
+    if (plugin.sound && plugin.revoked()) || !allowed_now {
         drop(stdin);
         drop(stdout);
         leave(&mut child);
@@ -910,10 +1785,16 @@ fn start(plugin: &Installed) -> Result<(), String> {
         move || write_loop(stdin, rx, &jobs, &gone, &sent)
     });
     std::thread::spawn({
-        let (id, sent) = (m.id.clone(), sent.clone());
+        let (id, sent, caps, perms) = (
+            m.id.clone(),
+            sent.clone(),
+            m.capabilities.clone(),
+            m.permissions.clone(),
+        );
         move || {
-            read_loop(&id, stdout, &jobs, &sent, serial);
+            read_loop(&id, stdout, &jobs, &sent, serial, &caps, &perms);
             gone.store(true, Ordering::Relaxed);
+            drop_plugin_waiters(&id, serial);
             let ended = take_live(&id, serial);
             let was_running = ended.is_some();
             if let Some(s) = ended {
@@ -966,7 +1847,20 @@ fn write_loop(mut to: impl std::io::Write, rx: mpsc::Receiver<ToPlugin>, jobs: &
     }
 }
 
-fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, serial: u64) {
+fn plugin_display_name(id: &str) -> String {
+    let lang = lock(&SETUP).as_ref().map(|s| s.language.clone()).unwrap_or_else(|| "en".into());
+    find(id).map_or_else(|| id.to_string(), |p| p.manifest.name.get(&lang).to_string())
+}
+
+fn read_loop(
+    id: &str,
+    from: impl std::io::Read,
+    jobs: &Jobs,
+    sent: &AtomicU64,
+    serial: u64,
+    caps: &[Capability],
+    perms: &[Permission],
+) {
     let mut from = BufReader::new(from);
     let mut line = Vec::new();
     loop {
@@ -981,6 +1875,88 @@ fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, 
             Ok(FromPlugin::Open { path }) => {
                 if let Some(tx) = EVENTS.get().filter(|_| path.is_absolute() && path.is_dir()) {
                     let _ = tx.unbounded_send(Event::Open(path));
+                }
+            }
+            Ok(FromPlugin::Refresh { path }) => {
+                if safe_refresh_path(&path)
+                    && let Some(tx) = EVENTS.get()
+                {
+                    let _ = tx.unbounded_send(Event::Refresh(path));
+                }
+            }
+            Ok(FromPlugin::CopyText { text }) => {
+                if perms.contains(&Permission::Clipboard)
+                    && safe_copy_text(&text)
+                    && let Some(tx) = EVENTS.get()
+                {
+                    let _ = tx.unbounded_send(Event::CopyText(text));
+                }
+            }
+            Ok(FromPlugin::OpenUrl { url }) => {
+                if is_safe_open_url(&url)
+                    && let Some(tx) = EVENTS.get()
+                {
+                    let _ = tx.unbounded_send(Event::OpenUrl(url));
+                }
+            }
+            Ok(FromPlugin::PreviewResult { id: req_id, title, body, properties, truncated, error }) => {
+                if caps.contains(&Capability::Preview)
+                    && let Some(tx) = lock(&BRIDGE_WAITERS).remove(&(id.to_string(), serial, req_id))
+                {
+                    let res = if !error.is_empty() {
+                        Err(error)
+                    } else {
+                        let mut body = body;
+                        let capped = body.len() > MAX_PREVIEW_BODY;
+                        if capped {
+                            let mut end = MAX_PREVIEW_BODY;
+                            while end > 0 && !body.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            body.truncate(end);
+                        }
+                        let properties = properties.into_iter().take(MAX_PREVIEW_PROPERTIES).collect();
+                        Ok(PluginPreview {
+                            plugin_name: plugin_display_name(id),
+                            title,
+                            body,
+                            properties,
+                            truncated: truncated || capped,
+                        })
+                    };
+                    let _ = tx.send(BridgeReply::Preview(res));
+                }
+            }
+            Ok(FromPlugin::ColumnsResult { id: req_id, rows, error }) => {
+                if caps.contains(&Capability::Columns)
+                    && let Some(tx) = lock(&BRIDGE_WAITERS).remove(&(id.to_string(), serial, req_id))
+                {
+                    let res = if error.is_empty() { Ok(rows) } else { Err(error) };
+                    let _ = tx.send(BridgeReply::Columns(res));
+                }
+            }
+            Ok(FromPlugin::VfsListResult { id: req_id, entries, error }) => {
+                if caps.contains(&Capability::Vfs)
+                    && perms.contains(&Permission::Vfs)
+                    && let Some(tx) = lock(&BRIDGE_WAITERS).remove(&(id.to_string(), serial, req_id))
+                {
+                    let res = if error.is_empty() { Ok(entries) } else { Err(error) };
+                    let _ = tx.send(BridgeReply::VfsList(res));
+                }
+            }
+            Ok(FromPlugin::VfsOpResult { id: req_id, ok, error }) => {
+                if caps.contains(&Capability::Vfs)
+                    && perms.contains(&Permission::Vfs)
+                    && let Some(tx) = lock(&BRIDGE_WAITERS).remove(&(id.to_string(), serial, req_id))
+                {
+                    let res = if ok && error.is_empty() {
+                        Ok(())
+                    } else if error.is_empty() {
+                        Err(tr("Плагин не выполнил операцию").to_string())
+                    } else {
+                        Err(error)
+                    };
+                    let _ = tx.send(BridgeReply::VfsOp(res));
                 }
             }
             Ok(FromPlugin::Idle { seen }) => {
@@ -1005,7 +1981,9 @@ fn read_loop(id: &str, from: impl std::io::Read, jobs: &Jobs, sent: &AtomicU64, 
                 }
             }
             Ok(FromPlugin::SearchResults { id: req_id, items, error }) => {
-                if let Some(tx) = lock(&SEARCH_WAITERS).remove(&req_id) {
+                if caps.contains(&Capability::Search)
+                    && let Some(tx) = lock(&SEARCH_WAITERS).remove(&(id.to_string(), serial, req_id))
+                {
                     let res = if error.is_empty() { Ok(items) } else { Err(error) };
                     let _ = tx.send(res);
                 }
@@ -1169,6 +2147,181 @@ pub(crate) mod tests {
         assert!(put("demo", &[("plugin.json", m.as_bytes()), (&program, b"x"), ("../evil", b"x")], None).is_err());
         assert_eq!(std::fs::read(root.join("demo").join(&program)).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dev_local_installs_from_folder_and_unsigned_zip() {
+        let root = temp("dev-local-root");
+        let src = temp("dev-local-folder");
+        let program = format!("prog{}", std::env::consts::EXE_SUFFIX);
+        let m = manifest("devdemo", API);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.json"), m.as_bytes()).unwrap();
+        std::fs::write(src.join(&program), b"folder").unwrap();
+
+        let installed = install_dev_local_into(&root, &src).unwrap();
+        assert_eq!(installed.id, "devdemo");
+        let home = root.join("devdemo");
+        assert!(home.join(DEV_LOCAL).is_file() && !home.join(SIGNATURE).exists());
+        assert!(is_dev_local_dir(&home));
+        assert_eq!(std::fs::read(home.join(&program)).unwrap(), b"folder");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(home.join(&program)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // Reinstall the same id from an unsigned zip, replacing the local copy.
+        let zip = zip_of(&[("plugin.json", m.as_bytes()), (program.as_str(), b"zip")]);
+        let zip_dir = temp("dev-local-zip");
+        std::fs::create_dir_all(&zip_dir).unwrap();
+        let zip_path = zip_dir.join("local.zip");
+        std::fs::write(&zip_path, zip).unwrap();
+        let installed = install_dev_local_into(&root, &zip_path).unwrap();
+        assert_eq!(installed.id, "devdemo");
+        assert_eq!(std::fs::read(home.join(&program)).unwrap(), b"zip");
+        assert!(home.join(DEV_LOCAL).is_file() && !home.join(SIGNATURE).exists());
+        assert!(!root.join(".new-devdemo").exists() && !root.join(".old-devdemo").exists());
+
+        // A signature next to the marker makes the folder non-local.
+        std::fs::write(home.join(SIGNATURE), b"sig").unwrap();
+        assert!(!is_dev_local_dir(&home));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&zip_dir);
+    }
+
+    #[test]
+    fn dev_local_refuses_signed_plugins_and_zip_traversal() {
+        let root = temp("dev-local-refuse");
+        let program = format!("prog{}", std::env::consts::EXE_SUFFIX);
+        let m = manifest("officialdemo", API);
+
+        // An installed signed plugin must never be replaced by a local one.
+        let home = root.join("officialdemo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(SIGNATURE), b"official-signature").unwrap();
+        let src = temp("dev-local-src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("plugin.json"), m.as_bytes()).unwrap();
+        std::fs::write(src.join(&program), b"local").unwrap();
+        assert!(install_dev_local_into(&root, &src).is_err());
+        assert_eq!(std::fs::read(home.join(SIGNATURE)).unwrap(), b"official-signature");
+        assert!(!home.join(DEV_LOCAL).exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+        // Zip entries escaping the plugin folder are rejected.
+        let evil_base = temp("dev-local-evil");
+        let evil_root = evil_base.join("plugins");
+        std::fs::create_dir_all(&evil_root).unwrap();
+        let zip = zip_of(&[("plugin.json", m.as_bytes()), (program.as_str(), b"x"), ("../evil", b"x")]);
+        let zip_dir = temp("dev-local-evil-zip");
+        std::fs::create_dir_all(&zip_dir).unwrap();
+        let zip_path = zip_dir.join("evil.zip");
+        std::fs::write(&zip_path, zip).unwrap();
+        assert!(install_dev_local_into(&evil_root, &zip_path).is_err());
+        assert!(!evil_root.join("officialdemo").exists());
+        assert!(!evil_base.join("evil").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&evil_base);
+        let _ = std::fs::remove_dir_all(&zip_dir);
+    }
+
+    #[test]
+    fn usable_for_requires_developer_mode_for_local_plugins() {
+        let mut prefs = Prefs::default();
+        assert!(!prefs.allow_unsigned_local);
+        let local_manifest = Manifest::parse(&manifest("test-local", API)).unwrap();
+        let local = Installed {
+            manifest: local_manifest.clone(),
+            dir: PathBuf::from("/nonexistent"),
+            sound: false,
+            dev_local: true,
+        };
+        assert!(!local.usable_for(&prefs));
+        prefs.allow_unsigned_local = true;
+        assert!(local.usable_for(&prefs));
+        assert!(!local.usable(), "usable() stays signed-only");
+
+        let signed_manifest = Manifest::parse(&manifest("test-signed", API)).unwrap();
+        let signed = Installed {
+            manifest: signed_manifest.clone(),
+            dir: PathBuf::from("/nonexistent"),
+            sound: true,
+            dev_local: false,
+        };
+        assert!(signed.usable_for(&Prefs::default()));
+        let broken = Installed {
+            manifest: signed_manifest,
+            dir: PathBuf::from("/nonexistent"),
+            sound: false,
+            dev_local: false,
+        };
+        assert!(!broken.usable_for(&prefs));
+    }
+
+    #[test]
+    fn host_action_and_vfs_validators_are_strict() {
+        assert!(is_safe_open_url("https://example.com/path?q=1#frag"));
+        assert!(is_safe_open_url("https://[::1]:8443/ok"));
+        for bad in [
+            "",
+            "http://example.com",
+            "https://",
+            "https:///etc/passwd",
+            "https://?x=1",
+            "https://#frag",
+            "https://user:pass@example.com/x",
+            "https://example.com/\"evil\"",
+            "https://example.com/<tag>",
+            "https://example.com/a\\b",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/x",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            "https://example.com/a\0b",
+        ] {
+            assert!(!is_safe_open_url(bad), "{bad}");
+        }
+        assert!(safe_copy_text("hello"));
+        assert!(!safe_copy_text(&"a".repeat(MAX_COPY_TEXT + 1)));
+        assert!(!safe_copy_text("a\0b"));
+        assert!(safe_refresh_path(Path::new("/tmp")));
+        assert!(!safe_refresh_path(Path::new("")));
+
+        assert_eq!(normalize_remote_path("/photos/2026", true).as_deref(), Ok("photos/2026"));
+        assert_eq!(normalize_remote_path("", true).as_deref(), Ok(""));
+        assert!(normalize_remote_path("", false).is_err());
+        assert!(normalize_remote_path(".", false).is_err());
+        assert!(normalize_remote_path(".", true).is_err());
+        assert!(normalize_remote_path("./", false).is_err());
+        assert!(normalize_remote_path("/photos/./2026", true).is_err());
+        assert!(normalize_remote_path("/photos//2026", true).is_err());
+        assert!(normalize_remote_path("/photos/../secret", true).is_err());
+        assert!(normalize_remote_path("/photos\\..\\secret", true).is_err());
+        assert!(normalize_remote_path("/photos\0x", true).is_err());
+        assert!(valid_remote_name("photo.jpg"));
+        assert!(!valid_remote_name(""));
+        assert!(!valid_remote_name("."));
+        assert!(!valid_remote_name(".."));
+        assert!(!valid_remote_name("../evil"));
+        assert!(!valid_remote_name("a/b"));
+        assert!(!valid_remote_name("a\0b"));
+
+        // Dropping waiters for an older session serial must not affect a newer session.
+        let (tx_old, rx_old) = mpsc::channel();
+        let (tx_new, rx_new) = mpsc::channel();
+        lock(&BRIDGE_WAITERS).insert(("serial-test".into(), 10, 1), tx_old);
+        lock(&BRIDGE_WAITERS).insert(("serial-test".into(), 11, 2), tx_new);
+        drop_plugin_waiters("serial-test", 10);
+        assert!(matches!(rx_old.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(rx_new.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        lock(&BRIDGE_WAITERS).remove(&("serial-test".into(), 11, 2));
     }
 
     #[test]

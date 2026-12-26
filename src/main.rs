@@ -401,6 +401,7 @@ fn main() {
         downloads::serve(cx, workspace::show_folder);
         let general = settings::General::get(cx);
         plugins::apply(&general);
+        cloud_vfs::set_plugin_prefs(general.plugins.clone());
         // Started by a plugin's helper with nothing else to show.
         if let Some(id) = instance::plugin_arg() {
             plugins::wake(&id);

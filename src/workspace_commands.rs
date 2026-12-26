@@ -183,6 +183,130 @@ impl Workspace {
         self.sync_search_placeholder(window, cx);
         cx.notify();
     }
+
+    /// Extracts the archives selected in the active pane directly into the
+    /// local transfer-target pane (honoring a pinned F5/F6 target in 3+ splits).
+    pub(crate) fn extract_to_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(other) = self.transfer_target_pane() else {
+            window.push_notification(tr("Нужны две панели"), cx);
+            return;
+        };
+        let Some(dest) = local_pane_dest(&other, cx) else {
+            window.push_notification(tr("Вторая панель не принимает файлы"), cx);
+            return;
+        };
+        let active = self.pane().clone();
+        let archives = active.read(cx).selected_paths();
+        if archives.is_empty() || !archives.iter().all(|p| archive_file_on_disk(p)) {
+            window.push_notification(tr("Выделите архивы на диске"), cx);
+            return;
+        }
+        let label = match archives.as_slice() {
+            [one] => fs::display_name(one),
+            many => trf("архивов: {}", &[&many.len()]),
+        };
+        let prefs = General::get(cx).archives;
+        let rx = ops::extract_job(archives.clone(), dest.clone(), false, prefs.tidy, None);
+        let other = other.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update_in(cx, |_, window, cx| {
+                let Ok(outcome) = outcome else {
+                    window.push_notification(trf("Не удалось распаковать: {}", &[&tr("прервано")]), cx);
+                    return;
+                };
+                let _ = other.update(cx, |pane, cx| {
+                    if crate::util::path_eq(&pane.path, &dest) {
+                        if let Some(name) = outcome
+                            .made
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                        {
+                            pane.select_name(name);
+                        }
+                        pane.reload(cx);
+                    }
+                });
+                match outcome.failed {
+                    None => {
+                        window.push_notification(trf("Распаковано: {}", &[&label]), cx);
+                    }
+                    Some((_, e)) if folderfox_archive::is_cancelled(&e) => {
+                        window.push_notification(trf("Распаковка отменена: {}", &[&label]), cx);
+                    }
+                    Some((at, e)) if fs::archive::is_password_error(&e) => {
+                        let rest = archives[at.min(archives.len())..].to_vec();
+                        let _ = other.update(cx, |pane, cx| {
+                            pane.prompt_archive_password(rest, dest.clone(), false, false, window, cx);
+                        });
+                    }
+                    Some((_, e)) => {
+                        window.push_notification(
+                            trf("Не удалось распаковать: {}", &[&crate::i18n::say(&e)]),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the "Create archive" dialog for the active pane's selection with
+    /// the local transfer-target pane as the destination folder.
+    pub(crate) fn compress_to_other_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(other) = self.transfer_target_pane() else {
+            window.push_notification(tr("Нужны две панели"), cx);
+            return;
+        };
+        let Some(dest) = local_pane_dest(&other, cx) else {
+            window.push_notification(tr("Вторая панель не принимает файлы"), cx);
+            return;
+        };
+        let active = self.pane().clone();
+        let (sources, active_dir) = {
+            let pane = active.read(cx);
+            (pane.selected_paths(), pane.path.clone())
+        };
+        if sources.is_empty() {
+            window.push_notification(tr("Ничего не выделено"), cx);
+            return;
+        }
+        if !sources.iter().all(|p| {
+            crate::location::Location::parse(p).is_on_disk() && !fs::archive::is_inside(p)
+        }) {
+            window.push_notification(tr("Архив создаётся только из файлов на диске"), cx);
+            return;
+        }
+        let base = match sources.as_slice() {
+            [one] if one.is_dir() => fs::display_name(one),
+            [one] => one.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            _ => fs::display_name(&active_dir),
+        };
+        let base = if base.is_empty() { tr("Архив").to_string() } else { base };
+        crate::archive_dialog::open(other.downgrade(), dest, sources, base, window, cx);
+    }
+}
+
+/// Destination folder of `pane` when it shows a local writable folder.
+fn local_pane_dest(pane: &Entity<FilePane>, cx: &App) -> Option<PathBuf> {
+    let pane = pane.read(cx);
+    let ok = matches!(pane.location(), crate::location::Location::Local(_))
+        && pane.location().caps().has(crate::location::LocationCaps::PASTE)
+        && !fs::archive::is_inside(&pane.path)
+        && pane.path.is_dir();
+    ok.then(|| pane.path.clone())
+}
+
+/// An archive file on disk (not an entry inside another archive).
+fn archive_file_on_disk(path: &Path) -> bool {
+    crate::location::Location::parse(path).is_on_disk()
+        && !fs::archive::is_inside(path)
+        && path.is_file()
+        && path
+            .file_name()
+            .is_some_and(|n| fs::archive::is_archive_name(&n.to_string_lossy().to_lowercase()))
 }
 
 /// Development aid: FOLDERFOX_DEBUG_OPEN=view|ops starts with that popover
@@ -602,6 +726,16 @@ pub(super) fn job_row(
                         ),
                         None => d.child(div().when(!wrap, |d| d.truncate()).text_color(color).child(text)),
                     }
+                })
+                .when(!job.source_label.is_empty() && !job.dest_label.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .truncate()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{} → {}", job.source_label, job.dest_label)),
+                    )
                 })
                 .child(
                     div().h(crate::ui::s(3.)).w_full().rounded_full().bg(border).child(

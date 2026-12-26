@@ -66,6 +66,11 @@ impl WorkspacesModal {
         }
     }
 
+    fn restore_previous(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.close_dialog(cx);
+        let _ = self.workspace.update(cx, |ws, cx| ws.restore_previous_workspace(window, cx));
+    }
+
     fn delete_at(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(name) = self.list.get(ix).map(|w| w.name.clone()) else { return };
         let mut all = session::load_workspaces();
@@ -134,6 +139,35 @@ impl Render for WorkspacesModal {
             theme.danger,
             theme.list_hover,
         );
+        let previous = self.workspace.upgrade().and_then(|ws| {
+            ws.read(cx)
+                .previous_workspace_snapshot
+                .as_ref()
+                .map(|s| (s.workspace.tab_count(), s.label.clone()))
+        });
+        let restore_banner = previous.map(|(count, label)| {
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(hover)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("ws-restore-prev")
+                                .primary()
+                                .small()
+                                .label(trf("Вернуть предыдущие вкладки ({})", &[&count]))
+                                .on_click(cx.listener(|this, _, window, cx| this.restore_previous(window, cx))),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(label)),
+                )
+        });
         let mut list = v_flex()
             .id("workspaces-list")
             .flex_1()
@@ -211,6 +245,7 @@ impl Render for WorkspacesModal {
             .min_h_0()
             .gap_2()
             .capture_key_down(cx.listener(Self::on_key))
+            .when_some(restore_banner, |d, banner| d.child(banner))
             .child(
                 h_flex()
                     .w_full()

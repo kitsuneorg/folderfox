@@ -36,6 +36,141 @@ fn dav_agent() -> ureq::Agent {
         .into()
 }
 
+/// Short-timeout agent for best-effort temporary file cleanup so cancelling
+/// a transfer does not stall behind a hung server for 60 seconds.
+fn cleanup_agent() -> ureq::Agent {
+    crate::ensure_tls_provider();
+    let short = std::time::Duration::from_secs(5);
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .allow_non_standard_methods(true)
+        .timeout_connect(Some(short))
+        .timeout_send_request(Some(short))
+        .timeout_recv_response(Some(short))
+        .timeout_global(Some(short))
+        .build()
+        .into()
+}
+
+/// Aligns a WebDAV `Destination` URL with the active post-redirect request
+/// scheme, authority (without userinfo), and any redirected path prefix
+/// (handling same-folder, sibling-folder, and root redirects alike).
+fn destination_for_uri(orig_src_url: &str, active_src_uri: &Uri, orig_dest_url: &str) -> String {
+    let Ok(dest_uri) = orig_dest_url.parse::<Uri>() else {
+        return orig_dest_url.to_string();
+    };
+    let scheme = active_src_uri
+        .scheme_str()
+        .or_else(|| dest_uri.scheme_str())
+        .unwrap_or("https");
+    let raw_auth = active_src_uri
+        .authority()
+        .or_else(|| dest_uri.authority())
+        .map(|a| a.as_str())
+        .unwrap_or("");
+    let authority = raw_auth.rsplit_once('@').map_or(raw_auth, |(_, host)| host);
+    let mut dest_path = dest_uri.path().to_string();
+    if let Ok(orig_src_uri) = orig_src_url.parse::<Uri>()
+        && orig_src_uri.path() != active_src_uri.path()
+    {
+        fn segs(p: &str) -> Vec<&str> {
+            p.split('/').filter(|s| !s.is_empty()).collect()
+        }
+        let orig_s = segs(orig_src_uri.path());
+        let active_s = segs(active_src_uri.path());
+        let common = orig_s
+            .iter()
+            .rev()
+            .zip(active_s.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common > 0 {
+            let old_prefix = &orig_s[..orig_s.len() - common];
+            let new_prefix = &active_s[..active_s.len() - common];
+            let dest_s = segs(&dest_path);
+            if dest_s.starts_with(old_prefix) {
+                let trailing_slash = dest_path.ends_with('/') && dest_path.len() > 1;
+                let mut rebased: Vec<&str> = Vec::with_capacity(new_prefix.len() + dest_s.len() - old_prefix.len());
+                rebased.extend_from_slice(new_prefix);
+                rebased.extend_from_slice(&dest_s[old_prefix.len()..]);
+                dest_path = if rebased.is_empty() {
+                    "/".to_string()
+                } else if trailing_slash {
+                    format!("/{}/", rebased.join("/"))
+                } else {
+                    format!("/{}", rebased.join("/"))
+                };
+            }
+        }
+    }
+    let query = dest_uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    if authority.is_empty() {
+        orig_dest_url.to_string()
+    } else {
+        format!("{scheme}://{authority}{dest_path}{query}")
+    }
+}
+
+/// Validates a `207 Multi-Status` XML body from a WebDAV `MOVE`: fails unless
+/// at least one `<status>` is present and every `<status>` is a `2xx` code.
+fn check_multistatus_ok(xml: &[u8]) -> Result<(), String> {
+    let text_xml = String::from_utf8_lossy(xml);
+    let mut reader = Reader::from_str(&text_xml);
+    let mut in_status = false;
+    let mut status_text = String::new();
+    let mut count = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if local_name(e.name().as_ref()).eq_ignore_ascii_case("status") {
+                    in_status = true;
+                    status_text.clear();
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if local_name(e.name().as_ref()).eq_ignore_ascii_case("status") {
+                    return Err("WebDAV MOVE multi-status error: empty status".into());
+                }
+            }
+            Ok(Event::Text(t)) if in_status => status_text.push_str(&t.xml10_content()),
+            Ok(Event::CData(t)) if in_status => status_text.push_str(&t.xml10_content()),
+            Ok(Event::End(e)) => {
+                if local_name(e.name().as_ref()).eq_ignore_ascii_case("status") && in_status {
+                    in_status = false;
+                    let code = status_text
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|c| c.parse::<u16>().ok());
+                    count += 1;
+                    if !code.is_some_and(|c| (200..300).contains(&c)) {
+                        return Err(format!("WebDAV MOVE multi-status error: {}", status_text.trim()));
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("WebDAV MOVE multi-status parse error: {e}")),
+            _ => {}
+        }
+    }
+    if count == 0 {
+        return Err("WebDAV MOVE multi-status had no status entries".into());
+    }
+    Ok(())
+}
+
+fn delete_temp_best_effort(p: &CloudProfile, tmp_rel: &str) {
+    let url = full_url(p, tmp_rel);
+    let agent = cleanup_agent();
+    let _ = follow_redirects(&url, |uri| {
+        let mut builder = ureq::http::Request::builder().method("DELETE").uri(uri.clone());
+        if let Some(auth) = auth_header(p) {
+            builder = builder.header("Authorization", auth);
+        }
+        let req = builder.body(()).map_err(|e| dav_error("WebDAV build error", e))?;
+        agent.run(req).map_err(|e| dav_error("WebDAV DELETE error", e))
+    });
+}
+
 /// Agent for file bodies: no overall deadline (large files), only per-phase
 /// and per-read/write idle timeouts, so a dead server fails cleanly while an
 /// active transfer keeps streaming.
@@ -391,8 +526,13 @@ pub fn download(p: &CloudProfile, rel_path: &str, dest: &Path, progress: &dyn Pr
     Ok(())
 }
 
-/// Uploads `src` as `name` inside `remote_dir`, streaming the file (a PUT
-/// replaces an existing item).
+/// Uploads `src` as `name` inside `remote_dir`, streaming the file.
+///
+/// With `overwrite == false` the target is created with `If-None-Match: *`.
+/// With `overwrite == true` the body is first uploaded to a hidden temporary
+/// name and then moved onto the target with `MOVE`/`Overwrite: T`, so a failed
+/// or cancelled upload leaves the original remote file untouched. Servers
+/// that refuse `MOVE` (405/501) fall back to a direct overwriting `PUT`.
 pub fn put(
     p: &CloudProfile,
     src: &Path,
@@ -423,24 +563,83 @@ pub fn put(
             }
         }
     }
-    follow_redirects(&url, |uri| {
-        use std::io::Seek as _;
-        file.rewind().map_err(|e| e.to_string())?;
-        let replay = Replay { progress, sent: &sent, position: 0.into() };
-        let mut reader = ProgressReader::new(&mut file, &replay);
-        let mut req = agent.put(uri.clone())
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", size.to_string());
-        if !overwrite {
-            req = req.header("If-None-Match", "*");
+    let mut upload = |target_url: &str, reject_existing: bool, progress: &dyn Progress| -> Result<(), (Option<u16>, String)> {
+        let status = std::cell::Cell::new(None);
+        let res = follow_redirects(target_url, |uri| {
+            use std::io::Seek as _;
+            file.rewind().map_err(|e| e.to_string())?;
+            let replay = Replay { progress, sent: &sent, position: 0.into() };
+            let mut reader = ProgressReader::new(&mut file, &replay);
+            let mut req = agent.put(uri.clone())
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", size.to_string());
+            if reject_existing {
+                req = req.header("If-None-Match", "*");
+            }
+            if let Some(auth) = auth_header(p) {
+                req = req.header("Authorization", &auth);
+            }
+            req.send(ureq::SendBody::from_reader(&mut reader)).map_err(|e| {
+                if let ureq::Error::StatusCode(code) = &e {
+                    status.set(Some(*code));
+                }
+                if progress.cancelled() { CANCELLED.into() } else { dav_error("WebDAV PUT error", e) }
+            })
+        });
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) => Err((status.get(), e)),
         }
-        if let Some(auth) = auth_header(p) {
-            req = req.header("Authorization", &auth);
+    };
+    if !overwrite {
+        return upload(&url, true, progress).map_err(|(_, e)| e);
+    }
+    // Stage under a hidden temporary name; never touch `rel` before the MOVE.
+    // On HTTP 412 (Precondition Failed) the temp name already existed on the
+    // server — never delete an object we did not create; pick a fresh token.
+    let mut staged: Option<(String, String)> = None;
+    for attempt in 0..3 {
+        let tmp_name = format!(".folderfox-{}.part", crate::unique_temp_token());
+        let tmp_rel = join_rel(remote_dir, &tmp_name);
+        let tmp_url = full_url(p, &tmp_rel);
+        match upload(&tmp_url, true, progress) {
+            Ok(()) => {
+                staged = Some((tmp_rel, tmp_url));
+                break;
+            }
+            Err((Some(412), e)) => {
+                if attempt == 2 {
+                    return Err(e);
+                }
+                continue;
+            }
+            Err((_, e)) => {
+                delete_temp_best_effort(p, &tmp_rel);
+                return Err(e);
+            }
         }
-        req.send(ureq::SendBody::from_reader(&mut reader)).map_err(|e| {
-            if progress.cancelled() { CANCELLED.into() } else { dav_error("WebDAV PUT error", e) }
-        })
-    }).map(|_| ())
+    }
+    let Some((tmp_rel, tmp_url)) = staged else {
+        return Err("WebDAV PUT failed to allocate temporary file".into());
+    };
+    if progress.cancelled() {
+        delete_temp_best_effort(p, &tmp_rel);
+        return Err(CANCELLED.into());
+    }
+    match dav_move_status(p, &tmp_url, &url, "T") {
+        Ok(()) => Ok(()),
+        Err((Some(405), _)) | Err((Some(501), _)) => {
+            delete_temp_best_effort(p, &tmp_rel);
+            if progress.cancelled() {
+                return Err(CANCELLED.into());
+            }
+            upload(&url, false, progress).map_err(|(_, e)| e)
+        }
+        Err((_, e)) => {
+            delete_temp_best_effort(p, &tmp_rel);
+            Err(e)
+        }
+    }
 }
 
 fn join_rel(dir: &str, name: &str) -> String {
@@ -448,10 +647,69 @@ fn join_rel(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
 
-/// Sends a body-less WebDAV request (`MKCOL`, `MOVE`).
-fn dav_call(p: &CloudProfile, method: &str, url: &str, extra: &[(&str, String)]) -> Result<(), String> {
+/// Sends a WebDAV `MOVE` whose `Destination` header tracks the post-redirect
+/// scheme/authority/path prefix (without userinfo) and validates `207 Multi-Status`.
+fn dav_move_status(
+    p: &CloudProfile,
+    src_url: &str,
+    dest_url: &str,
+    overwrite: &str,
+) -> Result<(), (Option<u16>, String)> {
     let agent = dav_agent();
-    follow_redirects(url, |uri| {
+    let status = std::cell::Cell::new(None);
+    let result = follow_redirects(src_url, |uri| {
+        let dest = destination_for_uri(src_url, uri, dest_url);
+        let mut builder = ureq::http::Request::builder()
+            .method("MOVE")
+            .uri(uri.clone())
+            .header("Destination", dest)
+            .header("Overwrite", overwrite);
+        if let Some(auth) = auth_header(p) {
+            builder = builder.header("Authorization", auth);
+        }
+        let req = builder.body(()).map_err(|e| dav_error("WebDAV build error", e))?;
+        agent.run(req).map_err(|e| {
+            if let ureq::Error::StatusCode(code) = &e {
+                status.set(Some(*code));
+            }
+            dav_error("WebDAV MOVE error", e)
+        })
+    });
+    match result {
+        Ok(mut resp) => {
+            let code = resp.status().as_u16();
+            if code == 207 {
+                use std::io::Read as _;
+                const MAX_MULTISTATUS_BYTES: usize = 64 * 1024;
+                let mut body = Vec::new();
+                resp.body_mut()
+                    .as_reader()
+                    .take((MAX_MULTISTATUS_BYTES + 1) as u64)
+                    .read_to_end(&mut body)
+                    .map_err(|e| (Some(207), format!("WebDAV MOVE multi-status read error: {e}")))?;
+                if body.len() > MAX_MULTISTATUS_BYTES {
+                    return Err((Some(207), "WebDAV MOVE multi-status response too large".into()));
+                }
+                check_multistatus_ok(&body).map_err(|e| (Some(207), e))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err((status.get(), e)),
+    }
+}
+
+/// Sends a body-less WebDAV request and reports the HTTP status code on
+/// status errors (other failures carry `None`).
+fn dav_call_status(
+    p: &CloudProfile,
+    method: &str,
+    url: &str,
+    extra: &[(&str, String)],
+) -> Result<(), (Option<u16>, String)> {
+    let agent = dav_agent();
+    let status = std::cell::Cell::new(None);
+    let result = follow_redirects(url, |uri| {
         let mut builder = ureq::http::Request::builder().method(method).uri(uri.clone());
         if let Some(auth) = auth_header(p) {
             builder = builder.header("Authorization", auth);
@@ -460,10 +718,22 @@ fn dav_call(p: &CloudProfile, method: &str, url: &str, extra: &[(&str, String)])
             builder = builder.header(*k, v.as_str());
         }
         let req = builder.body(()).map_err(|e| dav_error("WebDAV build error", e))?;
-        agent
-            .run(req)
-            .map_err(|e| dav_error(&format!("WebDAV {method} error"), e))
-    }).map(|_| ())
+        agent.run(req).map_err(|e| {
+            if let ureq::Error::StatusCode(code) = &e {
+                status.set(Some(*code));
+            }
+            dav_error(&format!("WebDAV {method} error"), e)
+        })
+    });
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err((status.get(), e)),
+    }
+}
+
+/// Sends a body-less WebDAV request (`MKCOL`, `DELETE`).
+fn dav_call(p: &CloudProfile, method: &str, url: &str, extra: &[(&str, String)]) -> Result<(), String> {
+    dav_call_status(p, method, url, extra).map_err(|(_, e)| e)
 }
 
 /// Creates the collection `name` inside `parent_rel`.
@@ -482,7 +752,7 @@ pub fn rename(p: &CloudProfile, rel_path: &str, new_name: &str) -> Result<(), St
 /// replaces an existing item (`Overwrite: F`).
 pub fn move_to(p: &CloudProfile, rel_path: &str, dest_dir: &str, new_name: &str) -> Result<(), String> {
     let dest = full_url(p, &join_rel(dest_dir, new_name));
-    dav_call(p, "MOVE", &full_url(p, rel_path), &[("Destination", dest), ("Overwrite", "F".to_string())])
+    dav_move_status(p, &full_url(p, rel_path), &dest, "F").map_err(|(_, e)| e)
 }
 
 pub fn delete(p: &CloudProfile, rel_path: &str) -> Result<(), String> {
@@ -536,6 +806,59 @@ mod tests {
             key_file: String::new(),
             jumps: Vec::new(),
         }
+    }
+
+    fn read_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        use std::io::Read as _;
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            let n = sock.read(&mut buf).unwrap();
+            assert!(n > 0, "unexpected EOF while reading request head");
+            data.extend_from_slice(&buf[..n]);
+            if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+        };
+        let head = String::from_utf8_lossy(&data[..head_end]).to_string();
+        let mut body = data[head_end + 4..].to_vec();
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        while body.len() < len {
+            let n = sock.read(&mut buf).unwrap();
+            assert!(n > 0, "unexpected EOF while reading request body");
+            body.extend_from_slice(&buf[..n]);
+        }
+        body.truncate(len);
+        (head, body)
+    }
+
+    /// Handles a fixed sequence of requests, answering each with `statuses[i]`.
+    fn serve_script(statuses: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<(String, Vec<u8>)>>) {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut reqs = Vec::new();
+            for status in statuses {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (head, body) = read_request(&mut sock);
+                sock.write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .unwrap();
+                reqs.push((head, body));
+            }
+            reqs
+        });
+        (url, h)
     }
 
     #[test]
@@ -619,6 +942,77 @@ mod tests {
         assert!(head.to_ascii_lowercase().contains("if-none-match: *"), "no silent overwrite: {head}");
         assert_eq!(body, data);
         assert_eq!(count.0.get(), 300_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_overwrite_puts_to_temp_then_moves() {
+        let dir = std::env::temp_dir().join(format!("folderfox-dav-staged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("readme.txt");
+        std::fs::write(&src, b"new content").unwrap();
+        let (url, server) = serve_script(vec!["201 Created", "201 Created"]);
+        put(&mock_profile(&url), &src, "d", "readme.txt", true, &crate::NoProgress).unwrap();
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        let (head0, body0) = &reqs[0];
+        assert!(head0.starts_with("PUT /root/d/.folderfox-"), "{head0}");
+        assert!(head0.contains(".part "), "{head0}");
+        assert!(head0.to_ascii_lowercase().contains("if-none-match: *"), "{head0}");
+        assert_eq!(body0, b"new content");
+        let put_path = head0.split_whitespace().nth(1).unwrap();
+        let (head1, body1) = &reqs[1];
+        assert!(head1.starts_with("MOVE /root/d/.folderfox-"), "{head1}");
+        assert_eq!(head1.split_whitespace().nth(1).unwrap(), put_path);
+        assert!(head1.to_ascii_lowercase().contains("overwrite: t"), "{head1}");
+        assert!(
+            head1.to_ascii_lowercase().contains(&format!("destination: {url}/root/d/readme.txt").to_ascii_lowercase()),
+            "{head1}"
+        );
+        assert!(body1.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_move_deletes_temp_and_keeps_original() {
+        let dir = std::env::temp_dir().join(format!("folderfox-dav-move-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("readme.txt");
+        std::fs::write(&src, b"new content").unwrap();
+        let (url, server) = serve_script(vec!["201 Created", "500 Internal Server Error", "204 No Content"]);
+        let err = put(&mock_profile(&url), &src, "d", "readme.txt", true, &crate::NoProgress).unwrap_err();
+        assert!(err.contains("MOVE"), "{err}");
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 3, "{reqs:?}");
+        let temp_path = reqs[0].0.split_whitespace().nth(1).unwrap();
+        assert!(reqs[2].0.starts_with(&format!("DELETE {temp_path} ")), "{}", reqs[2].0);
+        // The original file was never written: only the staged temp got a PUT.
+        assert!(reqs.iter().all(|(h, _)| !h.starts_with("PUT /root/d/readme.txt")), "{reqs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_not_allowed_falls_back_to_direct_put() {
+        let dir = std::env::temp_dir().join(format!("folderfox-dav-move-405-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("readme.txt");
+        std::fs::write(&src, b"new content").unwrap();
+        let (url, server) = serve_script(vec![
+            "201 Created",
+            "405 Method Not Allowed",
+            "204 No Content",
+            "201 Created",
+        ]);
+        put(&mock_profile(&url), &src, "d", "readme.txt", true, &crate::NoProgress).unwrap();
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 4, "{reqs:?}");
+        let temp_path = reqs[0].0.split_whitespace().nth(1).unwrap();
+        assert!(reqs[1].0.starts_with(&format!("MOVE {temp_path} ")), "{}", reqs[1].0);
+        assert!(reqs[2].0.starts_with(&format!("DELETE {temp_path} ")), "{}", reqs[2].0);
+        let (head3, body3) = &reqs[3];
+        assert!(head3.starts_with("PUT /root/d/readme.txt "), "{head3}");
+        assert!(!head3.to_ascii_lowercase().contains("if-none-match"), "{head3}");
+        assert_eq!(body3, b"new content");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -814,5 +1208,112 @@ mod tests {
         assert_eq!(items[0].size, 0, "overflowing size falls back to zero");
         assert_eq!(items[0].modified_unix, None);
         assert_eq!(items[1].size, 0, "negative size falls back to zero");
+    }
+
+    #[test]
+    fn destination_for_uri_tracks_redirect_prefix_and_strips_userinfo() {
+        let active: Uri = "https://dav.example.com/v2/dav/.folderfox-tmp.part".parse().unwrap();
+        let dest = destination_for_uri(
+            "http://user:secret@dav.example.com/dav/.folderfox-tmp.part",
+            &active,
+            "http://user:secret@dav.example.com/dav/report.txt",
+        );
+        assert_eq!(dest, "https://dav.example.com/v2/dav/report.txt");
+
+        // Sibling directory move under a redirected mount prefix.
+        let active_sib: Uri = "https://dav.example.com/v2/dav/a/file.txt".parse().unwrap();
+        let dest_sib = destination_for_uri(
+            "http://dav.example.com/dav/a/file.txt",
+            &active_sib,
+            "http://dav.example.com/dav/b/file.txt",
+        );
+        assert_eq!(dest_sib, "https://dav.example.com/v2/dav/b/file.txt");
+
+        // Move from root under a redirected mount prefix.
+        let active_root: Uri = "https://dav.example.com/v2/tmp.part".parse().unwrap();
+        let dest_root = destination_for_uri(
+            "http://dav.example.com/tmp.part",
+            &active_root,
+            "http://dav.example.com/target.txt",
+        );
+        assert_eq!(dest_root, "https://dav.example.com/v2/target.txt");
+    }
+
+    #[test]
+    fn multistatus_move_checks_embedded_status_codes() {
+        let ok_xml = br#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/a</d:href><d:status>HTTP/1.1 201 Created</d:status></d:response></d:multistatus>"#;
+        assert!(check_multistatus_ok(ok_xml).is_ok());
+        let partial_err = br#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/a</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>"#;
+        assert!(check_multistatus_ok(partial_err).is_err());
+        let empty_status = br#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/a</d:href><d:status>HTTP/1.1 200 OK</d:status><d:status/></d:response></d:multistatus>"#;
+        assert!(check_multistatus_ok(empty_status).is_err());
+        assert!(check_multistatus_ok(br#"<d:multistatus xmlns:d="DAV:"/>"#).is_err());
+    }
+
+    #[test]
+    fn put_overwrite_412_retries_without_deleting_foreign_temp() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut methods = Vec::new();
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head, mut body) = loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8_lossy(&data[..i]).to_string(), data[i + 4..].to_vec());
+                    }
+                };
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                    .unwrap_or(0);
+                while body.len() < len {
+                    let n = sock.read(&mut buf).unwrap();
+                    body.extend_from_slice(&buf[..n]);
+                }
+                let first_line = head.lines().next().unwrap_or("").to_string();
+                methods.push(first_line);
+                let resp = match step {
+                    0 => "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    1 => "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    _ => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                };
+                sock.write_all(resp.as_bytes()).unwrap();
+            }
+            methods
+        });
+        let dir = std::env::temp_dir().join(format!("ff-dav-412-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = dir.join("file.bin");
+        std::fs::write(&src, b"payload").unwrap();
+        let prof = CloudProfile {
+            id: "dav".into(),
+            name: "dav".into(),
+            kind: CloudKind::WebDav,
+            endpoint: url,
+            username: String::new(),
+            secret: String::new(),
+            root_path: "/dav".into(),
+            insecure_tls: false,
+            key_file: String::new(),
+            jumps: Vec::new(),
+        };
+        struct NoProg;
+        impl Progress for NoProg {
+            fn cancelled(&self) -> bool { false }
+            fn bytes(&self, _: u64) {}
+        }
+        put(&prof, &src, "", "target.bin", true, &NoProg).unwrap();
+        let methods = h.join().unwrap();
+        assert_eq!(methods.len(), 3);
+        assert!(methods[0].starts_with("PUT "));
+        assert!(methods[1].starts_with("PUT "), "must retry PUT directly without DELETE on 412: {methods:?}");
+        assert!(methods[2].starts_with("MOVE "));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3017,3 +3017,52 @@ JSON темы должен быть объектом	Theme-JSON muss ein Objekt 
 Выбрать картинку…	Bild auswählen…
 Системные обои	System-Hintergrundbild
 Загрузка обоев…	Hintergrundbild wird geladen…
+помещает текст в буфер обмена	legt Text in der Zwischenablage ab
+работает с файлами на удалённом или виртуальном хранилище	arbeitet mit Dateien auf entfernten oder virtuellen Speichern
+Локальный (без подписи)	Lokal (unsigniert)
+Отключён: включите режим разработчика	Deaktiviert: Entwicklermodus einschalten
+Режим разработчика плагинов	Plugin-Entwicklermodus
+Позволяет устанавливать и запускать свои локальные плагины без подписи KitsuneOrg. Используйте только для собственного или проверенного кода.	Ermöglicht das Installieren und Ausführen eigener lokaler Plugins ohne KitsuneOrg-Signatur. Nur für eigenen oder vertrauenswürdigen Code verwenden.
+Локальный плагин без подписи KitsuneOrg. Запускается с правами вашего пользователя.	Lokales Plugin ohne KitsuneOrg-Signatur. Läuft mit Ihren Benutzerrechten.
+Установить локальный плагин?	Lokales Plugin installieren?
+Установить локальный плагин (папка)…	Lokales Plugin installieren (Ordner)…
+Установить локальный плагин (.zip)…	Lokales Plugin installieren (.zip)…
+Официальный подписанный плагин нельзя заменить неподписанным локальным	Ein signiertes offizielles Plugin kann nicht durch ein unsigniertes lokales ersetzt werden
+Локальные плагины выключены в настройках	Lokale Plugins sind in den Einstellungen deaktiviert
+Плагин не может быть запущен	Das Plugin kann nicht gestartet werden
+Плагин не поддерживает эту возможность	Das Plugin unterstützt diese Funktion nicht
+Недопустимый путь	Ungültiger Pfad
+Плагин не выполнил операцию	Das Plugin hat den Vorgang nicht abgeschlossen
+{} эл.	{} Elem.
+Распаковать в другую панель	In anderes Panel entpacken
+Сжать в другую панель	In anderes Panel komprimieren
+Плагин VFS недоступен	VFS-Plugin ist nicht verfügbar
+Текущие вкладки	Aktuelle Tabs
+Вернуть предыдущие вкладки ({})	Vorherige Tabs wiederherstellen ({})
+Предыдущие вкладки восстановлены	Vorherige Tabs wiederhergestellt
+Открыто рабочее пространство «{}». Предыдущие вкладки можно вернуть в меню «Рабочие пространства».	Arbeitsbereich „{}“ geöffnet. Vorherige Tabs lassen sich im Menü „Arbeitsbereiche“ wiederherstellen.
+Скопировано в буфер обмена	In die Zwischenablage kopiert
+Примечание	Hinweis
+Плагин показал только начало файла	Das Plugin hat nur den Dateianfang angezeigt
+недопустимый идентификатор колонки: {}	Ungültige Spalten-ID: {}
+недопустимая схема VFS: {}	Ungültiges VFS-Schema: {}
+дубликат {} в папке плагина	Duplikat {} im Plugin-Ordner
+в локальном плагине отсутствует plugin.json	Keine plugin.json im lokalen Plugin
+локальный плагин не является ни папкой, ни ZIP-архивом	Das lokale Plugin ist weder ein Ordner noch ein ZIP-Archiv
+папка плагина слишком велика	Der Plugin-Ordner ist zu groß
+слишком много файлов в папке плагина	Zu viele Dateien im Plugin-Ordner
+неожиданный элемент в папке плагина: {}	Unerwarteter Eintrag im Plugin-Ordner: {}
+в локальном плагине отсутствует {}	{} fehlt im lokalen Plugin
+Плагин вернул недопустимый файл	Das Plugin hat eine ungültige Datei zurückgegeben
+Файл превышает допустимый размер	Die Datei überschreitet die zulässige Größe
+«{}»: скачано {} байт вместо {}	„{}“: {} Bytes statt {} heruntergeladen
+повторяющийся идентификатор колонки: {}	Doppelte Spalten-ID: {}
+Пустые папки в плагине оставлены (нет безопасного удаления только пустой папки)	Leere Ordner im Plugin wurden belassen (sicheres Löschen nur leerer Ordner wird nicht unterstützt)
+файл plugin.json слишком большой	plugin.json ist zu groß
+ошибка multi-status WebDAV MOVE: {}	WebDAV-MOVE-Multi-Status-Fehler: {}
+ответ multi-status WebDAV MOVE не содержит статусов	WebDAV-MOVE-Multi-Status enthielt keine Statuseinträge
+ошибка разбора multi-status WebDAV MOVE: {}	WebDAV-MOVE-Multi-Status-Analysefehler: {}
+WebDAV PUT не удалось создать временный файл	WebDAV PUT konnte keine temporäre Datei erstellen
+ошибка multi-status WebDAV MOVE: пустой статус	WebDAV-MOVE-Multi-Status-Fehler: leerer Status
+ошибка чтения multi-status WebDAV MOVE: {}	WebDAV-MOVE-Multi-Status-Lesefehler: {}
+ответ multi-status WebDAV MOVE слишком большой	WebDAV-MOVE-Multi-Status-Antwort ist zu groß

@@ -58,24 +58,42 @@ pub fn open(window: &mut Window, cx: &mut App) {
 
 struct PropChooserModal {
     filter: Entity<InputState>,
-    catalog: Arc<Mutex<Vec<(String, String)>>>,
+    catalog: Arc<Mutex<Vec<(String, String, bool)>>>,
     _sub: Subscription,
 }
 
 impl PropChooserModal {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Поиск свойства…")));
-        let mut initial: Vec<(String, String)> = Vec::new();
+        let mut initial: Vec<(String, String, bool)> = Vec::new();
         #[cfg(windows)]
         {
             for &(canon, label) in folderfox_win::propcols::COMMON_PROPS {
-                initial.push((canon.to_string(), label.to_string()));
+                initial.push((canon.to_string(), label.to_string(), false));
             }
         }
         #[cfg(not(windows))]
         {
             for &(canon, label) in crate::portable_props::PORTABLE_PROPS {
-                initial.push((canon.to_string(), label.to_string()));
+                initial.push((canon.to_string(), label.to_string(), false));
+            }
+        }
+        let g = crate::settings::General::get(cx);
+        for p in crate::plugins::column_plugins(&g.plugins) {
+            let pname = p.manifest.name.get(&g.language);
+            for col in &p.manifest.columns {
+                let canon = format!("plugin:{}:{}", p.manifest.id, col.id);
+                let label = format!("{} ({pname})", col.title.get(&g.language));
+                if !initial.iter().any(|(c, _, _)| c == &canon) {
+                    initial.push((canon, label, col.right_align));
+                }
+            }
+        }
+        // Keep already-chosen columns (e.g. from a disabled or removed plugin)
+        // visible in the chooser so the user can always uncheck and free the slot.
+        for col in active_columns(cx) {
+            if !initial.iter().any(|(c, _, _)| c == &col.canonical) {
+                initial.push((col.canonical, col.label, col.right_align));
             }
         }
         let catalog = Arc::new(Mutex::new(initial));
@@ -91,8 +109,8 @@ impl PropChooserModal {
                 if !all.is_empty() {
                     let mut g = cat.lock().unwrap_or_else(|e| e.into_inner());
                     for p in all {
-                        if !g.iter().any(|(c, _)| c == &p.canonical) {
-                            g.push((p.canonical, p.display_name));
+                        if !g.iter().any(|(c, _, _)| c == &p.canonical) {
+                            g.push((p.canonical, p.display_name, false));
                         }
                     }
                 }
@@ -116,11 +134,11 @@ impl Render for PropChooserModal {
         let q = self.filter.read(cx).value().trim().to_lowercase();
         let chosen = active_columns(cx);
         let at_limit = chosen.len() >= MAX_PROPERTY_COLUMNS;
-        let items: Vec<(String, String)> = self
+        let items: Vec<(String, String, bool)> = self
             .catalog
             .lock().unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(c, d)| q.is_empty() || d.to_lowercase().contains(&q) || c.to_lowercase().contains(&q))
+            .filter(|(c, d, _)| q.is_empty() || d.to_lowercase().contains(&q) || c.to_lowercase().contains(&q))
             .take(150)
             .cloned()
             .collect();
@@ -135,7 +153,7 @@ impl Render for PropChooserModal {
             .p_2()
             .gap_1();
 
-        for (i, (canon, label)) in items.into_iter().enumerate() {
+        for (i, (canon, label, right_align)) in items.into_iter().enumerate() {
             let is_on = chosen.iter().any(|c| c.canonical == canon);
             let disabled = at_limit && !is_on;
             let canon_c = canon.clone();
@@ -168,7 +186,7 @@ impl Render for PropChooserModal {
                                     canonical: canon_c.clone(),
                                     label: label_c.clone(),
                                     width: 130.0,
-                                    right_align: false,
+                                    right_align,
                                 });
                             }
                             save(cx);
