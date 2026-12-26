@@ -3,7 +3,7 @@
 let
   inherit (pkgs) lib stdenv rustPlatform;
 
-  version = "0.8.0";
+  version = "0.9.0";
 
   root = ../..;
 

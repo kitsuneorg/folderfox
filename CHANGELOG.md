@@ -3,6 +3,26 @@
 Releases are built by CI from `v*` tags; the tag must match `version` in
 `Cargo.toml`. The section of a version below becomes its release notes.
 
+## [0.9.0] - 2026-12-26
+
+### Appearance and navigation
+
+- Preview changes in Appearance Studio, import version 2 themes and try experimental Wallpaper Glass with an accent sampled from your desktop.
+- Open QuickJump to browse matches by folder. Hold Space to peek at a result. Hold Alt while dragging to preview a drop without copying files.
+- Keep zoom and pan between photos in DirectLook with L. Pin a destination for F5/F6 when working with three or more panes.
+
+### Files, Git and extensions
+
+- Browse earlier commits in Git Time Machine and compare them with your working tree without checking out another revision.
+- Compare folders side by side and copy individual differences in either direction. Resolve archive paste conflicts and extract or compress to the other pane.
+- Plugins can provide previews, columns and virtual locations. Unsigned local plugins require Developer Mode.
+- Browse community themes and icon packs by popularity, date or name. Likes use the official catalog service and require no account.
+
+### Reliability
+
+- Improved recovery from damaged settings, cloud overwrite failures and conflicting profile edits. Fixed Windows crashes in Appearance and Git History.
+- Expanded PDF text search to 2 MiB per document and updated German and Chinese translations.
+
 ## [0.8.0] - 2026-12-25
 
 ### New Features & Workspace UX
