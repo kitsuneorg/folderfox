@@ -54,6 +54,13 @@ pub struct ContentHit {
     pub snippet: String,
 }
 
+/// Summary of one completed content search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchSummary {
+    /// PDF documents whose extracted text hit `PDF_TEXT_MAX_BYTES`.
+    pub truncated_files: usize,
+}
+
 /// Options of one content search.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchOptions {
@@ -291,6 +298,7 @@ struct SearchShared<'a> {
     cancel: &'a AtomicBool,
     tx: &'a UnboundedSender<ContentHit>,
     total_hits: AtomicUsize,
+    truncated_files: AtomicUsize,
     queue: FileQueue,
     /// Serializes heavy external/document decoders (`scan_pdf`, `scan_office`) to
     /// one search worker, so the remaining workers keep scanning plain text and
@@ -312,6 +320,7 @@ impl<'a> SearchShared<'a> {
             cancel,
             tx,
             total_hits: AtomicUsize::new(0),
+            truncated_files: AtomicUsize::new(0),
             queue: FileQueue::new(queue_capacity),
             worker_gate: Mutex::new(()),
         }
@@ -418,22 +427,20 @@ fn scan_pdf(path: &Path, shared: &SearchShared<'_>, state: &mut ScanState) {
     if shared.should_stop() {
         return;
     }
-    let text = {
+    let extracted = {
         let _gate = shared.worker_gate.lock().unwrap_or_else(|e| e.into_inner());
         if shared.should_stop() {
             return;
         }
-        let extracted = crate::preview_client::extract_pdf_text_cancellable(
-            path,
-            PDF_TEXT_MAX_BYTES,
-            shared.cancel,
-        );
-        let Ok(text) = extracted else {
-            return;
-        };
-        text
+        crate::preview_client::extract_pdf_text_cancellable(path, PDF_TEXT_MAX_BYTES, shared.cancel)
     };
-    scan_extracted_text(path, &text, shared, state);
+    let Ok(extracted) = extracted else {
+        return;
+    };
+    if extracted.truncated {
+        shared.truncated_files.fetch_add(1, Ordering::Relaxed);
+    }
+    scan_extracted_text(path, &extracted.text, shared, state);
 }
 
 fn scan_office(path: &Path, ext: &str, shared: &SearchShared<'_>, state: &mut ScanState) {
@@ -581,6 +588,18 @@ pub fn search_blocking(
     cancel: &AtomicBool,
     tx: &UnboundedSender<ContentHit>,
 ) {
+    let _ = search_blocking_with_summary(root, matcher, options, cancel, tx);
+}
+
+/// Like [`search_blocking`], returning how many PDFs were truncated at
+/// `PDF_TEXT_MAX_BYTES`.
+pub fn search_blocking_with_summary(
+    root: &Path,
+    matcher: &Matcher,
+    options: &SearchOptions,
+    cancel: &AtomicBool,
+    tx: &UnboundedSender<ContentHit>,
+) -> SearchSummary {
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 6));
     let shared = SearchShared::new(matcher, options, cancel, tx, workers * 64);
 
@@ -635,6 +654,7 @@ pub fn search_blocking(
         }
         shared.queue.close();
     });
+    SearchSummary { truncated_files: shared.truncated_files.load(Ordering::Relaxed) }
 }
 
 /// Starts a background search and returns the streaming receiver. The caller
@@ -650,7 +670,13 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("folderfox-content-search".into())
         .spawn(move || {
-            search_blocking(&root, &matcher, &options, &cancel, &tx);
+            let summary = search_blocking_with_summary(&root, &matcher, &options, &cancel, &tx);
+            if summary.truncated_files > 0 {
+                eprintln!(
+                    "folderfox: content search truncated {} PDF file(s) at {} bytes",
+                    summary.truncated_files, PDF_TEXT_MAX_BYTES
+                );
+            }
         })
         .map_err(|e| e.to_string())?;
     Ok(rx)
@@ -680,6 +706,24 @@ mod tests {
 
     fn hits_in(dir: &Path, query: &str, regex: bool) -> Vec<ContentHit> {
         hits_in_with(dir, query, regex, SearchOptions::default())
+    }
+
+    #[test]
+    fn search_summary_reports_no_truncated_plain_text() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "needle in plain text\n").unwrap();
+        let matcher = Matcher::new("needle", false).unwrap();
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let cancel = AtomicBool::new(false);
+        let summary = search_blocking_with_summary(
+            dir.path(),
+            &matcher,
+            &SearchOptions::default(),
+            &cancel,
+            &tx,
+        );
+        assert_eq!(summary, SearchSummary::default());
+        assert_eq!(summary.truncated_files, 0);
     }
 
     #[test]

@@ -163,6 +163,26 @@ impl Workspace {
             self.on_toggle_dual(&ToggleDual, window, cx);
         }
     }
+
+    /// Navigates the active pane to a finished operation's destination and
+    /// puts the cursor on its created item, when known.
+    pub(super) fn reveal_job_result(
+        &mut self,
+        dir: PathBuf,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.pane().clone();
+        pane.update(cx, |pane, cx| {
+            pane.navigate(dir, window, cx);
+            if let Some(name) = name {
+                pane.select_name(name);
+            }
+        });
+        self.sync_search_placeholder(window, cx);
+        cx.notify();
+    }
 }
 
 /// Development aid: FOLDERFOX_DEBUG_OPEN=view|ops starts with that popover
@@ -275,7 +295,7 @@ fn ops_center(ws: WeakEntity<Workspace>, cx: &mut App) -> AnyElement {
     let any_finished = jobs.iter().any(|j| j.finished.load(Relaxed));
     let show_downloads = crate::downloads_ui::offered(cx);
     let muted = cx.theme().muted_foreground;
-    let rows: Vec<AnyElement> = jobs.iter().map(|job| job_row(job, true, cx)).collect();
+    let rows: Vec<AnyElement> = jobs.iter().map(|job| job_row(job, true, ws.clone(), cx)).collect();
     v_flex()
         .w(crate::ui::s(400.))
         .gap_3()
@@ -316,11 +336,65 @@ fn ops_center(ws: WeakEntity<Workspace>, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
+/// Destination folder, item to select (when known) and result path to copy
+/// for a finished copy/move/extract/archive operation.
+fn job_result_target(job: &ops::Job) -> Option<(PathBuf, Option<String>, PathBuf)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !job.finished.load(Relaxed) {
+        return None;
+    }
+    let valid = match job.kind {
+        ops::JobKind::Pack | ops::JobKind::Extract => !job.dest.as_os_str().is_empty(),
+        ops::JobKind::Transfer => {
+            matches!(job.op, ops::FileOp::Copy | ops::FileOp::Move) && !job.dest.as_os_str().is_empty()
+        }
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    let recorded = job.result_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let dir = job.dest.clone();
+    match job.kind {
+        ops::JobKind::Pack => {
+            let path = recorded.unwrap_or_else(|| dir.clone());
+            let reveal_dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.clone());
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty());
+            Some((reveal_dir, name, path))
+        }
+        ops::JobKind::Extract | ops::JobKind::Transfer => {
+            let name = recorded.as_ref().and_then(|p| {
+                let rel = p.strip_prefix(&dir).ok()?;
+                let first = rel.components().next()?;
+                let s = first.as_os_str().to_string_lossy();
+                (!s.is_empty()).then(|| s.into_owned())
+            });
+            let copy_path = recorded.unwrap_or_else(|| dir.clone());
+            Some((dir, name, copy_path))
+        }
+        _ => None,
+    }
+}
+
 /// One operation: what it does, its progress and its buttons. `wrap`: the
 /// text may take several lines.
-pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> AnyElement {
+pub(super) fn job_row(
+    job: &std::sync::Arc<ops::Job>,
+    wrap: bool,
+    ws: WeakEntity<Workspace>,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
-    let (border, muted, primary, danger) = (theme.border, theme.muted_foreground, theme.primary, theme.danger);
+    let (border, muted, primary, danger, warning) = (
+        theme.border,
+        theme.muted_foreground,
+        theme.primary,
+        theme.danger,
+        theme.warning,
+    );
     use std::sync::atomic::Ordering::Relaxed;
     let (done, total) = (job.done_bytes.load(Relaxed), job.total_bytes.load(Relaxed));
     let (fd, ft) = (job.done_files.load(Relaxed), job.total_files.load(Relaxed));
@@ -426,6 +500,82 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
     };
     let neutral = finished && cancelled && error.is_none();
     let (j1, j2, j3) = (job.clone(), job.clone(), job.clone());
+    let job_id = job.id;
+    let result_target = if finished { job_result_target(job) } else { None };
+    let skipped_total = job.skipped_count.load(Relaxed);
+    let skipped_names = job.skipped_names.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let warning_list = if finished && (skipped_total > 0 || !warnings.is_empty()) {
+        let mut list = v_flex()
+            .mt_0p5()
+            .gap_0p5()
+            .pl_1()
+            .border_l_2()
+            .border_color(border)
+            .text_color(muted);
+        if skipped_total > 0 {
+            let shown = skipped_names.len().min(4);
+            let extra = skipped_total.saturating_sub(shown);
+            list = list.child(div().text_color(warning).child(trf("Пропущено: {}", &[&skipped_total])));
+            for item in skipped_names.iter().take(4) {
+                list = list.child(div().truncate().child(format!("• {item}")));
+            }
+            if extra > 0 {
+                list = list.child(div().truncate().child(trf("… и ещё {}", &[&extra])));
+            }
+        }
+        if !warnings.is_empty() {
+            let extra = warnings.len().saturating_sub(4);
+            for item in warnings.iter().take(4) {
+                list = list.child(div().truncate().child(format!("• {}", crate::i18n::say(item))));
+            }
+            if extra > 0 {
+                list = list.child(div().truncate().child(trf("… и ещё {}", &[&extra])));
+            }
+        }
+        Some(list.into_any_element())
+    } else {
+        None
+    };
+    let partial_note = (finished && fd > 0 && (cancelled || error.is_some()))
+        .then(|| tr("Частичная операция"));
+    let action_buttons = result_target.as_ref().map(|(dir, name, path)| {
+        let reveal_ws = ws.clone();
+        let reveal_dir = dir.clone();
+        let reveal_name = name.clone();
+        let copy_path = path.to_string_lossy().into_owned();
+        h_flex()
+            .gap_1()
+            .mt_0p5()
+            .child(
+                Button::new(("job-reveal", job_id as usize))
+                    .xsmall()
+                    .ghost()
+                    .icon(Lucide::Folder)
+                    .label(format!("{} {}", tr("Показать"), tr("Результат").to_lowercase()))
+                    .on_click(move |_, window, cx| {
+                        let _ = reveal_ws.update(cx, |ws, cx| {
+                            ws.reveal_job_result(
+                                reveal_dir.clone(),
+                                reveal_name.clone(),
+                                window,
+                                cx,
+                            );
+                        });
+                    }),
+            )
+            .child(
+                Button::new(("job-copy-path", job_id as usize))
+                    .xsmall()
+                    .ghost()
+                    .icon(Lucide::Link)
+                    .label(tr("Копировать путь"))
+                    .on_click(move |_, window, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_path.clone()));
+                        window.push_notification(tr("Путь скопирован"), cx);
+                    }),
+            )
+            .into_any_element()
+    });
     h_flex()
         .gap_2()
         .text_xs()
@@ -461,7 +611,12 @@ pub(super) fn job_row(job: &std::sync::Arc<ops::Job>, wrap: bool, cx: &App) -> A
                             .bg(if error.is_some() { danger } else if neutral || verifying { muted } else { primary })
                             .w(relative(frac)),
                     ),
-                ),
+                )
+                .when_some(partial_note, |d, note| {
+                    d.child(div().mt_0p5().text_color(warning).child(note))
+                })
+                .when_some(warning_list, |d, list| d.child(list))
+                .when_some(action_buttons, |d, buttons| d.child(buttons)),
         )
         .when(!finished, |d| {
             d.child(

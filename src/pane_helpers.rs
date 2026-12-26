@@ -148,6 +148,8 @@ pub(super) fn run_batch_rename(todo: &[(PathBuf, String)]) -> RenameOutcome {
         reserved.insert(crate::util::path_key(path));
         reserved.insert(crate::util::path_key(&path.with_file_name(new)));
     }
+    let targets: Vec<PathBuf> = todo.iter().map(|(p, _)| p.clone()).collect();
+    let _watch_guard = crate::pane::suspend_watches_under(&targets);
     let pid = std::process::id();
     let mut seq = 0u64;
     let mut temps: Vec<(PathBuf, &PathBuf, &String)> = Vec::with_capacity(todo.len());

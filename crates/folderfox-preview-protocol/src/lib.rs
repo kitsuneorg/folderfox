@@ -13,13 +13,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_MAJOR: u32 = 2;
-pub const PROTOCOL_MINOR: u32 = 0;
+pub const PROTOCOL_MINOR: u32 = 1;
 
 /// Maximum JSON header size (1 MiB, accommodates code syntax span responses).
 pub const MAX_HEADER_BYTES: usize = 1024 * 1024;
-/// Largest PDF text response. Kept well below `MAX_HEADER_BYTES` so the
-/// JSON-escaped text (up to 2x its raw UTF-8 length) always fits.
+/// Largest PDF text response in the legacy JSON header (v1). Kept well below
+/// `MAX_HEADER_BYTES` so the JSON-escaped text (up to 2x its raw UTF-8 length)
+/// always fits.
 pub const MAX_PDF_TEXT_BYTES: usize = 256 * 1024;
+/// Largest PDF text payload sent as binary in protocol 2.1 (`Response::PdfTextV2`).
+pub const MAX_PDF_TEXT_V2_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum binary payload size in a single IPC frame (128 MiB, covers BGRA frames and STEP meshes).
 pub const MAX_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum single raster dimension allowed over IPC.
@@ -262,6 +265,12 @@ pub enum Request {
         path: NativePath,
         max_bytes: usize,
     },
+    /// Protocol 2.1: extract bounded PDF text and send its UTF-8 bytes in the
+    /// binary frame payload, followed by `Response::PdfTextV2`.
+    ExtractPdfTextV2 {
+        path: NativePath,
+        max_bytes: u32,
+    },
     DocOpen {
         request_id: u64,
         generation: u64,
@@ -382,6 +391,12 @@ pub enum Response {
     PdfText {
         text: String,
     },
+    /// Binary frame payload holds `byte_len` UTF-8 bytes of extracted text
+    /// (at most `MAX_PDF_TEXT_V2_BYTES`).
+    PdfTextV2 {
+        byte_len: u32,
+        truncated: bool,
+    },
     /// Binary frame payload holds tightly packed BGRA8 (`width * height * 4` bytes).
     BgraReady {
         request_id: u64,
@@ -438,6 +453,18 @@ pub enum Response {
         message: String,
     },
     ShutdownAck,
+}
+
+/// Validates and decodes the binary payload of `Response::PdfTextV2`.
+pub fn validate_pdf_text_v2(byte_len: u32, payload: &[u8]) -> Result<&str, String> {
+    let expected = usize::try_from(byte_len).map_err(|_| "PDF text byte length overflows usize".to_string())?;
+    if expected > MAX_PDF_TEXT_V2_BYTES {
+        return Err(format!("PDF text payload {expected} bytes exceeds cap {MAX_PDF_TEXT_V2_BYTES}"));
+    }
+    if payload.len() != expected {
+        return Err(format!("PDF text payload length {} != declared {expected}", payload.len()));
+    }
+    std::str::from_utf8(payload).map_err(|e| format!("PDF text payload is not valid UTF-8: {e}"))
 }
 
 /// Writes one framed message (JSON header + optional binary payload).
@@ -667,5 +694,33 @@ mod tests {
             assert_eq!(decoded, req);
             assert_eq!(pay, vec![9, 8, 7]);
         }
+    }
+
+    #[test]
+    fn pdf_text_v2_frames_payloads_over_256_kib_and_validates_utf8() {
+        assert_eq!(PROTOCOL_MINOR, 1);
+        let text = "PDF текст 0123456789 ".repeat(28_000);
+        assert!(text.len() > MAX_PDF_TEXT_BYTES, "test text must exceed the v1 cap: {}", text.len());
+        assert!(text.len() <= MAX_PDF_TEXT_V2_BYTES);
+
+        let path = NativePath::from_path(Path::new("long.pdf"));
+        let req = Request::ExtractPdfTextV2 { path: path.clone(), max_bytes: text.len() as u32 };
+        let mut req_buf = Vec::new();
+        write_frame(&mut req_buf, &req, &[]).unwrap();
+        let (decoded_req, req_pay): (Request, Vec<u8>) = read_frame(&mut &req_buf[..]).unwrap().unwrap();
+        assert_eq!(decoded_req, req);
+        assert!(req_pay.is_empty());
+
+        let resp = Response::PdfTextV2 { byte_len: text.len() as u32, truncated: true };
+        let mut resp_buf = Vec::new();
+        write_frame(&mut resp_buf, &resp, text.as_bytes()).unwrap();
+        let (decoded_resp, payload): (Response, Vec<u8>) = read_frame(&mut &resp_buf[..]).unwrap().unwrap();
+        assert_eq!(decoded_resp, resp);
+        assert!(payload.len() > MAX_PDF_TEXT_BYTES);
+        assert_eq!(validate_pdf_text_v2(text.len() as u32, &payload).unwrap(), text);
+
+        assert!(validate_pdf_text_v2(1, b"ab").is_err());
+        assert!(validate_pdf_text_v2(2, &[0xff, 0xfe]).is_err());
+        assert!(validate_pdf_text_v2((MAX_PDF_TEXT_V2_BYTES + 1) as u32, &[]).is_err());
     }
 }

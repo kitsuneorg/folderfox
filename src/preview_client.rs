@@ -31,8 +31,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use folderfox_preview_protocol::{
-    AudioMeta, CodeSpan, ErrorCode, MAX_PDF_TEXT_BYTES, NativePath, PROTOCOL_MAJOR, PROTOCOL_MINOR, PeMeta, Request,
-    Response, SheetData, SheetResult, checked_rgba_len, read_frame, write_frame,
+    AudioMeta, CodeSpan, ErrorCode, MAX_PDF_TEXT_BYTES, MAX_PDF_TEXT_V2_BYTES, NativePath, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PeMeta, Request, Response, SheetData, SheetResult, checked_rgba_len, read_frame,
+    validate_pdf_text_v2, write_frame,
 };
 
 pub type BgraWithInfo = ((u32, u32, Vec<u8>), Vec<(String, String)>);
@@ -159,6 +160,13 @@ pub enum PreviewError {
     Backoff(Duration),
     /// The worker answered with an error or died during the call.
     Worker(String),
+}
+
+/// Decoded PDF text payload from the preview worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfTextExtract {
+    pub text: String,
+    pub truncated: bool,
 }
 
 impl fmt::Display for PreviewError {
@@ -593,15 +601,52 @@ impl PreviewWorkerClient {
         }
     }
 
-    fn pdf_text_inner(&mut self, path: &Path, max_bytes: usize) -> Result<String, CallError> {
-        let (resp, _) = self.exchange(&Request::PdfText {
-            path: NativePath::from_path(path),
-            max_bytes: max_bytes.min(MAX_PDF_TEXT_BYTES),
-        })?;
-        match resp {
-            Response::PdfText { text } => Ok(text),
-            Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
-            other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
+    fn pdf_text_inner(&mut self, path: &Path, max_bytes: usize) -> Result<PdfTextExtract, CallError> {
+        if self.has_capability("pdf-text:v2") {
+            let max_bytes = max_bytes.min(MAX_PDF_TEXT_V2_BYTES);
+            let max_u32 = u32::try_from(max_bytes)
+                .map_err(|_| CallError::Transport("PDF text byte cap overflows u32".into()))?;
+            let (resp, payload) = self.exchange(&Request::ExtractPdfTextV2 {
+                path: NativePath::from_path(path),
+                max_bytes: max_u32,
+            })?;
+            match resp {
+                Response::PdfTextV2 { byte_len, truncated } => {
+                    let text = validate_pdf_text_v2(byte_len, &payload).map_err(CallError::Transport)?;
+                    if text.len() > max_bytes {
+                        return Err(CallError::Transport(format!(
+                            "worker PDF text {} bytes exceeds requested cap {max_bytes}",
+                            text.len()
+                        )));
+                    }
+                    Ok(PdfTextExtract { text: text.to_string(), truncated })
+                }
+                Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
+                other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
+            }
+        } else {
+            let max_bytes = max_bytes.min(MAX_PDF_TEXT_BYTES);
+            let (resp, payload) = self.exchange(&Request::PdfText {
+                path: NativePath::from_path(path),
+                max_bytes,
+            })?;
+            if !payload.is_empty() {
+                return Err(CallError::Transport("unexpected legacy PDF text payload".into()));
+            }
+            match resp {
+                Response::PdfText { text } => {
+                    if text.len() > max_bytes {
+                        return Err(CallError::Transport(format!(
+                            "worker PDF text {} bytes exceeds v1 cap {max_bytes}",
+                            text.len()
+                        )));
+                    }
+                    let truncated = max_bytes > 0 && text.len() >= max_bytes;
+                    Ok(PdfTextExtract { text, truncated })
+                }
+                Response::Error { code, message, .. } => Err(CallError::Domain(code, message)),
+                other => Err(CallError::Transport(format!("unexpected worker response: {other:?}"))),
+            }
         }
     }
 
@@ -1391,20 +1436,6 @@ fn run_with_scope<T>(
     slot.call(scope, generation, path, timeout, f).map_err(|e| e.to_string())
 }
 
-/// Like [`run_with_scope`], with an optional cancellation flag checked before
-/// and after waiting for the slot lock.
-fn run_with_scope_cancellable<T>(
-    slot: &Slot,
-    scope: u64,
-    generation: u64,
-    path: Option<&Path>,
-    timeout: Duration,
-    cancel: Option<&AtomicBool>,
-    f: impl FnOnce(&mut PreviewWorkerClient) -> Result<T, CallError>,
-) -> Result<T, String> {
-    slot.call_with_cancel(scope, generation, path, timeout, cancel, f).map_err(|e| e.to_string())
-}
-
 pub fn pdf_info(path: &Path) -> Result<(usize, Vec<(String, String)>), String> {
     run(&RENDER, Some(path), HEAVY_TIMEOUT, |c| c.pdf_info_inner(path))
 }
@@ -1422,8 +1453,8 @@ pub fn extract_pdf_text_cancellable(
     path: &Path,
     max_bytes: usize,
     cancel: &AtomicBool,
-) -> Result<String, String> {
-    run_with_scope_cancellable(&META, 0, 0, Some(path), LIGHT_TIMEOUT, Some(cancel), |c| {
+) -> Result<PdfTextExtract, PreviewError> {
+    META.call_with_cancel(0, 0, Some(path), LIGHT_TIMEOUT, Some(cancel), |c| {
         c.pdf_text_inner(path, max_bytes)
     })
 }
@@ -1917,7 +1948,7 @@ mod tests {
         let cancel = AtomicBool::new(true);
         let start = Instant::now();
         let res = extract_pdf_text_cancellable(Path::new("/nonexistent/cancel.pdf"), 4096, &cancel);
-        assert_eq!(res, Err(STALE_PREVIEW_MESSAGE.to_string()));
+        assert_eq!(res, Err(PreviewError::Stale));
         assert!(start.elapsed() < Duration::from_millis(200), "cancelled call blocked: {:?}", start.elapsed());
 
         // Use an isolated slot to prove a cancelled call never invokes the spawner,

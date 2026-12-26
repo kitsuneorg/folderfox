@@ -48,6 +48,9 @@ pub struct CommandCtx {
     pub has_local_file: bool,
     pub has_other_pane: bool,
     pub other_loc: Option<Location>,
+    /// Explicit transfer target for F5/F6 (`MoveToOther`) when a pane is pinned
+    /// in 3+ splits; `CompareFiles`/`ComparePanes` continue to use `other_loc`.
+    pub transfer_other_loc: Option<Location>,
     pub other_caps: Option<LocationCaps>,
     pub other_has_local_file: bool,
     pub in_trash: bool,
@@ -71,6 +74,7 @@ impl CommandCtx {
             has_local_file: false,
             has_other_pane: false,
             other_loc: None,
+            transfer_other_loc: None,
             other_caps: None,
             other_has_local_file: false,
             in_trash,
@@ -374,7 +378,8 @@ pub fn availability(id: &str, ctx: &CommandCtx) -> Availability {
             if !ctx.caps.has(LocationCaps::ROWS) {
                 return Availability::Disabled(REASON_LIST_ONLY);
             }
-            if !ctx.other_loc.as_ref().is_some_and(can_receive_transfer) {
+            let transfer_target = ctx.transfer_other_loc.as_ref().or(ctx.other_loc.as_ref());
+            if !transfer_target.is_some_and(can_receive_transfer) {
                 return Availability::Disabled(REASON_OTHER_NO_TRANSFER);
             }
             if ctx.selection_count == 0 {

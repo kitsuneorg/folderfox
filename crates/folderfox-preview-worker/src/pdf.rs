@@ -16,7 +16,7 @@ use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::BezPath;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use folderfox_preview_protocol::MAX_PDF_TEXT_BYTES;
+use folderfox_preview_protocol::MAX_PDF_TEXT_V2_BYTES;
 
 const MAX_PDF_BYTES: u64 = 256 << 20;
 const DETAIL_SIDE: u32 = 4096;
@@ -202,7 +202,7 @@ impl TextCollector {
     fn new(max_bytes: usize) -> Self {
         Self {
             out: String::new(),
-            max_bytes: max_bytes.min(MAX_PDF_TEXT_BYTES),
+            max_bytes: max_bytes.min(MAX_PDF_TEXT_V2_BYTES),
             truncated: false,
             last: None,
         }
@@ -327,7 +327,7 @@ impl<'a> Device<'a> for TextCollector {
     fn pop_transparency_group(&mut self) {}
 }
 
-fn extract_text_inner(path: &Path, max_bytes: usize) -> Result<String, String> {
+fn extract_text_inner(path: &Path, max_bytes: usize) -> Result<(String, bool), String> {
     let pdf = open(path)?;
     let pages = pdf.pages();
     let total = pages.len().min(MAX_TEXT_PAGES);
@@ -354,12 +354,14 @@ fn extract_text_inner(path: &Path, max_bytes: usize) -> Result<String, String> {
         interpret_page(&page, &mut ctx, &mut collector);
         collector.end_page();
     }
-    Ok(collector.out)
+    let truncated = collector.truncated || pages.len() > total;
+    Ok((collector.out, truncated))
 }
 
 /// Extracts bounded plain text from a PDF for content search. Runs inside the
-/// worker so malformed PDFs cannot crash the main process.
-pub fn extract_text(path: &Path, max_bytes: usize) -> Result<String, String> {
+/// worker so malformed PDFs cannot crash the main process. Returns the text
+/// and whether extraction stopped at the byte cap (or page cap).
+pub fn extract_text(path: &Path, max_bytes: usize) -> Result<(String, bool), String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_text_inner(path, max_bytes))) {
         Ok(res) => res,
         Err(_) => Err("Не PDF или файл повреждён".into()),
@@ -456,15 +458,34 @@ mod tests {
         let path = dir.join("text.pdf");
         let content = "BT /F1 12 Tf 20 100 Td (Hello FolderFox) Tj ET";
         std::fs::write(&path, tiny_text_pdf(content)).unwrap();
-        let text = extract_text(&path, 1024 * 1024).unwrap();
+        let (text, truncated) = extract_text(&path, 1024 * 1024).unwrap();
         assert!(text.contains("Hello FolderFox"), "extracted text: {text:?}");
-        // Respects the byte cap.
-        let short = extract_text(&path, 5).unwrap();
+        assert!(!truncated);
+        // Respects the byte cap and reports truncation.
+        let (short, truncated) = extract_text(&path, 5).unwrap();
         assert!(short.len() <= 5, "short text: {short:?}");
+        assert!(truncated, "short text should be marked truncated");
         // Corrupt input returns an error rather than panicking.
         let bad = dir.join("bad.pdf");
         std::fs::write(&bad, b"not a pdf").unwrap();
         assert!(extract_text(&bad, 1024).is_err());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn text_collector_supports_two_mib_and_utf8_boundaries() {
+        let mut collector = TextCollector::new(MAX_PDF_TEXT_V2_BYTES);
+        let chunk = "0123456789abcdef".repeat(1024);
+        for _ in 0..20 {
+            collector.push_str(&chunk);
+        }
+        assert!(!collector.truncated);
+        assert!(collector.out.len() > folderfox_preview_protocol::MAX_PDF_TEXT_BYTES);
+        assert!(collector.out.len() <= MAX_PDF_TEXT_V2_BYTES);
+
+        let mut boundary = TextCollector::new(3);
+        boundary.push_str("aЖb");
+        assert_eq!(boundary.out, "aЖ");
+        assert!(boundary.truncated);
     }
 }

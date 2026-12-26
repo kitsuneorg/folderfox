@@ -1071,7 +1071,16 @@ fn extract_all_with_resolver(
         let created = !existed;
         let place_smart = |p: &str| -> Option<PathBuf> {
             if let Some(root_name) = single_root.as_deref() {
-                let rest = p.strip_prefix(root_name)?.strip_prefix('/').unwrap_or("");
+                // Match `single_root_dir`'s `name_key` normalization so archives
+                // containing e.g. `foo/a.txt` and `Foo/b.txt` on Windows never
+                // silently drop `Foo/b.txt`.
+                let (head, rest) = match p.split_once('/') {
+                    Some((h, r)) => (h, r),
+                    None => (p, ""),
+                };
+                if crate::util::name_key(head) != crate::util::name_key(root_name) {
+                    return None;
+                }
                 if rest.is_empty() {
                     return Some(target.clone());
                 }

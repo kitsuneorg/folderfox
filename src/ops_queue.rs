@@ -298,12 +298,33 @@ pub struct Job {
     pub(super) policy: Mutex<Option<Conflict>>,
     /// What could not be copied or moved at all (links on Windows, pipes).
     pub(super) skipped: Mutex<Vec<PathBuf>>,
+    /// Total items skipped due to conflicts or technical constraints (e.g. TAR symlinks).
+    pub skipped_count: std::sync::atomic::AtomicUsize,
+    /// Capped list of skipped item labels for the finished operation card.
+    pub skipped_names: Mutex<Vec<String>>,
+    /// Exact output path produced by this job (e.g. created archive, extracted
+    /// root, or first transferred target after any conflict rename).
+    pub result_path: Mutex<Option<PathBuf>>,
     /// For the speed shown: the last look (when, bytes done) and the speed
     /// then, so that waiting in the queue or a pause does not count.
     pub rate: Mutex<Option<(Instant, u64, f64)>>,
 }
 
 impl Job {
+    pub(super) fn record_result(&self, path: PathBuf) {
+        let mut slot = self.result_path.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(path);
+        }
+    }
+
+    pub(super) fn record_skipped(&self, label: String) {
+        self.skipped_count.fetch_add(1, Ordering::Relaxed);
+        let mut list = self.skipped_names.lock().unwrap_or_else(|e| e.into_inner());
+        if list.len() < 50 {
+            list.push(label);
+        }
+    }
     /// How long the job ran: `finished_at - started_at` once it finished.
     pub fn elapsed(&self) -> Option<Duration> {
         let finished = *self.finished_at.lock().unwrap_or_else(|e| e.into_inner());
@@ -575,6 +596,9 @@ pub(super) fn new_job(op: FileOp, sources: &[PathBuf], dest: PathBuf) -> Job {
         answer: Mutex::new(None),
         answered: Condvar::new(),
         skipped: Mutex::new(Vec::new()),
+        skipped_count: std::sync::atomic::AtomicUsize::new(0),
+        skipped_names: Mutex::new(Vec::new()),
+        result_path: Mutex::new(None),
         rate: Mutex::new(None),
         pause_lock: Mutex::new(()),
         pause_cv: Condvar::new(),
@@ -663,7 +687,7 @@ pub(super) fn start_delete_job(
         .and_then(|s| s.parent())
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    run_task_job(JobKind::Delete, op, dest, move |job| {
+    run_task_job(JobKind::Delete, op, dest.clone(), move |job| {
         if op == FileOp::DeletePermanently
             && let Some(bad) = sources.iter().find(|p| super::is_protected_delete_target(p))
         {
@@ -672,6 +696,13 @@ pub(super) fn start_delete_job(
                 &[&bad.display()],
             ));
         }
+        let Some(_slot) = disk_scheduler().acquire(involved_disks(&sources, &dest), job) else {
+            return Err(tr("отменено").into());
+        };
+        // Release any FolderFox tab/split directory watchers inside `sources` so
+        // Windows `MoveFileExW`/`IFileOperation` never fail with ERROR_ACCESS_DENIED,
+        // and restore them automatically if the delete is cancelled or fails.
+        let _watch_guard = crate::pane::suspend_watches_under(&sources);
         super::imp::delete_job(job, op, &sources)
     })
 }
@@ -797,7 +828,14 @@ pub(super) fn start_job(
         let _guard = FinishGuard(job.clone());
         let disks = involved_disks(&sources, &dest);
         let result = match disk_scheduler().acquire(disks, &job) {
-            Some(_slot) => run_job(&job, &sources, &dest),
+            Some(_slot) => {
+                let _watch_guard = if op == FileOp::Move {
+                    Some(crate::pane::suspend_watches_under(&sources))
+                } else {
+                    None
+                };
+                run_job(&job, &sources, &dest)
+            }
             None => Err(tr("отменено").into()),
         };
         if let Err(e) = &result {
@@ -821,7 +859,14 @@ pub(super) fn start_shell_transfer_job(
         let _guard = FinishGuard(job.clone());
         let disks = involved_disks(&sources, &dest);
         let result = match disk_scheduler().acquire(disks, &job) {
-            Some(_slot) => super::imp::shell_transfer_job(&job, op, &sources, &dest),
+            Some(_slot) => {
+                let _watch_guard = if op == FileOp::Move {
+                    Some(crate::pane::suspend_watches_under(&sources))
+                } else {
+                    None
+                };
+                super::imp::shell_transfer_job(&job, op, &sources, &dest)
+            }
             None => Err(tr("отменено").into()),
         };
         let result = if job.cancel.load(Ordering::Relaxed) {
@@ -860,10 +905,11 @@ impl folderfox_archive::Observer for Job {
     }
 }
 
-/// How an extraction job ended: the folders made so far and, on failure,
-/// the index of the archive that failed with its error.
+/// How an extraction job ended: the folders made so far, how many conflicting
+/// entries were skipped, and on failure the index of the archive that failed.
 pub struct ExtractOutcome {
     pub made: Vec<PathBuf>,
+    pub skipped: usize,
     pub failed: Option<(usize, String)>,
 }
 
@@ -883,7 +929,7 @@ pub(super) fn start_extract_job(
     JOBS.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
     std::thread::spawn(move || {
         let _guard = FinishGuard(job.clone());
-        let mut outcome = ExtractOutcome { made: Vec::new(), failed: None };
+        let mut outcome = ExtractOutcome { made: Vec::new(), skipped: 0, failed: None };
         let disks = involved_disks(&archives, &dest);
         let Some(_slot) = disk_scheduler().acquire(disks, &job) else {
             outcome.failed = Some((0, folderfox_archive::CANCELLED.into()));
@@ -900,16 +946,23 @@ pub(super) fn start_extract_job(
         }
         job.total_bytes.store(bytes, Ordering::Relaxed);
         job.total_files.store(files, Ordering::Relaxed);
+        let skipped = std::sync::atomic::AtomicUsize::new(0);
+        let job_for_conflict = job.clone();
         let on_conflict = |name: &str, _target: &Path| -> crate::fs::archive::ExtractConflict {
             use crate::fs::archive::ExtractConflict;
-            match job.decide(name) {
+            match job_for_conflict.decide(name) {
                 // Cancelling while asking (or after "Skip for all") ends the job as cancelled.
-                Conflict::Skip if job.cancel.load(Ordering::Relaxed) => ExtractConflict::Cancel,
-                Conflict::Skip => ExtractConflict::Skip,
+                Conflict::Skip if job_for_conflict.cancel.load(Ordering::Relaxed) => ExtractConflict::Cancel,
+                Conflict::Skip => {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    job_for_conflict.record_skipped(name.to_string());
+                    ExtractConflict::Skip
+                }
                 Conflict::Replace => ExtractConflict::Replace,
                 Conflict::Rename => ExtractConflict::Rename,
             }
         };
+        let warnings_before = job.warnings.lock().unwrap_or_else(|e| e.into_inner()).len();
         for (i, arc) in archives.iter().enumerate() {
             let subfolder = subfolder || (tidy && crate::fs::archive::many_tops(arc));
             match crate::fs::archive::extract_all_interactive(
@@ -920,7 +973,10 @@ pub(super) fn start_extract_job(
                 &*job,
                 Some(&on_conflict),
             ) {
-                Ok(got) => outcome.made.push(got),
+                Ok(got) => {
+                    job.record_result(got.clone());
+                    outcome.made.push(got);
+                }
                 Err(e) => {
                     let e = if folderfox_archive::is_cancelled(&e) {
                         e
@@ -938,6 +994,14 @@ pub(super) fn start_extract_job(
                 }
             }
         }
+        let new_warnings: Vec<String> = {
+            let guard = job.warnings.lock().unwrap_or_else(|e| e.into_inner());
+            guard.iter().skip(warnings_before).cloned().collect()
+        };
+        for w in &new_warnings {
+            job.record_skipped(w.clone());
+        }
+        outcome.skipped = skipped.load(Ordering::Relaxed).saturating_add(new_warnings.len());
         let _ = done.send(outcome);
     });
 }
@@ -963,6 +1027,9 @@ pub(super) fn start_pack_job(
             Some(_slot) => crate::fs::archive::create_with(&arc, &sources, &how, &*job),
             None => Err(folderfox_archive::CANCELLED.into()),
         };
+        if let Ok(ref created) = result {
+            job.record_result(created.clone());
+        }
         if let Err(e) = &result
             && !folderfox_archive::is_cancelled(e)
         {
@@ -1152,6 +1219,11 @@ pub(super) fn run_job(job: &Job, sources: &[PathBuf], dest: &Path) -> Result<(),
     let result = run_job_undo_into(job, sources, dest, &mut done);
     // Invalidate older undo entries whose destinations were replaced by this job.
     crate::history::invalidate_replaced(&done.replaced_targets);
+    // Record the first concrete destination path produced by this transfer
+    // (including any conflict-renamed name) for the finished operation card.
+    if let Some(first_dst) = done.first_result() {
+        job.record_result(first_dst);
+    }
     // A job that stopped halfway still leaves what it did undoable.
     let entry = match result {
         Ok(entry) => entry,
@@ -1192,6 +1264,7 @@ fn record_transfer(window_id: u64, entry: crate::history::UndoEntry) {
 
 impl Job {
     fn skip(&self, what: PathBuf) {
+        self.record_skipped(crate::fs::display_name(&what));
         self.skipped.lock().unwrap_or_else(|e| e.into_inner()).push(what);
     }
 }
@@ -1212,6 +1285,13 @@ pub(super) struct Done {
     copy_by_dst: HashMap<String, usize>,
     pub(super) copied_dirs: Vec<PathBuf>,
     moved_dirs: Vec<PathBuf>,
+    /// First concrete destination path created or overwritten by this job;
+    /// preserved across undo extraction (which drains `moves`/`copied_files`).
+    first_output: Option<PathBuf>,
+    /// First directory destination ensured/created by this job; preserved
+    /// across undo extraction (which drains `copied_dirs`/`moved_dirs`) so
+    /// copying or moving an empty directory still records its exact path.
+    first_created_dir: Option<PathBuf>,
     replacements: usize,
     replaced_parents: std::collections::HashSet<PathBuf>,
     replaced_targets: Vec<PathBuf>,
@@ -1225,7 +1305,14 @@ fn with_replacements(entry: Option<crate::history::UndoEntry>, replacements: usi
 }
 
 impl Done {
+    fn note_output(&mut self, path: &Path) {
+        if self.first_output.is_none() {
+            self.first_output = Some(path.to_path_buf());
+        }
+    }
+
     fn record_move(&mut self, from: PathBuf, to: PathBuf) {
+        self.note_output(&to);
         let key = crate::util::path_key(&to);
         let idx = self.moves.len();
         self.moves.push(Some((from, to)));
@@ -1233,6 +1320,7 @@ impl Done {
     }
 
     fn record_copy(&mut self, cf: crate::history::CopiedFile) {
+        self.note_output(&cf.path);
         let key = crate::util::path_key(&cf.path);
         let idx = self.copied_files.len();
         self.copied_files.push(Some(cf));
@@ -1251,6 +1339,7 @@ impl Done {
     /// ownership of `to` within this same job so Undo never moves the new
     /// contents back to an earlier item's source.
     fn replaced(&mut self, from: &Path, to: &Path) {
+        self.note_output(to);
         self.replacements += 1;
         self.replaced_targets.push(to.to_owned());
         self.mark_parent_replaced(from);
@@ -1267,6 +1356,17 @@ impl Done {
 
     fn live_moves(&self) -> impl Iterator<Item = &(PathBuf, PathBuf)> {
         self.moves.iter().flatten()
+    }
+
+    fn first_result(&self) -> Option<PathBuf> {
+        self.first_output
+            .clone()
+            .or_else(|| self.moves.iter().flatten().map(|(_, to)| to.clone()).next())
+            .or_else(|| self.copied_files.iter().flatten().map(|cf| cf.path.clone()).next())
+            .or_else(|| self.replaced_targets.first().cloned())
+            .or_else(|| self.first_created_dir.clone())
+            .or_else(|| self.copied_dirs.first().cloned())
+            .or_else(|| self.moved_dirs.first().cloned())
     }
 
     pub(super) fn entries(self) -> Vec<crate::history::UndoEntry> {
@@ -1456,7 +1556,10 @@ fn run_planned_job(
                 }
             } else if job.op == FileOp::Move && std::fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir()) {
                 match job.decide_between(src, &target) {
-                    Conflict::Skip => continue,
+                    Conflict::Skip => {
+                        job.record_skipped(crate::fs::display_name(src));
+                        continue;
+                    }
                     Conflict::Rename => {
                         target = imp::unique_name(&target);
                         let cnt = target_counts.entry(crate::util::path_key(&target)).or_insert(0);
@@ -1518,7 +1621,12 @@ fn run_planned_job(
             return Err(tr("отменено").into());
         }
         let target_vec = if job.op == FileOp::Copy { &mut done.copied_dirs } else { &mut done.moved_dirs };
+        let before = target_vec.len();
         ensure_dir_no_symlink(dest, d, target_vec).map_err(|e| format!("{}: {e}", d.display()))?;
+        let created = target_vec.get(before).cloned();
+        if done.first_created_dir.is_none() {
+            done.first_created_dir = created.or_else(|| Some(d.clone()));
+        }
     }
     #[allow(unused_mut)]
     for (from, mut to) in links {
@@ -1542,6 +1650,7 @@ fn run_planned_job(
                 {
                     match job.decide_between(&from, &to) {
                         Conflict::Skip => {
+                            job.record_skipped(crate::fs::display_name(&from));
                             skipped_link = true;
                             break;
                         }
@@ -1785,6 +1894,7 @@ fn run_planned_job(
             {
                 match job.decide_between(&from, &to) {
                     Conflict::Skip => {
+                        job.record_skipped(crate::fs::display_name(&from));
                         job.done_files.fetch_add(1, Ordering::Relaxed);
                         // Not to be written: the bar measures what is.
                         let _ = job.total_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| Some(t.saturating_sub(size)));
@@ -3212,6 +3322,25 @@ mod linux_copy_fast_tests {
         assert_eq!(std::fs::read(&dst).unwrap(), b"fallback bytes");
         assert_eq!(receipt.bytes_copied, 14);
         assert_eq!(job.done_bytes.load(Ordering::Relaxed), 14);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_empty_dir_records_exact_result_path() {
+        let dir = scratch("empty-dir-result");
+        let src_parent = dir.join("src");
+        let dst_parent = dir.join("dst");
+        let empty = src_parent.join("empty_folder");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&dst_parent).unwrap();
+
+        let job = new_job(FileOp::Copy, std::slice::from_ref(&empty), dst_parent.clone());
+        let res = run_job(&job, std::slice::from_ref(&empty), &dst_parent);
+        assert!(res.is_ok(), "{res:?}");
+        let expected = dst_parent.join("empty_folder");
+        assert!(expected.is_dir());
+        let recorded = job.result_path.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(recorded, Some(expected));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,13 +11,6 @@ impl Render for Preview {
         for image in self.retired.drain(..) {
             cx.drop_image(image, None);
         }
-        if let Content::HandlerPending(path) = &self.content {
-            let path = path.clone();
-            self.start_handler(path, window, cx);
-        }
-        if matches!(self.content, Content::Stream(_)) {
-            self.ensure_stream_input(window, cx);
-        }
         if std::mem::take(&mut self.clear_find_input)
             && let Some(input) = self.find_input.clone()
         {
@@ -44,6 +37,9 @@ impl Render for Preview {
         let note = |text: &str| div().text_xs().text_color(muted).child(text.to_string());
         let mut fills = false;
         let multi_summary = (!quick).then_some(self.multi_sel).flatten().filter(|(count, _)| *count > 1);
+        // Photos in the side inspector skip the duplicate filename header and
+        // keep metadata in the compact block below so the image gets maximum height.
+        let photo_inspector = !quick && multi_summary.is_none() && matches!(&self.content, Content::Picture(_));
         let body: AnyElement = if let Some((count, bytes)) = multi_summary {
             let active_name = self.entry.as_ref().map(|e| fs::archive::single_line_name(&e.name));
             v_flex()
@@ -795,6 +791,9 @@ impl Render for Preview {
                 .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size_3())
                 .on_click(cx.listener(move |_, _, _, cx| crate::settings::set_preview_settings(next.clone(), cx)))
         };
+        let searchable = self.find_supported() && multi_summary.is_none();
+        let hex_toggle = !quick && multi_summary.is_none() && self.hex_path.is_some();
+        let multi_card_shown = multi_summary.is_some();
         let info = (!self.info.is_empty()).then(|| {
             let open = settings.props;
             let next = PreviewSettings { props: !open, ..settings.clone() };
@@ -833,14 +832,31 @@ impl Render for Preview {
             };
             v_flex()
                 .gap_0p5()
-                .pt_2()
-                .border_t_1()
-                .border_color(border)
+                .when(!photo_inspector, |d| d.pt_2().border_t_1().border_color(border))
                 .child(
                     h_flex()
                         .gap_1()
                         .child(fold("fold-details", open, next, cx))
-                        .child(div().min_w_0().truncate().text_sm().text_color(fg).child(fs::archive::single_line_name(&e.name))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(fg)
+                                .child(fs::archive::single_line_name(&e.name)),
+                        )
+                        .when(photo_inspector && hex_toggle, |d| {
+                            d.child(
+                                Button::new("preview-hex-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(gpui_kit::assets::IconName::Binary)
+                                    .selected(self.hex_mode)
+                                    .named_tooltip(tr("Шестнадцатеричный просмотр (Hex)"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_hex(cx))),
+                            )
+                        }),
                 )
                 .when(open, |d| {
                     d.child(line(tr("Тип"), e.type_label()))
@@ -869,10 +885,7 @@ impl Render for Preview {
                 }))
                 .into_any_element()
         });
-        let searchable = self.find_supported() && multi_summary.is_none();
-        let hex_toggle = !quick && multi_summary.is_none() && self.hex_path.is_some();
-        let multi_card_shown = multi_summary.is_some();
-        let header_title = (!quick && back.is_none() && !multi_card_shown).then(|| {
+        let header_title = (!quick && back.is_none() && !multi_card_shown && !photo_inspector).then(|| {
             let active_name = self.entry.as_ref().map(|e| fs::archive::single_line_name(&e.name));
             if let Some((count, bytes)) = self.multi_sel {
                 let text = match active_name {
@@ -901,8 +914,9 @@ impl Render for Preview {
             }
         }).flatten();
         let header: Option<AnyElement> = if back.is_some()
-            || hex_toggle
-            || (!quick && (searchable || (self.multi_sel.is_some() && !multi_card_shown)))
+            || (!photo_inspector
+                && (hex_toggle
+                    || (!quick && (searchable || (self.multi_sel.is_some() && !multi_card_shown)))))
         {
             Some(
                 h_flex()
@@ -929,7 +943,7 @@ impl Render for Preview {
                                 })),
                         )
                     })
-                    .when(hex_toggle, |d| {
+                    .when(hex_toggle && !photo_inspector, |d| {
                         d.child(
                             Button::new("preview-hex-toggle")
                                 .ghost()

@@ -89,7 +89,7 @@ enum Content {
     Torrent(viewers::torrent::TorrentInfo),
     /// Raw bytes of a local file as a hex + ASCII dump.
     Hex { text: SharedString, total: u64, truncated: bool },
-    /// Explorer's preview handler, started at the next render (it needs the window).
+    /// Explorer's preview handler, started once a window is available.
     HandlerPending(PathBuf),
     Handler(Rc<crate::prevhandler::Host>),
     /// A message instead of content (e.g. a model that failed to load).
@@ -653,6 +653,9 @@ pub struct Preview {
     /// Magnifier state of the picture shown, and the box it was last drawn in.
     loupe: Loupe,
     loupe_box: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Carry the current picture's zoom/pan across the next item (DirectLook lock).
+    preserve_view: bool,
+    preserved_loupe: Option<Loupe>,
     /// Sharper source of the picture shown, the sharp part drawn over it,
     /// the part asked for and its render.
     sharp: Option<Sharp>,
@@ -979,6 +982,8 @@ impl Preview {
             render_scope: crate::preview_client::next_render_scope(),
             loupe: Loupe::default(),
             loupe_box: Default::default(),
+            preserve_view: false,
+            preserved_loupe: None,
             sharp: None,
             back: None,
             loaded_with: PreviewSettings::get(cx),
@@ -1069,6 +1074,8 @@ impl Preview {
         self.find_active = 0;
         self.pending_scroll = None;
         self.pending_stream_scroll = None;
+        self.preserve_view = false;
+        self.preserved_loupe = None;
         self.copy_flash = None;
         self.set_content(Content::Empty);
         for image in self.retired.drain(..) {
@@ -1080,7 +1087,32 @@ impl Preview {
     fn set_content(&mut self, content: Content) {
         self.generation += 1;
         crate::preview_client::set_render_generation(self.render_scope, self.generation);
-        self.loupe = Loupe::default();
+        let new_is_picture = matches!(content, Content::Picture(_));
+        let new_is_loading = matches!(content, Content::Loading);
+        if !self.preserve_view {
+            self.preserved_loupe = None;
+        } else if matches!(self.content, Content::Picture(_)) {
+            let mut kept = self.loupe;
+            kept.drag = None;
+            self.preserved_loupe = Some(kept);
+        }
+        if self.preserve_view && new_is_picture {
+            self.loupe = self
+                .preserved_loupe
+                .take()
+                .map(|mut l| {
+                    l.drag = None;
+                    l
+                })
+                .unwrap_or_default();
+        } else if self.preserve_view && new_is_loading && let Some(saved) = self.preserved_loupe {
+            self.loupe = saved;
+        } else {
+            self.loupe = Loupe::default();
+            if !new_is_loading {
+                self.preserved_loupe = None;
+            }
+        }
         self.sharp = None;
         self.drop_detail();
         self.clear_selection();
@@ -1144,7 +1176,11 @@ impl Preview {
         }
         let size = base.size(0);
         let (iw, ih) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
-        let (left, top, w, h) = placement((iw, ih), bx, &self.loupe, true);
+        let mut clamped = self.loupe;
+        if clamped.zoomed() {
+            clamped.off = clamp_loupe_off(clamped.off, (iw, ih), bx, clamped.scale, true);
+        }
+        let (left, top, w, h) = placement((iw, ih), bx, &clamped, true);
         let sf = window.scale_factor();
         let more = match &src {
             Sharp::Raster(full) => full.width() as f32 > iw + 0.5,
@@ -1451,6 +1487,21 @@ impl Preview {
         let Some((path, entry, inner)) = self.back.take() else { return };
         self.show_item(Some((path.clone(), entry)), cx);
         self.pending_inner = Some((path, inner));
+    }
+
+    /// Whether the next picture shown keeps the current zoom and pan
+    /// (DirectLook's locked view toggle).
+    pub fn set_preserve_view_state(&mut self, preserve: bool) {
+        self.preserve_view = preserve;
+        if !preserve {
+            self.preserved_loupe = None;
+        }
+    }
+
+    /// Shows `item` while preserving the current picture's zoom/pan state.
+    pub fn show_preserving_zoom(&mut self, item: Option<(PathBuf, Entry)>, cx: &mut Context<Self>) {
+        self.set_preserve_view_state(true);
+        self.show(item, cx);
     }
 
     /// Shows `item` (the active pane's cursor entry), loading in the background.
@@ -1775,7 +1826,14 @@ impl Preview {
                     self._task = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_millis(150)).await;
                         let _ = this.update(cx, |this, cx| {
+                            let pending = path.clone();
                             this.set_content(Content::HandlerPending(path));
+                            Self::schedule_in_window(cx, move |this, window, cx| {
+                                if matches!(&this.content, Content::HandlerPending(current) if current == &pending) {
+                                    this.start_handler(pending, window, cx);
+                                    cx.notify();
+                                }
+                            });
                             cx.notify();
                         });
                     }));
@@ -2177,6 +2235,31 @@ impl Preview {
             _search_cancel: None,
             _poll: poll,
         }));
+        Self::schedule_in_window(cx, |this, window, cx| this.ensure_stream_input(window, cx));
+    }
+
+    /// Runs `f` with this entity's own window once it has one (possibly after
+    /// the first render), keeping window-bound setup out of `render`.
+    fn schedule_in_window(
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let task = cx.spawn(async move |this, cx| {
+            let mut f = Some(f);
+            loop {
+                if this.update(cx, |_, _| {}).is_err() {
+                    return;
+                }
+                if this.update_in(cx, |_, _, _| {}).is_ok() {
+                    if let Some(f) = f.take() {
+                        let _ = this.update_in(cx, |this, window, cx| f(this, window, cx));
+                    }
+                    return;
+                }
+                cx.background_executor().timer(Duration::from_millis(16)).await;
+            }
+        });
+        task.detach();
     }
 
     /// Ensures `StreamView` has its lazy search/jump `InputState` once a `Window` is available.
@@ -2194,6 +2277,7 @@ impl Preview {
         });
         view.search_input = Some(input);
         view.search_sub = Some(sub);
+        cx.notify();
     }
 
     fn stream_submit_query(&mut self, query: &str, backwards: bool, cx: &mut Context<Self>) {
@@ -3237,9 +3321,18 @@ impl Preview {
         let (iw, ih) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
         let bounds = self.loupe_box.get();
         let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let l = self.loupe;
         let allow_grow = self.loupe_source().is_some();
+        let mut l = self.loupe;
+        if l.zoomed() && bw > 0. && bh > 0. {
+            l.off = clamp_loupe_off(l.off, (iw, ih), (bw, bh), l.scale, allow_grow);
+        }
         let cell = self.loupe_box.clone();
+        let photo_inspector = !self.quick && matches!(self.content, Content::Picture(_));
+        let hint = if l.zoomed() {
+            trf("Увеличение ×{} · двойной клик — вписать", &[&fs::decimal(f64::from(l.scale), 1)])
+        } else {
+            tr("Колесо — лупа · двойной клик — 1:1").to_string()
+        };
         let frame = div()
             .id("loupe")
             .relative()
@@ -3248,6 +3341,7 @@ impl Preview {
             .min_h(crate::ui::s(120.))
             .overflow_hidden()
             .when(l.zoomed(), |d| d.cursor_grab())
+            .when(photo_inspector, |d| d.group("preview-photo-hover"))
             .child(
                 canvas(
                     move |b, window, _| {
@@ -3297,6 +3391,28 @@ impl Preview {
                     .child(checkerboard((iw, ih), l, allow_grow, cx))
                     .child(picture)
                     .children(sharp)
+                    .when(photo_inspector, |d| {
+                        d.child(
+                            h_flex()
+                                .absolute()
+                                .right(crate::ui::s(8.))
+                                .bottom(crate::ui::s(8.))
+                                .gap_1()
+                                .items_center()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .bg(cx.theme().secondary.opacity(0.82))
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .text_xs()
+                                .text_color(muted)
+                                .opacity(0.)
+                                .group_hover("preview-photo-hover", |s| s.opacity(1.))
+                                .child(Icon::new(IconName::Search).size_3())
+                                .child(hint.clone()),
+                        )
+                    })
                     .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
                         let dy = -f32::from(ev.delta.pixel_delta(px(20.)).y);
                         let b = this.loupe_box.get();
@@ -3333,6 +3449,7 @@ impl Preview {
                                     this.zoom_loupe(target, c, (iw, ih), (bw, bh));
                                 }
                             } else if this.loupe.zoomed() {
+                                this.loupe.off = clamp_loupe_off(this.loupe.off, (iw, ih), (bw, bh), this.loupe.scale, allow_grow);
                                 this.loupe.drag = Some((ev.position, this.loupe.off));
                             }
                             cx.notify();
@@ -3361,12 +3478,8 @@ impl Preview {
                         cx.notify();
                     })),
             )
-            .when(hints, |d| {
-                d.child(div().text_xs().text_color(muted).child(if l.zoomed() {
-                    trf("Увеличение ×{} · двойной клик — вписать", &[&fs::decimal(f64::from(l.scale), 1)])
-                } else {
-                    tr("Колесо — лупа · двойной клик — 1:1").to_string()
-                }))
+            .when(hints && !photo_inspector, |d| {
+                d.child(div().text_xs().text_color(muted).child(hint.clone()))
             })
             .into_any_element()
     }
@@ -4685,6 +4798,43 @@ mod tests {
         assert!(!is_safe_web_url(""));
         assert!(!is_safe_web_url("привет"));
         assert!(!is_safe_web_url("приветhttps://example.com"));
+    }
+
+    #[gpui_kit::test]
+    fn locked_view_preserves_zoom_and_pan_across_pictures(cx: &mut gpui_kit::TestAppContext) {
+        crate::test_support::init_app(cx);
+        let image = to_image((2, 2, vec![255; 16])).expect("valid 2x2 image");
+        let preview = cx.new(|cx| Preview::new(cx));
+        preview.update(cx, |p, _cx| {
+            p.set_content(Content::Picture(image.clone()));
+            p.loupe = Loupe {
+                scale: 2.5,
+                off: (12., -7.),
+                drag: Some((point(px(1.), px(1.)), (0., 0.))),
+            };
+            p.set_preserve_view_state(true);
+            p.set_content(Content::Loading);
+            assert_eq!(p.loupe.scale, 2.5);
+            assert_eq!(p.loupe.off, (12., -7.));
+            assert!(p.loupe.drag.is_none());
+            p.set_content(Content::Picture(image.clone()));
+            assert_eq!(p.loupe.scale, 2.5);
+            assert_eq!(p.loupe.off, (12., -7.));
+            assert!(p.loupe.drag.is_none());
+
+            // Direct picture-to-picture replacement keeps the locked view too.
+            p.loupe = Loupe { scale: 3.25, off: (-4., 9.), drag: None };
+            p.set_content(Content::Picture(image.clone()));
+            assert_eq!(p.loupe.scale, 3.25);
+            assert_eq!(p.loupe.off, (-4., 9.));
+
+            // Turning the lock off returns to the default unzoomed, centered picture.
+            p.set_preserve_view_state(false);
+            p.set_content(Content::Loading);
+            p.set_content(Content::Picture(image.clone()));
+            assert_eq!(p.loupe.scale, Loupe::default().scale);
+            assert_eq!(p.loupe.off, (0., 0.));
+        });
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use super::*;
 use crate::pane::{Group, ViewMode};
 use crate::settings::{General, set_general};
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::switch::Switch;
 
@@ -34,6 +34,485 @@ fn view_icon(mode: ViewMode) -> Lucide {
     }
 }
 
+// Width-budget constants in design pixels (before the UI scale).
+const BAR_PADDING_PX: f32 = 16.;
+const BAR_GAP_PX: f32 = 4.;
+const ICON_BUTTON_PX: f32 = 28.;
+const SEPARATOR_PX: f32 = 9.;
+const LABEL_FONT_PX: f32 = 12.;
+const LABEL_PADDING_PX: f32 = 16.;
+const LABEL_ICON_PX: f32 = 16.;
+const LABEL_INNER_GAP_PX: f32 = 4.;
+const LABEL_CARET_PX: f32 = 12.;
+
+fn char_width_em(c: char) -> f32 {
+    if c.is_whitespace() {
+        0.30
+    } else if (c as u32) >= 0x2E80 {
+        1.0
+    } else if c.is_ascii_lowercase() || c.is_ascii_digit() {
+        0.52
+    } else if c.is_ascii_uppercase() {
+        0.62
+    } else if c.is_ascii() {
+        0.34
+    } else {
+        // Cyrillic and other alphabets are wider than average ASCII.
+        0.60
+    }
+}
+
+/// Rough width of a label at the small button font size, designed to be
+/// pure and deterministic so layout decisions can be tested without a window.
+pub(super) fn estimated_text_width(label: &str) -> f32 {
+    label.chars().map(char_width_em).sum::<f32>().max(1.) * LABEL_FONT_PX
+}
+
+/// Estimated button width: icon-only when `label` is `None`, otherwise icon,
+/// padding, actual label length and optional dropdown caret.
+pub(super) fn estimated_item_width(label: Option<&str>, caret: bool) -> f32 {
+    match label {
+        None => ICON_BUTTON_PX,
+        Some(text) => (LABEL_PADDING_PX
+            + LABEL_ICON_PX
+            + LABEL_INNER_GAP_PX
+            + estimated_text_width(text)
+            + if caret { LABEL_CARET_PX } else { 0. })
+        .max(ICON_BUTTON_PX),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommandBarMode {
+    /// Labels on primary and secondary actions.
+    Full,
+    /// Labels on primary actions, secondary actions icon-only.
+    PrimaryLabels,
+    /// All actions icon-only.
+    Icons,
+    /// Primary actions icon-only, secondary actions moved to the `…` menu.
+    Compact,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CommandBarItem {
+    pub label: &'static str,
+    pub primary: bool,
+    pub caret: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CommandBarGroup {
+    pub separator_after: bool,
+    pub items: Vec<CommandBarItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CommandBarGroupPlan {
+    pub show: bool,
+    /// Aligned with the group's items: show the label next to the icon.
+    pub labels: Vec<bool>,
+    /// Aligned with the group's items: moved into the overflow menu.
+    pub hidden: Vec<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CommandBarPlan {
+    pub mode: CommandBarMode,
+    pub groups: Vec<CommandBarGroupPlan>,
+    pub width: f32,
+}
+
+fn plan_group(group: &CommandBarGroup, mode: CommandBarMode) -> CommandBarGroupPlan {
+    let mut labels = Vec::with_capacity(group.items.len());
+    let mut hidden = Vec::with_capacity(group.items.len());
+    let mut show = false;
+    for item in &group.items {
+        let (label, hide) = match mode {
+            CommandBarMode::Full => (true, false),
+            CommandBarMode::PrimaryLabels => (item.primary, false),
+            CommandBarMode::Icons => (false, false),
+            CommandBarMode::Compact => (false, !item.primary),
+        };
+        labels.push(label);
+        hidden.push(hide);
+        show |= !hide;
+    }
+    CommandBarGroupPlan { show, labels, hidden }
+}
+
+fn measure_commandbar(
+    groups: &[CommandBarGroup],
+    mode: CommandBarMode,
+    toolbar_px: f32,
+    has_more: bool,
+) -> CommandBarPlan {
+    let plans: Vec<CommandBarGroupPlan> = groups.iter().map(|group| plan_group(group, mode)).collect();
+    let mut width = BAR_PADDING_PX;
+    let mut children = 0usize;
+    for (group, plan) in groups.iter().zip(plans.iter()) {
+        if !plan.show {
+            continue;
+        }
+        for (item, (&label, &hidden)) in group.items.iter().zip(plan.labels.iter().zip(plan.hidden.iter())) {
+            if hidden {
+                continue;
+            }
+            width += estimated_item_width(label.then_some(item.label), label && item.caret);
+            children += 1;
+        }
+    }
+    let overflow_button = mode == CommandBarMode::Compact && !has_more;
+    let tail = has_more || overflow_button;
+    for (gi, (group, plan)) in groups.iter().zip(plans.iter()).enumerate() {
+        if !plan.show || !group.separator_after {
+            continue;
+        }
+        let has_later = plans.iter().skip(gi + 1).any(|plan| plan.show);
+        if has_later || tail {
+            width += SEPARATOR_PX;
+            children += 1;
+        }
+    }
+    if has_more || overflow_button {
+        width += ICON_BUTTON_PX;
+        children += 1;
+    }
+    // The flexible spacer and the configurable toolbar on the right.
+    children += 2;
+    if children > 1 {
+        width += BAR_GAP_PX * (children - 1) as f32;
+    }
+    width += toolbar_px.max(0.);
+    CommandBarPlan { mode, groups: plans, width }
+}
+
+/// Picks the richest progressive layout that fits `avail_px` (design pixels):
+/// full labels, primary labels only, icons only, then compact overflow.
+pub(super) fn compute_commandbar_layout(
+    avail_px: f32,
+    groups: &[CommandBarGroup],
+    toolbar_px: f32,
+    has_more: bool,
+) -> CommandBarPlan {
+    let avail = if avail_px.is_finite() { avail_px.max(0.) } else { 0. };
+    for mode in [CommandBarMode::Full, CommandBarMode::PrimaryLabels, CommandBarMode::Icons] {
+        let plan = measure_commandbar(groups, mode, toolbar_px, has_more);
+        if plan.width <= avail {
+            return plan;
+        }
+    }
+    measure_commandbar(groups, CommandBarMode::Compact, toolbar_px, has_more)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarAction {
+    New,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Share,
+    Delete,
+    Sort,
+    View,
+    Restore,
+    RestoreAll,
+    DeletePermanent,
+    EmptyTrash,
+}
+
+struct BarItemSpec {
+    action: BarAction,
+    label: &'static str,
+    primary: bool,
+    caret: bool,
+}
+
+struct BarGroupSpec {
+    separator_after: bool,
+    items: Vec<BarItemSpec>,
+}
+
+fn commandbar_groups(trash: bool) -> Vec<BarGroupSpec> {
+    let mut groups = if trash {
+        vec![
+            BarGroupSpec {
+                separator_after: true,
+                items: vec![
+                    BarItemSpec {
+                        action: BarAction::Restore,
+                        label: tr("Восстановить"),
+                        primary: true,
+                        caret: false,
+                    },
+                    BarItemSpec {
+                        action: BarAction::RestoreAll,
+                        label: tr("Восстановить всё"),
+                        primary: false,
+                        caret: false,
+                    },
+                ],
+            },
+            BarGroupSpec {
+                separator_after: true,
+                items: vec![
+                    BarItemSpec {
+                        action: BarAction::DeletePermanent,
+                        label: tr("Удалить навсегда"),
+                        primary: true,
+                        caret: false,
+                    },
+                    BarItemSpec {
+                        action: BarAction::EmptyTrash,
+                        label: tr("Очистить корзину"),
+                        primary: false,
+                        caret: false,
+                    },
+                ],
+            },
+        ]
+    } else {
+        vec![
+            BarGroupSpec {
+                separator_after: true,
+                items: vec![BarItemSpec {
+                    action: BarAction::New,
+                    label: tr("Создать"),
+                    primary: true,
+                    caret: true,
+                }],
+            },
+            BarGroupSpec {
+                separator_after: true,
+                items: vec![
+                    BarItemSpec {
+                        action: BarAction::Cut,
+                        label: tr("Вырезать"),
+                        primary: true,
+                        caret: false,
+                    },
+                    BarItemSpec {
+                        action: BarAction::Copy,
+                        label: tr("Копировать"),
+                        primary: true,
+                        caret: false,
+                    },
+                    BarItemSpec {
+                        action: BarAction::Paste,
+                        label: tr("Вставить"),
+                        primary: true,
+                        caret: false,
+                    },
+                    BarItemSpec {
+                        action: BarAction::Rename,
+                        label: tr("Переименовать"),
+                        primary: false,
+                        caret: false,
+                    },
+                    BarItemSpec {
+                        action: BarAction::Share,
+                        label: tr("Поделиться"),
+                        primary: false,
+                        caret: true,
+                    },
+                    BarItemSpec {
+                        action: BarAction::Delete,
+                        label: tr("Удалить"),
+                        primary: true,
+                        caret: false,
+                    },
+                ],
+            },
+        ]
+    };
+    groups.push(BarGroupSpec {
+        separator_after: true,
+        items: vec![
+            BarItemSpec {
+                action: BarAction::Sort,
+                label: tr("Сортировка"),
+                primary: false,
+                caret: true,
+            },
+            BarItemSpec {
+                action: BarAction::View,
+                label: tr("Вид"),
+                primary: false,
+                caret: true,
+            },
+        ],
+    });
+    groups
+}
+
+fn sort_menu_items(
+    mut menu: PopupMenu,
+    pane: Entity<FilePane>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let ((col, desc), group, trash) = {
+        let p = pane.read(cx);
+        (p.shown_sort(), p.group(), p.in_trash())
+    };
+    for (c, name) in pane::COLUMNS.iter().enumerate() {
+        let p = pane.clone();
+        let name = match c {
+            pane::COL_MODIFIED if trash => tr("Удалён"),
+            pane::COL_TYPE if trash => tr("Откуда"),
+            _ => tr(name),
+        };
+        menu = menu.item(
+            PopupMenuItem::new(name)
+                .checked(c == col)
+                .on_click(move |_, _, cx| p.update(cx, |p, cx| p.sort_as(c, desc, cx))),
+        );
+    }
+    menu = menu.separator();
+    for (label, down) in [(tr("По возрастанию"), false), (tr("По убыванию"), true)] {
+        let p = pane.clone();
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .checked(desc == down)
+                .on_click(move |_, _, cx| p.update(cx, |p, cx| p.sort_as(col, down, cx))),
+        );
+    }
+    let pane = pane.clone();
+    let icon = Some(Lucide::Layers.into());
+    menu.separator().submenu_with_icon(icon, tr("Группы"), window, cx, move |mut sub, _, _| {
+        for g in Group::ALL {
+            let p = pane.clone();
+            sub = sub.item(PopupMenuItem::new(g.label()).checked(g == group).on_click(move |_, _, cx| {
+                p.update(cx, |p, cx| p.update_view(cx, |_, cur| *cur = g))
+            }));
+        }
+        sub
+    })
+}
+
+fn share_menu_items(
+    mut menu: PopupMenu,
+    pane: Entity<FilePane>,
+    localsend: bool,
+    shelf: bool,
+    focus: FocusHandle,
+    _cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    menu = menu.action_context(focus).min_w(crate::ui::s(240.));
+    if cfg!(windows) {
+        let p = pane.clone();
+        menu = menu.item(PopupMenuItem::new(tr("Окно «Поделиться» Windows")).icon(Lucide::Share2).on_click(
+            move |_, window, cx| {
+                let files = p.read(cx).selected_paths();
+                if let Err(e) = ops::share(&files) {
+                    window.push_notification(crate::i18n::say(&e), cx);
+                }
+            },
+        ));
+    }
+    if localsend {
+        menu = menu.menu_with_icon(tr("LocalSend (LAN)"), Lucide::Send, Box::new(OpenLocalSend));
+    }
+    menu = menu.menu_with_icon(tr("Копировать путь"), Lucide::Link, Box::new(pane::CopyPath));
+    if shelf {
+        menu = menu.menu_with_icon(tr("Добавить на полку"), Lucide::Layers, Box::new(pane::AddToShelf));
+    }
+    menu
+}
+
+fn view_menu_items(
+    mut menu: PopupMenu,
+    pane: Entity<FilePane>,
+    ws: WeakEntity<Workspace>,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let (mode, zoom) = {
+        let p = pane.read(cx);
+        (p.view_mode(), p.zoom())
+    };
+    let g = General::get(cx);
+    let (dual, previewing) = ws
+        .upgrade()
+        .map(|ws| {
+            let ws = ws.read(cx);
+            (ws.tabs[ws.active].right.is_some(), ws.preview.is_some())
+        })
+        .unwrap_or((false, false));
+    for m in [
+        ViewMode::Details,
+        ViewMode::List,
+        ViewMode::Cards,
+        ViewMode::Grid,
+        ViewMode::Columns,
+        ViewMode::Timeline,
+    ] {
+        let p = pane.clone();
+        menu = menu.item(
+            PopupMenuItem::new(m.label())
+                .icon(view_icon(m))
+                .checked(m == mode)
+                .on_click(move |_, _, cx| {
+                    p.update(cx, |p, cx| p.set_view_mode(m, cx));
+                }),
+        );
+    }
+    let p_reset = pane.clone();
+    menu = menu
+        .separator()
+        .item(
+            PopupMenuItem::new(trf("Размер значков: {} пикс.", &[&crate::pane::zoom_px(zoom)]))
+                .icon(Lucide::RotateCcw)
+                .on_click(move |_, _, cx| {
+                    p_reset.update(cx, |p, cx| p.set_zoom(crate::pane::DEFAULT_ZOOM, cx));
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(tr("Скрытые файлы"))
+                .checked(g.show_hidden)
+                .on_click(|_, _, cx| change_general(|g| g.show_hidden = !g.show_hidden, cx)),
+        )
+        .item(
+            PopupMenuItem::new(tr("Расширения имён файлов"))
+                .checked(g.show_extensions)
+                .on_click(|_, _, cx| change_general(|g| g.show_extensions = !g.show_extensions, cx)),
+        )
+        .item(
+            PopupMenuItem::new(tr("Размеры папок"))
+                .checked(g.folder_sizes)
+                .on_click(|_, _, cx| change_general(|g| g.folder_sizes = !g.folder_sizes, cx)),
+        )
+        .item(
+            PopupMenuItem::new(tr("Сетка для папок с фото и видео"))
+                .checked(g.adaptive_view)
+                .on_click(|_, _, cx| change_general(|g| g.adaptive_view = !g.adaptive_view, cx)),
+        )
+        .separator();
+    let ws_dual = ws.clone();
+    let ws_preview = ws.clone();
+    let ws_shelf = ws;
+    menu = menu
+        .item(PopupMenuItem::new(tr("Две панели")).checked(dual).on_click(move |_, window, cx| {
+            let _ = ws_dual.update(cx, |this, cx| this.on_toggle_dual(&ToggleDual, window, cx));
+        }))
+        .item(
+            PopupMenuItem::new(tr("Предпросмотр"))
+                .checked(previewing)
+                .on_click(move |_, window, cx| {
+                    let _ = ws_preview.update(cx, |this, cx| this.on_toggle_preview(&TogglePreview, window, cx));
+                }),
+        );
+    if g.ui.feat_shelf {
+        menu = menu.item(PopupMenuItem::new(tr("Полка")).icon(Lucide::Layers).on_click(
+            move |_, window, cx| {
+                let _ = ws_shelf.update(cx, |this, cx| this.on_open_shelf(&OpenShelf, window, cx));
+            },
+        ));
+    }
+    menu
+}
+
 pub(super) struct CommandBarView {
     ws: WeakEntity<Workspace>,
     _subs: Vec<Subscription>,
@@ -50,24 +529,33 @@ impl CommandBarView {
         Self { ws: weak, _subs: subs }
     }
 
-    /// An icon button that runs `f` on the active pane.
+    /// An icon button that runs `f` on the active pane, optionally with a label.
     fn pane_button(
         &self,
         ws_entity: &Entity<Workspace>,
         id: &'static str,
         icon: Lucide,
         tip: String,
+        label: &'static str,
+        show_label: bool,
         on: bool,
         f: PaneFn,
         cx: &App,
     ) -> Button {
         let pane = ws_entity.read(cx).pane().clone();
-        Button::new(id).ghost().small().icon(icon).named_tooltip(tip).disabled(!on).on_click(move |_, window, cx| {
-            pane.update(cx, |p, cx| {
-                p.focus(window, cx);
-                f(p, window, cx);
+        Button::new(id)
+            .ghost()
+            .small()
+            .icon(icon)
+            .when(show_label, |b| b.label(label))
+            .named_tooltip(tip)
+            .disabled(!on)
+            .on_click(move |_, window, cx| {
+                pane.update(cx, |p, cx| {
+                    p.focus(window, cx);
+                    f(p, window, cx);
+                })
             })
-        })
     }
 
     fn render_command_bar(
@@ -92,9 +580,22 @@ impl CommandBarView {
         let can_rename = crate::commands::availability("Rename", &cmd_ctx).is_enabled();
         let can_delete = crate::commands::availability("DeleteToTrash", &cmd_ctx).is_enabled();
         let any = cmd_ctx.selection_count > 0 && has_rows;
-        let toolbar_items = self.render_toolbar_items(ws_entity, can_mkdir, cx);
-        // Words next to the icons only where they fit.
-        let words = f32::from(window.viewport_size().width) / crate::ui::scale() >= 1000.;
+        let (toolbar_items, toolbar_px) = self.render_toolbar_items(ws_entity, can_mkdir, cx);
+        let groups = commandbar_groups(trash);
+        let planner_groups: Vec<CommandBarGroup> = groups
+            .iter()
+            .map(|group| CommandBarGroup {
+                separator_after: group.separator_after,
+                items: group
+                    .items
+                    .iter()
+                    .map(|item| CommandBarItem { label: item.label, primary: item.primary, caret: item.caret })
+                    .collect(),
+            })
+            .collect();
+        let avail_px = f32::from(window.viewport_size().width) / crate::ui::scale();
+        let has_more = true;
+        let plan = compute_commandbar_layout(avail_px, &planner_groups, toolbar_px, has_more);
         let sep = move || {
             div()
                 .w(px(1.))
@@ -111,6 +612,164 @@ impl CommandBarView {
             let key = keymap::shortcut(action, cx);
             if key.is_empty() { text.to_string() } else { format!("{text}  {key}") }
         };
+        let mut overflow_actions = Vec::new();
+        let mut actions: Vec<AnyElement> = Vec::new();
+        for (gi, group) in groups.iter().enumerate() {
+            let group_plan = &plan.groups[gi];
+            if !group_plan.show {
+                for (item, &hidden) in group.items.iter().zip(group_plan.hidden.iter()) {
+                    if hidden {
+                        overflow_actions.push(item.action);
+                    }
+                }
+                continue;
+            }
+            for (item, (&label, &hidden)) in group
+                .items
+                .iter()
+                .zip(group_plan.labels.iter().zip(group_plan.hidden.iter()))
+            {
+                if hidden {
+                    overflow_actions.push(item.action);
+                    continue;
+                }
+                let element = match item.action {
+                    BarAction::New => self
+                        .render_new_menu(ws_entity, can_mkdir, label, ui.feat_new_file, cx)
+                        .into_any_element(),
+                    BarAction::Cut => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-cut",
+                            Lucide::Scissors,
+                            tip(tr("Вырезать"), "CutFiles", cx),
+                            tr("Вырезать"),
+                            label,
+                            can_cut,
+                            |p, w, cx| p.on_cut(&pane::CutFiles, w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    BarAction::Copy => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-copy",
+                            Lucide::Copy,
+                            tip(tr("Копировать"), "CopyFiles", cx),
+                            tr("Копировать"),
+                            label,
+                            can_copy,
+                            |p, w, cx| p.on_copy(&pane::CopyFiles, w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    BarAction::Paste => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-paste",
+                            Lucide::ClipboardPaste,
+                            tip(tr("Вставить"), "PasteFiles", cx),
+                            tr("Вставить"),
+                            label,
+                            can_paste,
+                            |p, w, cx| p.on_paste(&pane::PasteFiles, w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    BarAction::Rename => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-rename",
+                            Lucide::Pencil,
+                            tip(tr("Переименовать"), "Rename", cx),
+                            tr("Переименовать"),
+                            label,
+                            can_rename,
+                            |p, w, cx| p.on_rename(&pane::Rename, w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    BarAction::Share => self
+                        .render_share_menu(ws_entity, any, &ui, label, cx)
+                        .into_any_element(),
+                    BarAction::Delete => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-delete",
+                            Lucide::Trash,
+                            tip(tr("Удалить"), "DeleteToTrash", cx),
+                            tr("Удалить"),
+                            label,
+                            can_delete,
+                            |p, w, cx| p.on_delete(&pane::DeleteToTrash, w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    BarAction::Sort => self
+                        .render_sort_menu(ws_entity, has_rows, label, cx)
+                        .into_any_element(),
+                    BarAction::View => self.render_view_popover(ws_entity, label, cx).into_any_element(),
+                    BarAction::Restore => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-restore",
+                            Lucide::Undo2,
+                            tr("Восстановить").to_string(),
+                            tr("Восстановить"),
+                            label,
+                            any,
+                            |p, w, cx| p.trash_restore(false, w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    BarAction::RestoreAll => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-restore-all",
+                            Lucide::RotateCcw,
+                            tr("Восстановить всё").to_string(),
+                            tr("Восстановить всё"),
+                            label,
+                            !empty,
+                            |p, w, cx| p.trash_restore(true, w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    BarAction::DeletePermanent => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-delete",
+                            Lucide::Trash,
+                            tr("Удалить навсегда").to_string(),
+                            tr("Удалить навсегда"),
+                            label,
+                            any,
+                            |p, w, cx| p.on_delete_permanently(&pane::DeletePermanently, w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                    BarAction::EmptyTrash => self
+                        .pane_button(
+                            ws_entity,
+                            "cb-empty",
+                            Lucide::PackageOpen,
+                            tr("Очистить корзину").to_string(),
+                            tr("Очистить корзину"),
+                            label,
+                            !empty,
+                            |p, w, cx| p.trash_empty(w, cx),
+                            cx,
+                        )
+                        .into_any_element(),
+                };
+                actions.push(element);
+            }
+            let tail_overflow = !has_more && plan.mode == CommandBarMode::Compact;
+            let has_later = plan.groups.iter().skip(gi + 1).any(|group| group.show);
+            if group.separator_after && (has_later || has_more || tail_overflow) {
+                actions.push(sep().into_any_element());
+            }
+        }
         let bar = h_flex()
             .id("command-bar")
             .debug_selector(|| "command-bar".into())
@@ -120,69 +779,27 @@ impl CommandBarView {
             .px_2()
             .gap_1()
             .items_center()
+            .overflow_hidden()
             .border_b_1()
-            .border_color(border.opacity(0.6));
-        let bar = if trash {
-            let button = |id: &'static str, icon: Lucide, text: &'static str, on: bool, f: PaneFn| {
-                self.pane_button(ws_entity, id, icon, text.into(), on, f, cx).when(words, |b| b.label(text))
-            };
-            bar.child(button("cb-restore", Lucide::Undo2, tr("Восстановить"), any, |p, w, cx| p.trash_restore(false, w, cx)))
-                .child(button("cb-restore-all", Lucide::RotateCcw, tr("Восстановить всё"), !empty, |p, w, cx| {
-                    p.trash_restore(true, w, cx)
-                }))
-                .child(sep())
-                .child(button("cb-delete", Lucide::Trash, tr("Удалить навсегда"), any, |p, w, cx| {
-                    p.on_delete_permanently(&pane::DeletePermanently, w, cx)
-                }))
-                .child(button("cb-empty", Lucide::PackageOpen, tr("Очистить корзину"), !empty, |p, w, cx| {
-                    p.trash_empty(w, cx)
-                }))
-        } else {
-            bar.child(self.render_new_menu(ws_entity, can_mkdir, words, ui.feat_new_file, cx))
-                .child(sep())
-                .child(self.pane_button(ws_entity, "cb-cut", Lucide::Scissors, tip(tr("Вырезать"), "CutFiles", cx), can_cut, |p, w, cx| {
-                    p.on_cut(&pane::CutFiles, w, cx)
-                }, cx))
-                .child(self.pane_button(ws_entity, "cb-copy", Lucide::Copy, tip(tr("Копировать"), "CopyFiles", cx), can_copy, |p, w, cx| {
-                    p.on_copy(&pane::CopyFiles, w, cx)
-                }, cx))
-                .child(self.pane_button(
-                    ws_entity,
-                    "cb-paste",
-                    Lucide::ClipboardPaste,
-                    tip(tr("Вставить"), "PasteFiles", cx),
-                    can_paste,
-                    |p, w, cx| p.on_paste(&pane::PasteFiles, w, cx),
-                    cx,
-                ))
-                .child(self.pane_button(
-                    ws_entity,
-                    "cb-rename",
-                    Lucide::Pencil,
-                    tip(tr("Переименовать"), "Rename", cx),
-                    can_rename,
-                    |p, w, cx| p.on_rename(&pane::Rename, w, cx),
-                    cx,
-                ))
-                .child(self.render_share_menu(ws_entity, any, &ui, cx))
-                .child(self.pane_button(ws_entity, "cb-delete", Lucide::Trash, tip(tr("Удалить"), "DeleteToTrash", cx), can_delete, |p, w, cx| {
-                    p.on_delete(&pane::DeleteToTrash, w, cx)
-                }, cx))
-        };
-        bar.child(sep())
-            .child(self.render_sort_menu(ws_entity, has_rows, words, cx))
-            .child(self.render_view_popover(ws_entity, words, cx))
-            .child(sep())
-            .child(self.render_more_menu(ws_entity, cx))
-            .child(div().flex_1())
-            .child(toolbar_items)
-            .into_any_element()
+            .border_color(border.opacity(0.6))
+            .child(
+                h_flex()
+                    .id("command-bar-actions")
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .children(actions)
+                    .child(self.render_more_menu(ws_entity, &overflow_actions, cx)),
+            );
+        bar.child(toolbar_items).into_any_element()
     }
 
     /// Configurable action buttons of the toolbar, in the order of
     /// `General.ui.toolbar.items`. Navigation, the address bar and search stay
     /// anchored in the main toolbar and are skipped here.
-    fn render_toolbar_items(&self, ws_entity: &Entity<Workspace>, folder: bool, cx: &App) -> Div {
+    fn render_toolbar_items(&self, ws_entity: &Entity<Workspace>, folder: bool, cx: &App) -> (Div, f32) {
         use folderfox_core::toolbar::ToolbarItem;
 
         let (ui, dual, previewing, border, pane) = {
@@ -202,6 +819,8 @@ impl CommandBarView {
         let mut row = h_flex().gap_1().items_center().flex_shrink_0();
         let mut has_item = false;
         let mut pending_sep = false;
+        let mut toolbar_px = 0.;
+        let mut child_count = 0usize;
         for (ix, item) in ui.toolbar.items.iter().enumerate() {
             if matches!(item, ToolbarItem::Separator) {
                 if has_item {
@@ -230,9 +849,24 @@ impl CommandBarView {
                         .flex_shrink_0()
                         .bg(border.opacity(0.6)),
                 );
+                toolbar_px += SEPARATOR_PX;
+                child_count += 1;
                 pending_sep = false;
             }
             has_item = true;
+            let custom_label = match item {
+                ToolbarItem::Custom(btn) => Some(if btn.label.trim().is_empty() {
+                    tr("Своя кнопка").to_string()
+                } else {
+                    btn.label.clone()
+                }),
+                _ => None,
+            };
+            toolbar_px += match &custom_label {
+                Some(label) => estimated_item_width(Some(label.as_str()), false),
+                None => ICON_BUTTON_PX,
+            };
+            child_count += 1;
             match item {
                 ToolbarItem::NavButtons | ToolbarItem::AddressBar | ToolbarItem::SearchBox | ToolbarItem::Separator => {}
                 ToolbarItem::NewFolder => {
@@ -406,11 +1040,7 @@ impl CommandBarView {
                 }
                 ToolbarItem::Custom(btn) => {
                     let btn = btn.clone();
-                    let label: SharedString = if btn.label.trim().is_empty() {
-                        tr("Своя кнопка").into()
-                    } else {
-                        btn.label.clone().into()
-                    };
+                    let label: SharedString = custom_label.unwrap_or_else(|| tr("Своя кнопка").to_string()).into();
                     let tooltip = if btn.command.trim().is_empty() {
                         tr("Своя кнопка").to_string()
                     } else {
@@ -477,7 +1107,10 @@ impl CommandBarView {
                 _ => {}
             }
         }
-        row
+        if child_count > 1 {
+            toolbar_px += BAR_GAP_PX * (child_count - 1) as f32;
+        }
+        (row, toolbar_px)
     }
 
     fn render_new_menu(
@@ -537,6 +1170,7 @@ impl CommandBarView {
         ws_entity: &Entity<Workspace>,
         on: bool,
         ui: &crate::settings::UiConfig,
+        show_label: bool,
         cx: &App,
     ) -> impl IntoElement {
         let pane = ws_entity.read(cx).pane().clone();
@@ -546,79 +1180,27 @@ impl CommandBarView {
             .ghost()
             .small()
             .icon(Lucide::Share2)
+            .when(show_label, |b| b.label(tr("Поделиться")))
             .named_tooltip(tr("Поделиться"))
             .disabled(!on)
-            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                let mut menu = menu.action_context(focus.clone()).min_w(crate::ui::s(240.));
-                if cfg!(windows) {
-                    let p = pane.clone();
-                    menu = menu.item(PopupMenuItem::new(tr("Окно «Поделиться» Windows")).icon(Lucide::Share2).on_click(
-                        move |_, window, cx| {
-                            let files = p.read(cx).selected_paths();
-                            if let Err(e) = ops::share(&files) {
-                                window.push_notification(crate::i18n::say(&e), cx);
-                            }
-                        },
-                    ));
-                }
-                if localsend {
-                    menu = menu.menu_with_icon(tr("LocalSend (LAN)"), Lucide::Send, Box::new(OpenLocalSend));
-                }
-                menu = menu.menu_with_icon(tr("Копировать путь"), Lucide::Link, Box::new(pane::CopyPath));
-                if shelf {
-                    menu = menu.menu_with_icon(tr("Добавить на полку"), Lucide::Layers, Box::new(pane::AddToShelf));
-                }
-                menu
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
+                share_menu_items(menu, pane.clone(), localsend, shelf, focus.clone(), cx)
             })
     }
 
-    fn render_sort_menu(&self, ws_entity: &Entity<Workspace>, on: bool, words: bool, cx: &App) -> impl IntoElement {
+    fn render_sort_menu(&self, ws_entity: &Entity<Workspace>, on: bool, show_label: bool, cx: &App) -> impl IntoElement {
         let pane = ws_entity.read(cx).pane().clone();
-        let p = pane.read(cx);
-        let ((col, desc), group, trash) = (p.shown_sort(), p.group(), p.in_trash());
         Button::new("cb-sort")
             .ghost()
             .small()
             .icon(Lucide::ArrowUpDown)
-            .when(words, |b| b.label(tr("Сортировка")))
+            .when(show_label, |b| b.label(tr("Сортировка")))
             .tooltip(tr("Порядок и группы"))
             .disabled(!on)
             .dropdown_caret(true)
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
-                let mut menu = menu.min_w(crate::ui::s(220.));
-                for (c, name) in pane::COLUMNS.iter().enumerate() {
-                    let p = pane.clone();
-                    let name = match c {
-                        pane::COL_MODIFIED if trash => tr("Удалён"),
-                        pane::COL_TYPE if trash => tr("Откуда"),
-                        _ => tr(name),
-                    };
-                    menu = menu.item(
-                        PopupMenuItem::new(name)
-                            .checked(c == col)
-                            .on_click(move |_, _, cx| p.update(cx, |p, cx| p.sort_as(c, desc, cx))),
-                    );
-                }
-                menu = menu.separator();
-                for (label, down) in [(tr("По возрастанию"), false), (tr("По убыванию"), true)] {
-                    let p = pane.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(desc == down)
-                            .on_click(move |_, _, cx| p.update(cx, |p, cx| p.sort_as(col, down, cx))),
-                    );
-                }
-                let pane = pane.clone();
-                let icon = Some(Lucide::Layers.into());
-                menu.separator().submenu_with_icon(icon, tr("Группы"), window, cx, move |mut sub, _, _| {
-                    for g in Group::ALL {
-                        let p = pane.clone();
-                        sub = sub.item(PopupMenuItem::new(g.label()).checked(g == group).on_click(move |_, _, cx| {
-                            p.update(cx, |p, cx| p.update_view(cx, |_, cur| *cur = g))
-                        }));
-                    }
-                    sub
-                })
+                sort_menu_items(menu.min_w(crate::ui::s(220.)), pane.clone(), window, cx)
             })
     }
 
@@ -828,7 +1410,7 @@ impl CommandBarView {
             .into_any_element()
     }
 
-    fn render_more_menu(&self, ws_entity: &Entity<Workspace>, cx: &App) -> impl IntoElement {
+    fn render_more_menu(&self, ws_entity: &Entity<Workspace>, overflow: &[BarAction], cx: &App) -> impl IntoElement {
         let ws = self.ws.clone();
         let (dual, per_pane, filters, previewing, bottom, focus) = {
             let ws_ref = ws_entity.read(cx);
@@ -841,9 +1423,11 @@ impl CommandBarView {
                 ws_ref.pane().read(cx).focus_handle(),
             )
         };
+        let pane = ws_entity.read(cx).pane().clone();
+        let overflow = overflow.to_vec();
         Button::new("cb-more").ghost().small().icon(Lucide::Ellipsis).named_tooltip(tr("Ещё")).dropdown_menu_with_anchor(
             Anchor::TopLeft,
-            move |menu, _, cx| {
+            move |menu, window, cx| {
                 let ui = General::get(cx).ui;
                 let item = |label: &'static str, icon: Lucide, f: WorkspaceFn| {
                     let ws = ws.clone();
@@ -851,9 +1435,91 @@ impl CommandBarView {
                         let _ = ws.update(cx, |this, cx| f(this, window, cx));
                     })
                 };
-                let mut menu = menu
-                    .action_context(focus.clone())
-                    .min_w(crate::ui::s(270.))
+                let mut menu = menu.action_context(focus.clone()).min_w(crate::ui::s(270.));
+                if !overflow.is_empty() {
+                    let view_mode = pane.read(cx).view_mode();
+                    for action in &overflow {
+                        match action {
+                            BarAction::Rename => {
+                                let p = pane.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr("Переименовать"))
+                                        .icon(Lucide::Pencil)
+                                        .on_click(move |_, window, cx| {
+                                            p.update(cx, |p, cx| {
+                                                p.focus(window, cx);
+                                                p.on_rename(&pane::Rename, window, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            BarAction::Share => {
+                                let p = pane.clone();
+                                let focus_share = focus.clone();
+                                let (localsend, shelf) = (ui.feat_localsend, ui.feat_shelf);
+                                menu = menu.submenu_with_icon(
+                                    Some(Lucide::Share2.into()),
+                                    tr("Поделиться"),
+                                    window,
+                                    cx,
+                                    move |sub, _, cx| {
+                                        share_menu_items(sub, p.clone(), localsend, shelf, focus_share.clone(), cx)
+                                    },
+                                );
+                            }
+                            BarAction::Sort => {
+                                let p = pane.clone();
+                                menu = menu.submenu_with_icon(
+                                    Some(Lucide::ArrowUpDown.into()),
+                                    tr("Сортировка"),
+                                    window,
+                                    cx,
+                                    move |sub, window, cx| sort_menu_items(sub, p.clone(), window, cx),
+                                );
+                            }
+                            BarAction::View => {
+                                let p = pane.clone();
+                                let ws_view = ws.clone();
+                                menu = menu.submenu_with_icon(
+                                    Some(view_icon(view_mode).into()),
+                                    tr("Вид"),
+                                    window,
+                                    cx,
+                                    move |sub, _, cx| view_menu_items(sub, p.clone(), ws_view.clone(), cx),
+                                );
+                            }
+                            BarAction::RestoreAll => {
+                                let p = pane.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr("Восстановить всё"))
+                                        .icon(Lucide::RotateCcw)
+                                        .on_click(move |_, window, cx| {
+                                            p.update(cx, |p, cx| {
+                                                p.focus(window, cx);
+                                                p.trash_restore(true, window, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            BarAction::EmptyTrash => {
+                                let p = pane.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(tr("Очистить корзину"))
+                                        .icon(Lucide::PackageOpen)
+                                        .on_click(move |_, window, cx| {
+                                            p.update(cx, |p, cx| {
+                                                p.focus(window, cx);
+                                                p.trash_empty(window, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    menu = menu.separator();
+                }
+                menu = menu
                     .menu_with_icon(tr("Отменить"), Lucide::Undo2, Box::new(Undo))
                     .menu_with_icon(tr("Повторить"), Lucide::Redo2, Box::new(Redo))
                     .menu_with_icon(tr("Выделить всё"), Lucide::SquareCheck, Box::new(pane::SelectAll))
@@ -909,5 +1575,163 @@ impl Render for CommandBarView {
             return div().into_any_element();
         };
         self.render_command_bar(&ws_entity, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    /// Fixed Russian labels keep width assertions independent of the UI language.
+    fn russian_groups() -> Vec<CommandBarGroup> {
+        let item = |label: &'static str, primary: bool, caret: bool| CommandBarItem { label, primary, caret };
+        vec![
+            CommandBarGroup {
+                separator_after: true,
+                items: vec![item("Создать", true, true)],
+            },
+            CommandBarGroup {
+                separator_after: true,
+                items: vec![
+                    item("Вырезать", true, false),
+                    item("Копировать", true, false),
+                    item("Вставить", true, false),
+                    item("Переименовать", false, false),
+                    item("Поделиться", false, true),
+                    item("Удалить", true, false),
+                ],
+            },
+            CommandBarGroup {
+                separator_after: true,
+                items: vec![item("Сортировка", false, true), item("Вид", false, true)],
+            },
+        ]
+    }
+
+    fn planner_groups(trash: bool) -> Vec<CommandBarGroup> {
+        commandbar_groups(trash)
+            .into_iter()
+            .map(|group| CommandBarGroup {
+                separator_after: group.separator_after,
+                items: group
+                    .items
+                    .into_iter()
+                    .map(|item| CommandBarItem { label: item.label, primary: item.primary, caret: item.caret })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn hidden_count(plan: &CommandBarPlan) -> usize {
+        plan.groups.iter().flat_map(|group| group.hidden.iter()).filter(|hidden| **hidden).count()
+    }
+
+    fn label_count(plan: &CommandBarPlan) -> usize {
+        plan.groups.iter().flat_map(|group| group.labels.iter()).filter(|show| **show).count()
+    }
+
+    #[test]
+    fn adaptive_layout_goes_full_primary_icons_then_compact() {
+        let groups = russian_groups();
+        let toolbar = 200.;
+        let full = compute_commandbar_layout(1600., &groups, toolbar, true);
+        assert_eq!(full.mode, CommandBarMode::Full);
+        assert_eq!(full.groups.len(), 3);
+        assert_eq!(hidden_count(&full), 0);
+        assert_eq!(label_count(&full), 9);
+
+        let medium = compute_commandbar_layout(1050., &groups, toolbar, true);
+        assert_eq!(medium.mode, CommandBarMode::PrimaryLabels);
+        assert_eq!(hidden_count(&medium), 0);
+        // Primary labels stay; secondary actions (Rename, Share, Sort, View) are icons.
+        assert_eq!(label_count(&medium), 5);
+
+        let narrow = compute_commandbar_layout(750., &groups, toolbar, true);
+        assert_eq!(narrow.mode, CommandBarMode::Icons);
+        assert_eq!(hidden_count(&narrow), 0);
+        assert_eq!(label_count(&narrow), 0);
+
+        let tight = compute_commandbar_layout(320., &groups, toolbar, true);
+        assert_eq!(tight.mode, CommandBarMode::Compact);
+        assert_eq!(label_count(&tight), 0);
+        assert_eq!(hidden_count(&tight), 4);
+        assert!(tight.width < narrow.width);
+        assert!(narrow.width < medium.width);
+        assert!(medium.width < full.width);
+        // All secondary actions can be moved into the overflow menu.
+        let overflow: Vec<BarAction> = tight
+            .groups
+            .iter()
+            .zip(commandbar_groups(false).iter())
+            .flat_map(|(plan, group)| {
+                plan.hidden
+                    .iter()
+                    .zip(group.items.iter())
+                    .filter_map(|(hidden, item)| (*hidden).then_some(item.action))
+            })
+            .collect();
+        assert_eq!(overflow, vec![BarAction::Rename, BarAction::Share, BarAction::Sort, BarAction::View]);
+    }
+
+    #[test]
+    fn layout_boundaries_trigger_at_measured_width() {
+        let groups = russian_groups();
+        let toolbar = 180.;
+        let full = compute_commandbar_layout(10_000., &groups, toolbar, true);
+        assert_eq!(full.mode, CommandBarMode::Full);
+        let just_below = compute_commandbar_layout(full.width - 1., &groups, toolbar, true);
+        assert_eq!(just_below.mode, CommandBarMode::PrimaryLabels);
+        let just_below_primary = compute_commandbar_layout(just_below.width - 1., &groups, toolbar, true);
+        assert_eq!(just_below_primary.mode, CommandBarMode::Icons);
+        let just_below_icons = compute_commandbar_layout(just_below_primary.width - 1., &groups, toolbar, true);
+        assert_eq!(just_below_icons.mode, CommandBarMode::Compact);
+        // Not finite falls back to the compact layout instead of panicking.
+        assert_eq!(compute_commandbar_layout(f32::NAN, &groups, toolbar, true).mode, CommandBarMode::Compact);
+    }
+
+    #[test]
+    fn long_russian_labels_and_scaled_ui_need_more_room() {
+        let short = vec![CommandBarGroup {
+            separator_after: true,
+            items: vec![
+                CommandBarItem { label: "Вид", primary: true, caret: false },
+                CommandBarItem { label: "Ещё", primary: false, caret: false },
+            ],
+        }];
+        let long = vec![CommandBarGroup {
+            separator_after: true,
+            items: vec![
+                CommandBarItem { label: "Вид", primary: true, caret: false },
+                CommandBarItem {
+                    label: "Очень длинное название вторичной команды",
+                    primary: false,
+                    caret: false,
+                },
+            ],
+        }];
+        let short_full = compute_commandbar_layout(10_000., &short, 0., true);
+        let long_full = compute_commandbar_layout(10_000., &long, 0., true);
+        assert_eq!(short_full.mode, CommandBarMode::Full);
+        assert!(long_full.width > short_full.width + 100.);
+        let avail = short_full.width + 1.;
+        assert_eq!(compute_commandbar_layout(avail, &short, 0., true).mode, CommandBarMode::Full);
+        assert_eq!(compute_commandbar_layout(avail, &long, 0., true).mode, CommandBarMode::PrimaryLabels);
+        // At 150% UI scaling the design budget shrinks by 1.5x.
+        let scaled = compute_commandbar_layout(short_full.width / 1.5, &short, 0., true);
+        assert_ne!(scaled.mode, CommandBarMode::Full);
+    }
+
+    #[test]
+    fn trash_layout_reserves_overflow_button_when_compact() {
+        let groups = planner_groups(true);
+        let wide = compute_commandbar_layout(1200., &groups, 0., true);
+        assert_eq!(wide.mode, CommandBarMode::Full);
+        assert_eq!(hidden_count(&wide), 0);
+        let tight = compute_commandbar_layout(80., &groups, 0., true);
+        assert_eq!(tight.mode, CommandBarMode::Compact);
+        // RestoreAll, EmptyTrash, Sort, and View overflow into `cb-more`.
+        assert_eq!(hidden_count(&tight), 4);
+        assert_eq!(label_count(&tight), 0);
     }
 }

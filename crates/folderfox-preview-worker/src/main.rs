@@ -26,8 +26,8 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use folderfox_preview_protocol::{
-    ErrorCode, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, checked_rgba_len, read_frame,
-    write_frame,
+    ErrorCode, MAX_PDF_TEXT_BYTES, MAX_PDF_TEXT_V2_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response,
+    checked_rgba_len, read_frame, write_frame,
 };
 
 const BUILD_ID: &str = env!("CARGO_PKG_VERSION");
@@ -186,6 +186,8 @@ fn main() {
                         build_id: BUILD_ID.to_string(),
                         capabilities: vec![
                             "pdf:v1".into(),
+                            "pdf-text:v1".into(),
+                            "pdf-text:v2".into(),
                             "doc:v1".into(),
                             "figma:v1".into(),
                             "psd:v1".into(),
@@ -298,8 +300,8 @@ fn main() {
                 write_frame_or_break!(&mut writer, &Response::OkAck, &[]);
             }
             Request::PdfText { path, max_bytes } => match path.to_path_buf() {
-                Ok(p) => match pdf::extract_text(&p, max_bytes) {
-                    Ok(text) => {
+                Ok(p) => match pdf::extract_text(&p, max_bytes.min(MAX_PDF_TEXT_BYTES)) {
+                    Ok((text, _truncated)) => {
                         write_frame_or_break!(&mut writer, &Response::PdfText { text }, &[]);
                     }
                     Err(message) => {
@@ -315,6 +317,51 @@ fn main() {
                         );
                     }
                 },
+                Err(msg) => {
+                    write_frame_or_break!(&mut writer, &invalid_path_err(0, 0, msg), &[]);
+                }
+            },
+            Request::ExtractPdfTextV2 { path, max_bytes } => match path.to_path_buf() {
+                Ok(p) => {
+                    let max_bytes = usize::try_from(max_bytes)
+                        .unwrap_or(usize::MAX)
+                        .min(MAX_PDF_TEXT_V2_BYTES);
+                    match pdf::extract_text(&p, max_bytes) {
+                        Ok((text, truncated)) => match u32::try_from(text.len()) {
+                            Ok(byte_len) if text.len() <= MAX_PDF_TEXT_V2_BYTES => {
+                                write_frame_or_break!(
+                                    &mut writer,
+                                    &Response::PdfTextV2 { byte_len, truncated },
+                                    text.as_bytes(),
+                                );
+                            }
+                            _ => {
+                                write_frame_or_break!(
+                                    &mut writer,
+                                    &Response::Error {
+                                        request_id: 0,
+                                        generation: 0,
+                                        code: ErrorCode::LimitExceeded,
+                                        message: "PDF text payload exceeds protocol cap".into(),
+                                    },
+                                    &[],
+                                );
+                            }
+                        },
+                        Err(message) => {
+                            write_frame_or_break!(
+                                &mut writer,
+                                &Response::Error {
+                                    request_id: 0,
+                                    generation: 0,
+                                    code: ErrorCode::Corrupt,
+                                    message,
+                                },
+                                &[],
+                            );
+                        }
+                    }
+                }
                 Err(msg) => {
                     write_frame_or_break!(&mut writer, &invalid_path_err(0, 0, msg), &[]);
                 }

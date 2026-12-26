@@ -2,6 +2,308 @@
 //
 // Included into `pane.rs` so private fields and helpers stay in the same module.
 
+enum WatcherState {
+    /// Background `watcher.watch(&dir)` is currently in flight.
+    Starting,
+    /// Watcher is active and holds an OS directory handle.
+    Live(notify::RecommendedWatcher),
+    /// A concurrent `suspend_watches_under` asked an in-flight `Starting`
+    /// watcher to unwatch immediately once `watch()` returns.
+    Suspending,
+    /// Unwatched and dropped by a suspension; waits for resume signal.
+    Suspended,
+    /// Setup failed or was abandoned before acquiring a live watch.
+    Closed,
+}
+
+type WatcherSlot = Arc<(std::sync::Mutex<WatcherState>, std::sync::Condvar)>;
+struct RegisteredWatcher {
+    id: u64,
+    dir: PathBuf,
+    slot: std::sync::Weak<(std::sync::Mutex<WatcherState>, std::sync::Condvar)>,
+    rewatch: Arc<std::sync::atomic::AtomicBool>,
+    wake_tx: futures::channel::mpsc::Sender<()>,
+}
+static WATCHER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SUSPEND_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static LIVE_WATCHERS: std::sync::Mutex<Vec<RegisteredWatcher>> = std::sync::Mutex::new(Vec::new());
+/// Active path suspensions held by in-flight delete/move/rename operations so
+/// concurrent F5 refreshes or network poll timers cannot re-open a Windows
+/// `ReadDirectoryChangesW` handle before the last overlapping operation ends.
+static SUSPENDED_TARGETS: std::sync::Mutex<Vec<(u64, Vec<PathBuf>)>> = std::sync::Mutex::new(Vec::new());
+/// Watch tasks that were suspended or deferred while an operation was running
+/// and must be woken once no suspension covers their directory.
+static PENDING_RESUMES: std::sync::Mutex<Vec<(PathBuf, Arc<std::sync::atomic::AtomicBool>, futures::channel::mpsc::Sender<()>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn is_path_suspended(dir: &Path) -> bool {
+    let active = SUSPENDED_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    active.iter().any(|(_, targets)| path_covered_by_targets(dir, targets))
+}
+
+fn queue_watch_resume(
+    dir: PathBuf,
+    rewatch: Arc<std::sync::atomic::AtomicBool>,
+    wake_tx: futures::channel::mpsc::Sender<()>,
+) {
+    let mut pending = PENDING_RESUMES.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|(_, _, tx)| !tx.is_closed());
+    pending.push((dir, rewatch, wake_tx));
+}
+
+fn wake_unsuspended_watchers() {
+    let active: Vec<PathBuf> = SUSPENDED_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flat_map(|(_, ts)| ts.iter().cloned())
+        .collect();
+    let ready: Vec<(Arc<std::sync::atomic::AtomicBool>, futures::channel::mpsc::Sender<()>)> = {
+        let mut pending = PENDING_RESUMES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        pending.retain(|(dir, rewatch, wake_tx)| {
+            if wake_tx.is_closed() {
+                return false;
+            }
+            if !active.is_empty() && path_covered_by_targets(dir, &active) {
+                true
+            } else {
+                out.push((rewatch.clone(), wake_tx.clone()));
+                false
+            }
+        });
+        out
+    };
+    for (rewatch, mut wake_tx) in ready {
+        rewatch.store(true, std::sync::atomic::Ordering::Release);
+        let _ = wake_tx.try_send(());
+    }
+}
+
+/// Ensures any thread waiting on `WatcherState::Suspending` wakes up even if
+/// background setup returns early on error or panics.
+struct StartingGuard {
+    slot: Option<WatcherSlot>,
+}
+
+impl StartingGuard {
+    fn disarm(&mut self) {
+        self.slot = None;
+    }
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let mut state = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, WatcherState::Starting | WatcherState::Suspending) {
+                *state = WatcherState::Closed;
+                slot.1.notify_all();
+            }
+        }
+    }
+}
+
+enum WatchSetupOutcome {
+    AlreadySuspended,
+    Failed,
+    Live(HeldWatcher),
+    Suspended(HeldWatcher),
+}
+
+/// Holds a `notify::RecommendedWatcher` registered in [`LIVE_WATCHERS`] BEFORE
+/// `watcher.watch(&dir)` starts, so file operations (`Delete`, `Recycle`,
+/// `Move`, `Rename`) can synchronously unwatch (or wait out and unwatch an
+/// in-flight startup of) any sibling-tab/window directory handle inside a
+/// target path before touching it on Windows.
+struct HeldWatcher {
+    id: u64,
+    slot: WatcherSlot,
+}
+
+impl HeldWatcher {
+    /// Atomically checks [`SUSPENDED_TARGETS`] and registers a `Starting` slot
+    /// in [`LIVE_WATCHERS`] (lock order: `SUSPENDED_TARGETS` -> `LIVE_WATCHERS`)
+    /// so no `watcher.watch()` can open a directory handle unseen by
+    /// [`suspend_watches_under`].
+    fn begin_starting(
+        dir: PathBuf,
+        rewatch: Arc<std::sync::atomic::AtomicBool>,
+        wake_tx: futures::channel::mpsc::Sender<()>,
+    ) -> Option<(Self, StartingGuard)> {
+        let suspended = SUSPENDED_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        if suspended.iter().any(|(_, targets)| path_covered_by_targets(&dir, targets)) {
+            return None;
+        }
+        let id = WATCHER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let slot: WatcherSlot = Arc::new((std::sync::Mutex::new(WatcherState::Starting), std::sync::Condvar::new()));
+        let mut reg = LIVE_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.slot.strong_count() > 0);
+        reg.push(RegisteredWatcher {
+            id,
+            dir,
+            slot: Arc::downgrade(&slot),
+            rewatch,
+            wake_tx,
+        });
+        drop(reg);
+        drop(suspended);
+        let guard = StartingGuard { slot: Some(slot.clone()) };
+        Some((Self { id, slot }, guard))
+    }
+
+    /// Commits a started `notify::RecommendedWatcher` into the slot, or
+    /// immediately unwatches and drops it if [`suspend_watches_under`] raced
+    /// with `watcher.watch(&dir)`.
+    fn finish_starting(
+        self,
+        mut watcher: notify::RecommendedWatcher,
+        dir: &Path,
+        mut guard: StartingGuard,
+    ) -> WatchSetupOutcome {
+        let mut state = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            WatcherState::Starting => {
+                *state = WatcherState::Live(watcher);
+                guard.disarm();
+                self.slot.1.notify_all();
+                drop(state);
+                WatchSetupOutcome::Live(self)
+            }
+            WatcherState::Suspending => {
+                drop(state);
+                use notify::Watcher as _;
+                let _ = watcher.unwatch(dir);
+                drop(watcher);
+                let mut state = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+                *state = WatcherState::Suspended;
+                guard.disarm();
+                self.slot.1.notify_all();
+                drop(state);
+                WatchSetupOutcome::Suspended(self)
+            }
+            _ => {
+                drop(state);
+                use notify::Watcher as _;
+                let _ = watcher.unwatch(dir);
+                drop(watcher);
+                guard.disarm();
+                WatchSetupOutcome::Suspended(self)
+            }
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        let state = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*state, WatcherState::Starting | WatcherState::Live(_))
+    }
+}
+
+impl Drop for HeldWatcher {
+    fn drop(&mut self) {
+        let mut reg = LIVE_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.id != self.id && w.slot.strong_count() > 0);
+    }
+}
+
+fn path_covered_by_targets(watched: &Path, targets: &[PathBuf]) -> bool {
+    targets
+        .iter()
+        .any(|t| crate::util::path_eq(watched, t) || crate::util::path_starts_with(watched, t))
+}
+
+/// RAII guard returned by [`suspend_watches_under`]. While held, every matching
+/// `FilePane` directory watcher has completed a synchronous `unwatch(&dir)` and
+/// closed its OS directory handle, and no new watcher can be opened under
+/// `targets`. On drop (success, error, or cancel), once no overlapping
+/// suspension covers a directory, every affected pane is woken to re-attach
+/// its watcher or refresh if the folder was removed/moved.
+pub struct WatchSuspension {
+    suspend_id: Option<u64>,
+}
+
+impl Drop for WatchSuspension {
+    fn drop(&mut self) {
+        if let Some(id) = self.suspend_id.take() {
+            SUSPENDED_TARGETS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(sid, _)| *sid != id);
+            wake_unsuspended_watchers();
+        }
+    }
+}
+
+/// Synchronously unwatches and drops every live (or waits out and unwatches
+/// every starting) `FilePane` directory watcher whose watched folder equals or
+/// lies inside any path in `targets`, and blocks re-attaching watchers under
+/// `targets` until the returned guard is dropped.
+///
+/// Calls `notify::Watcher::unwatch(&dir)` outside global locks so Windows
+/// `ReadDirectoryChangesW` handles are guaranteed closed before `MoveFileExW` /
+/// `IFileOperation` / `rename` starts.
+pub fn suspend_watches_under(targets: &[PathBuf]) -> WatchSuspension {
+    if targets.is_empty() {
+        return WatchSuspension { suspend_id: None };
+    }
+    let suspend_id = SUSPEND_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let matched: Vec<(PathBuf, WatcherSlot, Arc<std::sync::atomic::AtomicBool>, futures::channel::mpsc::Sender<()>)> = {
+        // Lock order: `SUSPENDED_TARGETS` -> `LIVE_WATCHERS` (matches `begin_starting`).
+        let mut suspended = SUSPENDED_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        suspended.push((suspend_id, targets.to_vec()));
+        let mut reg = LIVE_WATCHERS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        reg.retain(|w| {
+            let Some(slot) = w.slot.upgrade() else {
+                return false;
+            };
+            if path_covered_by_targets(&w.dir, targets) {
+                out.push((w.dir.clone(), slot, w.rewatch.clone(), w.wake_tx.clone()));
+            }
+            true
+        });
+        out
+    };
+    for (dir, slot, rewatch, wake_tx) in matched {
+        let mut state = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *state, WatcherState::Suspended) {
+            WatcherState::Live(mut watcher) => {
+                // Release slot lock before synchronous `unwatch(&dir)` waits on
+                // the notify backend thread to close the directory HANDLE.
+                drop(state);
+                use notify::Watcher as _;
+                let _ = watcher.unwatch(&dir);
+                drop(watcher);
+                queue_watch_resume(dir, rewatch, wake_tx);
+            }
+            WatcherState::Starting => {
+                *state = WatcherState::Suspending;
+                while matches!(*state, WatcherState::Suspending) {
+                    state = slot.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                let became_suspended = matches!(*state, WatcherState::Suspended);
+                drop(state);
+                if became_suspended {
+                    queue_watch_resume(dir, rewatch, wake_tx);
+                }
+            }
+            WatcherState::Suspending => {
+                *state = WatcherState::Suspending;
+                while matches!(*state, WatcherState::Suspending) {
+                    state = slot.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            WatcherState::Suspended => {
+                *state = WatcherState::Suspended;
+            }
+            WatcherState::Closed => {
+                *state = WatcherState::Closed;
+            }
+        }
+    }
+    WatchSuspension { suspend_id: Some(suspend_id) }
+}
+
 /// Watcher changes ask for the git status once they pause for this long...
 const GIT_DEBOUNCE: Duration = Duration::from_millis(300);
 /// ... and at least this often while they keep coming (a long build).
@@ -477,7 +779,41 @@ impl FilePane {
             self._poll_task = None;
             return;
         }
-        if self.watched.as_ref() == Some(&self.path) {
+        if self.watched.as_ref() == Some(&self.path)
+            && self._watcher.as_ref().is_none_or(HeldWatcher::is_alive)
+        {
+            return;
+        }
+        // Do not open a new directory watch while an in-flight delete/move/rename
+        // has suspended watches on this path; tear down any previous directory's
+        // watcher/task and wait for `WatchSuspension::drop` to wake this pane.
+        if is_path_suspended(&self.path) {
+            self._watcher = None;
+            self._watch_task = None;
+            let dir = self.path.clone();
+            self.watched = Some(dir.clone());
+            let rewatch_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (wake_tx, mut wake_rx) = futures::channel::mpsc::channel::<()>(1);
+            queue_watch_resume(dir.clone(), rewatch_flag.clone(), wake_tx);
+            if !is_path_suspended(&dir) {
+                wake_unsuspended_watchers();
+            }
+            self._watch_task = Some(cx.spawn(async move |this, cx| {
+                while wake_rx.next().await.is_some() {
+                    if rewatch_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        let _ = this.update(cx, |this, cx| {
+                            if crate::util::path_eq(&this.path, &dir) {
+                                this.watched = None;
+                                this.watch(cx);
+                                if !this.loading {
+                                    this.reload(cx);
+                                }
+                            }
+                        });
+                        break;
+                    }
+                }
+            }));
             return;
         }
         self._watcher = None;
@@ -521,57 +857,110 @@ impl FilePane {
         // Changes are gathered here, not queued: a burst of them costs at
         // most WATCH_PATCH_MAX names, then one "read it all again".
         let pending: Arc<std::sync::Mutex<Pending>> = Arc::default();
+        let rewatch_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (wake_tx, mut wake_rx) = futures::channel::mpsc::channel::<()>(1);
+        let resume_tx = wake_tx.clone();
         // Off the window's thread: subscribing on a slow network share waits.
         let setup = cx.background_spawn({
-            let (dir, pending) = (dir.clone(), pending.clone());
+            let (dir, pending, rewatch_flag, resume_tx) =
+                (dir.clone(), pending.clone(), rewatch_flag.clone(), resume_tx.clone());
             async move {
+                let Some((held, guard)) = HeldWatcher::begin_starting(dir.clone(), rewatch_flag, resume_tx) else {
+                    return WatchSetupOutcome::AlreadySuspended;
+                };
                 let mut wake = wake_tx;
-                let mut watcher = notify::recommended_watcher({
+                let Ok(mut watcher) = notify::recommended_watcher({
                     let dir = dir.clone();
                     move |res: notify::Result<notify::Event>| {
                         pending.lock().unwrap_or_else(|e| e.into_inner()).add(classify(&dir, res));
                         let _ = wake.try_send(());
                     }
-                })
-                .ok()?;
+                }) else {
+                    return WatchSetupOutcome::Failed;
+                };
                 use notify::Watcher as _;
-                watcher.watch(&dir, notify::RecursiveMode::NonRecursive).ok()?;
-                Some(watcher)
+                if watcher.watch(&dir, notify::RecursiveMode::NonRecursive).is_err() {
+                    return WatchSetupOutcome::Failed;
+                }
+                held.finish_starting(watcher, &dir, guard)
             }
         });
         self._watch_task = Some(cx.spawn(async move |this, cx| {
-            let Some(watcher) = setup.await else {
-                let _ = this.update(cx, |this, cx| {
-                    if this.watched.as_ref() != Some(&dir) {
-                        return;
+            let held = match setup.await {
+                WatchSetupOutcome::Live(held) | WatchSetupOutcome::Suspended(held) => held,
+                WatchSetupOutcome::AlreadySuspended => {
+                    queue_watch_resume(dir.clone(), rewatch_flag.clone(), resume_tx.clone());
+                    if !is_path_suspended(&dir) {
+                        wake_unsuspended_watchers();
                     }
-                    this.watched = None;
-                    this.watch_failed = true;
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(WATCH_RETRY).await;
-                        let _ = this.update(cx, |this, cx| {
-                            if this.watched.is_none() && this.search.is_none() && crate::util::path_eq(&this.path, &dir) {
-                                this.watch(cx);
-                            }
-                        });
-                    })
-                    .detach();
-                });
-                return;
+                    while wake_rx.next().await.is_some() {
+                        if rewatch_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            let _ = this.update(cx, |this, cx| {
+                                if crate::util::path_eq(&this.path, &dir) {
+                                    this.watched = None;
+                                    this.watch(cx);
+                                    if !this.loading {
+                                        this.reload(cx);
+                                    }
+                                }
+                            });
+                            break;
+                        }
+                    }
+                    return;
+                }
+                WatchSetupOutcome::Failed => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.watched.as_ref() != Some(&dir) {
+                            return;
+                        }
+                        this.watched = None;
+                        this.watch_failed = true;
+                        let dir_retry = dir.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(WATCH_RETRY).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.watched.is_none()
+                                    && this.search.is_none()
+                                    && crate::util::path_eq(&this.path, &dir_retry)
+                                {
+                                    this.watch(cx);
+                                }
+                            });
+                        })
+                        .detach();
+                    });
+                    return;
+                }
             };
             let watching = this.update(cx, |this, cx| {
-                this._watcher = Some(watcher);
+                if this.watched.as_ref() != Some(&dir) {
+                    return false;
+                }
+                this._watcher = Some(held);
                 // Watched again after a failure: what changed meanwhile.
                 if std::mem::take(&mut this.watch_failed) && !this.loading {
                     this.reload(cx);
                 }
+                true
             });
-            if watching.is_err() {
+            if !watching.unwrap_or(false) {
                 return;
             }
             loop {
                 if wake_rx.next().await.is_none() {
+                    break;
+                }
+                if rewatch_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    let _ = this.update(cx, |this, cx| {
+                        if crate::util::path_eq(&this.path, &dir) {
+                            this.watched = None;
+                            this.watch(cx);
+                            if !this.loading {
+                                this.reload(cx);
+                            }
+                        }
+                    });
                     break;
                 }
                 // Gather what comes within 150 ms into one update.

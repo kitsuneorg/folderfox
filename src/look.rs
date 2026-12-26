@@ -29,12 +29,14 @@ use crate::ui::ButtonA11y as _;
 const TITLE_H: f32 = 34.;
 const MIN_W: f32 = 420.;
 const MIN_H: f32 = 180.;
+const LOCK_VIEW_TOOLTIP: &str = "Закрепить масштаб и позицию  L";
 
 struct LookWindow {
     siblings: Vec<PathBuf>,
     index: usize,
     preview: Entity<Preview>,
     pinned: bool,
+    lock_view: bool,
     /// Name and "size · 3/12" of the file shown.
     head: (SharedString, SharedString),
     /// What the window was last sized for; a size chosen by hand stays until
@@ -101,6 +103,10 @@ impl LookWindow {
                         }
                     });
                 }
+                "l" | "L" => {
+                    cx.stop_propagation();
+                    let _ = weak.update(cx, |this, cx| this.toggle_lock_view(cx));
+                }
                 _ => {}
             }
         });
@@ -110,6 +116,7 @@ impl LookWindow {
             index,
             preview,
             pinned: false,
+            lock_view: false,
             head: Default::default(),
             fitted: None,
             focus_handle,
@@ -117,6 +124,13 @@ impl LookWindow {
         };
         this.show_current(cx);
         this
+    }
+
+    fn toggle_lock_view(&mut self, cx: &mut Context<Self>) {
+        self.lock_view = !self.lock_view;
+        let lock_view = self.lock_view;
+        self.preview.update(cx, |preview, _cx| preview.set_preserve_view_state(lock_view));
+        cx.notify();
     }
 
     fn current(&self) -> Option<&PathBuf> {
@@ -143,7 +157,15 @@ impl LookWindow {
             (e.name.clone().into(), meta.into())
         });
         self.fitted = None;
-        self.preview.update(cx, |prev, cx| prev.show(item, cx));
+        let lock_view = self.lock_view;
+        self.preview.update(cx, |prev, cx| {
+            if lock_view {
+                prev.show_preserving_zoom(item, cx);
+            } else {
+                prev.set_preserve_view_state(false);
+                prev.show(item, cx);
+            }
+        });
         cx.notify();
     }
 
@@ -244,7 +266,7 @@ impl Render for LookWindow {
         let (bg, fg, muted) = (theme.background, theme.foreground, theme.muted_foreground);
         let cur = self.current().cloned();
         let (name, meta) = self.head.clone();
-        let (pinned, info) = (self.pinned, self.preview.read(cx).quick_info);
+        let (pinned, info, lock_view) = (self.pinned, self.preview.read(cx).quick_info, self.lock_view);
         let button = |id: &'static str, icon: Lucide, tip: &'static str| {
             // Occluded: the title bar around it drags the window.
             Button::new(id).small().ghost().icon(icon).named_tooltip(tip)
@@ -276,6 +298,15 @@ impl Render for LookWindow {
                     h_flex()
                         .occlude()
                         .flex_shrink_0()
+                        .child(
+                            button(
+                                "dl-lock",
+                                if lock_view { Lucide::Lock } else { Lucide::LockOpen },
+                                tr(LOCK_VIEW_TOOLTIP),
+                            )
+                            .selected(lock_view)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_lock_view(cx))),
+                        )
                         .child(button("dl-info", Lucide::Info, tr("Свойства")).selected(info).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.preview.update(cx, |p, cx| {

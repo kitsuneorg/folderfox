@@ -585,7 +585,10 @@ impl GitModal {
         let log = &self.more.log;
         let (lanes, partial) = (log.graph.width, log.query.partial());
         let picked = self.more.picked.as_ref().map(|(c, _)| c.hash.as_str());
-        let height = crate::ui::s(24.);
+        // With the diff open or a tight column, the subject gets its own line
+        // and hash/refs/author/date move to a compact muted line below it.
+        let two_line = has_diff || layout != LayoutMode::Wide;
+        let height = if two_line { crate::ui::s(40.) } else { crate::ui::s(24.) };
         let (max_lanes, max_refs, ref_max_w, show_author, author_max_w) = match layout {
             LayoutMode::Narrow => (6, 1, 84., false, 0.),
             LayoutMode::Medium => (10, 2, 110., true, 100.),
@@ -596,6 +599,73 @@ impl GitModal {
             .filter_map(|i| {
                 let (commit, row) = log.commits.get(i)?;
                 let chosen = commit.clone();
+                let refs = commit.refs.iter().take(max_refs).map(|name| {
+                    div()
+                        .flex_shrink_0()
+                        .max_w(crate::ui::s(ref_max_w))
+                        .truncate()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(secondary)
+                        .text_color(muted)
+                        .child(name.clone())
+                });
+                let content = if two_line {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .when(!partial, |d| d.child(graph_cell(row.clone(), lanes, max_lanes, height)))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().w_full().min_w_0().truncate().child(commit.subject.clone()))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .text_color(muted)
+                                        .child(div().flex_shrink_0().child(commit.short().to_string()))
+                                        .children(refs)
+                                        .when(show_author, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(commit.author.clone()),
+                                            )
+                                        })
+                                        .child(div().flex_shrink_0().child(when(commit.time))),
+                                ),
+                        )
+                } else {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .when(!partial, |d| d.child(graph_cell(row.clone(), lanes, max_lanes, height)))
+                        .child(div().flex_shrink_0().text_color(muted).child(commit.short().to_string()))
+                        .children(refs)
+                        .child(div().flex_1().min_w_0().truncate().child(commit.subject.clone()))
+                        .when(show_author, |d| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(crate::ui::s(author_max_w))
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(commit.author.clone()),
+                            )
+                        })
+                        .child(div().flex_shrink_0().text_color(muted).child(when(commit.time)))
+                };
                 Some(
                     h_flex()
                         .id(("git-log", i))
@@ -609,31 +679,7 @@ impl GitModal {
                         .hover(move |s| s.bg(hover))
                         .when(picked == Some(commit.hash.as_str()), |d| d.bg(selected))
                         .on_click(cx.listener(move |this, _, _, cx| this.pick(chosen.clone(), cx)))
-                        .when(!partial, |d| d.child(graph_cell(row.clone(), lanes, max_lanes, height)))
-                        .child(div().flex_shrink_0().text_color(muted).child(commit.short().to_string()))
-                        .children(commit.refs.iter().take(max_refs).map(|name| {
-                            div()
-                                .flex_shrink_0()
-                                .max_w(crate::ui::s(ref_max_w))
-                                .truncate()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(secondary)
-                                .text_color(muted)
-                                .child(name.clone())
-                        }))
-                        .child(div().flex_1().min_w_0().truncate().child(commit.subject.clone()))
-                        .when(show_author, |d| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .max_w(crate::ui::s(author_max_w))
-                                    .truncate()
-                                    .text_color(muted)
-                                    .child(commit.author.clone()),
-                            )
-                        })
-                        .child(div().flex_shrink_0().text_color(muted).child(when(commit.time)))
+                        .child(content)
                         .into_any_element(),
                 )
             })

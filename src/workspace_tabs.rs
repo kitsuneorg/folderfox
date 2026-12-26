@@ -682,6 +682,11 @@ impl Workspace {
                 }
                 cx.stop_propagation();
             }));
+        let base_titles: Vec<String> = self.tabs.iter().map(|t| t.display_title(cx)).collect();
+        let disambig_paths: Vec<Option<PathBuf>> = self.tabs.iter().map(|t| t.disambiguation_path(cx)).collect();
+        let disambig_refs: Vec<Option<&Path>> = disambig_paths.iter().map(|p| p.as_deref()).collect();
+        let resolved_titles = split::disambiguated_tab_titles(&disambig_refs, &base_titles);
+
         for (ix, tab) in self.tabs.iter().enumerate() {
             let active = Some(ix) == active_ix;
             // A hairline between two inactive browser tabs.
@@ -692,7 +697,14 @@ impl Workspace {
             }
             // Two panes: both names, left first, whichever side is active,
             // so the tab keeps its name while Tab moves between them.
-            let title = tab.display_title(cx);
+            let (title_prefix, title_leaf) = resolved_titles
+                .get(ix)
+                .cloned()
+                .unwrap_or_else(|| (None, tab.display_title(cx)));
+            let title = match &title_prefix {
+                Some(prefix) => format!("{prefix}{title_leaf}"),
+                None => title_leaf.clone(),
+            };
             let is_pinned = tab.pinned;
             let is_search_tab = tab.active().read(cx).is_search();
             let tab_path = tab.active().read(cx).path.clone();
@@ -901,7 +913,16 @@ impl Workspace {
                             _ => Icon::new(IconName::Folder).size_3p5().text_color(if active { primary } else { muted }),
                         }
                     })
-                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .when_some(title_prefix, |d, prefix| {
+                                d.child(div().flex_shrink_0().text_color(muted).child(prefix))
+                            })
+                            .child(div().flex_1().min_w_0().truncate().child(title_leaf)),
+                    )
                     .when_some(self.hop_hint_for(&HopTarget::Tab(ix)), |d, code| {
                         d.child(hop_badge(&code, cx))
                     })
@@ -1083,9 +1104,22 @@ impl Workspace {
             .border_b_1()
             .border_color(border)
             .overflow_x_scroll();
-        for (ix, pane) in self.side_tabs[side].iter().enumerate() {
+        let side_base_titles: Vec<String> = self.side_tabs[side].iter().map(|p| p.read(cx).title()).collect();
+        let side_paths: Vec<Option<PathBuf>> = self.side_tabs[side]
+            .iter()
+            .map(|p| {
+                let r = p.read(cx);
+                (!r.is_search()).then(|| r.path.clone())
+            })
+            .collect();
+        let side_refs: Vec<Option<&Path>> = side_paths.iter().map(|p| p.as_deref()).collect();
+        let side_resolved = split::disambiguated_tab_titles(&side_refs, &side_base_titles);
+        for (ix, _pane) in self.side_tabs[side].iter().enumerate() {
             let active = ix == self.side_active[side];
-            let title = pane.read(cx).title();
+            let (title_prefix, title_leaf) = side_resolved
+                .get(ix)
+                .cloned()
+                .unwrap_or_else(|| (None, side_base_titles.get(ix).cloned().unwrap_or_default()));
             row = row.child(
                 h_flex()
                     .id(("side-tab", side * 1000 + ix))
@@ -1132,7 +1166,16 @@ impl Workspace {
                             .size_3()
                             .text_color(if active { primary } else { muted }),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .when_some(title_prefix, |d, prefix| {
+                                d.child(div().flex_shrink_0().text_color(muted).child(prefix))
+                            })
+                            .child(div().flex_1().min_w_0().truncate().child(title_leaf)),
+                    )
                     .when_some(
                         self.hop_hint_for(&HopTarget::SideTab { side, ix }),
                         |d, code| d.child(hop_badge(&code, cx)),

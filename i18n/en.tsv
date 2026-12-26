@@ -2862,3 +2862,5 @@ SFTP: замена не завершена	SFTP: overwrite incomplete
 {}: состояние прежнего файла {} неизвестно после сбоя переноса в {} ({}); проверьте {} и {}	{}: state of previous file {} is unknown after move to {} failed ({}); check {} and {}
 Недопустимый URL сервера отправки тем	Invalid theme submission server URL
 Профиль был изменён в другом окне. Обновите данные и сохраните снова.	The profile was modified in another window. Refresh and save again.
+Закрепить масштаб и позицию  L	Lock zoom and pan  L
+Размер значков: {} пикс.	Icon size: {} px

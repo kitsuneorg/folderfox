@@ -258,6 +258,7 @@ fn apply(cx: &mut App) {
         KeyBinding::new("shift-tab", crate::workspace::AddressCompletePrev, Some("AddressBar")),
         KeyBinding::new("tab", crate::workspace::QuickJumpToggleMode, Some("QuickJump")),
         KeyBinding::new("shift-tab", crate::workspace::QuickJumpToggleMode, Some("QuickJump")),
+        KeyBinding::new("escape", crate::workspace::QuickJumpClosePeek, Some("QuickJump")),
     ]);
     for def in &km.defs {
         let context = KeyBindingContextPredicate::parse(def.context).ok().map(Rc::new);

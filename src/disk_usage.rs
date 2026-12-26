@@ -150,6 +150,14 @@ enum Lit {
     Age(usize),
 }
 
+fn lit_key(lit: &Lit) -> Option<u16> {
+    match lit {
+        Lit::Kind(kind) => Some(*kind as u8 as u16),
+        Lit::Age(index) => Some(0x8000 | (*index as u16)),
+        _ => None,
+    }
+}
+
 enum Drawn {
     Map(treemap::Map),
     Rings(treemap::Rings),
@@ -163,6 +171,10 @@ struct Picture {
     /// The folder and the tree it shows.
     at: usize,
     tree: Arc<Tree>,
+    /// Ground color of the picture, for dimming non-hovered categories.
+    ground: u32,
+    /// Map blocks as (category key, layout rect `[x0, y0, x1, y1]`).
+    blocks: Arc<Vec<(u16, [f32; 4])>>,
 }
 
 /// Bytes by kind and by age of the folder on screen.
@@ -288,6 +300,10 @@ pub struct DiskView {
     cursor: Option<usize>,
     selected: Vec<usize>,
     hover: Option<usize>,
+    /// Category under the pointer in the legend or picture, dimming the others.
+    hover_cat: Option<Lit>,
+    /// The secondary category breakdown starts collapsed to give the map room.
+    legend_open: bool,
     picture: Option<Picture>,
     retired_pictures: Vec<Arc<RenderImage>>,
     facts: Facts,
@@ -345,6 +361,8 @@ impl DiskView {
             cursor: None,
             selected: Vec::new(),
             hover: None,
+            hover_cat: None,
+            legend_open: false,
             picture: None,
             retired_pictures: Vec::new(),
             facts: Facts::default(),
@@ -386,6 +404,7 @@ impl DiskView {
         self.selected.clear();
         self.cursor = None;
         self.hover = None;
+        self.hover_cat = None;
         let Some(dir) = self.dir.clone() else {
             self.scan = None;
             self.load_places(cx);
@@ -555,6 +574,7 @@ impl DiskView {
         self.selected = prepared.selected;
         self.at = prepared.at;
         self.hover = None;
+        self.hover_cat = None;
         self.cursor = None;
         self.duplicates = None;
         self.dup_set = Arc::default();
@@ -875,6 +895,7 @@ impl DiskView {
         }
         self.wish = Some(wish.clone());
         let strip = (sf(20.) * scale).round();
+        let (tint, ground) = (wish.tint, wish.ground);
         self._draw = Some(cx.spawn_in(window, async move |this, cx| {
             let (shown, at) = (tree.clone(), wish.at);
             let (drawn, pixels, facts) = cx.background_spawn(async move { picture(&tree, &wish, strip) }).await;
@@ -886,7 +907,25 @@ impl DiskView {
                 };
                 if let Some(img) = image::RgbaImage::from_raw(w, h, pixels) {
                     let image = Arc::new(RenderImage::new(vec![image::Frame::new(img)]));
-                    if let Some(old) = v.picture.replace(Picture { image, drawn, scale, at, tree: shown }) {
+                    let now = disk_tree::now();
+                    let blocks: Arc<Vec<(u16, [f32; 4])>> = match &drawn {
+                        Drawn::Map(map) => Arc::new(
+                            map.blocks
+                                .iter()
+                                .map(|b| {
+                                    let n = shown.node(b.id);
+                                    let key = match tint {
+                                        Tint::Kind => n.kind() as u8 as u16,
+                                        Tint::Age => 0x8000 | age_of(n.newest, now) as u16,
+                                    };
+                                    (key, [b.x0 / scale, b.y0 / scale, b.x1 / scale, b.y1 / scale])
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        Drawn::Rings(_) => Arc::new(Vec::new()),
+                    };
+                    let picture = Picture { image, drawn, scale, at, tree: shown, ground, blocks };
+                    if let Some(old) = v.picture.replace(picture) {
                         let _ = window.drop_image(old.image);
                     }
                 }
@@ -912,6 +951,21 @@ impl DiskView {
 
     fn is_current(&self, p: &Picture) -> bool {
         p.at == self.at && self.tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, &p.tree))
+    }
+
+    /// Category to keep crisp while the pointer is over a legend entry or a
+    /// tile of the picture; the other categories are gently dimmed.
+    fn hover_category(&self) -> Option<Lit> {
+        if let Some(lit) = &self.hover_cat {
+            return Some(lit.clone());
+        }
+        let tree = self.tree.as_ref()?;
+        let id = self.hover?;
+        let n = tree.node(id);
+        Some(match self.tint {
+            Tint::Kind => Lit::Kind(n.kind()),
+            Tint::Age => Lit::Age(age_of(n.newest, disk_tree::now())),
+        })
     }
 
     /// Where a node is on the map (layout pixels): its own place, or the one
@@ -1524,6 +1578,7 @@ impl DiskView {
     /// The choice is remembered for the next analysis.
     fn set_look(&mut self, shape: Shape, tint: Tint, cx: &mut Context<Self>) {
         (self.shape, self.tint) = (shape, tint);
+        self.hover_cat = None;
         let mut general = crate::settings::General::get(cx);
         general.ui.disk_rings = shape == Shape::Rings;
         general.ui.disk_by_age = tint == Tint::Age;
@@ -1601,10 +1656,36 @@ impl DiskView {
         let (tree, scale) = (&p.tree, p.scale);
         let shown = p.image.size(0);
         let (w, h) = (shown.width.0 as f32 / scale, shown.height.0 as f32 / scale);
+        let hover_cat = self.hover_category();
         let layer = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h));
         match &p.drawn {
             Drawn::Map(map) => {
                 boxed = boxed.child(img(p.image.clone()).absolute().top_0().left_0().w(px(w)).h(px(h)));
+                if let Some(hover_key) = hover_cat.as_ref().and_then(lit_key) {
+                    let blocks = p.blocks.clone();
+                    let ground = Hsla::from(rgb(p.ground));
+                    boxed = boxed.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let dim = ground.opacity(0.62);
+                                let (left, top) = (bounds.left(), bounds.top());
+                                for &(key, [x0, y0, x1, y1]) in blocks.iter() {
+                                    if key == hover_key {
+                                        continue;
+                                    }
+                                    let rect = Bounds::new(
+                                        point(left + px(x0), top + px(y0)),
+                                        size(px(x1 - x0), px(y1 - y0)),
+                                    );
+                                    window.paint_quad(fill(rect, dim));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
+                }
                 // Names of folders, then of the files that have the room.
                 for f in map.frames.iter().filter(|f| f.x1 - f.x0 > sf(56.) * scale).take(250) {
                     let n = tree.node(f.id);
@@ -1638,8 +1719,14 @@ impl DiskView {
                     } else {
                         white().opacity(0.95)
                     };
+                    let block_lit = match self.tint {
+                        Tint::Kind => Lit::Kind(n.kind()),
+                        Tint::Age => Lit::Age(age_of(n.newest, now)),
+                    };
+                    let dimmed = hover_cat.as_ref().is_some_and(|hover| hover != &block_lit);
                     boxed = boxed.child(
                         layer(b.x0 / scale, b.y0 / scale, (b.x1 - b.x0) / scale, sf(20.))
+                            .when(dimmed, |d| d.opacity(0.30))
                             .px_1()
                             .pt_0p5()
                             .text_xs()
@@ -1781,8 +1868,13 @@ impl DiskView {
                 AGES.iter().zip(self.facts.ages).enumerate().map(|(i, (a, n))| (a.1, a.2, n, Lit::Age(i))).collect()
             }
         };
+        let hovered = self.hover_category();
         h_flex().flex_wrap().children(items.into_iter().filter(|i| i.2 > 0).enumerate().map(|(i, (name, color, size, lit))| {
             let on = self.lit == lit;
+            let hover_here = hovered.as_ref().is_some_and(|hover| hover == &lit);
+            let dimmed = hovered.as_ref().is_some_and(|hover| hover != &lit);
+            let hover_lit = lit.clone();
+            let click_lit = lit;
             h_flex()
                 .id(("du-legend", i))
                 .flex_grow(1.)
@@ -1795,12 +1887,27 @@ impl DiskView {
                 .cursor_pointer()
                 .text_xs()
                 .when(on, |d| d.bg(active_bg))
+                .when(!on && hover_here, |d| d.bg(hover_bg))
                 .when(!on, |d| d.hover(|d| d.bg(hover_bg)))
+                .when(dimmed, |d| d.opacity(0.35))
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let next = if *over {
+                        Some(hover_lit.clone())
+                    } else if this.hover_cat.as_ref() == Some(&hover_lit) {
+                        None
+                    } else {
+                        this.hover_cat.clone()
+                    };
+                    if next != this.hover_cat {
+                        this.hover_cat = next;
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.lit = if this.lit == lit {
+                    this.lit = if this.lit == click_lit {
                         this.found.clone().map_or(Lit::All, Lit::Nodes)
                     } else {
-                        lit.clone()
+                        click_lit.clone()
                     };
                     cx.notify();
                 }))
@@ -1897,8 +2004,30 @@ impl DiskView {
                     .border_t_1()
                     .border_color(border)
                     .pb_1()
-                    .child(head(if self.tint == Tint::Kind { tr("Содержимое") } else { tr("Последнее изменение") }.to_string()))
-                    .child(self.render_legend(cx))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(head(
+                                if self.tint == Tint::Kind { tr("Содержимое") } else { tr("Последнее изменение") }
+                                    .to_string(),
+                            )))
+                            .child(
+                                Button::new("du-legend-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if self.legend_open { Lucide::ChevronDown } else { Lucide::ChevronRight })
+                                    .named_tooltip(if self.legend_open { tr("Свернуть") } else { tr("Развернуть") })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.legend_open = !this.legend_open;
+                                        if !this.legend_open {
+                                            this.hover_cat = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .pr_1(),
+                    )
+                    .when(self.legend_open, |d| d.child(self.render_legend(cx)))
                     .child(div().mt_1().border_t_1().border_color(border))
                     .child(head(tr("Что можно удалить").to_string()))
                     .child(self.render_hints(cx)),

@@ -2862,3 +2862,5 @@ SFTP: замена не завершена	SFTP: Ersetzen nicht abgeschlossen
 {}: состояние прежнего файла {} неизвестно после сбоя переноса в {} ({}); проверьте {} и {}	{}: Zustand der vorherigen Datei {} nach fehlgeschlagenem Verschieben nach {} unbekannt ({}); prüfen Sie {} und {}
 Недопустимый URL сервера отправки тем	Ungültige URL des Theme-Einreichungsservers
 Профиль был изменён в другом окне. Обновите данные и сохраните снова.	Das Profil wurde in einem anderen Fenster geändert. Aktualisieren Sie die Daten und speichern Sie erneut.
+Закрепить масштаб и позицию  L	Zoom und Position sperren  L
+Размер значков: {} пикс.	Symbolgröße: {} px

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::path::{Path, PathBuf};
 
 use folderfox_core::split_tree::{SplitAxis, SplitNode};
 use gpui_kit::{App, Entity};
@@ -337,6 +338,110 @@ impl TabPanes {
         }
         self.layout.all_panes().iter().map(|p| p.read(cx).title()).collect::<Vec<_>>().join(" | ")
     }
+
+    /// Raw folder path used to disambiguate duplicate automatic tab titles.
+    /// Custom titles, searches and multi-pane summaries keep their title untouched.
+    pub(super) fn disambiguation_path(&self, cx: &App) -> Option<PathBuf> {
+        if self.custom_title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return None;
+        }
+        let panes = self.layout.all_panes();
+        let [pane] = panes.as_slice() else { return None };
+        let pane = pane.read(cx);
+        (!pane.is_search()).then(|| pane.path.clone())
+    }
+}
+
+/// Path components split for both Unix and Windows syntax, so tests and
+/// disambiguation behave the same on either platform.
+fn path_name_segments(path: &Path) -> Vec<String> {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parent_prefix(parents: &[String], depth: usize) -> String {
+    if parents.is_empty() {
+        return "/".to_string();
+    }
+    let start = parents.len().saturating_sub(depth);
+    let mut out = parents[start..].join("/");
+    out.push('/');
+    out
+}
+
+/// Disambiguates tabs that share the same folder basename.
+///
+/// The result is aligned with `base_titles`: each item is `(prefix, title)`
+/// where `prefix` is the shortest distinguishing parent path ending in `/`
+/// (for example `Some("fox/")` with `"src"`), or `None` for unique tabs.
+/// Pass `None` in `raw_paths` for custom titles, search tabs or non-folder
+/// titles so they are never overridden or used to split duplicates.
+pub(super) fn disambiguated_tab_titles(
+    raw_paths: &[Option<&Path>],
+    base_titles: &[String],
+) -> Vec<(Option<String>, String)> {
+    let mut out: Vec<(Option<String>, String)> =
+        base_titles.iter().map(|title| (None, title.clone())).collect();
+    // Parents in natural order (root..immediate parent) for each eligible tab.
+    let mut parents: Vec<Option<Vec<String>>> = vec![None; base_titles.len()];
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, title) in base_titles.iter().enumerate() {
+        let Some(path) = raw_paths.get(i).and_then(|path| *path) else { continue };
+        let segments = path_name_segments(path);
+        let Some((last, parent_segments)) = segments.split_last() else { continue };
+        // Only plain folder titles are disambiguated: custom titles and
+        // multi-pane summaries differ from the path basename.
+        if last != title {
+            continue;
+        }
+        parents[i] = Some(parent_segments.to_vec());
+        groups.entry(title.clone()).or_default().push(i);
+    }
+    for members in groups.values().filter(|members| members.len() >= 2) {
+        // Deduplicate identical parent lists so `/a/src`, `/a/src`, `/b/src`
+        // still disambiguate to `a/src`, `a/src`, `b/src`.
+        let distinct_parents: Vec<Option<&[String]>> = {
+            let mut uniq: Vec<Option<&[String]>> = Vec::new();
+            for &i in members {
+                let p = parents[i].as_deref();
+                if !uniq.iter().any(|u| *u == p) {
+                    uniq.push(p);
+                }
+            }
+            uniq
+        };
+        if distinct_parents.len() < 2 {
+            continue;
+        }
+        let max_depth = distinct_parents
+            .iter()
+            .filter_map(|p| p.map(|v| v.len()))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        for depth in 1..=max_depth {
+            let distinct_candidates: Vec<String> = distinct_parents
+                .iter()
+                .map(|p| p.map_or_else(|| "/".to_string(), |segs| parent_prefix(segs, depth)))
+                .collect();
+            let unique = distinct_candidates.iter().enumerate().all(|(a, candidate)| {
+                distinct_candidates.iter().skip(a + 1).all(|other| other != candidate)
+            });
+            if unique {
+                for &i in members {
+                    let prefix = parents[i]
+                        .as_deref()
+                        .map_or_else(|| "/".to_string(), |segs| parent_prefix(segs, depth));
+                    out[i].0 = Some(prefix);
+                }
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -487,5 +592,114 @@ mod tests {
         // An index a hand-edited file got wrong.
         let back = Layout::from_saved(&SessionLayout { active: 99, ..saved }, open);
         check(&back, &names, "c", Some("b"));
+    }
+
+    fn titles(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn expect(items: &[(Option<&str>, &str)]) -> Vec<(Option<String>, String)> {
+        items
+            .iter()
+            .map(|(prefix, title)| (prefix.map(str::to_string), (*title).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn unique_tabs_keep_their_title_without_prefix() {
+        let raw = [Some(Path::new("/a/src")), Some(Path::new("/b/docs")), None];
+        let base = titles(&["src", "docs", "Мой проект"]);
+        assert_eq!(disambiguated_tab_titles(&raw, &base), expect(&[(None, "src"), (None, "docs"), (None, "Мой проект")]));
+    }
+
+    #[test]
+    fn two_tabs_with_same_basename_get_shortest_parent_prefix() {
+        let raw = [Some(Path::new("/a/fox/src")), Some(Path::new("/b/core/src"))];
+        let base = titles(&["src", "src"]);
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(Some("fox/"), "src"), (Some("core/"), "src")])
+        );
+        // A third tab with another basename stays untouched.
+        let raw = [
+            Some(Path::new("/a/fox/src")),
+            Some(Path::new("/b/core/src")),
+            Some(Path::new("/c/other")),
+        ];
+        let base = titles(&["src", "src", "other"]);
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(Some("fox/"), "src"), (Some("core/"), "src"), (None, "other")])
+        );
+    }
+
+    #[test]
+    fn deeper_duplicates_extend_prefix_until_unique() {
+        let raw = [Some(Path::new("/a/x/src")), Some(Path::new("/b/x/src"))];
+        let base = titles(&["src", "src"]);
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(Some("a/x/"), "src"), (Some("b/x/"), "src")])
+        );
+        let raw = [
+            Some(Path::new("/home/me/a/x/src")),
+            Some(Path::new("/mnt/b/x/src")),
+        ];
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(Some("a/x/"), "src"), (Some("b/x/"), "src")])
+        );
+    }
+
+    #[test]
+    fn windows_and_unix_paths_disambiguate_the_same_way() {
+        let raw = [
+            Some(Path::new(r"C:\Users\me\fox\src")),
+            Some(Path::new(r"D:\work\core\src")),
+        ];
+        let base = titles(&["src", "src"]);
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(Some("fox/"), "src"), (Some("core/"), "src")])
+        );
+        let raw = [
+            Some(Path::new(r"C:\work\x\src")),
+            Some(Path::new(r"D:\work\y\src")),
+        ];
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(Some("x/"), "src"), (Some("y/"), "src")])
+        );
+    }
+
+    #[test]
+    fn custom_titles_are_never_overridden_or_split() {
+        let raw = [
+            Some(Path::new("/a/src")),
+            Some(Path::new("/b/src")),
+            Some(Path::new("/c/src")),
+        ];
+        let base = titles(&["src", "src", "Свой заголовок"]);
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(Some("a/"), "src"), (Some("b/"), "src"), (None, "Свой заголовок")])
+        );
+        // Empty/None raw path is left alone even when titles collide.
+        let raw = [Some(Path::new("/a/src")), None];
+        let base = titles(&["src", "src"]);
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(None, "src"), (None, "src")])
+        );
+    }
+
+    #[test]
+    fn identical_paths_keep_their_plain_titles() {
+        let raw = [Some(Path::new("/a/src")), Some(Path::new("/a/src"))];
+        let base = titles(&["src", "src"]);
+        assert_eq!(
+            disambiguated_tab_titles(&raw, &base),
+            expect(&[(None, "src"), (None, "src")])
+        );
     }
 }

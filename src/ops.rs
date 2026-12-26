@@ -630,6 +630,11 @@ fn run_inner(
             )));
             return;
         }
+        let _watch_guard = if matches!(op, FileOp::Recycle | FileOp::DeletePermanently | FileOp::Move) {
+            Some(crate::pane::suspend_watches_under(&sources))
+        } else {
+            None
+        };
         let result = if shell {
             imp::shell_op(op, &sources, dest.as_deref())
         } else {
@@ -704,6 +709,7 @@ pub fn trash_paths(paths: &[PathBuf]) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
+    let _watch_guard = crate::pane::suspend_watches_under(paths);
     imp::file_op(FileOp::Recycle, paths, None)
 }
 

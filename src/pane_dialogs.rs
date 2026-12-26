@@ -134,6 +134,7 @@ fn make_name(win_id: u64, mode: &NameMode, dir: &Path, name: &str) -> std::io::R
             ops::shell_new_folder(dir, name)
         }
         NameMode::Rename(old) => {
+            let _watch_guard = crate::pane::suspend_watches_under(&[old.to_path_buf()]);
             let to = old.with_file_name(name);
             // Case-only rename on case-insensitive Windows targets the same
             // entry, so `rename_no_replace` would fail with AlreadyExists.
@@ -213,6 +214,7 @@ fn rename_inline_nested(win_id: u64, old: &Path, target: &Path) -> std::io::Resu
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _watch_guard = crate::pane::suspend_watches_under(&[old.to_path_buf()]);
     let res = folderfox_core::fsmove::rename_no_replace(old, target).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             std::io::Error::new(std::io::ErrorKind::AlreadyExists, trf("«{}» уже существует", &[&name]))
@@ -687,7 +689,11 @@ impl FilePane {
                     window.push_notification(trf("Не удалось распаковать: {}", &[&tr("прервано")]), cx);
                     return;
                 };
-                if outcome.failed.is_none() && !outcome.made.is_empty() && prefs.trash_after {
+                if outcome.failed.is_none()
+                    && outcome.skipped == 0
+                    && !outcome.made.is_empty()
+                    && prefs.trash_after
+                {
                     let win_id = window.window_handle().window_id().as_u64();
                     let gone = ops::run_for_window(win_id, FileOp::Recycle, archives.clone(), None);
                     cx.spawn_in(window, async move |_, cx| {

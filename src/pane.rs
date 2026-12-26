@@ -610,6 +610,21 @@ pub(crate) enum PageView {
     Git(Entity<crate::git_ui::GitModal>),
 }
 
+/// State saved before a drag spring-opens a folder so Escape can return.
+struct SpringBackState {
+    origin_dir: PathBuf,
+    scroll_offset: Point<Pixels>,
+    selected_paths: Vec<PathBuf>,
+}
+
+/// Selection and scroll offset to reapply once the spring-back folder lists.
+struct SpringRestore {
+    dir: PathBuf,
+    load_gen: u64,
+    selected_paths: Vec<PathBuf>,
+    scroll_offset: Point<Pixels>,
+}
+
 pub struct FilePane {
     pub path: PathBuf,
     back: Vec<PathBuf>,
@@ -718,6 +733,20 @@ pub struct FilePane {
     ctx_menu: Option<OpenMenu>,
     /// Spring-loaded folder target armed while hovering a drag over a folder (~600 ms).
     spring_target: Option<PathBuf>,
+    /// When the current spring target was first hovered, for its dwell progress bar.
+    spring_hover_at: Option<Instant>,
+    /// Where a spring-open drag came from, to restore when the drag is cancelled.
+    spring_back: Option<SpringBackState>,
+    /// Monotonic counter incremented on folder change to bind `SpringRestore`
+    /// to its intended load.
+    load_gen: u64,
+    /// Restore selection/scroll once the spring-back folder has listed.
+    pending_spring_restore: Option<SpringRestore>,
+    /// Last multi-selection cleared by Esc, empty-space click or single-row click,
+    /// together with its normalized `path_key` set for O(N) lookups.
+    last_dropped_selection: Option<(PathBuf, Vec<PathBuf>, HashSet<String>)>,
+    /// Cached `(rows_rev, count)` for O(1) `restorable_selection_count()`.
+    restorable_cache: Cell<Option<(u64, usize)>>,
     _spring_task: Option<Task<()>>,
     /// Getting the menu of the file under the pointer ready.
     _menu_task: Option<Task<()>>,
@@ -779,7 +808,7 @@ pub struct FilePane {
     read_ahead_target: Option<PathBuf>,
     /// Debounced background pre-read of `read_ahead_target`.
     _read_ahead_task: Option<Task<()>>,
-    _watcher: Option<notify::RecommendedWatcher>,
+    _watcher: Option<HeldWatcher>,
     _watch_task: Option<Task<()>>,
     /// The folder read again every WATCH_POLL when it is on a network share
     /// (shares may not tell of changes), on a fixed beat of its own: events
@@ -973,6 +1002,12 @@ impl FilePane {
             focus_handle: cx.focus_handle(),
             ctx_menu: None,
             spring_target: None,
+            spring_hover_at: None,
+            spring_back: None,
+            load_gen: 0,
+            pending_spring_restore: None,
+            last_dropped_selection: None,
+            restorable_cache: Cell::new(None),
             _spring_task: None,
             _menu_task: None,
             offline_banner: None,
@@ -1282,6 +1317,9 @@ impl FilePane {
         self.sel_rev = self.sel_rev.wrapping_add(1);
         self.sel_stats = (count, bytes, first);
         self.sel_paths_cache = None;
+        if count >= 2 {
+            self.last_dropped_selection = None;
+        }
     }
 
     pub fn summary(&self, cx: &App) -> String {
@@ -1445,6 +1483,7 @@ impl FilePane {
             if !already_searching {
                 self.listing.clear();
                 self.invalidate_lines();
+                self.last_dropped_selection = None;
                 self.selected.clear();
                 self.refresh_sel_stats();
                 self.cursor = None;
@@ -2132,12 +2171,18 @@ impl FilePane {
         self.hovered_tag = None;
         let folder_changed = !crate::util::path_eq(&self.path, &path);
         if folder_changed {
+            self.load_gen = self.load_gen.wrapping_add(1);
             self.drop_inline_rename(cx);
             self.freeze_order = false;
             self.changing_now.clear();
             self._changing_task = None;
             self.read_ahead_target = None;
             self._read_ahead_task = None;
+            self.last_dropped_selection = None;
+            self.restorable_cache.set(None);
+            if self.pending_spring_restore.as_ref().is_some_and(|r| r.load_gen != self.load_gen) {
+                self.pending_spring_restore = None;
+            }
         }
         let parsed_loc = crate::location::Location::parse(&path);
         let cached = if fresh && !parsed_loc.is_page() {
@@ -2621,10 +2666,19 @@ impl FilePane {
                 }
                 self.cursor_shown = !self.selected.is_empty();
             }
+            // Skip auto-reveal when spring-back is about to restore the saved
+            // scroll offset so GPUI does not queue a competing `scroll_to_item`.
+            let restoring_spring = self
+                .pending_spring_restore
+                .as_ref()
+                .is_some_and(|sr| sr.load_gen == self.load_gen && crate::util::path_eq(&sr.dir, &self.path));
             // The first row of the listing is not the top of a timeline.
-            if reveal && (self.cursor_shown || !self.in_timeline()) {
+            if !restoring_spring && reveal && (self.cursor_shown || !self.in_timeline()) {
                 self.reveal_row(r, cx);
             }
+        }
+        if self.pending_spring_restore.is_some() {
+            self.apply_pending_spring_restore(cx);
         }
         self.refresh_sel_stats();
         cx.emit(PaneEvent::Changed);
@@ -2840,6 +2894,103 @@ impl FilePane {
         arc
     }
 
+    /// Remembers a multi-selection that is about to be collapsed so the inline
+    /// pill can bring it back.
+    fn remember_selection_before_collapse(&mut self) {
+        let paths = self.selected_paths();
+        if paths.len() >= 2 {
+            let keys: HashSet<String> = paths.iter().map(|p| crate::util::path_key(p)).collect();
+            self.last_dropped_selection = Some((self.path.clone(), paths, keys));
+            self.restorable_cache.set(None);
+        }
+    }
+
+    /// Number of currently visible items of the last dropped multi-selection.
+    /// Cached by `rows_rev` so `render()` stays O(1) and in-place edits or
+    /// filter changes always invalidate the cached count.
+    pub fn restorable_selection_count(&self) -> usize {
+        let Some((dir, _, keys)) = &self.last_dropped_selection else { return 0 };
+        if !crate::util::path_eq(dir, &self.path) {
+            return 0;
+        }
+        if let Some((rev, count)) = self.restorable_cache.get()
+            && rev == self.rows_rev
+        {
+            return count;
+        }
+        let count = self
+            .listing
+            .rows
+            .iter()
+            .filter_map(|&idx| self.listing.view.get(idx))
+            .filter(|e| !is_parent_entry(e) && keys.contains(&crate::util::path_key(&self.entry_path(e))))
+            .count();
+        self.restorable_cache.set(Some((self.rows_rev, count)));
+        count
+    }
+
+    /// Re-selects every still-present item of the last dropped multi-selection.
+    pub fn restore_dropped_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((dir, paths, _)) = self.last_dropped_selection.take() else { return false };
+        self.restorable_cache.set(None);
+        if !crate::util::path_eq(&dir, &self.path) {
+            return false;
+        }
+        let restored = self.restore_paths_into_selection(&paths);
+        if restored > 0 {
+            cx.emit(PaneEvent::SelectionChanged);
+            cx.notify();
+            true
+        } else {
+            cx.notify();
+            false
+        }
+    }
+
+    /// Selects the listing entries matching `paths`, putting cursor/anchor on
+    /// the first one. Runs in O(N + M) using a normalized `path_key` set.
+    fn restore_paths_into_selection(&mut self, paths: &[PathBuf]) -> usize {
+        if paths.is_empty() {
+            return 0;
+        }
+        let wanted: HashSet<String> = paths.iter().map(|p| crate::util::path_key(p)).collect();
+        let rows: Vec<(usize, String)> = self
+            .listing
+            .view
+            .iter()
+            .filter(|e| !is_parent_entry(e))
+            .filter(|e| wanted.contains(&crate::util::path_key(&self.entry_path(e))))
+            .filter_map(|e| {
+                let key = e.key();
+                self.listing.row_index.get(&key).map(|&row| (row, key))
+            })
+            .collect();
+        if rows.is_empty() {
+            return 0;
+        }
+        let first = rows.iter().map(|(row, _)| *row).min().unwrap_or(0);
+        self.selected = rows.into_iter().map(|(_, key)| key).collect();
+        self.cursor = Some(first);
+        self.anchor = Some(first);
+        self.cursor_shown = true;
+        self.refresh_sel_stats();
+        self.selected.len()
+    }
+
+    fn apply_pending_spring_restore(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(restore) = self.pending_spring_restore.take() else { return false };
+        if restore.load_gen != self.load_gen || !crate::util::path_eq(&restore.dir, &self.path) {
+            return false;
+        }
+        let restored = self.restore_paths_into_selection(&restore.selected_paths);
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        handle.set_offset(restore.scroll_offset);
+        if restored > 0 {
+            cx.emit(PaneEvent::SelectionChanged);
+        }
+        true
+    }
+
     /// Moves the cursor to `row`. With `extend`, selects the range from the
     /// anchor (Shift); otherwise selects only that row.
     fn set_cursor(&mut self, row: usize, extend: bool, cx: &mut Context<Self>) {
@@ -2860,6 +3011,7 @@ impl FilePane {
                 .map(|e| e.key())
                 .collect();
         } else {
+            self.remember_selection_before_collapse();
             self.anchor = Some(row);
             self.selected.clear();
             if let Some(e) = self.listing.entry(row)
@@ -3930,6 +4082,7 @@ impl FilePane {
             return;
         }
         if !self.selected.is_empty() {
+            self.remember_selection_before_collapse();
             self.selected.clear();
             self.refresh_sel_stats();
             cx.emit(PaneEvent::SelectionChanged);
@@ -4664,6 +4817,7 @@ impl FilePane {
             has_local_file: selected_local_file_count > 0 || (spec.pack && spec.first_is_file),
             has_other_pane: false,
             other_loc: None,
+            transfer_other_loc: None,
             other_caps: None,
             other_has_local_file: false,
             in_trash,
@@ -4722,6 +4876,7 @@ impl FilePane {
             return;
         }
         self.spring_target = Some(dir.clone());
+        self.spring_hover_at = Some(Instant::now());
         self._spring_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(600))
@@ -4734,6 +4889,15 @@ impl FilePane {
                 // would keep this folder from opening in the next drag.
                 this.clear_spring();
                 if cx.has_active_drag() {
+                    if this.spring_back.is_none() {
+                        let scroll_offset = this.list_geometry().1;
+                        let selected_paths = this.selected_paths();
+                        this.spring_back = Some(SpringBackState {
+                            origin_dir: this.path.clone(),
+                            scroll_offset,
+                            selected_paths,
+                        });
+                    }
                     this.navigate(dir, window, cx);
                 }
             });
@@ -4742,16 +4906,48 @@ impl FilePane {
 
     fn clear_spring(&mut self) {
         self.spring_target = None;
+        self.spring_hover_at = None;
         self._spring_task = None;
     }
 
-    /// Ends the drag without a drop; the selection stays as it was.
+    /// Progress (0..=1) of the 600 ms dwell before `path` spring-opens.
+    fn spring_progress_for(&self, path: &Path) -> Option<f32> {
+        if !self.spring_target.as_ref().is_some_and(|t| crate::util::path_eq(t, path)) {
+            return None;
+        }
+        let started = self.spring_hover_at?;
+        Some((started.elapsed().as_secs_f32() / 0.6).clamp(0.0, 1.0))
+    }
+
+    /// Ends the drag without a drop; the selection stays as it was. If the
+    /// drag spring-opened a folder, returns to where it started and restores
+    /// its scroll offset and selection.
     fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_active_drag(window);
         clear_drag_hint(cx);
         self.clear_spring();
         // The button is still down: its release must not count as a click.
         self.pending_collapse = None;
+        if let Some(back) = self.spring_back.take() {
+            let needs_load = !crate::util::path_eq(&back.origin_dir, &self.path);
+            let target_gen = if needs_load {
+                self.load_gen.wrapping_add(1)
+            } else {
+                self.load_gen
+            };
+            self.pending_spring_restore = Some(SpringRestore {
+                dir: back.origin_dir.clone(),
+                load_gen: target_gen,
+                selected_paths: back.selected_paths,
+                scroll_offset: back.scroll_offset,
+            });
+            if needs_load {
+                self.load(back.origin_dir, true, cx);
+                self.ensure_git_view(window, cx);
+            } else {
+                self.apply_pending_spring_restore(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -4997,6 +5193,66 @@ impl FilePane {
             );
         }
         Some(row.into_any_element())
+    }
+
+    /// Compact bottom pill bringing back the multi-selection last cleared by
+    /// Esc, an empty-space click or a single-row click.
+    fn render_restore_selection_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let count = self.restorable_selection_count();
+        if count < 2 {
+            return None;
+        }
+        let theme = cx.theme();
+        let (fg, muted, border, hover, primary) =
+            (theme.foreground, theme.muted_foreground, theme.border, theme.list_hover, theme.primary);
+        let label = format!("{} {} · {}", tr("Вернуть"), tr("Выделение").to_lowercase(), count);
+        Some(
+            h_flex()
+                .id("restore-selection-pill")
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .bg(theme.popover)
+                .border_t_1()
+                .border_color(border)
+                .text_xs()
+                .child(
+                    h_flex()
+                        .id("restore-selection-btn")
+                        .gap_1()
+                        .items_center()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(primary.opacity(0.14))
+                        .text_color(primary)
+                        .hover(move |s| s.bg(primary.opacity(0.22)))
+                        .child(Icon::new(Lucide::Undo2).size_3())
+                        .child(label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.restore_dropped_selection(cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("restore-selection-dismiss")
+                        .cursor_pointer()
+                        .p(px(2.))
+                        .rounded_sm()
+                        .text_color(muted)
+                        .hover(move |s| s.text_color(fg).bg(hover))
+                        .child(Icon::new(IconName::Close).size_3())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.last_dropped_selection = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     // ---- rendering --------------------------------------------------------
@@ -5501,6 +5757,7 @@ impl FilePane {
                     cx.stop_propagation();
                     this.pending_collapse = None;
                     this.clear_spring();
+                    this.spring_back = None;
                     clear_drag_hint(cx);
                     drop_files(d.paths.to_vec(), drop_dir.clone(), window, cx);
                 }))
@@ -5508,6 +5765,7 @@ impl FilePane {
                     cx.stop_propagation();
                     this.pending_collapse = None;
                     this.clear_spring();
+                    this.spring_back = None;
                     drop_files(d.paths().to_vec(), ext_dir.clone(), window, cx);
                 }))
         })
@@ -5863,6 +6121,7 @@ impl FilePane {
                             let size_text = self.size_label(&e);
                             let pic = self.big_visual(&e, visual, cx);
                             let entry_full = self.entry_path(&e);
+                            let spring_frac = if e.is_dir { self.spring_progress_for(&entry_full) } else { None };
                             let tag_dots = crate::tags::tags_of(&entry_full, cx);
                             let dimmed = self
                                 .hovered_tag
@@ -5891,7 +6150,20 @@ impl FilePane {
                                 .when(ignored, |d| d.opacity(0.5))
                                 .when(cut, |d| d.opacity(0.45))
                                 .when(dimmed, |d| d.opacity(0.32))
-                                .overflow_hidden();
+                                .relative()
+                                .overflow_hidden()
+                                .when_some(spring_frac, |d, frac| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left_0()
+                                            .h(px(2.))
+                                            .w(relative(frac))
+                                            .rounded_full()
+                                            .bg(primary),
+                                    )
+                                });
                             let base = if hide_labels {
                                 let tip: SharedString = e.name.clone().into();
                                 base.tooltip(move |window, cx| {
@@ -6066,6 +6338,7 @@ impl FilePane {
                 };
                 let e = self.listing.entry(row)?.clone();
                 let entry_full = self.entry_path(&e);
+                let spring_frac = if e.is_dir { self.spring_progress_for(&entry_full) } else { None };
                 let snippet = self.search_snippets.get(&entry_full).cloned();
                 let tag_dots = crate::tags::tags_of(&entry_full, cx);
                 let dimmed = self
@@ -6120,6 +6393,7 @@ impl FilePane {
                     .when(full_row, |d| d.w_full())
                     .when(!full_row, |d| d.flex_shrink_0())
                     .h(row_h)
+                    .relative()
                     .px_1()
                     .rounded_sm()
                     .border_1()
@@ -6249,7 +6523,19 @@ impl FilePane {
                             .map(|v| v.display().to_string())
                             .unwrap_or_default();
                         div().w(crate::ui::s(col.width)).flex_shrink_0().px_2().truncate().text_color(muted).child(text)
-                    }));
+                    }))
+                    .when_some(spring_frac, |d, frac| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .h(px(2.))
+                                .w(relative(frac))
+                                .rounded_full()
+                                .bg(primary),
+                        )
+                    });
                 let row_el = self.item_handlers(el, row, &e, selected, &selection, drop_bg, true, cx);
                 Some(h_flex().w_full().h(row_h).child(row_el).into_any_element())
             })
@@ -6493,10 +6779,20 @@ impl Render for FilePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         prof_scope!("pane render");
         let _part = crate::perf::part("pane");
+        if !cx.has_active_drag() {
+            if self.spring_target.is_some() {
+                self.clear_spring();
+            }
+            self.spring_back = None;
+        }
         self.list_w.set(f32::from(self.scroll.0.borrow().base_handle.bounds().size.width));
         if crate::perf::spin() == Some("pane") && self.focus_handle.is_focused(window) {
             window.request_animation_frame();
         }
+        if self.spring_target.is_some() {
+            window.request_animation_frame();
+        }
+        let restore_pill = self.render_restore_selection_pill(cx);
         // Evicted thumbnails are freed directly across all windows via `App::drop_image`.
         let level = self.level();
         let grid = level.kind != ViewKind::Details;
@@ -6790,11 +7086,13 @@ impl Render for FilePane {
             .on_drop(cx.listener(|this, d: &DraggedFiles, window, cx| {
                 this.pending_collapse = None;
                 this.clear_spring();
+                this.spring_back = None;
                 clear_drag_hint(cx);
                 drop_files(d.paths.to_vec(), this.path.clone(), window, cx);
             }))
             .on_drop(cx.listener(|this, d: &ExternalPaths, window, cx| {
                 this.clear_spring();
+                this.spring_back = None;
                 clear_drag_hint(cx);
                 drop_files(d.paths().to_vec(), this.path.clone(), window, cx);
             }))
@@ -6813,6 +7111,7 @@ impl Render for FilePane {
                     return;
                 }
                 this.clear_spring();
+                this.spring_back = None;
                 let (pos, size) = (ev.event.position, window.viewport_size());
                 let paths = ev.drag(cx).paths.to_vec();
                 let archive = !paths.is_empty() && paths.iter().all(|p| fs::archive::is_inside(p));
@@ -6912,6 +7211,7 @@ impl Render for FilePane {
                         .child(self.render_list_scrollbar()),
                 },
             ))
+            .when_some(restore_pill, |d, pill| d.child(pill))
     }
 }
 
@@ -6931,6 +7231,7 @@ fn empty_area<E: InteractiveElement>(el: E, cx: &mut Context<FilePane>) -> E {
                 if ctrl || shift {
                     return;
                 }
+                this.remember_selection_before_collapse();
                 this.selected.clear();
                 this.refresh_sel_stats();
                 cx.emit(PaneEvent::SelectionChanged);
@@ -6960,6 +7261,7 @@ fn empty_area<E: InteractiveElement>(el: E, cx: &mut Context<FilePane>) -> E {
             MouseButton::Right,
             cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                 this.focus(window, cx);
+                this.remember_selection_before_collapse();
                 this.selected.clear();
                 this.refresh_sel_stats();
                 cx.notify();
@@ -7177,3 +7479,156 @@ include!("pane_dialogs.rs");
 #[cfg(test)]
 #[path = "pane_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod selection_restore_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn dropped_multi_selection_restores_and_clears_on_navigate(cx: &mut gpui_kit::TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(crate::settings::General::default());
+            crate::motion::init(cx);
+            crate::place_names::init(cx);
+            crate::tags::init(cx);
+            crate::prop_chooser::init(cx);
+            icons::IconCache::init(cx);
+            crate::preview::ThumbCache::init(cx);
+        });
+        let base = std::env::temp_dir().join(format!(
+            "folderfox-restore-sel-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            std::fs::write(dir_a.join(name), "x").unwrap();
+        }
+        std::fs::write(dir_b.join("other.txt"), "x").unwrap();
+        let opened = dir_a.clone();
+        let win = cx.add_window(|window, cx| FilePane::new(opened, window, cx));
+        cx.run_until_parked();
+
+        let _ = win.update(cx, |pane, window, cx| {
+            let rows: Vec<usize> = pane
+                .listing
+                .rows
+                .iter()
+                .copied()
+                .filter(|&r| pane.listing.entry(r).is_some_and(|e| !is_parent_entry(e)))
+                .collect();
+            assert!(rows.len() >= 2, "test folder must list at least two entries");
+            pane.selected = rows
+                .iter()
+                .take(2)
+                .filter_map(|&r| pane.listing.entry(r).map(|e| e.key()))
+                .collect();
+            pane.refresh_sel_stats();
+            assert_eq!(pane.selected.len(), 2);
+
+            // Escape clears a multi-selection and remembers it.
+            pane.on_clear_selection(&ClearSelection, window, cx);
+            assert!(pane.selected.is_empty());
+            assert_eq!(pane.restorable_selection_count(), 2);
+            assert!(pane.restore_dropped_selection(cx));
+            assert_eq!(pane.selected.len(), 2);
+            assert_eq!(pane.restorable_selection_count(), 0);
+
+            // Clicking a single row collapses a multi-selection and remembers it.
+            pane.selected = rows
+                .iter()
+                .take(2)
+                .filter_map(|&r| pane.listing.entry(r).map(|e| e.key()))
+                .collect();
+            pane.refresh_sel_stats();
+            pane.set_cursor(rows[0], false, cx);
+            assert_eq!(pane.restorable_selection_count(), 2);
+            assert!(pane.restore_dropped_selection(cx));
+            assert_eq!(pane.selected.len(), 2);
+
+            // Navigating to another folder drops the remembered selection.
+            pane.set_cursor(rows[0], false, cx);
+            assert_eq!(pane.restorable_selection_count(), 2);
+            pane.navigate(dir_b.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let _ = win.update(cx, |pane, _, _| {
+            assert_eq!(pane.restorable_selection_count(), 0);
+            assert!(pane.last_dropped_selection.is_none());
+        });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn suspend_watches_waits_for_starting_watcher_and_wakes_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "folderfox-watch-starting-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let rewatch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (wake_tx, mut wake_rx) = futures::channel::mpsc::channel::<()>(1);
+        let (held, guard) = HeldWatcher::begin_starting(base.clone(), rewatch.clone(), wake_tx)
+            .expect("not suspended yet");
+
+        let suspender_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let suspender_done_t = suspender_done.clone();
+        let target = base.clone();
+        let handle = std::thread::spawn(move || {
+            let susp = suspend_watches_under(&[target]);
+            suspender_done_t.store(true, std::sync::atomic::Ordering::Release);
+            susp
+        });
+
+        // Wait until `suspend_watches_under` transitions our slot from `Starting` to `Suspending`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let is_suspending = matches!(
+                *held.slot.0.lock().unwrap_or_else(|e| e.into_inner()),
+                WatcherState::Suspending
+            );
+            if is_suspending {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "suspend did not mark slot Suspending");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !suspender_done.load(std::sync::atomic::Ordering::Acquire),
+            "suspend_watches_under must block until starting watcher finishes unwatch"
+        );
+
+        let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+        use notify::Watcher as _;
+        watcher.watch(&base, notify::RecursiveMode::NonRecursive).unwrap();
+        let outcome = held.finish_starting(watcher, &base, guard);
+        let held = match outcome {
+            WatchSetupOutcome::Suspended(h) => h,
+            _ => panic!("expected Suspended outcome after concurrent suspend_watches_under"),
+        };
+        assert!(!held.is_alive());
+
+        let susp = handle.join().unwrap();
+        assert!(suspender_done.load(std::sync::atomic::Ordering::Acquire));
+        assert!(is_path_suspended(&base));
+        assert!(!rewatch.load(std::sync::atomic::Ordering::Acquire));
+
+        drop(susp);
+        assert!(!is_path_suspended(&base));
+        assert!(rewatch.load(std::sync::atomic::Ordering::Acquire));
+        assert!(wake_rx.try_recv().is_ok());
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

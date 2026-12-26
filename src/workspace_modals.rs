@@ -250,6 +250,120 @@ struct JumpRow {
     location: String,
 }
 
+#[derive(Clone)]
+struct JumpPeek {
+    path: PathBuf,
+    is_file: bool,
+    loading: bool,
+    error: Option<String>,
+    size: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+    snippet: Option<String>,
+    dimensions: Option<(u32, u32)>,
+    folder_stats: Option<(usize, usize)>,
+}
+
+/// Reads the small preview facts of a Quick Jump row off the UI thread.
+fn load_jump_peek(path: PathBuf, is_file: bool) -> JumpPeek {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(&path).ok();
+    let mut peek = JumpPeek {
+        path: path.clone(),
+        is_file,
+        loading: false,
+        error: None,
+        size: is_file.then(|| meta.as_ref().map(|m| m.len())).flatten(),
+        modified: meta.as_ref().and_then(|m| m.modified().ok()),
+        snippet: None,
+        dimensions: None,
+        folder_stats: None,
+    };
+    if meta.is_none() {
+        peek.error = Some(tr("Не удалось открыть").to_string());
+        return peek;
+    }
+    if !is_file {
+        if let Ok(read) = std::fs::read_dir(&path) {
+            let (mut folders, mut files) = (0usize, 0usize);
+            for entry in read.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    folders += 1;
+                } else {
+                    files += 1;
+                }
+            }
+            peek.folder_stats = Some((folders, files));
+        }
+        return peek;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let image = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff"
+    );
+    if image {
+        peek.dimensions = image::image_dimensions(&path).ok();
+    }
+    let binary = image
+        || matches!(
+            ext.as_str(),
+            "mp3"
+                | "wav"
+                | "flac"
+                | "ogg"
+                | "m4a"
+                | "aac"
+                | "mp4"
+                | "mkv"
+                | "mov"
+                | "avi"
+                | "webm"
+                | "zip"
+                | "7z"
+                | "rar"
+                | "tar"
+                | "gz"
+                | "xz"
+                | "bz2"
+                | "zst"
+                | "iso"
+                | "exe"
+                | "dll"
+                | "so"
+                | "dylib"
+                | "bin"
+                | "pdf"
+        );
+    if !binary && peek.size.is_some_and(|size| size > 0) {
+        if let Ok(file) = std::fs::File::open(&path) {
+            let mut buf = Vec::new();
+            if file.take(4096).read_to_end(&mut buf).is_ok() && !buf.contains(&0) {
+                let text = String::from_utf8_lossy(&buf);
+                let mut lines = Vec::new();
+                for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    if lines.len() >= 3 {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                if !lines.is_empty() {
+                    let mut snippet = lines.join(" · ");
+                    if snippet.chars().count() > 180 {
+                        snippet = snippet.chars().take(179).collect::<String>();
+                        snippet.push('…');
+                    }
+                    peek.snippet = Some(snippet);
+                }
+            }
+        }
+    }
+    peek
+}
+
 /// The body of the tab search dialog: filters open and closed tabs as the
 /// query changes and opens the first match on Enter.
 pub(super) struct TabSearchView {
@@ -436,6 +550,9 @@ pub(super) struct QuickJump {
     semantic_error: String,
     semantic_results: Vec<folderfox_plugin::SearchHit>,
     _search_task: Option<Task<()>>,
+    peek: Option<JumpPeek>,
+    _peek_task: Option<Task<()>>,
+    keyboard_nav: bool,
     selected: usize,
     scroll: ScrollHandle,
     workspace: WeakEntity<Workspace>,
@@ -449,6 +566,9 @@ impl QuickJump {
         let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => {
                 this.selected = 0;
+                this.keyboard_nav = false;
+                this.peek = None;
+                this._peek_task = None;
                 this.scroll.scroll_to_item(0);
                 this.schedule_search(cx);
                 cx.notify();
@@ -471,6 +591,9 @@ impl QuickJump {
             semantic_error: String::new(),
             semantic_results: Vec::new(),
             _search_task: None,
+            peek: None,
+            _peek_task: None,
+            keyboard_nav: false,
             selected: 0,
             scroll: ScrollHandle::new(),
             workspace,
@@ -484,6 +607,9 @@ impl QuickJump {
         }
         self.semantic_mode = on;
         self.selected = 0;
+        self.keyboard_nav = false;
+        self.peek = None;
+        self._peek_task = None;
         self.scroll.scroll_to_item(0);
         self.semantic_error.clear();
         self.semantic_searched = false;
@@ -633,6 +759,68 @@ impl QuickJump {
         (out, folder_count)
     }
 
+    fn highlighted_row(&self, cx: &App) -> Option<JumpRow> {
+        let (rows, _) = self.rows(cx);
+        rows.get(self.selected).cloned()
+    }
+
+    fn toggle_peek(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.highlighted_row(cx) else { return };
+        if self.peek.as_ref().is_some_and(|peek| peek.path == row.path) {
+            self.close_peek(cx);
+            return;
+        }
+        self.start_peek(row.path, row.is_file, cx);
+    }
+
+    fn start_peek(&mut self, path: PathBuf, is_file: bool, cx: &mut Context<Self>) {
+        self.peek = Some(JumpPeek {
+            path: path.clone(),
+            is_file,
+            loading: true,
+            error: None,
+            size: None,
+            modified: None,
+            snippet: None,
+            dimensions: None,
+            folder_stats: None,
+        });
+        let loaded_path = path.clone();
+        self._peek_task = Some(cx.spawn(async move |this, cx| {
+            let data = cx
+                .background_spawn(async move { load_jump_peek(loaded_path, is_file) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.peek.as_ref().is_some_and(|peek| peek.path == data.path) {
+                    this.peek = Some(data);
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn refresh_peek_for_selection(&mut self, cx: &mut Context<Self>) {
+        if self.peek.is_none() {
+            return;
+        }
+        let Some(row) = self.highlighted_row(cx) else { return };
+        if self.peek.as_ref().is_some_and(|peek| peek.path == row.path) {
+            return;
+        }
+        self.start_peek(row.path, row.is_file, cx);
+    }
+
+    fn close_peek(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.peek.take().is_some() {
+            self._peek_task = None;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     fn accept(&mut self, in_split: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Avoid jumping to a stale semantic result while a new query is in flight.
         if self.semantic_mode && self.semantic_loading {
@@ -670,8 +858,106 @@ impl Render for QuickJump {
         let count = rows.len();
         self.selected = self.selected.min(count.saturating_sub(1));
         let theme = cx.theme();
-        let (active, muted, primary, danger) = (theme.list_active, theme.muted_foreground, theme.primary, theme.danger);
+        let (active, muted, primary, danger, border, fg, panel) = (
+            theme.list_active,
+            theme.muted_foreground,
+            theme.primary,
+            theme.danger,
+            theme.border,
+            theme.foreground,
+            theme.secondary,
+        );
         let _ = window;
+        let peek_view = self.peek.clone().map(|peek| {
+            let name = fs::display_name(&peek.path);
+            let parent = peek
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(size) = peek.size {
+                meta_parts.push(fs::format_size(size));
+            }
+            if let Some(modified) = peek.modified {
+                meta_parts.push(fs::format_time(Some(modified)));
+            }
+            if let Some((w, h)) = peek.dimensions {
+                meta_parts.push(format!("{}×{}", w, h));
+            }
+            if let Some((folders, files)) = peek.folder_stats {
+                meta_parts.push(trf("Папок: {} · файлов: {}", &[&folders, &files]));
+            }
+            let meta_line = if peek.loading {
+                tr("Загрузка…").to_string()
+            } else if let Some(err) = &peek.error {
+                err.clone()
+            } else {
+                meta_parts.join(" · ")
+            };
+            let has_meta = !meta_line.is_empty();
+            let meta_color = if peek.error.is_some() { danger } else { muted };
+            let snippet = peek.snippet;
+            v_flex()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(panel.opacity(0.5))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(if peek.is_file { Lucide::FileText } else { Lucide::Folder })
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(primary),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .child(div().text_xs().text_color(muted).truncate().child(parent)),
+                        )
+                        .child(
+                            Button::new("jump-peek-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .named_tooltip(tr("Закрыть"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_peek(cx);
+                                })),
+                        ),
+                )
+                .when(has_meta, |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(meta_color)
+                            .truncate()
+                            .child(meta_line),
+                    )
+                })
+                .when_some(snippet, |d, snippet| {
+                    d.child(div().text_xs().text_color(muted).truncate().child(snippet))
+                })
+        });
+        let list_max_h = if peek_view.is_some() {
+            crate::ui::s(260.)
+        } else {
+            crate::ui::s(380.)
+        };
         let mut list_children: Vec<AnyElement> = Vec::with_capacity(rows.len() + 2);
         if self.semantic_mode {
             if self.semantic_loading {
@@ -753,6 +1039,10 @@ impl Render for QuickJump {
                 }
             };
             let score_badge = row.score.map(|s| format!("{}%", (s * 100.0).round() as u32));
+            let peek_open = self
+                .peek
+                .as_ref()
+                .is_some_and(|peek| peek.path == row.path);
             let loc = row.location;
             let snippet = row.snippet;
             let item = v_flex()
@@ -775,7 +1065,25 @@ impl Render for QuickJump {
                         .when(!loc.is_empty(), |d| {
                             d.child(div().text_xs().text_color(muted).flex_shrink_0().child(loc))
                         })
-                        .child(div().text_xs().text_color(muted).truncate().child(full)),
+                        .child(div().text_xs().text_color(muted).truncate().child(full))
+                        .when(i == self.selected, |d| {
+                            d.child(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .child(
+                                        Button::new(("jump-peek", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if peek_open { Lucide::ScanEye } else { Lucide::Eye })
+                                            .named_tooltip(format!("{}  Ctrl+Space", tr("Просмотр")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.selected = i;
+                                                this.toggle_peek(cx);
+                                            })),
+                                    ),
+                            )
+                        }),
                 )
                 .when(!snippet.is_empty(), |d| {
                     d.child(div().pl_5().text_xs().text_color(muted).truncate().child(snippet))
@@ -796,18 +1104,46 @@ impl Render for QuickJump {
                     this.set_semantic_mode(!this.semantic_mode, window, cx);
                 }
             }))
-            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| match ev.keystroke.key.as_str() {
-                "down" => {
-                    this.selected = (this.selected + 1).min(count.saturating_sub(1));
-                    this.scroll.scroll_to_item(this.selected);
-                    cx.notify();
+            .on_action(cx.listener(|this, _: &super::QuickJumpClosePeek, _window, cx| {
+                if this.peek.is_some() {
+                    this.close_peek(cx);
+                } else {
+                    cx.propagate();
                 }
-                "up" => {
-                    this.selected = this.selected.saturating_sub(1);
-                    this.scroll.scroll_to_item(this.selected);
-                    cx.notify();
+            }))
+            .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                let mods = ev.keystroke.modifiers;
+                if (key == "space" || ev.keystroke.key_char.as_deref() == Some(" "))
+                    && (mods.control || this.input.read(cx).value().is_empty())
+                    && !mods.alt
+                    && !mods.platform
+                    && !mods.shift
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.toggle_peek(cx);
+                    return;
                 }
-                _ => {}
+                match key {
+                    "down" => {
+                        cx.stop_propagation();
+                        this.keyboard_nav = true;
+                        this.selected = (this.selected + 1).min(count.saturating_sub(1));
+                        this.scroll.scroll_to_item(this.selected);
+                        this.refresh_peek_for_selection(cx);
+                        cx.notify();
+                    }
+                    "up" => {
+                        cx.stop_propagation();
+                        this.keyboard_nav = true;
+                        this.selected = this.selected.saturating_sub(1);
+                        this.scroll.scroll_to_item(this.selected);
+                        this.refresh_peek_for_selection(cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
             }))
             .when(has_semantic, |d| {
                 d.child(
@@ -861,11 +1197,12 @@ impl Render for QuickJump {
             .child(
                 v_flex()
                     .id("jump-list")
-                    .max_h(crate::ui::s(380.))
+                    .max_h(list_max_h)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(list_children),
             )
+            .when_some(peek_view, |d, peek| d.child(peek))
             .child(div().text_xs().text_color(muted).child(if has_semantic {
                 tr("↑↓ — выбор · Tab — по смыслу · Enter — перейти · Ctrl+Enter — в сплит")
             } else {
