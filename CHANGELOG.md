@@ -14,7 +14,7 @@ Releases are built by CI from `v*` tags; the tag must match `version` in
 ### Files, Git and extensions
 
 - Browse earlier commits in Git Time Machine and compare them with your working tree without checking out another revision.
-- Compare folders side by side and copy individual differences in either direction. Resolve archive paste conflicts and extract or compress to the other pane.
+- Compare folders side by side and copy individual differences in either direction. Resolve file conflicts when pasting into archives. Folder conflicts keep both copies, even with Replace All. Extract or compress directly to the other pane.
 - Plugins can provide previews, columns and virtual locations. Unsigned local plugins require Developer Mode.
 - Browse community themes and icon packs by popularity, date or name. Likes use the official catalog service and require no account.
 

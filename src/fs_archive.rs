@@ -1435,8 +1435,7 @@ pub fn add_observed_and_record(
 }
 
 /// Adds explicit `(source path, target name in inner_dir)` pairs, removing any
-/// existing archive entries whose archive-relative paths are listed in
-/// `replaces` (a top-level name also drops its subtree) before appending.
+/// existing files listed in `replaces`. Directory collisions keep both entries.
 pub fn add_observed_with_names_and_record(
     window_id: u64,
     arc: &Path,
@@ -1575,8 +1574,7 @@ fn add_with(
 }
 
 /// `add_with` with explicit top-level target names for each source and full
-/// archive-relative paths (`replaces`) whose existing entries (and subtrees)
-/// must be removed before the new entries are appended.
+/// archive-relative file paths (`replaces`) eligible for replacement.
 fn add_with_named(
     arc: &Path,
     inner_dir: &str,
@@ -1605,12 +1603,20 @@ fn add_with_named(
     if items.iter().any(|(s, _)| crate::util::path_starts_with(arc, s)) {
         return Err(tr("нельзя добавить архив в самого себя").into());
     }
-    let replaces: Vec<String> = replaces.iter().map(|r| clean(r)).filter(|r| !r.is_empty()).collect();
+    let mut replaces: Vec<String> = replaces.iter().map(|r| clean(r)).filter(|r| !r.is_empty()).collect();
+    // A folder may have appeared since the conflict prompt. Recheck under
+    // the archive lock. The index includes implied parent directories.
+    if !replaces.is_empty() && arc.exists() {
+        let current = index(arc)?;
+        let folders: BTreeSet<&str> =
+            current.iter().filter(|i| i.is_dir).map(|i| i.path.as_str()).collect();
+        replaces.retain(|name| !folders.contains(name.as_str()));
+    }
     let (tops, effective_replaces) = if kind == Kind::SevenZ {
         add_sevenz(arc, inner_dir, items, &replaces, level, password, obs)?
     } else {
         // A missing archive is a new, empty one (see `create`).
-        let is_requested_replace = |path: &str| replaces.iter().any(|r| is_under(path, r));
+        let is_requested_replace = |path: &str| replaces.iter().any(|r| path == r);
         let existing = if arc.exists() { Some(index(arc)?) } else { None };
         let mut taken: BTreeSet<String> = existing
             .as_ref()
@@ -1628,7 +1634,7 @@ fn add_with_named(
             .filter(|r| planned_tops.contains(r.as_str()))
             .cloned()
             .collect();
-        let is_replaced = |path: &str| effective_replaces.iter().any(|r| is_under(path, r));
+        let is_replaced = |path: &str| effective_replaces.iter().any(|r| path == r);
         // A replaced archive is first rewritten without the old entries so the
         // append below leaves exactly one entry per path.
         let filtered = if let Some(existing) = &existing
@@ -1792,7 +1798,7 @@ fn add_sevenz(
     } else {
         None
     };
-    let is_requested_replace = |path: &str| replaces.iter().any(|r| is_under(path, r));
+    let is_requested_replace = |path: &str| replaces.iter().any(|r| path == r);
     let mut taken: BTreeSet<String> = raw_existing
         .as_ref()
         .map(|items| {
@@ -1813,7 +1819,7 @@ fn add_sevenz(
     let existing = raw_existing.map(|items| {
         items
             .iter()
-            .filter(|i| !effective_replaces.iter().any(|r| is_under(&i.path, r)))
+            .filter(|i| !effective_replaces.iter().any(|r| i.path == *r))
             .cloned()
             .collect::<Vec<Item>>()
     });
@@ -1830,7 +1836,7 @@ fn add_sevenz(
             let unpack_skipped = SkipCounts::default();
             let wanted = |raw: &str| {
                 let c = clean(raw);
-                if effective_replaces.iter().any(|r| is_under(&c, r)) {
+                if effective_replaces.iter().any(|r| c == *r) {
                     return None;
                 }
                 if let Some(why) = unsafe_reason(&c) {
@@ -4049,6 +4055,34 @@ mod tests {
         let err = extract_all(&arc, &flat, false).unwrap_err();
         assert!(is_password_error(&err), "{err}");
         assert!(flat.is_dir(), "pre-existing destination folder must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_archive_replace_cannot_remove_a_directory() {
+        let dir = scratch("stale-replace-dir");
+        let docs = dir.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("keep.txt"), b"keep").unwrap();
+        let file = dir.join("incoming");
+        std::fs::write(&file, b"new").unwrap();
+        for name in ["t.zip", "t.tar.gz", "t.7z"] {
+            let arc = dir.join(name);
+            create(&arc, std::slice::from_ref(&docs), Level::Normal).unwrap();
+            let added = add_observed_with_names_and_record(
+                0,
+                &arc,
+                "",
+                &[(file.clone(), "docs".into())],
+                &["docs".into()],
+                &NoObserver,
+            )
+            .unwrap();
+            assert_ne!(added[0], "docs");
+            let got = contents(&arc);
+            assert_eq!(got["docs/keep.txt"], b"keep");
+            assert_eq!(got[&added[0]], b"new");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

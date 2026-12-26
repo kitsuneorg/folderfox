@@ -1363,7 +1363,11 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
         // so `Readme.txt` and `README.txt` stay distinct and replacing one
         // never deletes the other.
         let mut existing_meta: HashMap<String, (u64, Option<std::time::SystemTime>)> = HashMap::new();
+        let mut directories = HashSet::new();
         for entry in existing {
+            if entry.is_dir {
+                directories.insert(entry.name.clone());
+            }
             existing_meta.entry(entry.name).or_insert((entry.size, entry.modified));
         }
         let mut taken: HashSet<String> = existing_meta.keys().cloned().collect();
@@ -1387,14 +1391,24 @@ fn archive_into(job: &Job, sources: &[PathBuf], arc: &Path, inner: &str) -> Resu
             if job.cancel.load(Ordering::Relaxed) {
                 return Err(folderfox_archive::CANCELLED.into());
             }
-            if !taken.contains(&orig) {
-                taken.insert(orig.clone());
+            // Archive replacement is file-only. A folder conflict keeps both
+            // trees, even under a previous file's Replace All decision.
+            let is_dir = path.is_dir();
+            if !taken.contains(&orig) || is_dir || directories.contains(&orig) {
+                let name = if taken.contains(&orig) {
+                    unique_archive_name(&orig, is_dir, &taken)
+                } else {
+                    orig
+                };
+                if is_dir {
+                    directories.insert(name.clone());
+                }
+                taken.insert(name.clone());
                 let ix = planned.len();
-                planned.push(Some((path.clone(), orig.clone())));
-                planned_by_name.insert(orig, ix);
+                planned.push(Some((path.clone(), name.clone())));
+                planned_by_name.insert(name, ix);
                 continue;
             }
-            let is_dir = path.is_dir();
             let preview_candidate = unique_archive_name(&orig, is_dir, &taken);
             let old_meta = existing_meta.get(&orig).copied().or_else(|| {
                 planned_by_name
@@ -3929,6 +3943,36 @@ mod archive_job_tests {
         assert_eq!(names.iter().filter(|n| *n == "readme.txt").count(), 1, "no duplicate zip entries: {names:?}");
         assert_eq!(archive_contents(&zip, "readme.txt"), b"new");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_paste_replace_all_preserves_directories() {
+        for (src_dir, dst_dir) in [(true, true), (false, true), (true, false)] {
+            let dir = scratch(&format!("paste-dir-{src_dir}-{dst_dir}"));
+            let zip = dir.join("test.zip");
+            let entries: &[(&str, &[u8])] = if dst_dir {
+                &[("docs/a.txt", b"old"), ("docs/only-in-archive.txt", b"keep")]
+            } else {
+                &[("docs", b"old")]
+            };
+            folderfox_archive::zip_arc::write_memory_entries(&zip, entries).unwrap();
+            let src = dir.join("docs");
+            if src_dir {
+                std::fs::create_dir(&src).unwrap();
+                std::fs::write(src.join("a.txt"), b"new").unwrap();
+            } else {
+                std::fs::write(&src, b"new").unwrap();
+            }
+            let job = new_job(FileOp::Copy, std::slice::from_ref(&src), zip.clone());
+            *job.policy.lock().unwrap_or_else(|e| e.into_inner()) = Some(Conflict::Replace);
+            run_archive_job(&job, &[src], &zip).unwrap();
+            for &(name, data) in entries {
+                assert_eq!(archive_contents(&zip, name), data, "{name}");
+            }
+            let added = if src_dir { "docs (2)/a.txt" } else { "docs (2)" };
+            assert_eq!(archive_contents(&zip, added), b"new");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

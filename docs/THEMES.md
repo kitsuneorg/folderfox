@@ -90,6 +90,16 @@ the later one is skipped. Invalid files produce short error lines in Settings.
   `border`, `hover`) come from the first built-in preset of that mode
   (`carbon` for dark, `carbon-light` for light). `accent` is optional.
 
+### Theme Schema v2 (FolderFox 0.9.0)
+
+Add `"design_version": 2` to a palette with `name`, `mode`, `colors` and optional `author`. Omit `schema_version`, which selects the separate v1 parser. Older clients can still use the palette. Names are limited to 40 characters. The following optional objects control the design.
+
+- `surface` accepts a mode of `solid`, `blur`, `mica` or `wallpaper`, opacity and rim from 0 to 1, hex colors for `tint_top` and `tint_bottom`, a boolean `solid_files`, and a `contrast_policy` of `warn`, `protect` or `high_contrast`.
+- `layout` accepts a radius from 0 to 14, `islands_gap` from 0 to 12, density (`compact`, `normal`, `cozy`), `border_style` (`none`, `hairline`, `crisp`), `selection_style` (`fill`, `outline`, `left_bar`, `pill`) and `tab_style` (`attached`, `underline`, `pill`).
+- `states` requires all three colors `raised`, `selection` and `danger`.
+
+See the [Dense Pro theme](https://github.com/kitsuneorg/folderfox-community/blob/main/themes/dense-pro.json) for a complete example. Unknown v2 fields are rejected.
+
 ### Versioned JSON theme (v1, `schema_version`)
 
 If the top-level object contains `schema_version`, it is parsed as a v1
@@ -245,8 +255,7 @@ app's current dark/light theme and accent) to the submit URL as JSON:
 ### Manual PR / local testing
 
 To add a theme by hand, put the theme JSON at
-`themes/<id>.json` in `kitsuneorg/folderfox-community`, compute its SHA-256
-(`sha256sum themes/<id>.json`), and add its catalog entry to `index.json`.
+`themes/<id>.json` in `kitsuneorg/folderfox-community`. Run `node scripts/build-index.mjs --check`. CI builds the index with SHA-256, publication date and design version after merge.
 Test locally by running a local HTTP server on `127.0.0.1` and pointing
 `FOLDERFOX_THEME_CATALOG_URL` (and optionally
 `FOLDERFOX_THEME_SUBMIT_URL`) at it; the custom catalog URL also bypasses the
