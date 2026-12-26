@@ -88,6 +88,892 @@ struct Capture {
 /// Logical size of the icons in the icon pack preview.
 const PACK_PREVIEW_PX: u32 = 32;
 
+/// Current layout of an effective design spec, with a safe fallback.
+fn design_layout_or_default(
+    spec: &crate::design::style::DesignSpec,
+) -> crate::design::style::DesignLayout {
+    spec.layout.clone().unwrap_or_default()
+}
+
+fn with_design_layout(
+    a: &mut Appearance,
+    dark: bool,
+    change: impl FnOnce(&mut crate::design::style::DesignLayout),
+) {
+    let mut spec = a.effective_design(dark);
+    let mut layout = design_layout_or_default(&spec);
+    change(&mut layout);
+    spec.layout = Some(layout);
+    a.design = Some(spec);
+}
+
+fn appearance_with_layout(
+    current: &Appearance,
+    dark: bool,
+    change: impl FnOnce(&mut crate::design::style::DesignLayout),
+) -> Appearance {
+    let mut next = current.clone();
+    with_design_layout(&mut next, dark, change);
+    next
+}
+
+/// Synthesizes a `DesignSurface` from the legacy `Glass` settings, preserving
+/// each preset's built-in default opacity when `g.opacity` is `None`.
+fn surface_from_glass(g: &crate::glass::Glass, dark: bool) -> crate::design::style::DesignSurface {
+    use crate::design::style::{DesignSurface, SurfaceMode};
+    let mut surface = DesignSurface::default();
+    if g.on {
+        surface.mode = match g.effective_preset() {
+            "mica" => SurfaceMode::Mica,
+            "chrome" | "aluminium" => SurfaceMode::Solid,
+            _ => SurfaceMode::Blur,
+        };
+        surface.opacity = g
+            .opacity
+            .unwrap_or_else(|| crate::glass::default_opacity(g, dark))
+            .clamp(0.0, 1.0);
+        if g.preset == "custom" {
+            let trimmed = g.tint.trim().trim_start_matches('#');
+            if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                surface.tint_top = Some(format!("#{trimmed}"));
+            }
+        }
+        surface.tint_bottom = g.tint_bottom.clone();
+        surface.rim = g.rim.clamp(0.0, 1.0);
+        surface.solid_files = g.solid_files;
+        surface.contrast_policy = g.contrast_policy;
+    } else {
+        surface.mode = SurfaceMode::Solid;
+        surface.opacity = 1.0;
+        surface.tint_top = None;
+        surface.tint_bottom = None;
+        surface.rim = 0.0;
+        surface.solid_files = false;
+        surface.contrast_policy = g.contrast_policy;
+    }
+    surface
+}
+
+/// Applies an explicit surface override into `Appearance::design.surface`
+/// starting from the effective surface (theme or legacy `Glass`), so user edits
+/// in the Appearance Studio (including turning off theme glass, setting `Warn`,
+/// `rim = 0`, `solid_files = false`, or `opacity = 0`) cleanly override the theme.
+fn with_design_surface(
+    a: &mut Appearance,
+    dark: bool,
+    change: impl FnOnce(&mut crate::design::style::DesignSurface),
+) {
+    let mut spec = a.effective_design(dark);
+    let mut surface = spec
+        .surface
+        .clone()
+        .unwrap_or_else(|| surface_from_glass(&a.glass, dark));
+    change(&mut surface);
+    spec.surface = Some(surface);
+    a.design = Some(spec);
+}
+
+/// Captures the effective surface + layout snapshot for both Theme Export and
+/// Theme Publish, including legacy `Glass` settings or `Appearance::radius`
+/// even when `Appearance::design` was not explicitly populated yet.
+fn effective_export_design(
+    a: &Appearance,
+    dark: bool,
+) -> Option<crate::design::style::DesignSpec> {
+    let mut spec = a.effective_design(dark);
+    if spec.surface.is_none() && a.glass.on {
+        spec.surface = Some(surface_from_glass(&a.glass, dark));
+    }
+    if spec.layout.is_none()
+        && let Some(r) = a.radius
+    {
+        let mut layout = crate::design::style::DesignLayout::default();
+        layout.radius = r.clamp(0.0, crate::design::style::MAX_RADIUS);
+        spec.layout = Some(layout);
+    }
+    (!spec.is_empty()).then_some(spec)
+}
+
+/// One user-facing setting that differs from its default value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangedSetting {
+    pub id: &'static str,
+    pub page: Page,
+    pub label: &'static str,
+    pub current_summary: String,
+    pub default_summary: String,
+    pub reset: ChangedReset,
+}
+
+/// Key that resets exactly one setting back to its default value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangedReset {
+    General(&'static str),
+    Ui(&'static str),
+    Appearance(&'static str),
+    Preview(&'static str),
+}
+
+fn bool_summary(value: bool) -> String {
+    if value { tr("Включено").to_string() } else { tr("Выключено").to_string() }
+}
+
+fn mode_summary(mode: &str) -> String {
+    match mode {
+        "light" => tr("Светлая").to_string(),
+        "dark" => tr("Тёмная").to_string(),
+        _ => tr("Как в системе").to_string(),
+    }
+}
+
+fn accent_summary(accent: Option<&str>) -> String {
+    match accent {
+        None => tr("Как в теме").to_string(),
+        Some("system") => tr("Системный").to_string(),
+        Some(hex) => format!("#{}", hex.trim_start_matches('#')),
+    }
+}
+
+fn search_summary(key: &str) -> String {
+    match key {
+        "folderfox" => tr("Индекс FolderFox").to_string(),
+        "index" => if cfg!(windows) { "Everything".into() } else { "locate".into() },
+        "fzf" => "fzf".into(),
+        "builtin" => tr("Обход папки").to_string(),
+        _ => tr("Авто").to_string(),
+    }
+}
+
+fn copy_format_summary(key: &str) -> String {
+    match key {
+        "quoted" => tr("В кавычках").to_string(),
+        "forward_slash" => tr("Прямые слэши (/)").to_string(),
+        _ => tr("Как есть").to_string(),
+    }
+}
+
+fn folder_target_summary(key: &str) -> String {
+    match key {
+        "window" => tr("В новом окне").to_string(),
+        _ => tr("В новой вкладке").to_string(),
+    }
+}
+
+fn motion_summary(key: &str) -> String {
+    match key {
+        "on" => tr("Включены").to_string(),
+        "off" => tr("Выключены").to_string(),
+        _ => tr("Как в системе").to_string(),
+    }
+}
+
+fn tab_style_summary(key: &str) -> String {
+    match key {
+        "pills" => tr("Капсулы").to_string(),
+        "vertical" => tr("Вертикальные").to_string(),
+        _ => tr("Встроенные").to_string(),
+    }
+}
+
+fn language_summary(code: &str) -> String {
+    crate::i18n::LANGUAGES
+        .iter()
+        .find(|(c, _)| *c == code)
+        .map(|(_, name)| (*name).to_string())
+        .unwrap_or_else(|| code.to_string())
+}
+
+fn icon_pack_summary(pack: &str) -> String {
+    match pack {
+        "" => tr("Стандартный").to_string(),
+        "builtin" => tr("Встроенные").to_string(),
+        "system" => tr("Системный").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn theme_name(key: Option<&str>) -> String {
+    match key {
+        None => tr("Стандартная").to_string(),
+        Some(key) => crate::themes::PRESETS
+            .iter()
+            .find(|p| p.key == key)
+            .map(|p| tr(p.name).to_string())
+            .unwrap_or_else(|| key.to_string()),
+    }
+}
+
+fn radius_summary(radius: Option<f32>) -> String {
+    match radius {
+        Some(r) => format!("{} px", r.round()),
+        None => tr("Как в теме").to_string(),
+    }
+}
+
+fn font_summary(font: Option<&str>) -> String {
+    match font {
+        Some(f) if !f.trim().is_empty() => f.to_string(),
+        _ => tr("Как в теме").to_string(),
+    }
+}
+
+fn contrast_policy_summary(policy: crate::design::style::ContrastPolicy) -> String {
+    use crate::design::style::ContrastPolicy;
+    match policy {
+        ContrastPolicy::Warn => tr("Предупреждать").to_string(),
+        ContrastPolicy::Protect => tr("Защищать").to_string(),
+        ContrastPolicy::HighContrast => tr("Высокий контраст").to_string(),
+    }
+}
+
+fn design_summary(design: Option<&crate::design::style::DesignSpec>) -> String {
+    match design {
+        None => tr("Стандартный").to_string(),
+        Some(d) => match (d.layout.is_some(), d.surface.is_some()) {
+            (true, true) => tr("Стиль и поверхность").to_string(),
+            (true, false) => tr("Стиль интерфейса").to_string(),
+            (false, true) => tr("Поверхность окна").to_string(),
+            (false, false) => tr("Стандартный").to_string(),
+        },
+    }
+}
+
+fn colors_summary(colors: &std::collections::BTreeMap<String, String>) -> String {
+    if colors.is_empty() {
+        tr("Нет").to_string()
+    } else {
+        trf("Своих цветов: {}", &[&colors.len()])
+    }
+}
+
+fn off_summary(off: &std::collections::BTreeSet<String>) -> String {
+    if off.is_empty() {
+        tr("Все форматы").to_string()
+    } else {
+        trf("Скрыто форматов: {}", &[&off.len()])
+    }
+}
+
+fn max_mb_summary(max_mb: u64) -> String {
+    if max_mb == 0 {
+        tr("Без ограничения").to_string()
+    } else {
+        trf("{} МБ", &[&max_mb])
+    }
+}
+
+fn push_setting(
+    out: &mut Vec<ChangedSetting>,
+    id: &'static str,
+    page: Page,
+    label: &'static str,
+    current_summary: String,
+    default_summary: String,
+    reset: ChangedReset,
+) {
+    out.push(ChangedSetting { id, page, label, current_summary, default_summary, reset });
+}
+
+/// Every user-facing setting that differs from the fresh-install defaults.
+/// Internal bookkeeping fields (schema versions, first-run flags, columns,
+/// plugins, archives, converters, mirrors) are intentionally ignored.
+pub fn collect_changed_settings(
+    g: &General,
+    a: &Appearance,
+    p: &PreviewSettings,
+) -> Vec<ChangedSetting> {
+    let dg = General::default();
+    let da = Appearance::default().with_defaults(None);
+    let dp = PreviewSettings::default();
+    let mut out = Vec::new();
+
+    macro_rules! general_bool {
+        ($field:ident, $label:literal) => {
+            if g.$field != dg.$field {
+                push_setting(
+                    &mut out,
+                    stringify!($field),
+                    Page::General,
+                    $label,
+                    bool_summary(g.$field),
+                    bool_summary(dg.$field),
+                    ChangedReset::General(stringify!($field)),
+                );
+            }
+        };
+    }
+    macro_rules! ui_bool {
+        ($field:ident, $label:literal) => {
+            if g.ui.$field != dg.ui.$field {
+                push_setting(
+                    &mut out,
+                    stringify!($field),
+                    Page::Workspace,
+                    $label,
+                    bool_summary(g.ui.$field),
+                    bool_summary(dg.ui.$field),
+                    ChangedReset::Ui(stringify!($field)),
+                );
+            }
+        };
+    }
+    macro_rules! preview_bool {
+        ($field:ident, $label:literal) => {
+            if p.$field != dp.$field {
+                push_setting(
+                    &mut out,
+                    stringify!($field),
+                    Page::Files,
+                    $label,
+                    bool_summary(p.$field),
+                    bool_summary(dp.$field),
+                    ChangedReset::Preview(stringify!($field)),
+                );
+            }
+        };
+    }
+
+    if g.search != dg.search {
+        push_setting(
+            &mut out,
+            "search",
+            Page::Files,
+            "Поиск по диску",
+            search_summary(&g.search),
+            search_summary(&dg.search),
+            ChangedReset::General("search"),
+        );
+    }
+    if g.language != dg.language {
+        push_setting(
+            &mut out,
+            "language",
+            Page::General,
+            "Язык интерфейса",
+            language_summary(&g.language),
+            language_summary(&dg.language),
+            ChangedReset::General("language"),
+        );
+    }
+    if g.copy_path_format != dg.copy_path_format {
+        push_setting(
+            &mut out,
+            "copy_path_format",
+            Page::General,
+            "Формат копирования пути",
+            copy_format_summary(&g.copy_path_format),
+            copy_format_summary(&dg.copy_path_format),
+            ChangedReset::General("copy_path_format"),
+        );
+    }
+    if g.folder_target != dg.folder_target {
+        push_setting(
+            &mut out,
+            "folder_target",
+            Page::General,
+            "Открытие папок из других программ",
+            folder_target_summary(&g.folder_target),
+            folder_target_summary(&dg.folder_target),
+            ChangedReset::General("folder_target"),
+        );
+    }
+    if g.motion != dg.motion {
+        push_setting(
+            &mut out,
+            "motion",
+            Page::Look,
+            "Анимации",
+            motion_summary(&g.motion),
+            motion_summary(&dg.motion),
+            ChangedReset::General("motion"),
+        );
+    }
+    if g.terminal != dg.terminal {
+        let summary = |v: &str| {
+            if v.trim().is_empty() { tr("Автоматически").to_string() } else { v.to_string() }
+        };
+        push_setting(
+            &mut out,
+            "terminal",
+            Page::Extensions,
+            "Терминал",
+            summary(&g.terminal),
+            summary(&dg.terminal),
+            ChangedReset::General("terminal"),
+        );
+    }
+    if g.editor != dg.editor {
+        let summary = |v: &str| {
+            if v.trim().is_empty() { tr("Нет").to_string() } else { v.to_string() }
+        };
+        push_setting(
+            &mut out,
+            "editor",
+            Page::Extensions,
+            "Редактор кода",
+            summary(&g.editor),
+            summary(&dg.editor),
+            ChangedReset::General("editor"),
+        );
+    }
+    if g.icon_pack != dg.icon_pack {
+        push_setting(
+            &mut out,
+            "icon_pack",
+            Page::Look,
+            "Набор иконок",
+            icon_pack_summary(&g.icon_pack),
+            icon_pack_summary(&dg.icon_pack),
+            ChangedReset::General("icon_pack"),
+        );
+    }
+    if g.disk_queue_max_per_disk != dg.disk_queue_max_per_disk {
+        push_setting(
+            &mut out,
+            "disk_queue_max_per_disk",
+            Page::System,
+            "Одновременных операций на один диск",
+            g.disk_queue_max_per_disk.to_string(),
+            dg.disk_queue_max_per_disk.to_string(),
+            ChangedReset::General("disk_queue_max_per_disk"),
+        );
+    }
+
+    general_bool!(fields_open, "Поля поиска всегда открыты");
+    general_bool!(show_link_targets, "Показывать цель ссылок");
+    general_bool!(show_hidden, "Показывать скрытые файлы");
+    general_bool!(show_parent_row, "Строка перехода к родителю");
+    general_bool!(sanitize_rename, "Автоочистка имён при переименовании");
+    general_bool!(size_in_kb, "Показывать размеры в КБ");
+    general_bool!(show_perf, "Показывать FPS и память");
+    general_bool!(keep_in_tray, "Фоновый режим в трее");
+    general_bool!(catch_explorer, "Перехватывать окна Проводника");
+    general_bool!(own_context_menu, "Своё контекстное меню");
+    general_bool!(menu_ahead, "Заранее искать программы меню");
+    general_bool!(fast_recycle, "Быстрое удаление в корзину");
+    general_bool!(disk_queue_enabled, "Очередь операций по дискам");
+    if g.auto_update != dg.auto_update {
+        push_setting(
+            &mut out,
+            "auto_update",
+            Page::System,
+            "Тихие фоновые обновления",
+            bool_summary(g.auto_update),
+            bool_summary(dg.auto_update),
+            ChangedReset::General("auto_update"),
+        );
+    }
+    general_bool!(show_whats_new, "Показывать «Что нового»");
+    general_bool!(clipboard_files, "Копировать файлы как URI");
+    general_bool!(mouse_gestures, "Жесты правой кнопкой мыши");
+    general_bool!(list_scrollbar, "Полоса прокрутки списка");
+    general_bool!(middle_autoscroll, "Автопрокрутка средней кнопкой");
+    general_bool!(smooth_zoom, "Плавное масштабирование");
+    general_bool!(keep_log, "Вести журнал для отчётов");
+    general_bool!(smooth_scroll, "Плавная прокрутка колесом");
+    general_bool!(folder_sizes, "Размеры папок в списке");
+    general_bool!(show_extensions, "Показывать расширения файлов");
+    general_bool!(cut_names_in_middle, "Сокращать имена в середине");
+    general_bool!(empty_hints, "Подсказки в пустых папках");
+    general_bool!(show_system, "Показывать системные файлы");
+    general_bool!(localized_names, "Локализованные имена (desktop.ini)");
+    general_bool!(adaptive_view, "Сетка для папок с фото");
+    general_bool!(wide_preview, "Предпросмотр на широком экране");
+    general_bool!(wide_dual, "Вторая панель на широком экране");
+
+    if g.ui.tab_style != dg.ui.tab_style {
+        push_setting(
+            &mut out,
+            "tab_style",
+            Page::Workspace,
+            "Вид вкладок",
+            tab_style_summary(&g.ui.tab_style),
+            tab_style_summary(&dg.ui.tab_style),
+            ChangedReset::Ui("tab_style"),
+        );
+    }
+    if g.ui.hidden_drives != dg.ui.hidden_drives {
+        let summary = |v: &[String]| {
+            if v.is_empty() {
+                tr("Все диски").to_string()
+            } else {
+                trf("Скрыто дисков: {}", &[&v.len()])
+            }
+        };
+        push_setting(
+            &mut out,
+            "hidden_drives",
+            Page::Workspace,
+            "Скрытые диски",
+            summary(&g.ui.hidden_drives),
+            summary(&dg.ui.hidden_drives),
+            ChangedReset::Ui("hidden_drives"),
+        );
+    }
+
+    ui_bool!(show_sidebar, "Боковая панель");
+    ui_bool!(show_sidebar_tools, "Инструменты в боковой панели");
+    ui_bool!(sidebar_hover, "Разворачивать боковую панель при наведении");
+    ui_bool!(command_bar, "Панель команд над файлами");
+    ui_bool!(ops_button, "Кнопка файловых операций");
+    ui_bool!(show_status_bar, "Строка состояния");
+    ui_bool!(show_status_git, "Ветка Git в строке состояния");
+    ui_bool!(show_downloads, "Загрузки в строке состояния");
+    ui_bool!(downloads_tab, "Вкладка «Загрузки»");
+    ui_bool!(record_downloads, "Записывать историю загрузок");
+    ui_bool!(download_notes, "Уведомления о загрузках");
+    ui_bool!(hover_cards, "Карточка файла при наведении");
+    ui_bool!(drag_action_hint, "Подсказка действия при перетаскивании");
+    ui_bool!(zebra_rows, "Чередование строк");
+    ui_bool!(grid_hide_labels, "Скрывать подписи в сетке");
+    ui_bool!(feat_git, "Git");
+    ui_bool!(feat_git_ask, "Спрашивать пароли Git");
+    ui_bool!(feat_disk_usage, "Анализ занятого места");
+    ui_bool!(feat_shelf, "Полка файлов");
+    ui_bool!(feat_tags, "Метки");
+    ui_bool!(feat_organizer, "Органайзер");
+    ui_bool!(feat_clouds, "Облака и сеть");
+    ui_bool!(feat_localsend, "LocalSend");
+    ui_bool!(feat_ftp, "FTP");
+    ui_bool!(feat_dupes, "Поиск дубликатов");
+    ui_bool!(feat_terminal, "Терминал");
+    ui_bool!(feat_recycle, "Корзина");
+    ui_bool!(feat_quicklook, "Быстрый просмотр");
+    ui_bool!(feat_wsl, "WSL");
+    ui_bool!(feat_convert, "Конвертация");
+    ui_bool!(feat_new_file, "Создание файлов");
+    ui_bool!(feat_open_location, "Открыть расположение");
+    ui_bool!(feat_open_with, "Открыть с помощью");
+    ui_bool!(feat_timeline, "Лента Immich");
+    ui_bool!(disk_rings, "Кольца в анализе диска");
+    ui_bool!(disk_by_age, "Цвет по возрасту в анализе диска");
+    ui_bool!(feat_run_as_admin, "Запуск от администратора");
+    ui_bool!(feat_pin_start, "Закрепить в Пуске");
+    ui_bool!(home_quick_access, "Главная: быстрый доступ");
+    ui_bool!(home_pinned, "Главная: закреплённые");
+    ui_bool!(home_clouds, "Главная: облака и сеть");
+    ui_bool!(home_recent, "Главная: недавние папки");
+    ui_bool!(home_storage, "Главная: хранилище");
+
+    if a.mode != da.mode {
+        push_setting(
+            &mut out,
+            "mode",
+            Page::Look,
+            "Тема оформления",
+            mode_summary(&a.mode),
+            mode_summary(&da.mode),
+            ChangedReset::Appearance("mode"),
+        );
+    }
+    if a.accent != da.accent {
+        push_setting(
+            &mut out,
+            "accent",
+            Page::Look,
+            "Акцентный цвет",
+            accent_summary(a.accent.as_deref()),
+            accent_summary(da.accent.as_deref()),
+            ChangedReset::Appearance("accent"),
+        );
+    }
+    if a.dark_preset != da.dark_preset {
+        push_setting(
+            &mut out,
+            "dark_preset",
+            Page::Look,
+            "Тёмная палитра",
+            theme_name(a.dark_preset.as_deref()),
+            theme_name(da.dark_preset.as_deref()),
+            ChangedReset::Appearance("dark_preset"),
+        );
+    }
+    if a.light_preset != da.light_preset {
+        push_setting(
+            &mut out,
+            "light_preset",
+            Page::Look,
+            "Светлая палитра",
+            theme_name(a.light_preset.as_deref()),
+            theme_name(da.light_preset.as_deref()),
+            ChangedReset::Appearance("light_preset"),
+        );
+    }
+    if a.colors != da.colors {
+        push_setting(
+            &mut out,
+            "colors",
+            Page::Look,
+            "Свои цвета",
+            colors_summary(&a.colors),
+            colors_summary(&da.colors),
+            ChangedReset::Appearance("colors"),
+        );
+    }
+    let default_layout_radius = crate::design::style::DesignLayout::default().radius;
+    let effective_radius_override = a
+        .design
+        .as_ref()
+        .and_then(|d| d.layout.as_ref())
+        .map(|l| l.radius)
+        .filter(|&r| (r - default_layout_radius).abs() > 0.01)
+        .or(a.radius);
+    if effective_radius_override != da.radius {
+        push_setting(
+            &mut out,
+            "radius",
+            Page::Look,
+            "Скругление углов",
+            radius_summary(effective_radius_override),
+            radius_summary(da.radius),
+            ChangedReset::Appearance("radius"),
+        );
+    }
+    if a.ui_font != da.ui_font {
+        push_setting(
+            &mut out,
+            "ui_font",
+            Page::Look,
+            "Шрифт интерфейса",
+            font_summary(a.ui_font.as_deref()),
+            font_summary(da.ui_font.as_deref()),
+            ChangedReset::Appearance("ui_font"),
+        );
+    }
+    if a.mono_font != da.mono_font {
+        push_setting(
+            &mut out,
+            "mono_font",
+            Page::Look,
+            "Моноширинный шрифт",
+            font_summary(a.mono_font.as_deref()),
+            font_summary(da.mono_font.as_deref()),
+            ChangedReset::Appearance("mono_font"),
+        );
+    }
+    if a.glass.on != da.glass.on {
+        push_setting(
+            &mut out,
+            "glass.on",
+            Page::Look,
+            "Материал окна",
+            bool_summary(a.glass.on),
+            bool_summary(da.glass.on),
+            ChangedReset::Appearance("glass.on"),
+        );
+    }
+    if a.glass.contrast_policy != da.glass.contrast_policy {
+        push_setting(
+            &mut out,
+            "glass.contrast_policy",
+            Page::Look,
+            "Политика контраста стекла",
+            contrast_policy_summary(a.glass.contrast_policy),
+            contrast_policy_summary(da.glass.contrast_policy),
+            ChangedReset::Appearance("glass.contrast_policy"),
+        );
+    }
+    let design_other_than_radius = a.design.as_ref().is_some_and(|d| {
+        if d.surface.is_some() {
+            return true;
+        }
+        d.layout.as_ref().is_some_and(|l| {
+            let mut normalized = l.clone();
+            normalized.radius = default_layout_radius;
+            normalized != crate::design::style::DesignLayout::default()
+        })
+    });
+    if design_other_than_radius && a.design != da.design {
+        push_setting(
+            &mut out,
+            "design",
+            Page::Look,
+            "Стиль интерфейса",
+            design_summary(a.design.as_ref()),
+            design_summary(da.design.as_ref()),
+            ChangedReset::Appearance("design"),
+        );
+    }
+
+    if p.off != dp.off {
+        push_setting(
+            &mut out,
+            "off",
+            Page::Files,
+            "Что показывать в предпросмотре",
+            off_summary(&p.off),
+            off_summary(&dp.off),
+            ChangedReset::Preview("off"),
+        );
+    }
+    preview_bool!(office_system, "Документы через Windows");
+    preview_bool!(hints, "Подсказки предпросмотра");
+    preview_bool!(props, "Свойства формата");
+    preview_bool!(details, "Сведения о файле под предпросмотром");
+    preview_bool!(archive_files, "Файлы внутри архивов");
+    preview_bool!(player, "Видеоплеер в предпросмотре");
+    preview_bool!(look_autoplay, "Быстрый просмотр: автозапуск");
+    preview_bool!(look_fit, "Быстрый просмотр: окно по размеру файла");
+    if p.max_mb != dp.max_mb {
+        push_setting(
+            &mut out,
+            "max_mb",
+            Page::Files,
+            "Предельный размер файла для предпросмотра",
+            max_mb_summary(p.max_mb),
+            max_mb_summary(dp.max_mb),
+            ChangedReset::Preview("max_mb"),
+        );
+    }
+
+    out
+}
+
+/// Resets exactly the setting identified by `reset` to its default value.
+pub fn reset_changed(
+    reset: ChangedReset,
+    g: &mut General,
+    a: &mut Appearance,
+    p: &mut PreviewSettings,
+) {
+    let dg = General::default();
+    let da = Appearance::default().with_defaults(None);
+    let dp = PreviewSettings::default();
+    match reset {
+        ChangedReset::General(key) => match key {
+            "search" => g.search.clone_from(&dg.search),
+            "language" => g.language.clone_from(&dg.language),
+            "copy_path_format" => g.copy_path_format.clone_from(&dg.copy_path_format),
+            "folder_target" => g.folder_target.clone_from(&dg.folder_target),
+            "motion" => g.motion.clone_from(&dg.motion),
+            "terminal" => g.terminal.clone_from(&dg.terminal),
+            "editor" => g.editor.clone_from(&dg.editor),
+            "icon_pack" => g.icon_pack.clone_from(&dg.icon_pack),
+            "disk_queue_max_per_disk" => g.disk_queue_max_per_disk = dg.disk_queue_max_per_disk,
+            "fields_open" => g.fields_open = dg.fields_open,
+            "show_link_targets" => g.show_link_targets = dg.show_link_targets,
+            "show_hidden" => g.show_hidden = dg.show_hidden,
+            "show_parent_row" => g.show_parent_row = dg.show_parent_row,
+            "sanitize_rename" => g.sanitize_rename = dg.sanitize_rename,
+            "size_in_kb" => g.size_in_kb = dg.size_in_kb,
+            "show_perf" => g.show_perf = dg.show_perf,
+            "keep_in_tray" => g.keep_in_tray = dg.keep_in_tray,
+            "catch_explorer" => g.catch_explorer = dg.catch_explorer,
+            "own_context_menu" => g.own_context_menu = dg.own_context_menu,
+            "menu_ahead" => g.menu_ahead = dg.menu_ahead,
+            "fast_recycle" => g.fast_recycle = dg.fast_recycle,
+            "disk_queue_enabled" => g.disk_queue_enabled = dg.disk_queue_enabled,
+            "auto_update" => g.auto_update = dg.auto_update,
+            "show_whats_new" => g.show_whats_new = dg.show_whats_new,
+            "clipboard_files" => g.clipboard_files = dg.clipboard_files,
+            "mouse_gestures" => g.mouse_gestures = dg.mouse_gestures,
+            "list_scrollbar" => g.list_scrollbar = dg.list_scrollbar,
+            "middle_autoscroll" => g.middle_autoscroll = dg.middle_autoscroll,
+            "smooth_zoom" => g.smooth_zoom = dg.smooth_zoom,
+            "keep_log" => g.keep_log = dg.keep_log,
+            "smooth_scroll" => g.smooth_scroll = dg.smooth_scroll,
+            "folder_sizes" => g.folder_sizes = dg.folder_sizes,
+            "show_extensions" => g.show_extensions = dg.show_extensions,
+            "cut_names_in_middle" => g.cut_names_in_middle = dg.cut_names_in_middle,
+            "empty_hints" => g.empty_hints = dg.empty_hints,
+            "show_system" => g.show_system = dg.show_system,
+            "localized_names" => g.localized_names = dg.localized_names,
+            "adaptive_view" => g.adaptive_view = dg.adaptive_view,
+            "wide_preview" => g.wide_preview = dg.wide_preview,
+            "wide_dual" => g.wide_dual = dg.wide_dual,
+            _ => {}
+        },
+        ChangedReset::Ui(key) => match key {
+            "tab_style" => g.ui.tab_style.clone_from(&dg.ui.tab_style),
+            "hidden_drives" => g.ui.hidden_drives.clone_from(&dg.ui.hidden_drives),
+            "show_sidebar" => g.ui.show_sidebar = dg.ui.show_sidebar,
+            "show_sidebar_tools" => g.ui.show_sidebar_tools = dg.ui.show_sidebar_tools,
+            "sidebar_hover" => g.ui.sidebar_hover = dg.ui.sidebar_hover,
+            "command_bar" => g.ui.command_bar = dg.ui.command_bar,
+            "ops_button" => g.ui.ops_button = dg.ui.ops_button,
+            "show_status_bar" => g.ui.show_status_bar = dg.ui.show_status_bar,
+            "show_status_git" => g.ui.show_status_git = dg.ui.show_status_git,
+            "show_downloads" => g.ui.show_downloads = dg.ui.show_downloads,
+            "downloads_tab" => g.ui.downloads_tab = dg.ui.downloads_tab,
+            "record_downloads" => g.ui.record_downloads = dg.ui.record_downloads,
+            "download_notes" => g.ui.download_notes = dg.ui.download_notes,
+            "hover_cards" => g.ui.hover_cards = dg.ui.hover_cards,
+            "drag_action_hint" => g.ui.drag_action_hint = dg.ui.drag_action_hint,
+            "zebra_rows" => g.ui.zebra_rows = dg.ui.zebra_rows,
+            "grid_hide_labels" => g.ui.grid_hide_labels = dg.ui.grid_hide_labels,
+            "feat_git" => g.ui.feat_git = dg.ui.feat_git,
+            "feat_git_ask" => g.ui.feat_git_ask = dg.ui.feat_git_ask,
+            "feat_disk_usage" => g.ui.feat_disk_usage = dg.ui.feat_disk_usage,
+            "feat_shelf" => g.ui.feat_shelf = dg.ui.feat_shelf,
+            "feat_tags" => g.ui.feat_tags = dg.ui.feat_tags,
+            "feat_organizer" => g.ui.feat_organizer = dg.ui.feat_organizer,
+            "feat_clouds" => g.ui.feat_clouds = dg.ui.feat_clouds,
+            "feat_localsend" => g.ui.feat_localsend = dg.ui.feat_localsend,
+            "feat_ftp" => g.ui.feat_ftp = dg.ui.feat_ftp,
+            "feat_dupes" => g.ui.feat_dupes = dg.ui.feat_dupes,
+            "feat_terminal" => g.ui.feat_terminal = dg.ui.feat_terminal,
+            "feat_recycle" => g.ui.feat_recycle = dg.ui.feat_recycle,
+            "feat_quicklook" => g.ui.feat_quicklook = dg.ui.feat_quicklook,
+            "feat_wsl" => g.ui.feat_wsl = dg.ui.feat_wsl,
+            "feat_convert" => g.ui.feat_convert = dg.ui.feat_convert,
+            "feat_new_file" => g.ui.feat_new_file = dg.ui.feat_new_file,
+            "feat_open_location" => g.ui.feat_open_location = dg.ui.feat_open_location,
+            "feat_open_with" => g.ui.feat_open_with = dg.ui.feat_open_with,
+            "feat_timeline" => g.ui.feat_timeline = dg.ui.feat_timeline,
+            "disk_rings" => g.ui.disk_rings = dg.ui.disk_rings,
+            "disk_by_age" => g.ui.disk_by_age = dg.ui.disk_by_age,
+            "feat_run_as_admin" => g.ui.feat_run_as_admin = dg.ui.feat_run_as_admin,
+            "feat_pin_start" => g.ui.feat_pin_start = dg.ui.feat_pin_start,
+            "home_quick_access" => g.ui.home_quick_access = dg.ui.home_quick_access,
+            "home_pinned" => g.ui.home_pinned = dg.ui.home_pinned,
+            "home_clouds" => g.ui.home_clouds = dg.ui.home_clouds,
+            "home_recent" => g.ui.home_recent = dg.ui.home_recent,
+            "home_storage" => g.ui.home_storage = dg.ui.home_storage,
+            _ => {}
+        },
+        ChangedReset::Appearance(key) => match key {
+            "mode" => a.mode.clone_from(&da.mode),
+            "accent" => a.accent.clone_from(&da.accent),
+            "dark_preset" => a.dark_preset.clone_from(&da.dark_preset),
+            "light_preset" => a.light_preset.clone_from(&da.light_preset),
+            "colors" => a.colors.clone_from(&da.colors),
+            "radius" => {
+                a.radius = da.radius;
+                if let Some(d) = a.design.as_mut() {
+                    if let Some(layout) = d.layout.as_mut() {
+                        layout.radius = crate::design::style::DesignLayout::default().radius;
+                        if *layout == crate::design::style::DesignLayout::default() {
+                            d.layout = None;
+                        }
+                    }
+                    if d.is_empty() {
+                        a.design = None;
+                    }
+                }
+            }
+            "ui_font" => a.ui_font.clone_from(&da.ui_font),
+            "mono_font" => a.mono_font.clone_from(&da.mono_font),
+            "glass.on" => a.glass.on = da.glass.on,
+            "glass.contrast_policy" => a.glass.contrast_policy = da.glass.contrast_policy,
+            "design" => a.design.clone_from(&da.design),
+            _ => {}
+        },
+        ChangedReset::Preview(key) => match key {
+            "off" => p.off.clone_from(&dp.off),
+            "office_system" => p.office_system = dp.office_system,
+            "hints" => p.hints = dp.hints,
+            "props" => p.props = dp.props,
+            "details" => p.details = dp.details,
+            "archive_files" => p.archive_files = dp.archive_files,
+            "player" => p.player = dp.player,
+            "look_autoplay" => p.look_autoplay = dp.look_autoplay,
+            "look_fit" => p.look_fit = dp.look_fit,
+            "max_mb" => p.max_mb = dp.max_mb,
+            _ => {}
+        },
+    }
+}
+
 /// A font family row of the font pickers; `None` = the theme's own font.
 #[derive(Clone)]
 struct FontItem {
@@ -170,6 +1056,8 @@ pub struct SettingsView {
     preset_undo: Option<(UiConfig, UiConfig)>,
     /// Search over all settings (top of the side bar).
     query_input: Entity<InputState>,
+    /// Show only settings changed from their defaults.
+    only_changed: bool,
     /// While a search runs, `toggle_row` and `settings_card` hand their
     /// matching elements over here instead of drawing them in place.
     found: std::cell::RefCell<Option<Vec<(Page, AnyElement)>>>,
@@ -471,6 +1359,7 @@ impl SettingsView {
             preset_pick: None,
             preset_undo: None,
             query_input,
+            only_changed: false,
             search_scroll: Default::default(),
             defaults: General::default(),
             found: Default::default(),
@@ -616,6 +1505,14 @@ impl Render for SettingsView {
         let compact = room < 700.;
         let query_input = self.query_input.clone();
         let search = || Input::new(&query_input).small().cleanable(true);
+        let changed_count = collect_changed_settings(
+            &General::get(cx),
+            &cx.try_global::<Appearance>()
+                .cloned()
+                .unwrap_or_else(|| Appearance::default().with_defaults(None)),
+            &PreviewSettings::get(cx),
+        )
+        .len();
         let mut nav = v_flex()
             .w(crate::ui::s(if compact { 56. } else { 240. }))
             .h_full()
@@ -654,7 +1551,29 @@ impl Render for SettingsView {
                     .text_color(muted)
                     .child(tr("Настройки")),
             )
-            .child(div().pb_2().child(search())));
+            .child(
+                v_flex()
+                    .gap_2()
+                    .pb_2()
+                    .child(search())
+                    .when(!compact, |d| {
+                        d.child(
+                            Button::new("settings-changed-toggle")
+                                .small()
+                                .ghost()
+                                .icon(Lucide::SlidersHorizontal)
+                                .label(trf("Изменённые ({})", &[&changed_count]))
+                                .selected(self.only_changed && changed_count > 0)
+                                .disabled(changed_count == 0 && !self.only_changed)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                    this.only_changed = !this.only_changed;
+                                    this.search_scroll.set_offset(Default::default());
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            ));
 
         let searching = !self.query_input.read(cx).value().trim().is_empty();
         let mut nav_list = v_flex()
@@ -664,7 +1583,7 @@ impl Render for SettingsView {
             .overflow_y_scroll()
             .gap_1();
         for page in Page::ALL {
-            let active = self.tab == page && !searching;
+            let active = self.tab == page && !searching && !self.only_changed;
             let icon = page.icon().size_4().text_color(if self.tab == page { primary } else { muted });
             nav_list = nav_list.child(
                 h_flex()
@@ -689,20 +1608,24 @@ impl Render for SettingsView {
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
+                        this.only_changed = false;
                         this.open_page(page, cx);
                     })),
             );
         }
         nav = nav.child(nav_list);
 
-        let scroll = if searching {
+        let show_changed = self.only_changed && !searching;
+        let scroll = if searching || show_changed {
             self.search_scroll.clone()
         } else {
             self.body_scroll.entry(self.tab).or_default().clone()
         };
         let query = self.query_input.read(cx).value().trim().to_lowercase();
-        let (page_title, content): (&'static str, AnyElement) = if !query.is_empty() {
+        let (page_title, content): (&'static str, AnyElement) = if searching {
             (tr("Поиск по настройкам"), self.render_search_results(&query, window, cx))
+        } else if show_changed {
+            (tr("Изменённые настройки"), self.render_changed_settings(window, cx))
         } else {
             (tr(self.tab.title()), self.render_page(self.tab, window, cx))
         };
@@ -738,7 +1661,22 @@ impl Render for SettingsView {
                             .w_full()
                             .max_w(crate::ui::s(860.))
                             .gap_4()
-                            .when(compact, |d| d.child(search()))
+                            .when(compact, |d| {
+                                let toggle = Button::new("settings-changed-compact")
+                                    .small()
+                                    .ghost()
+                                    .icon(Lucide::SlidersHorizontal)
+                                    .label(trf("Изменённые ({})", &[&changed_count]))
+                                    .selected(self.only_changed && changed_count > 0)
+                                    .disabled(changed_count == 0 && !self.only_changed)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.only_changed = !this.only_changed;
+                                        this.search_scroll.set_offset(Default::default());
+                                        cx.notify();
+                                    }));
+                                d.child(h_flex().gap_2().items_center().child(div().flex_1().min_w_0().child(search())).child(toggle))
+                            })
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -1201,7 +2139,10 @@ impl SettingsView {
         let author = self.theme_author.read(cx).value().trim().to_string();
         let colors = crate::glass::base_of(cx).map(crate::themes::rgb_u32);
         let accent = crate::themes::rgb_u32(cx.theme().primary);
-        let req = crate::theme_store::SubmitRequest { name, author, dark, colors, accent };
+        let design = cx
+            .try_global::<Appearance>()
+            .and_then(|a| effective_export_design(a, dark));
+        let req = crate::theme_store::SubmitRequest { name, author, dark, colors, accent, design };
         self.theme_publishing = true;
         self.theme_publish_pr = None;
         cx.notify();
@@ -1271,7 +2212,10 @@ impl SettingsView {
                             let colors = crate::glass::base_of(cx).map(crate::themes::rgb_u32);
                             let accent = crate::themes::rgb_u32(t.primary);
                             let states = cx.try_global::<Appearance>().and_then(|a| a.user_theme(dark)).and_then(|u| u.states);
-                            this.look_note = Some(match crate::themes::export(&name, dark, colors, accent, states) {
+                            let design = cx
+                                .try_global::<Appearance>()
+                                .and_then(|a| effective_export_design(a, dark));
+                            this.look_note = Some(match crate::themes::export(&name, dark, colors, accent, states, design) {
                                 Ok(p) => trf("Сохранено: {}", &[&p.display()]),
                                 Err(e) => trf("Не удалось сохранить: {}", &[&crate::i18n::say(&e)]),
                             }
@@ -1296,6 +2240,7 @@ impl SettingsView {
                         Button::new("theme-catalog-toggle")
                             .small()
                             .icon(Lucide::Globe)
+                            .when(!self.theme_catalog_open, |b| b.primary())
                             .selected(self.theme_catalog_open)
                             .label(tr("Каталог тем"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1730,6 +2675,256 @@ impl SettingsView {
         self.settings_card("Каталог языков", body, cx)
     }
 
+    /// Live design tokens: corner radius, island gap, density, borders,
+    /// selection and tab shapes. Sliders preview instantly and save on release.
+    fn render_design_studio(
+        &mut self,
+        current: &Appearance,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use crate::design::style::{
+            BorderStyle, Density, DesignTabStyle, MAX_ISLANDS_GAP, MAX_RADIUS, SelectionStyle,
+        };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let design = current.effective_design(dark);
+        let mut layout = design_layout_or_default(&design);
+        // Honor legacy `Appearance::radius` when no explicit layout override exists.
+        layout.radius = crate::design::resolve::ResolvedDesign::from_appearance(current, dark).radius;
+        let dirty = self.glass_dirty.clone();
+        let slider = |id: &'static str, value: f32, set: Rc<dyn Fn(&mut Appearance, f32)>, cx: &App| -> AnyElement {
+            let (slid, released) = (dirty.clone(), dirty.clone());
+            crate::ui::slider(
+                id,
+                value,
+                crate::ui::s(240.),
+                Rc::new(move |frac, window, cx| {
+                    let mut next = cx.try_global::<Appearance>().cloned().unwrap_or_default();
+                    set(&mut next, frac);
+                    slid.set(true);
+                    crate::settings::show_appearance(next, Some(window), cx);
+                }),
+                Some(Rc::new(move |_, cx| {
+                    if !released.take() {
+                        return;
+                    }
+                    let shown = cx.try_global::<Appearance>().cloned().unwrap_or_default();
+                    crate::settings::save_appearance(&shown);
+                })),
+                cx,
+            )
+            .into_any_element()
+        };
+        let label_col = |text: &'static str| {
+            div().w(crate::ui::s(170.)).flex_shrink_0().text_sm().child(tr(text))
+        };
+
+        let radius_slider = {
+            let set_dark = dark;
+            slider(
+                "design-radius",
+                (layout.radius / MAX_RADIUS).clamp(0., 1.),
+                Rc::new(move |a, frac| {
+                    let radius = (frac * MAX_RADIUS).round();
+                    with_design_layout(a, set_dark, |l| l.radius = radius);
+                    a.radius = None;
+                }),
+                cx,
+            )
+        };
+        let gap_slider = {
+            let set_dark = dark;
+            slider(
+                "design-islands-gap",
+                (layout.islands_gap / MAX_ISLANDS_GAP).clamp(0., 1.),
+                Rc::new(move |a, frac| {
+                    let gap = (frac * MAX_ISLANDS_GAP).round();
+                    with_design_layout(a, set_dark, |l| l.islands_gap = gap);
+                }),
+                cx,
+            )
+        };
+
+        let mut body = v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_center()
+                    .child(label_col("Скругление углов"))
+                    .child(radius_slider)
+                    .child(div().text_sm().child(format!("{} px", layout.radius.round()))),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_center()
+                    .child(label_col("Зазор между островками"))
+                    .child(gap_slider)
+                    .child(div().text_sm().child(format!("{} px", layout.islands_gap.round()))),
+            );
+
+        let mut density_row = h_flex().gap_1().flex_wrap();
+        for (i, label) in ["Компактная", "Обычная", "Свободная"].into_iter().enumerate() {
+            let choice = i;
+            let next = appearance_with_layout(current, dark, move |l| {
+                l.density = match choice {
+                    0 => Density::Compact,
+                    1 => Density::Normal,
+                    _ => Density::Cozy,
+                };
+            });
+            let selected = matches!(
+                (i, &layout.density),
+                (0, Density::Compact) | (1, Density::Normal) | (2, Density::Cozy)
+            );
+            density_row = density_row.child(
+                Button::new(("design-density", i))
+                    .small()
+                    .label(tr(label))
+                    .selected(selected)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        apply_appearance(next.clone(), Some(window), cx)
+                    })),
+            );
+        }
+        body = body.child(
+            h_flex()
+                .flex_wrap()
+                .gap_3()
+                .items_center()
+                .child(label_col("Плотность"))
+                .child(density_row),
+        );
+
+        let mut border_row = h_flex().gap_1().flex_wrap();
+        for (i, label) in ["Без рамок", "Тонкие", "Чёткие"].into_iter().enumerate() {
+            let choice = i;
+            let next = appearance_with_layout(current, dark, move |l| {
+                l.border_style = match choice {
+                    0 => BorderStyle::None,
+                    1 => BorderStyle::Hairline,
+                    _ => BorderStyle::Crisp,
+                };
+            });
+            let selected = matches!(
+                (i, &layout.border_style),
+                (0, BorderStyle::None) | (1, BorderStyle::Hairline) | (2, BorderStyle::Crisp)
+            );
+            border_row = border_row.child(
+                Button::new(("design-border", i))
+                    .small()
+                    .label(tr(label))
+                    .selected(selected)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        apply_appearance(next.clone(), Some(window), cx)
+                    })),
+            );
+        }
+        body = body.child(
+            h_flex()
+                .flex_wrap()
+                .gap_3()
+                .items_center()
+                .child(label_col("Рамки"))
+                .child(border_row),
+        );
+
+        let mut selection_row = h_flex().gap_1().flex_wrap();
+        for (i, label) in ["Заливка", "Контур", "Полоса слева", "Капсула"].into_iter().enumerate() {
+            let choice = i;
+            let next = appearance_with_layout(current, dark, move |l| {
+                l.selection_style = match choice {
+                    0 => SelectionStyle::Fill,
+                    1 => SelectionStyle::Outline,
+                    2 => SelectionStyle::LeftBar,
+                    _ => SelectionStyle::Pill,
+                };
+            });
+            let selected = matches!(
+                (i, &layout.selection_style),
+                (0, SelectionStyle::Fill)
+                    | (1, SelectionStyle::Outline)
+                    | (2, SelectionStyle::LeftBar)
+                    | (3, SelectionStyle::Pill)
+            );
+            selection_row = selection_row.child(
+                Button::new(("design-selection", i))
+                    .small()
+                    .label(tr(label))
+                    .selected(selected)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        apply_appearance(next.clone(), Some(window), cx)
+                    })),
+            );
+        }
+        body = body.child(
+            h_flex()
+                .flex_wrap()
+                .gap_3()
+                .items_center()
+                .child(label_col("Выделение"))
+                .child(selection_row),
+        );
+
+        let mut tab_row = h_flex().gap_1().flex_wrap();
+        for (i, label) in ["Встроенные", "Подчёркнутые", "Капсулы"].into_iter().enumerate() {
+            let choice = i;
+            let next = appearance_with_layout(current, dark, move |l| {
+                l.tab_style = match choice {
+                    0 => DesignTabStyle::Attached,
+                    1 => DesignTabStyle::Underline,
+                    _ => DesignTabStyle::Pill,
+                };
+            });
+            let selected = matches!(
+                (i, &layout.tab_style),
+                (0, DesignTabStyle::Attached) | (1, DesignTabStyle::Underline) | (2, DesignTabStyle::Pill)
+            );
+            tab_row = tab_row.child(
+                Button::new(("design-tabs", i))
+                    .small()
+                    .label(tr(label))
+                    .selected(selected)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        apply_appearance(next.clone(), Some(window), cx)
+                    })),
+            );
+        }
+        body = body.child(
+            h_flex()
+                .flex_wrap()
+                .gap_3()
+                .items_center()
+                .child(label_col("Вид вкладок"))
+                .child(tab_row),
+        );
+        if General::get(cx).ui.tab_style == "vertical" {
+            body = body.child(div().text_xs().text_color(muted).child(tr(
+                "Сейчас включены вертикальные вкладки в боковой панели: они заменяют верхние вкладки.",
+            )));
+        }
+        if current.design.is_some() || current.radius.is_some() {
+            let mut next = current.clone();
+            next.design = None;
+            next.radius = None;
+            body = body.child(
+                Button::new("design-reset")
+                    .small()
+                    .ghost()
+                    .icon(Lucide::Undo)
+                    .label(tr("Сбросить стиль"))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        apply_appearance(next.clone(), Some(window), cx)
+                    })),
+            );
+        }
+        self.settings_card("Стиль интерфейса", body, cx)
+    }
+
     fn render_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = cx.try_global::<Appearance>().cloned().unwrap_or_default();
         let theme = cx.theme();
@@ -1817,6 +3012,12 @@ impl SettingsView {
                 }
                 if theme_accent {
                     next.accent = None;
+                }
+                if let Some(d) = next.design.as_mut() {
+                    d.surface = None;
+                    if d.is_empty() {
+                        next.design = None;
+                    }
                 }
                 let stripes: Vec<Hsla> = match colors {
                     Some(c) => vec![c[0], c[1], c[2], c[5]].into_iter().map(crate::themes::color).collect(),
@@ -1927,18 +3128,44 @@ impl SettingsView {
             .child(ColorPicker::new(&accent_state))
             .child(div().text_xs().text_color(muted).child(tr("любой цвет")));
 
+        let resolved_radius = crate::design::resolve::ResolvedDesign::from_appearance(&current, dark).radius;
+        let has_radius_override = current.radius.is_some()
+            || current.design.as_ref().and_then(|d| d.layout.as_ref()).is_some();
         let mut radii = h_flex().flex_wrap().gap_1();
         for (i, (r, label)) in
             [(None, tr("Как в теме")), (Some(0.), tr("Без")), (Some(3.), "3"), (Some(6.), "6"), (Some(10.), "10")]
                 .into_iter()
                 .enumerate()
         {
-            let next = Appearance { radius: r, ..current.clone() };
+            let mut next = current.clone();
+            next.radius = None;
+            let selected = match r {
+                None => !has_radius_override,
+                Some(val) => has_radius_override && (resolved_radius - val).abs() < 0.5,
+            };
+            match r {
+                None => {
+                    if let Some(d) = next.design.as_mut() {
+                        if let Some(layout) = d.layout.as_mut() {
+                            layout.radius = crate::design::style::DesignLayout::default().radius;
+                            if *layout == crate::design::style::DesignLayout::default() {
+                                d.layout = None;
+                            }
+                        }
+                        if d.is_empty() {
+                            next.design = None;
+                        }
+                    }
+                }
+                Some(val) => {
+                    with_design_layout(&mut next, dark, |l| l.radius = val);
+                }
+            }
             radii = radii.child(
                 Button::new(("radius", i))
                     .small()
                     .label(label)
-                    .selected(current.radius == r)
+                    .selected(selected)
                     .on_click(cx.listener(move |_, _, window, cx| apply_appearance(next.clone(), Some(window), cx))),
             );
         }
@@ -2122,6 +3349,7 @@ impl SettingsView {
         let icon_packs = icon_section;
 
         let theme_files = self.render_theme_files(dark, cx).into_any_element();
+        let design_body = self.render_design_studio(&current, dark, cx);
         let glass_body = self.render_glass(&current, window, cx);
         let motion_body = self.render_motion(cx);
 
@@ -2180,6 +3408,7 @@ impl SettingsView {
                     .child(radii),
                 cx,
             ))
+            .child(self.settings_card("Стиль интерфейса", design_body, cx))
             .child(self.settings_card("Стекло и металл", glass_body, cx))
             .child(self.settings_card("Шрифты", fonts_body, cx))
             .child(self.settings_card("Движение", motion_body, cx))
@@ -2356,10 +3585,137 @@ impl SettingsView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.filter.update(cx, |i, cx| i.set_value(q.clone(), window, cx));
                             this.query_input.update(cx, |i, cx| i.set_value("", window, cx));
-                            this.tab = Page::Keys;
-                            cx.notify();
+                            this.open_page(Page::Keys, cx);
                         })),
                 ),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// Every user-facing setting that differs from its default, with a
+    /// one-click reset per row and a page badge that jumps straight there.
+    fn render_changed_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let general = General::get(cx);
+        let appearance = cx
+            .try_global::<Appearance>()
+            .cloned()
+            .unwrap_or_else(|| Appearance::default().with_defaults(None));
+        let preview = PreviewSettings::get(cx);
+        let changed = collect_changed_settings(&general, &appearance, &preview);
+        let theme = cx.theme();
+        let (muted, border, primary, accent_bg) =
+            (theme.muted_foreground, theme.border, theme.primary, theme.accent);
+        if changed.is_empty() {
+            return v_flex()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .py_8()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(tr("Все настройки соответствуют значениям по умолчанию")),
+                )
+                .into_any_element();
+        }
+        let mut list = v_flex().w_full().gap_2();
+        for (i, item) in changed.into_iter().enumerate() {
+            let (page, reset, label) = (item.page, item.reset, item.label);
+            let current_summary = item.current_summary;
+            let default_summary = item.default_summary;
+            list = list.child(
+                h_flex()
+                    .id(("changed-setting", i))
+                    .gap_3()
+                    .items_center()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(crate::glass::panel(cx))
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(tr(label)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("changed-page", i))
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(accent_bg)
+                                            .text_xs()
+                                            .text_color(primary)
+                                            .cursor_pointer()
+                                            .child(tr(page.title()))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.query_input.update(cx, |input, cx| {
+                                                    input.set_value("", window, cx)
+                                                });
+                                                this.only_changed = false;
+                                                this.open_page(page, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div().text_xs().text_color(muted).child(format!(
+                                    "{}: {}",
+                                    tr("Сейчас"),
+                                    current_summary
+                                )),
+                            )
+                            .child(
+                                div().text_xs().text_color(muted).child(format!(
+                                    "{}: {}",
+                                    tr("По умолчанию"),
+                                    default_summary
+                                )),
+                            ),
+                    )
+                    .child(
+                        Button::new(("changed-reset", i))
+                            .xsmall()
+                            .ghost()
+                            .label("↺")
+                            .named_tooltip(tr("Сбросить"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let before_general = General::get(cx);
+                                let before_appearance = cx
+                                    .try_global::<Appearance>()
+                                    .cloned()
+                                    .unwrap_or_else(|| Appearance::default().with_defaults(None));
+                                let before_preview = PreviewSettings::get(cx);
+                                let mut general = before_general.clone();
+                                let mut appearance = before_appearance.clone();
+                                let mut preview = before_preview.clone();
+                                reset_changed(reset, &mut general, &mut appearance, &mut preview);
+                                if general != before_general {
+                                    set_general(general, cx);
+                                }
+                                if appearance != before_appearance {
+                                    this.pickers.clear();
+                                    apply_appearance(appearance, Some(window), cx);
+                                }
+                                if preview != before_preview {
+                                    set_preview_settings(preview, cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         list.into_any_element()
@@ -2368,25 +3724,73 @@ impl SettingsView {
     /// Window materials: the switch, samples of the presets, opacity and the
     /// own material. Every change shows at once in the window around.
     fn render_glass(&mut self, current: &Appearance, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        use crate::design::style::ContrastPolicy;
         use crate::glass;
+        fn policy_at(i: usize) -> ContrastPolicy {
+            match i {
+                0 => ContrastPolicy::Warn,
+                1 => ContrastPolicy::Protect,
+                _ => ContrastPolicy::HighContrast,
+            }
+        }
         let theme = cx.theme();
-        let (muted, border, primary) = (theme.muted_foreground, theme.border, theme.primary);
+        let (muted, border, primary, warning) =
+            (theme.muted_foreground, theme.border, theme.primary, theme.warning);
+        let dark = theme.mode.is_dark();
         let g = current.glass.clone();
+        let effective_surface = current.effective_design(dark).surface;
+        let effective_on = glass::surface_is_active(&g, effective_surface.as_ref());
+        let effective_policy = effective_surface
+            .as_ref()
+            .map_or(g.contrast_policy, |s| s.contrast_policy);
+        let effective_rim = effective_surface
+            .as_ref()
+            .map_or(g.rim, |s| s.rim)
+            .clamp(0., 1.);
+        let effective_solid_files = effective_surface
+            .as_ref()
+            .map_or(g.solid_files, |s| s.solid_files);
         let with = |change: &dyn Fn(&mut glass::Glass)| {
             let mut next = current.clone();
             change(&mut next.glass);
             next
         };
-        let on = with(&|g| g.on = !g.on);
+        let on = {
+            let mut next = current.clone();
+            if effective_on {
+                // Explicitly turn off both legacy Glass and any Theme v2 surface.
+                next.glass.on = false;
+                let has_theme_surface = next
+                    .user_theme(dark)
+                    .and_then(|t| t.design)
+                    .and_then(|d| d.surface)
+                    .is_some();
+                if has_theme_surface || next.design.as_ref().and_then(|d| d.surface.as_ref()).is_some() {
+                    with_design_surface(&mut next, dark, |s| {
+                        s.mode = crate::design::style::SurfaceMode::Solid;
+                        s.opacity = 1.0;
+                        s.tint_top = None;
+                        s.tint_bottom = None;
+                        s.rim = 0.0;
+                        s.solid_files = false;
+                    });
+                }
+            } else {
+                next.glass.on = true;
+                let surface = surface_from_glass(&next.glass, dark);
+                with_design_surface(&mut next, dark, |s| *s = surface);
+            }
+            next
+        };
         let switch = self.toggle_row(
             "glass-on",
-            g.on,
+            effective_on,
             "Материал окна",
             Some("Окно становится стеклянным или металлическим. Меню и диалоги остаются непрозрачными."),
             move |_, cx| apply_appearance(on.clone(), None, cx),
             cx,
         );
-        if !g.on {
+        if !effective_on {
             return v_flex().gap_2().child(switch);
         }
 
@@ -2411,18 +3815,19 @@ impl SettingsView {
                     .cursor_pointer()
                     .child(glass::sample(name, look, cx).w_full())
                     .on_click(cx.listener(move |_, _, window, cx| {
-                        if !chosen {
-                            let mut next = cx.global::<Appearance>().clone();
-                            next.glass = shown.clone();
-                            apply_appearance(next, Some(window), cx);
-                        }
+                        let mut next = cx.global::<Appearance>().clone();
+                        next.glass = shown.clone();
+                        next.glass.on = true;
+                        let surf = surface_from_glass(&next.glass, dark);
+                        with_design_surface(&mut next, dark, |s| *s = surf);
+                        apply_appearance(next, Some(window), cx);
                     })),
             );
         }
 
         let label = |text: &'static str| div().w(crate::ui::s(170.)).flex_shrink_0().text_sm().child(tr(text));
         let dirty = self.glass_dirty.clone();
-        let slider = move |id: &'static str, value: f32, set: fn(&mut glass::Glass, f32), cx: &App| {
+        let slider = move |id: &'static str, value: f32, set: Rc<dyn Fn(&mut Appearance, f32)>, cx: &App| {
             let (slid, released) = (dirty.clone(), dirty.clone());
             crate::ui::slider(
                 id,
@@ -2430,7 +3835,7 @@ impl SettingsView {
                 crate::ui::s(260.),
                 Rc::new(move |frac, window, cx| {
                     let mut next = cx.try_global::<Appearance>().cloned().unwrap_or_default();
-                    set(&mut next.glass, (frac * 100.).round() / 100.);
+                    set(&mut next, (frac * 100.).round() / 100.);
                     slid.set(true);
                     crate::settings::show_appearance(next, Some(window), cx);
                 }),
@@ -2448,9 +3853,25 @@ impl SettingsView {
         };
 
         let opacity = (!glass::is_metal(g.effective_preset())).then(|| {
-            let real = glass::look(cx).map_or(1., |l| l.opacity);
-            let wanted = glass::look(cx).map_or(real, |l| l.requested_opacity);
-            let reset = with(&|g| g.opacity = None);
+            let (real, wanted, warning_ratio) = glass::look(cx).map_or((1., 1., None), |l| {
+                (
+                    l.opacity,
+                    l.requested_opacity,
+                    l.contrast_warning.then_some(l.min_contrast),
+                )
+            });
+            let reset = {
+                let mut next = current.clone();
+                next.glass.opacity = None;
+                with_design_surface(&mut next, dark, |s| {
+                    s.opacity = crate::design::style::DesignSurface::default().opacity;
+                });
+                next
+            };
+            let set_opacity = Rc::new(move |a: &mut Appearance, v: f32| {
+                a.glass.opacity = Some(v);
+                with_design_surface(a, dark, |s| s.opacity = v);
+            });
             v_flex()
                 .gap_1()
                 .child(
@@ -2459,7 +3880,7 @@ impl SettingsView {
                         .gap_3()
                         .items_center()
                         .child(label("Непрозрачность"))
-                        .child(slider("glass-opacity", wanted, |g, v| g.opacity = Some(v), cx))
+                        .child(slider("glass-opacity", wanted, set_opacity, cx))
                         .child(div().text_sm().child(format!("{}%", (wanted * 100.).round())))
                         .when(g.opacity.is_some(), |d| {
                             d.child(Button::new("glass-opacity-reset").xsmall().ghost().label(tr("Сбросить")).on_click(
@@ -2467,6 +3888,38 @@ impl SettingsView {
                             ))
                         }),
                 )
+                .when_some(warning_ratio, |d, ratio| {
+                    let protect = {
+                        let mut next = current.clone();
+                        next.glass.contrast_policy = ContrastPolicy::Protect;
+                        with_design_surface(&mut next, dark, |s| s.contrast_policy = ContrastPolicy::Protect);
+                        next
+                    };
+                    d.child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(warning)
+                                    .child(trf(
+                                        "Контраст текста может быть ниже нормы ({}:1)",
+                                        &[&format!("{ratio:.1}")],
+                                    )),
+                            )
+                            .child(
+                                Button::new("glass-opacity-protect")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(tr("Включить защиту"))
+                                    .on_click(cx.listener(move |_, _, window, cx| {
+                                        apply_appearance(protect.clone(), Some(window), cx)
+                                    })),
+                            ),
+                    )
+                })
                 .when(real > wanted + 0.005, |d| {
                     d.child(div().text_xs().text_color(muted).child(trf(
                         "Для читаемости текста непрозрачность повышена до {}%.",
@@ -2474,6 +3927,64 @@ impl SettingsView {
                     )))
                 })
         });
+
+        let mut policy_row = h_flex().gap_1().flex_wrap();
+        for (i, label_text) in ["Предупреждать", "Защищать", "Высокий контраст"]
+            .into_iter()
+            .enumerate()
+        {
+            let choice = i;
+            let next = {
+                let mut next = current.clone();
+                next.glass.contrast_policy = policy_at(choice);
+                with_design_surface(&mut next, dark, move |s| {
+                    s.contrast_policy = policy_at(choice)
+                });
+                next
+            };
+            let selected = matches!(
+                (i, &effective_policy),
+                (0, ContrastPolicy::Warn)
+                    | (1, ContrastPolicy::Protect)
+                    | (2, ContrastPolicy::HighContrast)
+            );
+            policy_row = policy_row.child(
+                Button::new(("glass-policy", i))
+                    .small()
+                    .label(tr(label_text))
+                    .selected(selected)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        apply_appearance(next.clone(), Some(window), cx)
+                    })),
+            );
+        }
+        let policy_section = v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_center()
+                    .child(label("Контраст текста"))
+                    .child(policy_row),
+            )
+            .child(div().text_xs().text_color(muted).child(tr(
+                "Предупреждать — ползунок остаётся как есть, низкий контраст показывается предупреждением. Защищать — непрозрачность сама поднимается до читаемой. Высокий контраст — сплошной фон окна.",
+            )));
+
+        let rim = effective_rim;
+        let set_rim = Rc::new(move |a: &mut Appearance, v: f32| {
+            let v = v.clamp(0., 1.);
+            a.glass.rim = v;
+            with_design_surface(a, dark, |s| s.rim = v);
+        });
+        let rim_row = h_flex()
+            .flex_wrap()
+            .gap_3()
+            .items_center()
+            .child(label("Верхний блик"))
+            .child(slider("glass-rim", rim, set_rim, cx))
+            .child(div().text_sm().child(format!("{}%", (rim * 100.).round())));
 
         let own = (g.preset == "custom").then(|| {
             let state = self.picker(
@@ -2483,6 +3994,7 @@ impl SettingsView {
                 cx,
             );
             let blur = with(&|g| g.blur = !g.blur);
+            let set_shine = Rc::new(move |a: &mut Appearance, v: f32| a.glass.shine = v);
             v_flex()
                 .gap_2()
                 .child(h_flex().gap_3().items_center().child(label("Цвет")).child(ColorPicker::new(&state)))
@@ -2492,7 +4004,7 @@ impl SettingsView {
                         .gap_3()
                         .items_center()
                         .child(label("Блик"))
-                        .child(slider("glass-shine", g.shine, |g, v| g.shine = v, cx))
+                        .child(slider("glass-shine", g.shine, set_shine, cx))
                         .child(div().text_sm().child(format!("{}%", (g.shine * 100.).round()))),
                 )
                 .child(self.toggle_row(
@@ -2505,16 +4017,24 @@ impl SettingsView {
                 ))
         });
 
-        let solid = with(&|g| g.solid_files = !g.solid_files);
+        let solid = {
+            let mut next = current.clone();
+            let value = !effective_solid_files;
+            next.glass.solid_files = value;
+            with_design_surface(&mut next, dark, |s| s.solid_files = value);
+            next
+        };
         v_flex()
             .gap_3()
             .child(switch)
             .child(samples)
             .children(opacity)
+            .child(policy_section)
+            .child(rim_row)
             .children(own)
             .child(self.toggle_row(
                 "glass-solid",
-                g.solid_files,
+                effective_solid_files,
                 "Список файлов на сплошном фоне",
                 None,
                 move |_, cx| apply_appearance(solid.clone(), None, cx),
@@ -3714,5 +5234,89 @@ mod tests {
             Some("Сначала дождитесь конца файловых операций")
         );
         assert!(super::restart_blocked_note(false).is_none());
+    }
+
+    #[test]
+    fn changed_settings_ignore_fresh_defaults_and_internal_state() {
+        use super::{Appearance, General, PreviewSettings, collect_changed_settings};
+        let g = General::default();
+        let a = Appearance::default().with_defaults(None);
+        let p = PreviewSettings::default();
+        assert!(collect_changed_settings(&g, &a, &p).is_empty());
+
+        let mut g = g;
+        g.first_run_prompted = true;
+        g.last_seen_version = "0.8.0".into();
+        g.had_existing_config = true;
+        g.update_mirror = "https://mirror.example".into();
+        g.ui.layout_version = 1;
+        g.menu_rows.insert("more".into(), "hidden".into());
+        assert!(
+            collect_changed_settings(&g, &a, &p).is_empty(),
+            "internal state must never appear as a changed setting"
+        );
+    }
+
+    #[test]
+    fn changed_settings_detect_and_reset_each_group() {
+        use super::{Appearance, General, PreviewSettings, collect_changed_settings, reset_changed};
+        use crate::design::style::{ContrastPolicy, DesignLayout, DesignSpec};
+
+        let mut g = General::default();
+        let mut a = Appearance::default().with_defaults(None);
+        let mut p = PreviewSettings::default();
+
+        g.show_hidden = !g.show_hidden;
+        g.search = "builtin".into();
+        g.ui.show_sidebar = !g.ui.show_sidebar;
+        g.ui.tab_style = "pills".into();
+        g.ui.feat_tags = !g.ui.feat_tags;
+        a.mode = "dark".into();
+        a.radius = Some(6.0);
+        a.glass.on = true;
+        a.glass.contrast_policy = ContrastPolicy::Protect;
+        a.design = Some(DesignSpec {
+            surface: None,
+            layout: Some(DesignLayout {
+                radius: 10.0,
+                islands_gap: 4.0,
+                density: Default::default(),
+                border_style: Default::default(),
+                selection_style: Default::default(),
+                tab_style: Default::default(),
+            }),
+        });
+        p.max_mb = 500;
+        p.hints = false;
+
+        let list = collect_changed_settings(&g, &a, &p);
+        for id in [
+            "show_hidden",
+            "search",
+            "show_sidebar",
+            "tab_style",
+            "feat_tags",
+            "mode",
+            "radius",
+            "glass.on",
+            "glass.contrast_policy",
+            "design",
+            "max_mb",
+            "hints",
+        ] {
+            assert!(list.iter().any(|s| s.id == id), "missing changed setting {id}");
+        }
+        for item in &list {
+            let (mut g2, mut a2, mut p2) = (g.clone(), a.clone(), p.clone());
+            reset_changed(item.reset, &mut g2, &mut a2, &mut p2);
+            let after = collect_changed_settings(&g2, &a2, &p2);
+            assert!(after.iter().all(|s| s.id != item.id), "{} was not reset", item.id);
+            assert_eq!(
+                after.len() + 1,
+                list.len(),
+                "resetting {} changed other settings",
+                item.id
+            );
+        }
     }
 }

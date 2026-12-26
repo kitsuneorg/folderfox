@@ -34,6 +34,14 @@ const fn community(key: &'static str, name: &'static str, dark: bool, colors: [u
 
 pub const PRESETS: &[Preset] = &[
     Preset { key: "carbon", name: "Карбон", dark: true, colors: crate::design::tokens::DesignTokens::CARBON.legacy_six(), community: false, accent: Some(0xe5714a) },
+    Preset { key: "contrast-dark", name: "Контрастная тёмная", dark: true, colors: [0x000000, 0x101010, 0xffffff, 0xc8c8c8, 0x767676, 0x222222], community: false, accent: Some(0xff9e7d) },
+    Preset { key: "carbon-light", name: "Карбон светлая", dark: false, colors: crate::design::tokens::DesignTokens::CARBON_LIGHT.legacy_six(), community: false, accent: Some(crate::design::tokens::DesignTokens::CARBON_LIGHT.accent) },
+    Preset { key: "contrast", name: "Контрастная", dark: false, colors: [0xffffff, 0xf0f0f0, 0x000000, 0x3a3a3a, 0x8a8a8a, 0xdcdcdc], community: false, accent: Some(0x782b11) },
+];
+
+/// Previously built-in palettes kept for one-time migration into user themes
+/// (`migrated-<key>.json`) so saved `appearance.json` presets keep working.
+const LEGACY_PRESETS: &[Preset] = &[
     Preset { key: "slate", name: "Сланцевая", dark: true, colors: [0x16181d, 0x1e2128, 0xe6e9ef, 0x8e95a5, 0x2c313c, 0x282d37], community: false, accent: Some(0xe6754f) },
     Preset { key: "graphite", name: "Графит", dark: true, colors: [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x9ea1a6, 0x393b40, 0x35373b], community: false, accent: Some(0xe98766) },
     Preset { key: "midnight", name: "Полночь", dark: true, colors: [0x101622, 0x172030, 0xe4e9f2, 0x93a1b7, 0x263248, 0x1e293d], community: false, accent: Some(0xe5714a) },
@@ -41,11 +49,9 @@ pub const PRESETS: &[Preset] = &[
     Preset { key: "forest", name: "Лес", dark: true, colors: [0x15201b, 0x1b2a23, 0xdce8e0, 0x8aa396, 0x2a3d33, 0x24362d], community: false, accent: Some(0xe77f5b) },
     Preset { key: "coffee", name: "Кофе", dark: true, colors: [0x211b17, 0x2b231e, 0xece3da, 0xa3958a, 0x3d322b, 0x372d26], community: false, accent: Some(0xe67954) },
     Preset { key: "plum", name: "Слива", dark: true, colors: [0x1d1724, 0x261e30, 0xe9e1f2, 0x9d90ad, 0x382c46, 0x31263e], community: false, accent: Some(0xe5724b) },
-    Preset { key: "carbon-light", name: "Карбон светлая", dark: false, colors: crate::design::tokens::DesignTokens::CARBON_LIGHT.legacy_six(), community: false, accent: Some(crate::design::tokens::DesignTokens::CARBON_LIGHT.accent) },
     Preset { key: "paper", name: "Бумага", dark: false, colors: [0xfbf7ef, 0xf2ecdf, 0x2b2620, 0x6d6255, 0xe0d7c5, 0xe9e1d1], community: false, accent: Some(0xae3e19) },
     Preset { key: "frost", name: "Иней", dark: false, colors: [0xf7f9fc, 0xeef2f8, 0x1e2633, 0x5e687d, 0xd9e0ea, 0xe3e9f2], community: false, accent: Some(0xb5411a) },
     Preset { key: "mint", name: "Мята", dark: false, colors: [0xf5fbf8, 0xe9f5ef, 0x1d2a24, 0x546f62, 0xd3e6dc, 0xdeefe6], community: false, accent: Some(0xb7421a) },
-    Preset { key: "contrast", name: "Контрастная", dark: false, colors: [0xffffff, 0xf0f0f0, 0x000000, 0x3a3a3a, 0x8a8a8a, 0xdcdcdc], community: false, accent: Some(0x782b11) },
     // Community dark themes.
     community("catppuccin-mocha", "Catppuccin Mocha", true, [0x1e1e2e, 0x181825, 0xcdd6f4, 0xa6adc8, 0x45475a, 0x313244], 0x89b4fa),
     community("catppuccin-macchiato", "Catppuccin Macchiato", true, [0x24273a, 0x1e2030, 0xcad3f5, 0xa5adcb, 0x494d64, 0x363a4f], 0x8aadf4),
@@ -192,6 +198,8 @@ pub struct UserTheme {
     pub colors: [u32; 6],
     pub accent: Option<u32>,
     pub states: Option<ThemeStates>,
+    /// Optional Design System v2 surface/layout spec.
+    pub design: Option<crate::design::style::DesignSpec>,
 }
 
 /// Extra roles explicitly supplied by a v1 theme.
@@ -214,15 +222,17 @@ pub fn user_dir() -> Option<std::path::PathBuf> {
 
 fn rgb_of(v: &serde_json::Value) -> Result<u32, String> {
     let text = v.as_str().ok_or("color is not a string")?;
-    let hex = text.trim().trim_start_matches('#');
-    if hex.len() != 6 {
-        return Err(format!("bad color {text:?}"));
-    }
-    u32::from_str_radix(hex, 16).map_err(|_| format!("bad color {text:?}"))
+    crate::design::style::parse_hex_rgb(text)
 }
 
 /// Parses a theme file; Err is a short reason for the settings page.
 pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
+    if text.len() > crate::design::tokens::MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "theme file exceeds {} bytes",
+            crate::design::tokens::MAX_THEME_FILE_BYTES
+        ));
+    }
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if v.get("schema_version").is_some() {
         let (name, tokens) = crate::design::tokens::ThemeFileV1::parse_json(text)?;
@@ -232,7 +242,11 @@ pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
             colors: tokens.legacy_six(),
             accent: Some(tokens.accent),
             states: Some(ThemeStates { raised: tokens.raised, selection: tokens.selection, danger: tokens.danger }),
+            design: None,
         });
+    }
+    if v.get("design_version").is_some() {
+        return parse_theme_v2(&v);
     }
     let name: String = v
         .get("name")
@@ -262,7 +276,98 @@ pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
         Some(c) => Some(rgb_of(c)?),
         None => None,
     };
-    Ok(UserTheme { name, dark, colors, accent, states: None })
+    Ok(UserTheme { name, dark, colors, accent, states: None, design: None })
+}
+
+fn parse_states_value(v: &serde_json::Value) -> Result<ThemeStates, String> {
+    let obj = v.as_object().ok_or("invalid \"states\" object")?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "raised" | "selection" | "danger") {
+            return Err(format!("unknown states field \"{key}\""));
+        }
+    }
+    let color = |key: &str| -> Result<u32, String> {
+        let value = obj.get(key).ok_or_else(|| format!("missing states.{key}"))?;
+        rgb_of(value)
+    };
+    Ok(ThemeStates {
+        raised: color("raised")?,
+        selection: color("selection")?,
+        danger: color("danger")?,
+    })
+}
+
+/// Parses Theme Schema v2 (`"design_version": 2`).
+fn parse_theme_v2(v: &serde_json::Value) -> Result<UserTheme, String> {
+    if v.get("design_version").and_then(|d| d.as_u64())
+        != Some(u64::from(crate::design::style::DESIGN_VERSION))
+    {
+        return Err("unsupported design_version".into());
+    }
+    let obj = v.as_object().ok_or("theme json must be an object")?;
+    const ALLOWED: &[&str] =
+        &["design_version", "name", "author", "mode", "colors", "surface", "layout", "states"];
+    for key in obj.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(format!("unknown theme field \"{key}\""));
+        }
+    }
+    let raw_name = obj.get("name").and_then(|n| n.as_str()).ok_or("no \"name\"")?;
+    let name = raw_name.trim();
+    let name_chars = name.chars().count();
+    if name_chars == 0 || name_chars > 40 || name.chars().any(|c| c.is_control()) {
+        return Err("theme name must be 1..=40 characters without control characters".into());
+    }
+    let dark = match obj.get("mode").and_then(|m| m.as_str()) {
+        Some("dark") => true,
+        Some("light") => false,
+        _ => return Err("\"mode\" must be dark or light".into()),
+    };
+    let given = obj.get("colors").and_then(|c| c.as_object()).ok_or("no \"colors\"")?;
+    for key in given.keys() {
+        if key != "accent" && !ROLES.iter().any(|(role, _)| *role == key.as_str()) {
+            return Err(format!("unknown color role \"{key}\""));
+        }
+    }
+    let default = PRESETS.iter().find(|p| p.dark == dark).map(|p| p.colors).unwrap_or([0; 6]);
+    let mut colors = default;
+    for (i, (role, _)) in ROLES.iter().enumerate() {
+        if let Some(c) = given.get(*role) {
+            colors[i] = rgb_of(c)?;
+        }
+    }
+    let accent = match given.get("accent") {
+        Some(c) => Some(rgb_of(c)?),
+        None => None,
+    };
+    let surface = match obj.get("surface") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value::<crate::design::style::DesignSurface>(val.clone())
+                .map_err(|e| format!("invalid surface: {e}"))?,
+        ),
+    };
+    let layout = match obj.get("layout") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => Some(
+            serde_json::from_value::<crate::design::style::DesignLayout>(val.clone())
+                .map_err(|e| format!("invalid layout: {e}"))?,
+        ),
+    };
+    let states = match obj.get("states") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(val) => Some(parse_states_value(val)?),
+    };
+    let design_spec = crate::design::style::DesignSpec { surface, layout };
+    design_spec.validate()?;
+    Ok(UserTheme {
+        name: name.to_string(),
+        dark,
+        colors,
+        accent,
+        states,
+        design: (!design_spec.is_empty()).then_some(design_spec),
+    })
 }
 
 /// Maximum size of a text theme file read from disk.
@@ -320,6 +425,7 @@ fn fill_theme(name: String, dark: bool, given: [Option<u32>; 6], accent: Option<
         colors: [bg, panel, fg, muted, border, hover],
         accent,
         states: None,
+        design: None,
     }
 }
 
@@ -663,8 +769,7 @@ fn save_imported(dir: &std::path::Path, theme: &UserTheme) -> Result<UserTheme, 
         let base: String = t.name.chars().take(36).collect();
         name = format!("{base} ({n})");
     };
-    let accent = t.accent.unwrap_or_else(|| default_accent(t.dark));
-    let json = theme_json(&t.name, t.dark, t.colors, accent, t.states);
+    let json = theme_json(&t);
     crate::util::write_bytes_atomic(&path, json.as_bytes(), false).map_err(|e| e.to_string())?;
     Ok(t)
 }
@@ -677,10 +782,17 @@ pub fn install_catalog_json(
     catalog_id: &str,
     expected_dark: bool,
     expected_colors: [u32; 6],
+    expected_accent: u32,
 ) -> Result<UserTheme, String> {
     let mut parsed = parse_theme(json)?;
-    if parsed.dark != expected_dark || parsed.colors != expected_colors {
+    if parsed.dark != expected_dark
+        || parsed.colors != expected_colors
+        || parsed.accent.is_none_or(|a| a != expected_accent)
+    {
         return Err(crate::i18n::tr("палитра файла не совпадает с карточкой каталога").into());
+    }
+    if parsed.accent.is_none() {
+        parsed.accent = Some(expected_accent);
     }
     let dir = user_dir().ok_or("no config dir")?;
     let slug = file_stem(catalog_id);
@@ -695,8 +807,7 @@ pub fn install_catalog_json(
         let base: String = parsed.name.chars().take(28).collect();
         parsed.name = format!("{base} (catalog)");
     }
-    let accent = parsed.accent.unwrap_or_else(|| default_accent(parsed.dark));
-    let out = theme_json(&parsed.name, parsed.dark, parsed.colors, accent, parsed.states);
+    let out = theme_json(&parsed);
     crate::util::write_bytes_atomic(&path, out.as_bytes(), false).map_err(|e| e.to_string())?;
     let _ = scan_user();
     Ok(parsed)
@@ -733,15 +844,60 @@ fn file_stem(name: &str) -> String {
     if s.is_empty() { "theme".into() } else { s }
 }
 
-/// The JSON of a theme file.
-fn theme_json(name: &str, dark: bool, colors: [u32; 6], accent: u32, states: Option<ThemeStates>) -> String {
-    if let Some(states) = states {
-        let hex = |rgb| format!("#{rgb:06x}");
-        let [bg, panel, fg, muted, border, hover] = colors;
+fn states_json(states: ThemeStates) -> serde_json::Value {
+    serde_json::json!({
+        "raised": format!("#{:06x}", states.raised),
+        "selection": format!("#{:06x}", states.selection),
+        "danger": format!("#{:06x}", states.danger),
+    })
+}
+
+fn colors_json(colors: [u32; 6], accent: u32) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (i, (role, _)) in ROLES.iter().enumerate() {
+        map.insert((*role).to_string(), format!("#{:06x}", colors[i]).into());
+    }
+    map.insert("accent".into(), format!("#{accent:06x}").into());
+    serde_json::Value::Object(map)
+}
+
+/// Serializes a theme for disk or submission (Theme Schema v2 when a design
+/// spec is present, ThemeFileV1 when explicit states are exported, otherwise
+/// the compact v0.8-compatible name/mode/colors object).
+pub fn theme_to_json_value(theme: &UserTheme, author: Option<&str>) -> serde_json::Value {
+    let accent = theme.accent.unwrap_or_else(|| default_accent(theme.dark));
+    let mode = if theme.dark { "dark" } else { "light" };
+    if let Some(design) = theme.design.as_ref().filter(|d| !d.is_empty()) {
+        let mut map = serde_json::Map::new();
+        map.insert("design_version".into(), crate::design::style::DESIGN_VERSION.into());
+        map.insert("name".into(), theme.name.as_str().into());
+        if let Some(author) = author.filter(|a| !a.is_empty()) {
+            map.insert("author".into(), author.into());
+        }
+        map.insert("mode".into(), mode.into());
+        map.insert("colors".into(), colors_json(theme.colors, accent));
+        if let Some(surface) = &design.surface {
+            if let Ok(value) = serde_json::to_value(surface) {
+                map.insert("surface".into(), value);
+            }
+        }
+        if let Some(layout) = &design.layout {
+            if let Ok(value) = serde_json::to_value(layout) {
+                map.insert("layout".into(), value);
+            }
+        }
+        if let Some(states) = theme.states {
+            map.insert("states".into(), states_json(states));
+        }
+        return serde_json::Value::Object(map);
+    }
+    if author.is_none() && let Some(states) = theme.states {
+        let hex = |rgb: u32| format!("#{rgb:06x}");
+        let [bg, panel, fg, muted, border, hover] = theme.colors;
         let file = crate::design::tokens::ThemeFileV1 {
             schema_version: crate::design::tokens::THEME_SCHEMA_VERSION,
-            name: name.into(),
-            dark,
+            name: theme.name.clone(),
+            dark: theme.dark,
             canvas: hex(bg),
             surface: hex(panel),
             raised: hex(states.raised),
@@ -753,27 +909,166 @@ fn theme_json(name: &str, dark: bool, colors: [u32; 6], accent: u32, states: Opt
             danger: hex(states.danger),
             hover: Some(hex(hover)),
         };
-        return serde_json::to_string_pretty(&file).unwrap_or_default();
+        return serde_json::to_value(file).unwrap_or(serde_json::Value::Null);
     }
     let mut map = serde_json::Map::new();
-    for (i, (role, _)) in ROLES.iter().enumerate() {
-        map.insert(role.to_string(), format!("#{:06x}", colors[i]).into());
+    map.insert("name".into(), theme.name.as_str().into());
+    if let Some(author) = author.filter(|a| !a.is_empty()) {
+        map.insert("author".into(), author.into());
     }
-    map.insert("accent".into(), format!("#{accent:06x}").into());
-    let v = serde_json::json!({ "name": name, "mode": if dark { "dark" } else { "light" }, "colors": map });
-    serde_json::to_string_pretty(&v).unwrap_or_default()
+    map.insert("mode".into(), mode.into());
+    map.insert("colors".into(), colors_json(theme.colors, accent));
+    serde_json::Value::Object(map)
+}
+
+/// The JSON of a theme file.
+fn theme_json(theme: &UserTheme) -> String {
+    serde_json::to_string_pretty(&theme_to_json_value(theme, None)).unwrap_or_default()
 }
 
 /// Writes the theme to `themes/<name>.json`; returns the file.
-pub fn export(name: &str, dark: bool, colors: [u32; 6], accent: u32, states: Option<ThemeStates>) -> Result<std::path::PathBuf, String> {
-    if states.is_some() && (name.trim().is_empty() || name.trim().len() > 64) {
-        return Err("theme name must be 1..=64 characters".into());
+pub fn export(
+    name: &str,
+    dark: bool,
+    colors: [u32; 6],
+    accent: u32,
+    states: Option<ThemeStates>,
+    design: Option<crate::design::style::DesignSpec>,
+) -> Result<std::path::PathBuf, String> {
+    let name = name.trim();
+    let chars = name.chars().count();
+    if chars == 0 || chars > 40 || name.chars().any(|c| c.is_control()) {
+        return Err("theme name must be 1..=40 characters".into());
+    }
+    let design = design.filter(|d| !d.is_empty());
+    if let Some(d) = &design {
+        d.validate()?;
     }
     let dir = user_dir().ok_or("no config dir")?;
     let path = dir.join(format!("{}.json", file_stem(name)));
-    let json = theme_json(name, dark, colors, accent, states);
+    let theme = UserTheme {
+        name: name.to_string(),
+        dark,
+        colors,
+        accent: Some(accent),
+        states,
+        design,
+    };
+    let json = theme_json(&theme);
     crate::util::write_bytes_atomic(&path, json.as_bytes(), false).map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+fn legacy_preset(key: &str, dark: bool) -> Option<&'static Preset> {
+    LEGACY_PRESETS.iter().find(|p| p.key == key && p.dark == dark)
+}
+
+/// Migrates a palette key that is no longer built in into a user theme file
+/// (`migrated-<key>.json`) and returns its new `user:<name>` palette key.
+/// Returns `None` when `key` is still built in or unknown for this mode.
+pub fn migrate_legacy_preset(key: &str, dark: bool) -> Option<String> {
+    let dir = user_dir()?;
+    migrate_legacy_preset_in(&dir, key, dark)
+}
+
+/// Same as [`migrate_legacy_preset`] but writes into `dir` (testable).
+///
+/// Never overwrites an existing theme file: if an identical migrated/user theme
+/// already exists in `dir`, reuses its name; if another user theme already uses
+/// the preset name in the same mode, picks a disambiguated name and creates a
+/// brand-new file exclusively (`create_new(true)`).
+pub fn migrate_legacy_preset_in(dir: &std::path::Path, key: &str, dark: bool) -> Option<String> {
+    if preset(key).is_some() {
+        return None;
+    }
+    let preset = legacy_preset(key, dark)?;
+    std::fs::create_dir_all(dir).ok()?;
+
+    // Inspect ALL existing user theme files (JSON, Telegram Desktop, Android)
+    // in `dir` to reuse an identical palette or avoid colliding with a user's
+    // own theme of the same name.
+    let mut existing_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten().take(200) {
+            let p = entry.path();
+            let ext = p
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "json" | "tdesktop-theme" | "tdesktop-palette" | "attheme") {
+                continue;
+            }
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Theme");
+            if let Ok(list) = parse_theme_path(&p, &ext, stem) {
+                for t in list {
+                    if t.dark == preset.dark {
+                        if t.colors == preset.colors
+                            && t.accent == preset.accent
+                            && t.states.is_none()
+                            && t.design.is_none()
+                        {
+                            return Some(format!("{USER_PREFIX}{}", t.name));
+                        }
+                        existing_names.insert(t.name);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut chosen_name = preset.name.to_string();
+    if existing_names.contains(&chosen_name) {
+        let base: String = preset.name.chars().take(28).collect();
+        let mut candidate = format!("{base} (migrated)");
+        let mut idx = 2usize;
+        while existing_names.contains(&candidate) {
+            if idx > 99 {
+                return None;
+            }
+            let short: String = preset.name.chars().take(24).collect();
+            candidate = format!("{short} (migrated {idx})");
+            idx += 1;
+        }
+        chosen_name = candidate;
+    }
+
+    let theme = UserTheme {
+        name: chosen_name.clone(),
+        dark: preset.dark,
+        colors: preset.colors,
+        accent: preset.accent,
+        states: None,
+        design: None,
+    };
+    let slug: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let slug = if slug.is_empty() { "theme".to_string() } else { slug };
+    let json = theme_json(&theme);
+
+    for attempt in 0..100usize {
+        let file_name = if attempt == 0 {
+            format!("migrated-{slug}.json")
+        } else {
+            format!("migrated-{slug}-{}.json", attempt + 1)
+        };
+        let path = dir.join(file_name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                if file.write_all(json.as_bytes()).is_ok() {
+                    let _ = file.sync_data();
+                    return Some(format!("{USER_PREFIX}{chosen_name}"));
+                }
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// A free "Моя тема N" for the mode.
@@ -793,9 +1088,13 @@ pub fn rgb_u32(c: Hsla) -> u32 {
 mod tests {
     use super::*;
 
+    fn all_presets() -> impl Iterator<Item = &'static Preset> {
+        PRESETS.iter().chain(LEGACY_PRESETS.iter())
+    }
+
     #[test]
     fn hex_roundtrip() {
-        for p in PRESETS {
+        for p in all_presets() {
             for c in p.colors {
                 assert_eq!(hex(color(c)), format!("{c:06x}"), "{}", p.key);
             }
@@ -808,7 +1107,7 @@ mod tests {
     fn muted_text_reads_on_every_surface() {
         // Dimmed text on the background, the panel and the hover colour of
         // every preset: WCAG AA for normal text, no rounding.
-        for p in PRESETS {
+        for p in all_presets() {
             let [bg, panel, _, muted, _, hover] = p.colors;
             for (surface, what) in [(bg, "background"), (panel, "panel"), (hover, "hover")] {
                 let r = crate::design::tokens::contrast_ratio(muted, surface);
@@ -820,9 +1119,9 @@ mod tests {
     #[test]
     fn all_themes_meet_wcag_aa_accent_contrast() {
         let fallback = crate::design::tokens::DesignTokens::CARBON.accent;
-        for p in PRESETS {
+        for p in all_presets() {
             let accent = p.accent.unwrap_or(fallback);
-            let target = if p.key == "contrast" { 7.0 } else { 4.5 };
+            let target = if matches!(p.key, "contrast" | "contrast-dark") { 7.0 } else { 4.5 };
             for (surface, what) in [
                 (p.colors[0], "background"),
                 (p.colors[1], "surface"),
@@ -841,10 +1140,14 @@ mod tests {
 
     #[test]
     fn preset_keys_are_unique() {
-        let mut keys: Vec<_> = PRESETS.iter().map(|p| p.key).collect();
+        let mut keys: Vec<_> = all_presets().map(|p| p.key).collect();
         keys.sort();
         keys.dedup();
-        assert_eq!(keys.len(), PRESETS.len());
+        assert_eq!(keys.len(), PRESETS.len() + LEGACY_PRESETS.len());
+        assert_eq!(PRESETS.len(), 4);
+        assert!(PRESETS.iter().all(|p| !p.community));
+        assert!(PRESETS.iter().any(|p| p.key == "contrast-dark" && p.dark));
+        assert!(LEGACY_PRESETS.len() == 41);
     }
 
     #[test]
@@ -869,14 +1172,22 @@ mod tests {
     #[test]
     fn exported_theme_parses_back() {
         let colors = PRESETS[0].colors;
-        let t = parse_theme(&theme_json("My", true, colors, 0x112233, None)).unwrap();
+        let theme = UserTheme {
+            name: "My".into(),
+            dark: true,
+            colors,
+            accent: Some(0x112233),
+            states: None,
+            design: None,
+        };
+        let t = parse_theme(&theme_json(&theme)).unwrap();
         assert_eq!((t.colors, t.accent, t.name.as_str()), (colors, Some(0x112233), "My"));
         assert_eq!(file_stem("a/b:c"), "a_b_c");
     }
 
     #[test]
     fn all_presets_have_readable_foreground() {
-        for p in PRESETS {
+        for p in all_presets() {
             let [bg, panel, fg, _, _, hover] = p.colors;
             for (surface, what) in [(bg, "background"), (panel, "panel"), (hover, "hover")] {
                 let r = crate::design::tokens::contrast_ratio(fg, surface);
@@ -884,8 +1195,8 @@ mod tests {
             }
             assert!(bg != panel && panel != hover && bg != hover, "{}: surfaces are not distinct", p.key);
         }
-        assert!(PRESETS.iter().any(|p| p.community && p.dark));
-        assert!(PRESETS.iter().any(|p| p.community && !p.dark));
+        assert!(LEGACY_PRESETS.iter().any(|p| p.community && p.dark));
+        assert!(LEGACY_PRESETS.iter().any(|p| p.community && !p.dark));
     }
 
     #[test]
@@ -1044,10 +1355,177 @@ windowBackgroundWhiteBlueText4=-14784779
         assert_eq!(t.states, Some(ThemeStates { raised: 0xffffff, selection: 0xffddee, danger: 0x882244 }));
         let mut colors = t.colors;
         colors[5] = 0xe9eff5;
-        let saved = theme_json(&t.name, t.dark, colors, t.accent.unwrap(), t.states);
+        let theme = UserTheme {
+            name: t.name.clone(),
+            dark: t.dark,
+            colors,
+            accent: t.accent,
+            states: t.states,
+            design: None,
+        };
+        let saved = theme_json(&theme);
         let again = parse_theme(&saved).unwrap();
         assert_eq!(again.colors, colors);
         assert_eq!(again.states, t.states);
         assert_eq!(again.accent, t.accent);
+    }
+
+    #[test]
+    fn theme_schema_v2_parses_validates_and_roundtrips() {
+        let source = r##"{
+            "design_version": 2,
+            "name": "Aurora Fox",
+            "author": "ann",
+            "mode": "dark",
+            "colors": {
+                "bg": "#101418", "panel": "#171d24", "fg": "#e8eef5",
+                "muted": "#95a3b3", "border": "#2a3340", "hover": "#222b35",
+                "accent": "#e5714a"
+            },
+            "surface": {
+                "mode": "blur", "opacity": 0.5, "tint_top": "#112233",
+                "tint_bottom": "445566", "rim": 0.2, "solid_files": true,
+                "contrast_policy": "protect"
+            },
+            "layout": {
+                "radius": 8.0, "islands_gap": 2.0, "density": "compact",
+                "border_style": "crisp", "selection_style": "left_bar",
+                "tab_style": "underline"
+            },
+            "states": { "raised": "#202832", "selection": "#34465c", "danger": "#f08b8b" }
+        }"##;
+        let theme = parse_theme(source).unwrap();
+        assert_eq!(theme.name, "Aurora Fox");
+        assert!(theme.dark);
+        assert_eq!(theme.colors[0], 0x101418);
+        assert_eq!(theme.accent, Some(0xe5714a));
+        let design = theme.design.as_ref().unwrap();
+        let surface = design.surface.as_ref().unwrap();
+        assert_eq!(surface.mode, crate::design::style::SurfaceMode::Blur);
+        assert_eq!(surface.opacity, 0.5);
+        assert_eq!(surface.tint_top.as_deref(), Some("#112233"));
+        assert_eq!(surface.tint_bottom.as_deref(), Some("445566"));
+        assert_eq!(surface.contrast_policy, crate::design::style::ContrastPolicy::Protect);
+        let layout = design.layout.as_ref().unwrap();
+        assert_eq!(layout.radius, 8.0);
+        assert_eq!(layout.density, crate::design::style::Density::Compact);
+        assert_eq!(layout.selection_style, crate::design::style::SelectionStyle::LeftBar);
+        assert_eq!(layout.tab_style, crate::design::style::DesignTabStyle::Underline);
+        assert_eq!(theme.states, Some(ThemeStates { raised: 0x202832, selection: 0x34465c, danger: 0xf08b8b }));
+
+        let value = theme_to_json_value(&theme, Some("ann"));
+        assert!(value.get("schema_version").is_none(), "v2 must never emit schema_version");
+        assert_eq!(value["design_version"], 2);
+        assert_eq!(value["name"], "Aurora Fox");
+        assert_eq!(value["author"], "ann");
+        assert_eq!(value["mode"], "dark");
+        assert_eq!(value["colors"]["accent"], "#e5714a");
+        assert_eq!(value["surface"]["mode"], "blur");
+        assert_eq!(value["layout"]["tab_style"], "underline");
+        assert_eq!(value["states"]["raised"], "#202832");
+        let reparsed = parse_theme(&value.to_string()).unwrap();
+        assert_eq!(reparsed, theme);
+    }
+
+    #[test]
+    fn theme_schema_v2_rejects_bad_versions_fields_and_names() {
+        let base = r##"{"design_version":2,"name":"Ok","mode":"dark","colors":{"bg":"#101010"}}"##;
+        assert!(parse_theme(base).is_ok());
+
+        assert!(
+            parse_theme(&base.replace("\"design_version\":2", "\"design_version\":3"))
+                .unwrap_err()
+                .contains("unsupported design_version")
+        );
+        assert!(parse_theme(r#"{"design_version":2,"name":"Ok","mode":"dark","colors":{},"extra":1}"#).is_err());
+        assert!(
+            parse_theme(r##"{"design_version":2,"name":"Ok","mode":"dark","colors":{"bg":"#101010","bogus":"#ffffff"}}"##)
+                .is_err()
+        );
+        assert!(
+            parse_theme(r##"{"design_version":2,"name":"Ok","mode":"dark","colors":{"bg":"#101010"},"surface":{"mode":"blur","nope":1}}"##)
+                .is_err()
+        );
+        assert!(
+            parse_theme(r##"{"design_version":2,"name":"Ok","mode":"dark","colors":{"bg":"#101010"},"surface":{"opacity":1.5}}"##)
+                .is_err()
+        );
+        assert!(parse_theme(r##"{"design_version":2,"name":"Ok","mode":"dark","colors":{"bg":"#101010"},"layout":{"radius":20}}"##).is_err());
+
+        let long_name = "x".repeat(41);
+        let long = format!(r##"{{"design_version":2,"name":"{long_name}","mode":"dark","colors":{{"bg":"#101010"}}}}"##);
+        assert!(parse_theme(&long).is_err());
+        let forty = "x".repeat(40);
+        let ok_forty = format!(r##"{{"design_version":2,"name":"{forty}","mode":"dark","colors":{{"bg":"#101010"}}}}"##);
+        assert!(parse_theme(&ok_forty).is_ok());
+        assert!(
+            parse_theme(r##"{"design_version":2,"name":"Bad\u0007Name","mode":"dark","colors":{"bg":"#101010"}}"##)
+                .is_err()
+        );
+        // ThemeFileV1 uses the same 1..=40 character cap.
+        let v1_long = format!(
+            r##"{{"schema_version":1,"name":"{long_name}","dark":true,"canvas":"101010","surface":"171717","raised":"202020","border":"303030","text":"eeeeee","muted":"999999","accent":"e5714a","selection":"333333","danger":"ff0000"}}"##
+        );
+        assert!(crate::design::tokens::ThemeFileV1::parse_json(&v1_long).is_err());
+    }
+
+    #[test]
+    fn install_catalog_json_rejects_accent_mismatch() {
+        let json = r##"{"name":"Accent Test","mode":"dark","colors":{"bg":"#101418","panel":"#171d24","fg":"#e8eef5","muted":"#95a3b3","border":"#2a3340","hover":"#222b35","accent":"#e5714a"}}"##;
+        let colors = [0x101418, 0x171d24, 0xe8eef5, 0x95a3b3, 0x2a3340, 0x222b35];
+        assert!(install_catalog_json(json, "accent-test", true, colors, 0x00ff00).is_err());
+        assert!(install_catalog_json(json, "accent-test", false, colors, 0xe5714a).is_err());
+        assert!(install_catalog_json(json, "accent-test", true, [0; 6], 0xe5714a).is_err());
+    }
+
+    #[test]
+    fn migrates_legacy_presets_to_user_themes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(migrate_legacy_preset_in(dir.path(), "carbon", true), None, "built-in stays built-in");
+        assert!(!dir.path().join("migrated-carbon.json").exists());
+
+        let nord = migrate_legacy_preset_in(dir.path(), "nord", true).unwrap();
+        assert_eq!(nord, format!("{USER_PREFIX}Nord"));
+        let nord_file = dir.path().join("migrated-nord.json");
+        let parsed = parse_theme(&std::fs::read_to_string(&nord_file).unwrap()).unwrap();
+        assert_eq!(parsed.name, "Nord");
+        assert!(parsed.dark);
+        assert_eq!(parsed.colors, legacy_preset("nord", true).unwrap().colors);
+        assert_eq!(parsed.accent, Some(0x88c0d0));
+
+        let graphite = migrate_legacy_preset_in(dir.path(), "graphite", true).unwrap();
+        assert_eq!(graphite, format!("{USER_PREFIX}Графит"));
+        let parsed = parse_theme(&std::fs::read_to_string(dir.path().join("migrated-graphite.json")).unwrap()).unwrap();
+        assert_eq!(parsed.colors, legacy_preset("graphite", true).unwrap().colors);
+
+        assert_eq!(migrate_legacy_preset_in(dir.path(), "graphite", false), None, "wrong mode");
+        assert_eq!(migrate_legacy_preset_in(dir.path(), "does-not-exist", true), None);
+    }
+
+    #[test]
+    fn migrate_legacy_preset_never_overwrites_existing_file_or_collides_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_path = dir.path().join("migrated-nord.json");
+        let custom_json = r##"{"name":"Nord","mode":"dark","colors":{"bg":"#010203","panel":"#040506","fg":"#fefefe","muted":"#aaaaaa","border":"#333333","hover":"#111111","accent":"#ff0000"}}"##;
+        std::fs::write(&existing_path, custom_json).unwrap();
+
+        let key = migrate_legacy_preset_in(dir.path(), "nord", true).unwrap();
+        assert_eq!(key, "user:Nord (migrated)");
+        assert_eq!(std::fs::read_to_string(&existing_path).unwrap(), custom_json);
+        let new_path = dir.path().join("migrated-nord-2.json");
+        assert!(new_path.is_file());
+        let migrated = parse_theme(&std::fs::read_to_string(&new_path).unwrap()).unwrap();
+        assert_eq!(migrated.name, "Nord (migrated)");
+
+        // Running migration again reuses the identical migrated palette.
+        let key2 = migrate_legacy_preset_in(dir.path(), "nord", true).unwrap();
+        assert_eq!(key2, "user:Nord (migrated)");
+        assert!(!dir.path().join("migrated-nord-3.json").exists());
+    }
+
+    #[test]
+    fn strict_hex_rejects_double_hash_and_plus_sign() {
+        assert!(parse_theme(r###"{"name":"Bad","mode":"dark","colors":{"bg":"##112233"}}"###).is_err());
+        assert!(parse_theme(r###"{"name":"Bad","mode":"dark","colors":{"bg":"+12345"}}"###).is_err());
     }
 }

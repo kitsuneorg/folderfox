@@ -15,7 +15,7 @@ use crate::catalog_http::{
     valid_sha256,
 };
 use crate::i18n::{tr, trf};
-use crate::themes::{ROLES, UserTheme};
+use crate::themes::UserTheme;
 
 pub const DEFAULT_CATALOG_URL: &str =
     "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/index.json";
@@ -39,6 +39,8 @@ pub struct CatalogTheme {
     pub accent: u32,
     pub url: String,
     pub sha256: String,
+    /// Optional Theme Schema v2 design metadata (`design_version` from `index.json`).
+    pub design_version: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +50,7 @@ pub struct SubmitRequest {
     pub dark: bool,
     pub colors: [u32; 6],
     pub accent: u32,
+    pub design: Option<crate::design::style::DesignSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +152,10 @@ fn parse_catalog_with(json: &str, custom_catalog: Option<&str>) -> Result<Vec<Ca
     let mut out = Vec::with_capacity(raw.themes.len());
     let mut seen_ids = std::collections::HashSet::new();
     for val in raw.themes {
+        let design_version = val
+            .get("design_version")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
         let Ok(e) = serde_json::from_value::<RawEntry>(val) else { continue };
         let id = e.id.trim();
         let name = e.name.trim();
@@ -191,6 +198,7 @@ fn parse_catalog_with(json: &str, custom_catalog: Option<&str>) -> Result<Vec<Ca
             accent,
             url: url.to_string(),
             sha256: e.sha256.to_ascii_lowercase(),
+            design_version,
         });
     }
     Ok(out)
@@ -228,7 +236,7 @@ pub fn install_theme(entry: &CatalogTheme) -> Result<UserTheme, String> {
         return Err(trf("не совпал SHA-256 (ожидалось {}, получено {})", &[&entry.sha256, &actual]));
     }
     let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-    crate::themes::install_catalog_json(&text, &entry.id, entry.dark, entry.colors)
+    crate::themes::install_catalog_json(&text, &entry.id, entry.dark, entry.colors, entry.accent)
 }
 
 pub fn build_submit_payload(req: &SubmitRequest) -> Result<serde_json::Value, String> {
@@ -244,17 +252,22 @@ pub fn build_submit_payload(req: &SubmitRequest) -> Result<serde_json::Value, St
         .filter(|c| !c.is_control())
         .take(48)
         .collect();
-    let mut colors = serde_json::Map::new();
-    for (i, (role, _)) in ROLES.iter().enumerate() {
-        colors.insert((*role).to_string(), format!("#{:06x}", req.colors[i]).into());
+    let design = req.design.clone().filter(|d| !d.is_empty());
+    if let Some(design) = &design {
+        design.validate()?;
     }
-    colors.insert("accent".into(), format!("#{:06x}", req.accent).into());
-    Ok(serde_json::json!({
-        "name": name,
-        "author": if author.is_empty() { "anonymous" } else { author.as_str() },
-        "mode": if req.dark { "dark" } else { "light" },
-        "colors": colors,
-    }))
+    let theme = UserTheme {
+        name: name.to_string(),
+        dark: req.dark,
+        colors: req.colors,
+        accent: Some(req.accent),
+        states: None,
+        design,
+    };
+    Ok(crate::themes::theme_to_json_value(
+        &theme,
+        Some(if author.is_empty() { "anonymous" } else { author.as_str() }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -332,7 +345,8 @@ mod tests {
                   "colors": ["#10141c", "#171d28", "#e6ebf5", "#94a0b8", "#273145", "#1f2838"],
                   "accent": "#e5714a",
                   "url": "https://raw.githubusercontent.com/kitsuneorg/folderfox-community/main/themes/midnight-fox.json",
-                  "sha256": "{sha}"
+                  "sha256": "{sha}",
+                  "design_version": 2
                 }},
                 {{
                   "id": "bad",
@@ -351,6 +365,7 @@ mod tests {
         assert_eq!(list[0].id, "midnight-fox");
         assert_eq!(list[0].colors[0], 0x10141c);
         assert_eq!(list[0].accent, 0xe5714a);
+        assert_eq!(list[0].design_version, Some(2));
     }
 
     #[test]
@@ -361,6 +376,7 @@ mod tests {
             dark: true,
             colors: [0x10141c, 0x171d28, 0xe6ebf5, 0x94a0b8, 0x273145, 0x1f2838],
             accent: 0xe5714a,
+            design: None,
         };
         assert!(build_submit_payload(&bad).is_err());
 
@@ -370,12 +386,77 @@ mod tests {
             dark: false,
             colors: [0xfcf6f8, 0xf5eaf0, 0x2b2028, 0x6e5666, 0xe3cedb, 0xeedde7],
             accent: 0xd95b8c,
+            design: None,
         };
         let v = build_submit_payload(&ok).unwrap();
         assert_eq!(v["name"], "My Fox");
         assert_eq!(v["author"], "qDgey");
         assert_eq!(v["mode"], "light");
         assert_eq!(v["colors"]["accent"], "#d95b8c");
+        assert!(v.get("design_version").is_none());
+    }
+
+    #[test]
+    fn builds_v2_submit_payload_with_design_and_rejects_invalid_design() {
+        let design = crate::design::style::DesignSpec {
+            surface: Some(crate::design::style::DesignSurface {
+                mode: crate::design::style::SurfaceMode::Blur,
+                opacity: 0.5,
+                tint_top: Some("#202830".into()),
+                tint_bottom: None,
+                rim: 0.2,
+                solid_files: true,
+                contrast_policy: crate::design::style::ContrastPolicy::Protect,
+            }),
+            layout: Some(crate::design::style::DesignLayout {
+                radius: 8.0,
+                islands_gap: 2.0,
+                density: crate::design::style::Density::Compact,
+                border_style: crate::design::style::BorderStyle::Crisp,
+                selection_style: crate::design::style::SelectionStyle::Pill,
+                tab_style: crate::design::style::DesignTabStyle::Underline,
+            }),
+        };
+        let ok = SubmitRequest {
+            name: "Design Fox".into(),
+            author: "ann".into(),
+            dark: true,
+            colors: [0x10141c, 0x171d28, 0xe6ebf5, 0x94a0b8, 0x273145, 0x1f2838],
+            accent: 0xe5714a,
+            design: Some(design),
+        };
+        let v = build_submit_payload(&ok).unwrap();
+        assert_eq!(v["design_version"], 2);
+        assert!(v.get("schema_version").is_none());
+        assert_eq!(v["name"], "Design Fox");
+        assert_eq!(v["author"], "ann");
+        assert_eq!(v["mode"], "dark");
+        assert_eq!(v["colors"]["bg"], "#10141c");
+        assert_eq!(v["colors"]["accent"], "#e5714a");
+        assert_eq!(v["surface"]["mode"], "blur");
+        assert_eq!(v["surface"]["opacity"], 0.5);
+        assert_eq!(v["layout"]["radius"], 8.0);
+        assert_eq!(v["layout"]["tab_style"], "underline");
+
+        let mut invalid = ok.clone();
+        invalid.design = Some(crate::design::style::DesignSpec {
+            layout: Some(crate::design::style::DesignLayout {
+                radius: crate::design::style::MAX_RADIUS + 1.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(build_submit_payload(&invalid).is_err());
+
+        let mut invalid_opacity = ok;
+        invalid_opacity.design = Some(crate::design::style::DesignSpec {
+            surface: Some(crate::design::style::DesignSurface {
+                opacity: 1.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(build_submit_payload(&invalid_opacity).is_err());
     }
 
     #[test]

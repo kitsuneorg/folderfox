@@ -156,6 +156,7 @@ impl SettingsView {
 
     pub(super) fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.tab = page;
+        self.only_changed = false;
         self.capture = None;
         if page == Page::Extensions {
             if let Some(view) = &self.programs_page {

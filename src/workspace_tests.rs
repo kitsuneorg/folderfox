@@ -85,17 +85,17 @@ mod scale_window_tests {
     #[test]
     fn drag_starts_at_visible_size() {
         let w = 800. / 1.25;
-        let left = visible_split(0.15, w);
+        let left = visible_split(0.15, w, SPLITTER_W);
         assert_eq!(left * w, PANE_MIN_W);
-        let after = visible_split(left + 46. / 800., w);
+        let after = visible_split(left + 46. / 800., w, SPLITTER_W);
         assert!(((after - left) * 800. - 46.).abs() < 0.001);
-        assert_eq!(w - visible_split(0.85, w) * w - SPLITTER_W, PANE_MIN_W);
-        assert_eq!(visible_split(0.5, 485.) * 485., 240.);
-        assert_eq!(visible_split(0.5, 900.), 0.5);
-        let h = visible_bottom_height(280., 332., false);
+        assert_eq!(w - visible_split(0.85, w, SPLITTER_W) * w - SPLITTER_W, PANE_MIN_W);
+        assert_eq!(visible_split(0.5, 485., SPLITTER_W) * 485., 240.);
+        assert_eq!(visible_split(0.5, 900., SPLITTER_W), 0.5);
+        let h = visible_bottom_height(280., 332., false, SPLITTER_W);
         assert_eq!(h, 189.);
-        assert_eq!(visible_bottom_height(h - 45. / 1.25, 332., false), 153.);
-        assert_eq!(visible_bottom_height(280., 332., true), 159.);
+        assert_eq!(visible_bottom_height(h - 45. / 1.25, 332., false, SPLITTER_W), 153.);
+        assert_eq!(visible_bottom_height(280., 332., true, SPLITTER_W), 159.);
     }
 
     fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {

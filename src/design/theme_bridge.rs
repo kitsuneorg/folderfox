@@ -41,6 +41,18 @@ pub fn apply_palette(t: &mut Theme, a: &Appearance, accent: Option<u32>) {
         t.warning = themes::color(c.warning);
         t.info = themes::color(c.info);
     }
+    if dark && key == Some("contrast-dark") {
+        // Keep high-contrast semantics: the preset supplies the near-black
+        // surfaces and bright accent; give status colors bright ink that stays
+        // legible on those surfaces instead of falling back to dim defaults.
+        if !own_panel {
+            t.popover = t.sidebar;
+        }
+        t.danger = themes::color(0xFF7B7B);
+        t.success = themes::color(0x6FE08A);
+        t.warning = themes::color(0xFFD166);
+        t.info = themes::color(0x7CC8FF);
+    }
     if let Some(rgb) = accent.or(theme_accent) {
         let color = themes::color(rgb);
         let ink = glass::text_on(color);
@@ -58,6 +70,9 @@ pub fn apply_palette(t: &mut Theme, a: &Appearance, accent: Option<u32>) {
         t.list_active_border = color;
         t.list_active = if dark && key == Some("carbon") && rgb == DesignTokens::CARBON.accent {
             themes::color(DesignTokens::CARBON.selection)
+        } else if (dark && key == Some("contrast-dark")) || (!dark && key == Some("contrast")) {
+            // Contrast presets keep a stronger tint so selection stays visible.
+            color.opacity(0.32)
         } else {
             color.opacity(0.18)
         };

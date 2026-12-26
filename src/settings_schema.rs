@@ -34,20 +34,34 @@ pub struct Appearance {
     /// Window material: glass or metal.
     #[serde(default)]
     pub glass: crate::glass::Glass,
+    /// Optional Design System v2 overrides layered over the active theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<crate::design::style::DesignSpec>,
 }
 
 impl Appearance {
-    /// First-run defaults: when the saved file has no `dark_preset` key at all
+    /// First-run defaults: when the saved file has no valid `dark_preset` key
     /// (or there is no file), dark mode uses the Carbon palette. An explicit
-    /// value, including `null`, is a user's choice and is kept.
-    pub fn with_defaults(mut self, raw: Option<&str>) -> Self {
+    /// value, including `null`, is a user's choice and is kept, whereas a
+    /// rejected invalid field in `recovered` falls back to its default.
+    pub fn with_defaults(self, raw: Option<&str>) -> Self {
         let json = raw.and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
-        let has = |k: &str| json.as_ref().is_some_and(|v| v.get(k).is_some());
-        if !has("dark_preset") && self.dark_preset.is_none() {
+        self.with_defaults_from_value(json.as_ref(), &[])
+    }
+
+    pub fn with_defaults_from_value(
+        mut self,
+        json: Option<&serde_json::Value>,
+        recovered: &[String],
+    ) -> Self {
+        let kept = |k: &str| {
+            json.is_some_and(|v| v.get(k).is_some()) && !recovered.iter().any(|r| r == k)
+        };
+        if !kept("dark_preset") && self.dark_preset.is_none() {
             self.dark_preset = Some("carbon".into());
         }
         // New profiles follow the OS accent colour; a saved `null` is kept.
-        if !has("accent") && self.accent.is_none() {
+        if !kept("accent") && self.accent.is_none() {
             self.accent = Some("system".into());
         }
         self
@@ -61,6 +75,24 @@ impl Appearance {
     /// The palette key of the mode ("dark" / "light").
     pub fn preset_of(&self, dark: bool) -> Option<&str> {
         if dark { self.dark_preset.as_deref() } else { self.light_preset.as_deref() }
+    }
+
+    /// Design spec in effect for `dark`: the active user theme's design,
+    /// with any locally saved `Appearance::design` surface/layout overlay.
+    pub fn effective_design(&self, dark: bool) -> crate::design::style::DesignSpec {
+        let mut design = self
+            .user_theme(dark)
+            .and_then(|theme| theme.design)
+            .unwrap_or_default();
+        if let Some(own) = &self.design {
+            if own.surface.is_some() {
+                design.surface = own.surface.clone();
+            }
+            if own.layout.is_some() {
+                design.layout = own.layout.clone();
+            }
+        }
+        design
     }
 }
 
@@ -86,40 +118,87 @@ static APPEARANCE_EXISTED_AT_INIT: std::sync::atomic::AtomicBool = std::sync::at
 /// Set once `init_appearance` captured the pre-init existence above.
 static APPEARANCE_INIT_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Loads `appearance.json` safely: missing -> defaults; empty/unparsable ->
-/// moved aside as `.corrupt-<ms>` and defaults; other read errors -> marked
-/// unreadable so a later save cannot overwrite the user's file with defaults.
+/// Loads `appearance.json` safely in a single read: missing -> defaults;
+/// empty/unparsable -> moved aside as `.corrupt-<ms>` and defaults; other read
+/// errors -> marked unreadable so a later save cannot overwrite the user's file
+/// with defaults. A valid JSON object with invalid fields recovers all valid
+/// fields (including inside nested optional objects) and returns their paths.
+fn load_appearance_with_meta(
+    path: &std::path::Path,
+) -> (Appearance, Option<serde_json::Value>, Vec<String>) {
+    let (saved, recovered, raw_json) =
+        folderfox_core::config::load_json_field_resilient_with_raw::<Appearance>(path);
+    if !recovered.is_empty() {
+        eprintln!(
+            "appearance.json: recovered from invalid field(s): {}",
+            recovered.join(", ")
+        );
+    }
+    let resolved = saved.with_defaults_from_value(raw_json.as_ref(), &recovered);
+    (resolved, raw_json, recovered)
+}
+
 fn load_appearance_from(path: &std::path::Path) -> Appearance {
-    use folderfox_core::config;
-    let raw = match config::read_config_retry(path) {
-        Ok(text) => {
-            config::clear_unreadable(path);
-            Some(text)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => {
-            config::mark_unreadable(path);
-            None
-        }
+    load_appearance_with_meta(path).0
+}
+
+fn migrate_preset_slot(
+    slot: &mut Option<String>,
+    dark: bool,
+    themes_dir: Option<&std::path::Path>,
+) -> bool {
+    let Some(key) = slot.clone() else {
+        return false;
     };
-    let Some(raw) = raw else {
-        return Appearance::default().with_defaults(None);
+    if key.starts_with(crate::themes::USER_PREFIX) || crate::themes::preset(&key).is_some() {
+        return false;
+    }
+    let migrated = match themes_dir {
+        Some(dir) => crate::themes::migrate_legacy_preset_in(dir, &key, dark),
+        None => crate::themes::migrate_legacy_preset(&key, dark),
     };
-    if raw.trim().is_empty() {
-        if config::backup_corrupt(path).is_none() && path.is_file() {
-            config::mark_unreadable(path);
-        }
-        return Appearance::default().with_defaults(None);
+    if let Some(new_key) = migrated {
+        *slot = Some(new_key);
+        true
+    } else {
+        false
     }
-    match serde_json::from_str::<Appearance>(&raw) {
-        Ok(saved) => saved.with_defaults(Some(&raw)),
-        Err(_) => {
-            if config::backup_corrupt(path).is_none() && path.is_file() {
-                config::mark_unreadable(path);
-            }
-            Appearance::default().with_defaults(None)
+}
+
+/// One-time upgrades for saved `appearance.json` files:
+/// - legacy `glass.on = true` without an explicit `contrast_policy` switches to
+///   `Protect` so upgraded glass users keep automatic contrast protection;
+/// - removed built-in palette keys become migrated user themes.
+/// Returns true when the appearance file should be persisted again.
+fn migrate_appearance_in(
+    saved: &mut Appearance,
+    raw: Option<&serde_json::Value>,
+    themes_dir: Option<&std::path::Path>,
+) -> bool {
+    let mut changed = false;
+    if let Some(v) = raw
+        && let Some(glass) = v.get("glass")
+    {
+        let legacy_glass_on = glass.get("on").and_then(|b| b.as_bool()) == Some(true);
+        let has_policy = glass
+            .as_object()
+            .is_some_and(|o| o.contains_key("contrast_policy"));
+        if legacy_glass_on && !has_policy {
+            saved.glass.contrast_policy = crate::design::style::ContrastPolicy::Protect;
+            changed = true;
         }
     }
+    if migrate_preset_slot(&mut saved.dark_preset, true, themes_dir) {
+        changed = true;
+    }
+    if migrate_preset_slot(&mut saved.light_preset, false, themes_dir) {
+        changed = true;
+    }
+    changed
+}
+
+fn migrate_appearance_v090(saved: &mut Appearance, raw: Option<&serde_json::Value>) -> bool {
+    migrate_appearance_in(saved, raw, None)
 }
 
 /// Loads and applies the saved appearance; call once at start.
@@ -128,10 +207,19 @@ pub fn init_appearance(cx: &mut App) {
     APPEARANCE_EXISTED_AT_INIT.store(existed, std::sync::atomic::Ordering::Relaxed);
     APPEARANCE_INIT_RAN.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::themes::scan_user();
-    let saved = appearance_file()
-        .map(|f| load_appearance_from(&f))
-        .unwrap_or_else(|| Appearance::default().with_defaults(None));
-    apply_appearance(saved, None, cx);
+    let (mut saved, raw, recovered) = appearance_file()
+        .map(|f| load_appearance_with_meta(&f))
+        .unwrap_or_else(|| (Appearance::default().with_defaults(None), None, Vec::new()));
+    let migrated = migrate_appearance_v090(&mut saved, raw.as_ref());
+    if migrated {
+        crate::themes::scan_user();
+    }
+    // Persist on first run or completed migration, but never clobber a file
+    // that needed partial field recovery on startup.
+    if recovered.is_empty() && (!existed || migrated) {
+        save_appearance(&saved);
+    }
+    show_appearance(saved, None, cx);
 }
 
 pub fn apply_appearance(a: Appearance, window: Option<&mut Window>, cx: &mut App) {
@@ -161,11 +249,10 @@ pub fn show_appearance(a: Appearance, window: Option<&mut Window>, cx: &mut App)
     };
     let theme = Theme::global_mut(cx);
     crate::design::theme_bridge::apply_palette(theme, &a, accent_rgb);
-    if let Some(r) = a.radius {
-        theme.radius = px(r.clamp(0., 16.));
-        theme.radius_lg = px((r * 1.5).clamp(0., 24.));
-    }
-    crate::glass::apply(&a.glass, cx);
+    let dark = Theme::global(cx).mode.is_dark();
+    let design_spec = a.effective_design(dark);
+    let _resolved = crate::design::resolve::ResolvedDesign::apply(&a, dark, cx);
+    crate::glass::apply_surface(&a.glass, design_spec.surface.as_ref(), cx);
     let (a_ui_font, a_mono_font) = (a.ui_font.clone(), a.mono_font.clone());
     cx.set_global(a);
     // Theme::change resets font sizes; keep the UI scale.
@@ -891,7 +978,16 @@ pub fn init_general(cx: &mut App) {
     };
     let had_existing_config = profile_had_existing_config(existed, session_exists, appearance_existed);
     let mut saved: General = general_file()
-        .map(|f| crate::util::load_json_resilient(&f))
+        .map(|f| {
+            let (value, recovered) = folderfox_core::config::load_json_field_resilient::<General>(&f);
+            if !recovered.is_empty() {
+                eprintln!(
+                    "general.json: recovered from invalid field(s): {}",
+                    recovered.join(", ")
+                );
+            }
+            value
+        })
         .unwrap_or_default();
     saved.had_existing_config = had_existing_config;
     if migrate_general(&mut saved, had_existing_config) {
@@ -1438,5 +1534,117 @@ mod hidden_drives_tests {
         assert!(ui.is_drive_hidden(Path::new("d:\\")));
         assert!(ui.is_drive_hidden(Path::new("D:")));
         assert!(!ui.is_drive_hidden(Path::new("E:\\")));
+    }
+}
+
+#[cfg(test)]
+mod resilient_config_tests {
+    use super::{Appearance, General, migrate_appearance_in};
+    use crate::design::style::ContrastPolicy;
+
+    #[test]
+    fn general_json_recovers_one_bad_field_without_wiping_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("general.json");
+        std::fs::write(
+            &file,
+            r#"{"search":"builtin","disk_queue_max_per_disk":"oops","keep_log":false,"ui":{"tab_style":"vertical"}}"#,
+        )
+        .unwrap();
+        let (loaded, recovered) =
+            folderfox_core::config::load_json_field_resilient::<General>(&file);
+        assert_eq!(loaded.search, "builtin");
+        assert!(!loaded.keep_log);
+        assert_eq!(loaded.ui.tab_style, "vertical");
+        assert_eq!(loaded.disk_queue_max_per_disk, 1);
+        assert_eq!(recovered, vec!["disk_queue_max_per_disk".to_string()]);
+        assert!(file.exists(), "recoverable general.json must not be moved aside");
+        let backups = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .count();
+        assert_eq!(backups, 0);
+    }
+
+    #[test]
+    fn legacy_appearance_glass_and_presets_migrate() {
+        let raw = r#"{"mode":"dark","dark_preset":"graphite","light_preset":"nord-light","glass":{"on":true}}"#;
+        let raw_val: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut saved: Appearance = serde_json::from_str(raw).unwrap();
+        let themes = tempfile::tempdir().unwrap();
+        let changed = migrate_appearance_in(&mut saved, Some(&raw_val), Some(themes.path()));
+        assert!(changed);
+        assert_eq!(saved.dark_preset.as_deref(), Some("user:Графит"));
+        assert_eq!(saved.light_preset.as_deref(), Some("user:Nord Light"));
+        assert_eq!(saved.glass.contrast_policy, ContrastPolicy::Protect);
+        assert!(themes.path().join("migrated-graphite.json").exists());
+        assert!(themes.path().join("migrated-nord-light.json").exists());
+        let migrated = crate::themes::parse_theme(
+            &std::fs::read_to_string(themes.path().join("migrated-graphite.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(migrated.colors, [0x1e1f22, 0x2b2d30, 0xdfe1e5, 0x9ea1a6, 0x393b40, 0x35373b]);
+        assert_eq!(migrated.accent, Some(0xe98766));
+    }
+
+    #[test]
+    fn new_profile_defaults_to_warn_and_explicit_policy_is_kept() {
+        let fresh = Appearance::default().with_defaults(None);
+        assert_eq!(fresh.glass.contrast_policy, ContrastPolicy::Warn);
+
+        let raw = r#"{"mode":"dark","dark_preset":"carbon","glass":{"on":true,"contrast_policy":"warn"}}"#;
+        let raw_val: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut saved: Appearance = serde_json::from_str(raw).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!migrate_appearance_in(&mut saved, Some(&raw_val), Some(dir.path())));
+        assert_eq!(saved.glass.contrast_policy, ContrastPolicy::Warn);
+
+        let raw_default = r#"{"mode":"dark","dark_preset":"carbon","glass":{"on":false}}"#;
+        let raw_default_val: serde_json::Value = serde_json::from_str(raw_default).unwrap();
+        let mut saved_default: Appearance = serde_json::from_str(raw_default).unwrap();
+        assert!(!migrate_appearance_in(&mut saved_default, Some(&raw_default_val), Some(dir.path())));
+        assert_eq!(saved_default.glass.contrast_policy, ContrastPolicy::Warn);
+    }
+
+    #[test]
+    fn invalid_accent_and_partial_optional_design_recover_without_data_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("appearance.json");
+        std::fs::write(
+            &file,
+            r#"{
+                "mode": "dark",
+                "accent": 42,
+                "dark_preset": "carbon",
+                "design": {
+                    "layout": {
+                        "radius": "broken",
+                        "density": "compact",
+                        "islands_gap": 8.0
+                    },
+                    "surface": {
+                        "rim": 0.5
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let (loaded, _raw, recovered) = super::load_appearance_with_meta(&file);
+        assert_eq!(loaded.accent.as_deref(), Some("system"), "invalid accent must restore system default");
+        assert!(recovered.contains(&"accent".to_string()));
+        assert!(recovered.contains(&"design.layout.radius".to_string()));
+        let design = loaded.design.expect("valid sibling fields in Option<DesignSpec> must survive");
+        let layout = design.layout.expect("valid layout siblings must survive");
+        assert_eq!(layout.density, crate::design::style::Density::Compact);
+        assert_eq!(layout.islands_gap, 8.0);
+        assert_eq!(design.surface.expect("surface must survive").rim, 0.5);
+
+        // Explicit null accent is still preserved (not treated as invalid).
+        let file_null = dir.path().join("appearance-null.json");
+        std::fs::write(&file_null, r#"{"mode":"dark","accent":null,"dark_preset":"carbon"}"#).unwrap();
+        let (loaded_null, _, recovered_null) = super::load_appearance_with_meta(&file_null);
+        assert!(recovered_null.is_empty());
+        assert_eq!(loaded_null.accent, None);
     }
 }

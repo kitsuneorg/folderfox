@@ -619,27 +619,37 @@ impl Workspace {
         prof_scope!("tabs render");
         let _part = crate::perf::part("tabs");
         let theme = cx.theme();
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let tab_style = design.tab_style;
+        let ui_tab_style = crate::settings::General::get(cx).ui.tab_style;
+        let underlined = tab_style == crate::design::style::DesignTabStyle::Underline;
+        let pill_design = tab_style == crate::design::style::DesignTabStyle::Pill;
+        // "browser": the active tab is a rounded sheet grown out of the toolbar
+        // below it; "pills": capsules centred in the title bar. The resolved
+        // design can replace either look with Underline or Pill tabs.
+        let pills = pill_design
+            || (tab_style == crate::design::style::DesignTabStyle::Attached && ui_tab_style == "pills");
+        let browser = !pills && !underlined;
         let (hover_bg, border, fg, muted, primary, toolbar_bg, raised) = (
             theme.list_hover,
-            theme.border,
+            design.border_color(theme.border),
             theme.foreground,
             theme.muted_foreground,
             theme.primary,
             theme.background,
             theme.secondary,
         );
-        // "browser": the active tab is a rounded sheet grown out of the toolbar
-        // below it; "pills": capsules centred in the title bar.
-        let pills = crate::settings::General::get(cx).ui.tab_style == "pills";
         let chrome = chrome_bg(toolbar_bg);
         let sheet = crate::glass::tab(cx);
-        let layout = tab_strip_layout(window.viewport_size().width, self.tabs.len(), pills);
+        let gapped = pills || underlined;
+        let layout = tab_strip_layout(window.viewport_size().width, self.tabs.len(), gapped);
         let tab_w = layout.tab;
         let compact_tab = tab_w < crate::ui::s(152.);
         let position = (self.active, self.tabs.len(), layout);
         if self.tab_position.replace(Some(position)) != Some(position) {
-            // Browser tabs alternate with a separator. Pills use a flex gap.
-            self.tabs_scroll.scroll_to_item(if pills { self.active } else { self.active * 2 });
+            // Browser tabs alternate with a separator. Pills and underline tabs use a flex gap.
+            self.tabs_scroll
+                .scroll_to_item(if gapped { self.active } else { self.active * 2 });
         }
         // The settings page opens inside the current tab, so it stays marked.
         let active_ix = Some(self.active);
@@ -650,7 +660,8 @@ impl Workspace {
             .max_w(layout.row)
             .h_full()
             .when(pills, |d| d.items_center().gap_1())
-            .when(!pills, |d| d.items_end())
+            .when(underlined, |d| d.items_end().gap_1())
+            .when(browser, |d| d.items_end())
             .px_1()
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
@@ -671,7 +682,7 @@ impl Workspace {
                 let dy = if ev.delta.precise() {
                     dy
                 } else {
-                    dy.signum() * f32::from(tab_w + if pills { crate::ui::s(4.) } else { px(1.) })
+                    dy.signum() * f32::from(tab_w + if gapped { crate::ui::s(4.) } else { px(1.) })
                 };
                 let off = this.tabs_scroll.offset();
                 let max = f32::from(this.tabs_scroll.max_offset().x).max(0.);
@@ -690,9 +701,9 @@ impl Workspace {
         for (ix, tab) in self.tabs.iter().enumerate() {
             let active = Some(ix) == active_ix;
             // A hairline between two inactive browser tabs.
-            if !pills && ix > 0 && !active && Some(ix - 1) != active_ix {
+            if browser && ix > 0 && !active && Some(ix - 1) != active_ix {
                 row = row.child(div().self_center().w(px(1.)).h(crate::ui::s(14.)).flex_shrink_0().bg(border));
-            } else if !pills && ix > 0 {
+            } else if browser && ix > 0 {
                 row = row.child(div().w(px(1.)).flex_shrink_0());
             }
             // Two panes: both names, left first, whichever side is active,
@@ -738,21 +749,33 @@ impl Workspace {
                     .when(!compact_tab, |d| d.pl_3().pr_1p5())
                     .w(tab_w)
                     .map(|d| {
-                        if pills {
+                        if pill_design {
+                            d.h(crate::ui::s(28.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if active { border } else { transparent_black() })
+                                .bg(if active { raised } else { transparent_black() })
+                        } else if pills {
                             d.h(crate::ui::s(28.))
                                 .rounded_lg()
                                 .border_1()
                                 .border_color(if active { border } else { transparent_black() })
                                 .bg(if active { raised } else { transparent_black() })
+                        } else if underlined {
+                            d.h(crate::ui::s(32.))
+                                .relative()
+                                .border_b_2()
+                                .border_color(if active { primary } else { transparent_black() })
                         } else {
                             d.h(crate::ui::s(32.))
                                 .relative()
-                                .rounded_t_lg()
+                                .rounded_tl(px(design.radius))
+                                .rounded_tr(px(design.radius))
                                 .bg(if active { sheet.unwrap_or(toolbar_bg) } else { transparent_black() })
                                 // Inverted corners: the sheet flows into the toolbar.
                                 // (Glass has nothing to cover the strip with.)
-                                .when(active && sheet.is_none(), |d| {
-                                    let r = crate::ui::s(8.);
+                                .when(active && sheet.is_none() && design.radius > 0., |d| {
+                                    let r = px(design.radius);
                                     let corner = |left: bool| {
                                         div()
                                             .absolute()
@@ -979,8 +1002,8 @@ impl Workspace {
             .flex_shrink_0()
             // Browser tabs (32 px scaled) sit on the bottom edge: centre the
             // button on them, not on the bottom of the row.
-            .when(!pills, |d| d.mb(crate::ui::s(4.)))
-            .when(pills, |d| d.self_center())
+            .when(browser, |d| d.mb(crate::ui::s(4.)))
+            .when(!browser, |d| d.self_center())
             .items_center()
             .justify_center()
             .rounded_md()
@@ -1009,8 +1032,8 @@ impl Workspace {
                     div()
                         .occlude()
                         .flex_shrink_0()
-                        .when(!pills, |d| d.mb(crate::ui::s(4.)))
-                        .when(pills, |d| d.self_center())
+                        .when(browser, |d| d.mb(crate::ui::s(4.)))
+                        .when(!browser, |d| d.self_center())
                         .child(
                             Button::new("tab-overflow")
                                 .ghost()
@@ -1084,14 +1107,17 @@ impl Workspace {
     /// Per-pane tabs: the tab strip of one side.
     pub(super) fn render_side_tabs(&self, side: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let (bar_bg, active_bg, hover_bg, border, fg, muted, primary) = (
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let tab_style = design.tab_style;
+        let (bar_bg, active_bg, hover_bg, border, fg, muted, primary, raised) = (
             crate::glass::title(theme.title_bar, cx),
             theme.accent,
             theme.list_hover,
-            theme.border,
+            design.border_color(theme.border),
             theme.foreground,
             theme.muted_foreground,
             theme.primary,
+            theme.secondary,
         );
         let mut row = h_flex()
             .id(("side-tabs", side))
@@ -1129,12 +1155,23 @@ impl Workspace {
                     .pr_1()
                     .gap_1()
                     .items_center()
-                    .rounded_md()
                     .max_w(crate::ui::s(180.))
                     .cursor_pointer()
-                    .border_1()
-                    .border_color(if active { border } else { transparent_black() })
-                    .bg(if active { active_bg } else { transparent_black() })
+                    .map(|d| match tab_style {
+                        crate::design::style::DesignTabStyle::Underline => d
+                            .border_b_2()
+                            .border_color(if active { primary } else { transparent_black() }),
+                        crate::design::style::DesignTabStyle::Pill => d
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if active { border } else { transparent_black() })
+                            .bg(if active { raised } else { transparent_black() }),
+                        crate::design::style::DesignTabStyle::Attached => d
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if active { border } else { transparent_black() })
+                            .bg(if active { active_bg } else { transparent_black() }),
+                    })
                     .text_xs()
                     .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
                     .text_color(if active { fg } else { muted })

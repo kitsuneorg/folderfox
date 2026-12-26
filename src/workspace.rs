@@ -165,19 +165,45 @@ struct ChromeLayout {
     preview_down: bool,
 }
 
+fn splitter_thickness(design: &crate::design::resolve::ResolvedDesign) -> f32 {
+    if design.islands_gap > 0.0 {
+        design.islands_gap.max(SPLITTER_W)
+    } else {
+        SPLITTER_W
+    }
+}
+
 /// Start a drag from the painted dimensions, even if a saved value was constrained.
-fn visible_split(saved: f32, width: f32) -> f32 {
+fn visible_split(saved: f32, width: f32, splitter_w: f32) -> f32 {
     if width <= 0. {
         return saved;
     }
-    let usable = (width - SPLITTER_W).max(0.);
+    let usable = (width - splitter_w).max(0.);
     let min = PANE_MIN_W.min(usable / 2.);
     saved.clamp(min / width, (usable - min) / width)
 }
 
-fn visible_bottom_height(saved: f32, body: f32, per_pane: bool) -> f32 {
+fn visible_bottom_height(saved: f32, body: f32, per_pane: bool, splitter_w: f32) -> f32 {
     let reserve = LISTS_MIN_H + if per_pane { 30. } else { 0. };
-    if body > 0. { saved.min((body - reserve - SPLITTER_W).max(0.)) } else { saved }
+    if body > 0. { saved.min((body - reserve - splitter_w).max(0.)) } else { saved }
+}
+
+/// Floating-island chrome for a workspace panel. A zero gap keeps the flush
+/// layout untouched; a positive gap rounds and clips each panel and draws its
+/// outline according to the resolved border style.
+fn island_panel(
+    d: Div,
+    design: &crate::design::resolve::ResolvedDesign,
+    border: Hsla,
+    has_border: bool,
+) -> Div {
+    if design.islands_gap > 0.0 {
+        d.rounded(px(design.radius))
+            .overflow_hidden()
+            .when(has_border, |d| d.border_1().border_color(border))
+    } else {
+        d
+    }
 }
 
 struct Place {
@@ -3662,17 +3688,20 @@ impl Workspace {
     /// `Ctrl+F6` (`cycle_focus_region`) so keyboard focus never targets a hidden
     /// sidebar or preview pane.
     fn chrome_layout(&self, width: f32, ui: &crate::settings::UiConfig, cx: &App) -> ChromeLayout {
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let sw = splitter_thickness(&design);
+        let width = (width - design.islands_gap * 2.0).max(0.);
         let focus = self.focus_mode;
         let lists = self.tabs[self.active].layout.columns() as f32;
-        let need = lists * PANE_MIN_W + (lists - 1.) * SPLITTER_W;
+        let need = lists * PANE_MIN_W + (lists - 1.) * sw;
         let vertical_tabs = ui.tab_style == "vertical" && !self.per_pane;
         let sidebar = ui.show_sidebar && !focus;
         let tabs_rail_alone = vertical_tabs && !sidebar && !focus;
         let preview_visible = self.preview.is_some() && !focus && !self.hides_preview(cx);
         let preview_right = preview_visible && !self.preview_bottom;
-        let preview_w = if preview_right { self.preview_w + SPLITTER_W } else { 0. };
+        let preview_w = if preview_right { self.preview_w + sw } else { 0. };
         let narrow = width < 720.
-            || (sidebar && width - (self.sidebar_w + SPLITTER_W) - preview_w < need)
+            || (sidebar && width - (self.sidebar_w + sw) - preview_w < need)
             || (tabs_rail_alone && width - 48. - preview_w < need);
         let effective_rail = self.rail_collapsed || narrow;
         let left_w = if tabs_rail_alone {
@@ -3682,7 +3711,7 @@ impl Workspace {
         } else if effective_rail {
             48.
         } else {
-            self.sidebar_w + SPLITTER_W
+            self.sidebar_w + sw
         };
         let preview_down = self.preview_bottom || (preview_right && width - left_w - preview_w < need);
         ChromeLayout {
@@ -4942,6 +4971,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use folderfox_core::split_tree::{SplitAxis, SplitNode};
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let islands = design.islands_gap > 0.0;
         match node {
             SplitNode::Pane { id } => {
                 let id = *id;
@@ -4954,7 +4985,7 @@ impl Workspace {
                 let split_count = split.ids().len();
                 let theme = cx.theme();
                 let (border, primary, muted, fg, bar_bg) = (
-                    theme.border,
+                    design.border_color(theme.border),
                     theme.primary,
                     theme.muted_foreground,
                     theme.foreground,
@@ -4971,8 +5002,15 @@ impl Workspace {
                     .min_h_0()
                     .size_full()
                     .overflow_hidden()
+                    .when(islands, |d| d.rounded(px(design.radius)))
                     .border_1()
-                    .border_color(if active { primary.opacity(0.65) } else { border.opacity(0.5) })
+                    .border_color(if active {
+                        primary.opacity(0.65)
+                    } else if islands {
+                        border
+                    } else {
+                        border.opacity(0.5)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -5019,14 +5057,20 @@ impl Workspace {
             SplitNode::Split { axis, ratio, first, second } => {
                 let first_el = self.render_split_node(first, split, cx);
                 let second_el = self.render_split_node(second, split, cx);
-                let border = cx.theme().border;
+                let border = design.border_color(cx.theme().border);
+                let gap = if islands {
+                    px(crate::ui::sf(design.islands_gap.max(5.)))
+                } else {
+                    px(2.)
+                };
+                let gap_color = if islands { transparent_black() } else { border };
                 match axis {
                     SplitAxis::Horizontal => h_flex()
                         .size_full()
                         .min_w_0()
                         .min_h_0()
                         .child(div().h_full().min_w_0().flex_shrink_0().w(relative(*ratio)).child(first_el))
-                        .child(div().w(px(2.)).h_full().bg(border))
+                        .child(div().w(gap).h_full().flex_shrink_0().bg(gap_color))
                         .child(div().h_full().flex_1().min_w_0().overflow_hidden().child(second_el))
                         .into_any_element(),
                     SplitAxis::Vertical => v_flex()
@@ -5034,7 +5078,7 @@ impl Workspace {
                         .min_w_0()
                         .min_h_0()
                         .child(div().w_full().min_h_0().flex_shrink_0().h(relative(*ratio)).child(first_el))
-                        .child(div().h(px(2.)).w_full().bg(border))
+                        .child(div().h(gap).w_full().flex_shrink_0().bg(gap_color))
                         .child(div().w_full().flex_1().min_h_0().overflow_hidden().child(second_el))
                         .into_any_element(),
                 }
@@ -5069,10 +5113,25 @@ impl Workspace {
 
     fn render_center(&self, cx: &mut Context<Self>) -> AnyElement {
         let _part = crate::perf::part("ws:center");
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let islands = design.islands_gap > 0.0;
+        let has_panel_border = design.border_style != crate::design::style::BorderStyle::None;
+        let panel_border = design.border_color(cx.theme().border);
         let tab = &self.tabs[self.active];
         if !tab.layout.is_split() {
             let view = self.pane_view(tab.active(), cx);
-            let single = div().flex_1().min_w_0().h_full().overflow_hidden().bg(crate::glass::files(cx)).child(view).into_any_element();
+            let single = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .bg(crate::glass::files(cx))
+                .when(islands, |d| {
+                    d.rounded(px(design.radius))
+                        .when(has_panel_border, |d| d.border_1().border_color(panel_border))
+                })
+                .child(view)
+                .into_any_element();
             return self.wrap_tab_split_drop_zones(single, cx);
         }
         // Two panes side by side have a divider to drag and say which is the
@@ -5081,10 +5140,12 @@ impl Workspace {
             let tree_el = self.render_split_node(tab.layout.tree(), &tab.layout, cx);
             return self.wrap_tab_split_drop_zones(tree_el, cx);
         };
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let sw = splitter_thickness(&design);
         let center_box = self.center_box.clone();
         // A saved 15/85 split may leave one side too narrow: each keeps
         // PANE_MIN_W while the two fit (the saved share stays).
-        let split = visible_split(share, f32::from(center_box.get().size.width) / crate::ui::scale());
+        let split = visible_split(share, f32::from(center_box.get().size.width) / crate::ui::scale(), sw);
         let dual = h_flex()
             .relative()
             .flex_1()
@@ -5115,17 +5176,22 @@ impl Workspace {
     /// A thin vertical divider: drag to resize, double click to reset.
     fn render_splitter(&self, which: Splitter, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (border, hover) = (theme.border, theme.primary);
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let islands = design.islands_gap > 0.0;
+        let (border, hover) = (design.border_color(theme.border), theme.primary);
         let active = self.dragging.is_some_and(|d| d.0 == which);
         let horizontal = which == Splitter::PreviewBottom;
         // The side panel and the preview have an edge of their own.
         let line = if active {
             hover
-        } else if matches!(which, Splitter::Sidebar | Splitter::Preview) {
+        } else if islands || matches!(which, Splitter::Sidebar | Splitter::Preview) {
             transparent_black()
         } else {
             border
         };
+        // Floating islands keep a generously wide splitter hit area in the
+        // gap between panels, so dragging never lands in a dead zone.
+        let thickness = crate::ui::s(splitter_thickness(&design));
         div()
             .id(match which {
                 Splitter::Sidebar => "split-sidebar",
@@ -5136,14 +5202,14 @@ impl Workspace {
             .flex_shrink_0()
             .flex()
             .when(!horizontal, |d| {
-                d.w(crate::ui::s(SPLITTER_W))
+                d.w(thickness)
                     .h_full()
                     .cursor_col_resize()
                     .justify_center()
                     .child(div().w(px(1.)).h_full().bg(line))
             })
             .when(horizontal, |d| {
-                d.h(crate::ui::s(SPLITTER_W))
+                d.h(thickness)
                     .w_full()
                     .cursor_row_resize()
                     .flex_col()
@@ -5165,15 +5231,24 @@ impl Workspace {
                         this.dragging = None;
                         this.schedule_save(cx);
                     } else {
+                        let design = crate::design::resolve::ResolvedDesign::get(cx);
+                        let sw = splitter_thickness(&design);
                         let value = match which {
                             Splitter::Sidebar => this.sidebar_w,
                             Splitter::Preview => this.preview_w,
                             Splitter::PreviewBottom => visible_bottom_height(
                                 this.preview_h,
-                                f32::from(this.body_box.get().size.height) / crate::ui::scale(),
+                                (f32::from(this.body_box.get().size.height) / crate::ui::scale()
+                                    - design.islands_gap * 2.0)
+                                    .max(0.),
                                 this.per_pane,
+                                sw,
                             ),
-                            Splitter::Dual => visible_split(this.tabs[this.active].layout.dual_ratio().unwrap_or(this.split), f32::from(this.center_box.get().size.width) / crate::ui::scale()),
+                            Splitter::Dual => visible_split(
+                                this.tabs[this.active].layout.dual_ratio().unwrap_or(this.split),
+                                f32::from(this.center_box.get().size.width) / crate::ui::scale(),
+                                sw,
+                            ),
                         };
                         let at = if which == Splitter::PreviewBottom { ev.position.y } else { ev.position.x };
                         this.dragging = Some((which, f32::from(at), value));
@@ -5235,8 +5310,12 @@ impl Workspace {
         let Some(pane) = layout.get(id) else { return div().into_any_element() };
         let (active, side) = (layout.active_id() == id, usize::from(layout.first() != pane));
         let theme = cx.theme();
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let islands = design.islands_gap > 0.0;
+        let panel_border = design.border_color(theme.border);
+        let has_panel_border = design.border_style != crate::design::style::BorderStyle::None;
         let (border, fg, muted, primary, bg) = (
-            theme.border,
+            panel_border,
             theme.foreground,
             theme.muted_foreground,
             theme.primary,
@@ -5289,6 +5368,11 @@ impl Workspace {
             .size_full()
             .min_w_0()
             .h_full()
+            .when(islands, |d| {
+                d.rounded(px(design.radius))
+                    .overflow_hidden()
+                    .when(has_panel_border, |d| d.border_1().border_color(panel_border))
+            })
             .when(self.per_pane, |d| d.child(self.render_side_tabs(side, cx)))
             .child(div().h(crate::ui::s(2.)).w_full().flex_shrink_0().bg(if active { primary } else { transparent_black() }))
             .child(
@@ -5395,8 +5479,11 @@ impl Render for Workspace {
             self.render_jobs(window, cx)
         };
         let theme = cx.theme();
-        let (bg, fg, border, muted) =
-            (crate::glass::canvas(cx), theme.foreground, theme.border, theme.muted_foreground);
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let islands = design.islands_gap > 0.0;
+        let has_panel_border = design.border_style != crate::design::style::BorderStyle::None;
+        let border = design.border_color(theme.border);
+        let (bg, fg, muted) = (crate::glass::canvas(cx), theme.foreground, theme.muted_foreground);
         let status_bg = crate::glass::status(cx);
 
         let tab_menu = self.tab_menu.as_ref().map(|m| {
@@ -5733,7 +5820,9 @@ impl Render for Workspace {
                 // to stand out from, with no line between it and the toolbar.
                 let style = crate::settings::General::get(cx).ui.tab_style;
                 let vertical = style == "vertical";
-                let browser = style != "pills" && !vertical;
+                let browser = style != "pills"
+                    && !vertical
+                    && design.tab_style == crate::design::style::DesignTabStyle::Attached;
                 let bar = if browser && !self.per_pane {
                     // Taller than the stock 34 px so the sheet has air above it.
                     bar.h(crate::ui::s(40.)).bg(crate::glass::title(chrome_bg(cx.theme().background), cx)).border_b_0()
@@ -5856,6 +5945,7 @@ impl Render for Workspace {
                             .relative()
                             .flex_1()
                             .min_h_0()
+                            .when(islands, |d| d.p(px(crate::ui::sf(design.islands_gap))))
                             .child({
                                 let body_box = self.body_box.clone();
                                 canvas(move |b, _, _| body_box.set(b), |_, _, _, _| {}).absolute().size_full()
@@ -5863,6 +5953,7 @@ impl Render for Workspace {
                             .when(tabs_rail_alone, |row| {
                                 row.child(
                                     v_flex()
+                                        .map(|d| island_panel(d, &design, border, has_panel_border))
                                         .id("vertical-tabs-rail")
                                         .w(crate::ui::s(48.))
                                         .h_full()
@@ -5882,7 +5973,13 @@ impl Render for Workspace {
                                 )
                             })
                             .when(ui.show_sidebar && !focus && effective_rail && ui.sidebar_hover, |row| {
-                                row.relative().child(self.render_sidebar_strip(window, cx))
+                                row.relative().child(
+                                    div()
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .map(|d| island_panel(d, &design, border, has_panel_border))
+                                        .child(self.render_sidebar_strip(window, cx)),
+                                )
                             })
                             .when(ui.show_sidebar && !focus && !(effective_rail && ui.sidebar_hover), |row| {
                                 if effective_rail {
@@ -5893,6 +5990,7 @@ impl Render for Workspace {
                                     let shelf_n = crate::shelf::count(cx);
                                     row.child(
                                         v_flex()
+                                            .map(|d| island_panel(d, &design, border, has_panel_border))
                                             .id("folderfox-rail")
                                             .w(crate::ui::s(48.))
                                             .h_full()
@@ -6045,7 +6143,13 @@ impl Render for Workspace {
                                             ),
                                     )
                                 } else {
-                                    row.child(self.render_sidebar(window, cx))
+                                    let sidebar = div()
+                                        .w(crate::ui::s(self.sidebar_w))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .map(|d| island_panel(d, &design, border, has_panel_border))
+                                        .child(self.render_sidebar(window, cx));
+                                    row.child(sidebar)
                                         .child(self.render_splitter(Splitter::Sidebar, cx))
                                 }
                             })
@@ -6056,8 +6160,11 @@ impl Render for Workspace {
                                     // The saved height, but never so much that the lists
                                     // lose their header and three rows; too little room
                                     // for even a small preview: none this frame.
-                                    let body = f32::from(self.body_box.get().size.height) / crate::ui::scale();
-                                    let preview_h = visible_bottom_height(self.preview_h, body, self.per_pane);
+                                    let body = (f32::from(self.body_box.get().size.height) / crate::ui::scale()
+                                        - design.islands_gap * 2.0)
+                                        .max(0.);
+                                    let sw = splitter_thickness(&design);
+                                    let preview_h = visible_bottom_height(self.preview_h, body, self.per_pane, sw);
                                     if preview_h < 80. {
                                         return row.child(self.render_center(cx));
                                     }
@@ -6074,6 +6181,7 @@ impl Render for Workspace {
                                                 .w_full()
                                                 .flex_shrink_0()
                                                 .overflow_hidden()
+                                                .map(|d| island_panel(d, &design, border, has_panel_border))
                                                 .child(cached_view(preview)),
                                         ),
                                 )
@@ -6087,6 +6195,7 @@ impl Render for Workspace {
                                             .h_full()
                                             .flex_shrink_0()
                                             .overflow_hidden()
+                                            .map(|d| island_panel(d, &design, border, has_panel_border))
                                             .child(cached_view(preview)),
                                     ),
                                 None => row.child(self.render_center(cx)),

@@ -2864,3 +2864,129 @@ SFTP: замена не завершена	SFTP: overwrite incomplete
 Профиль был изменён в другом окне. Обновите данные и сохраните снова.	The profile was modified in another window. Refresh and save again.
 Закрепить масштаб и позицию  L	Lock zoom and pan  L
 Размер значков: {} пикс.	Icon size: {} px
+Контрастная тёмная	High Contrast Dark
+Системное размытие	System Blur
+Прозрачное стекло	Clear Glass
+Стиль и поверхность	Style and surface
+Стиль интерфейса	Interface style
+Поверхность окна	Window surface
+Зазор между островками	Floating islands gap
+Компактная	Compact
+Свободная	Cozy
+Плотность	Density
+Без рамок	Borderless
+Тонкие	Hairline
+Чёткие	Crisp
+Заливка	Fill
+Контур	Outline
+Полоса слева	Left bar
+Капсула	Pill
+Подчёркнутые	Underline
+Сейчас включены вертикальные вкладки в боковой панели: они заменяют верхние вкладки.	Vertical tabs in the sidebar are currently enabled: they replace the top tab bar.
+Сбросить стиль	Reset style
+Предупреждать	Warn
+Защищать	Protect
+Высокий контраст	High contrast
+Контраст текста	Text contrast
+Контраст текста может быть ниже нормы ({}:1)	Text contrast may be below recommended ({}:1)
+Включить защиту	Enable protection
+Предупреждать — ползунок остаётся как есть, низкий контраст показывается предупреждением. Защищать — непрозрачность сама поднимается до читаемой. Высокий контраст — сплошной фон окна.	Warn keeps your slider as-is and shows a warning for low contrast. Protect raises opacity automatically for readability. High contrast forces a solid window background.
+Верхний блик	Top edge rim
+Политика контраста стекла	Glass contrast policy
+Изменённые ({})	Changed ({})
+Изменённые настройки	Changed settings
+Все настройки соответствуют значениям по умолчанию	All settings match their default values
+Сейчас	Current
+По умолчанию	Default
+Включено	On
+Выключено	Off
+Обход папки	Folder scan
+В новой вкладке	In new tab
+Своих цветов: {}	Custom colors: {}
+Все форматы	All formats
+Скрыто форматов: {}	Hidden formats: {}
+{} МБ	{} MB
+Все диски	All drives
+Скрыто дисков: {}	Hidden drives: {}
+Открытие папок из других программ	Opening folders from other apps
+Одновременных операций на один диск	Concurrent operations per drive
+Поля поиска всегда открыты	Always keep search fields open
+Показывать скрытые файлы	Show hidden files
+Строка перехода к родителю	Parent folder row (..)
+Автоочистка имён при переименовании	Auto-sanitize names on rename
+Показывать размеры в КБ	Show sizes in KB
+Показывать FPS и память	Show FPS and memory
+Фоновый режим в трее	Keep running in system tray
+Перехватывать окна Проводника	Intercept Explorer windows
+Своё контекстное меню	Custom context menu
+Заранее искать программы меню	Preload menu applications
+Быстрое удаление в корзину	Fast Recycle Bin deletion
+Показывать «Что нового»	Show What's New
+Копировать файлы как URI	Copy files as URI list
+Жесты правой кнопкой мыши	Right-click mouse gestures
+Полоса прокрутки списка	File list scrollbar
+Автопрокрутка средней кнопкой	Middle-click autoscroll
+Плавное масштабирование	Smooth zoom
+Показывать расширения файлов	Show file extensions
+Сокращать имена в середине	Truncate names in the middle
+Подсказки в пустых папках	Empty folder hints
+Показывать системные файлы	Show protected system files
+Локализованные имена (desktop.ini)	Localized names (desktop.ini)
+Сетка для папок с фото	Grid view for photo folders
+Предпросмотр на широком экране	Auto preview on wide screens
+Вторая панель на широком экране	Auto dual pane on wide screens
+Боковая панель	Sidebar
+Инструменты в боковой панели	Sidebar tool dock
+Разворачивать боковую панель при наведении	Expand sidebar on hover
+Кнопка файловых операций	File operations button
+Строка состояния	Status bar
+Ветка Git в строке состояния	Git branch in status bar
+Загрузки в строке состояния	Downloads in status bar
+Карточка файла при наведении	Hover file card
+Чередование строк	Alternating row colors
+Скрывать подписи в сетке	Hide captions in grid view
+Спрашивать пароли Git	Prompt for Git passwords
+Анализ занятого места	Disk usage analyzer
+Полка файлов	File shelf
+Метки	Tags
+Органайзер	Organizer
+Создание файлов	New file templates
+Открыть расположение	Open file location
+Лента Immich	Immich feed
+Кольца в анализе диска	Sunburst rings in disk analyzer
+Цвет по возрасту в анализе диска	Color by age in disk analyzer
+Запуск от администратора	Run as administrator
+Закрепить в Пуске	Pin to Start
+Главная: быстрый доступ	Home: quick access
+Главная: закреплённые	Home: pinned items
+Главная: облака и сеть	Home: cloud & network
+Главная: недавние папки	Home: recent folders
+Главная: хранилище	Home: storage
+Тема оформления	Color mode
+Тёмная палитра	Dark palette
+Светлая палитра	Light palette
+Что показывать в предпросмотре	Preview formats
+Подсказки предпросмотра	Preview hints
+Свойства формата	Format properties
+Сведения о файле под предпросмотром	File details below preview
+Файлы внутри архивов	Preview files inside archives
+Видеоплеер в предпросмотре	Video player in preview
+Предельный размер файла для предпросмотра	Max preview file size
+зазор между островками вне диапазона 0..={}: {}	layout.islands_gap out of range 0..={}: {}
+радиус скругления вне диапазона 0..={}: {}	layout.radius out of range 0..={}: {}
+непрозрачность поверхности вне диапазона 0..=1: {}	surface.opacity out of range 0..=1: {}
+интенсивность блика вне диапазона 0..=1: {}	surface.rim out of range 0..=1: {}
+некорректный цвет surface.tint_bottom: {}	surface.tint_bottom: {}
+некорректный цвет surface.tint_top: {}	surface.tint_top: {}
+имя темы должно содержать от 1 до 40 символов без управляющих символов	theme name must be 1..=40 characters without control characters
+имя темы должно содержать от 1 до 40 символов	theme name must be 1..=40 characters
+некорректный объект "states"	invalid "states" object
+некорректный блок layout: {}	invalid layout: {}
+некорректный блок surface: {}	invalid surface: {}
+отсутствует поле states.{}	missing states.{}
+отсутствует блок "colors"	no "colors"
+JSON темы должен быть объектом	theme json must be an object
+неизвестная роль цвета "{}"	unknown color role "{}"
+неизвестное поле states "{}"	unknown states field "{}"
+неизвестное поле темы "{}"	unknown theme field "{}"
+неподдерживаемая версия design_version	unsupported design_version

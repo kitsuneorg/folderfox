@@ -642,6 +642,8 @@ pub struct FilePane {
     /// header. Taken at the start of `render`; rows that find another width
     /// ask for the next frame.
     list_w: std::cell::Cell<f32>,
+    /// Cached density multiplier from `ResolvedDesign` used by `row_height`.
+    row_height_scale: f32,
     /// Design width of a localized timestamp, shared by header and rows.
     date_width: f32,
     /// Keyboard focus row and the anchor of Shift ranges.
@@ -896,6 +898,11 @@ impl FilePane {
                 this.sync_hidden(cx);
                 this.sync_sizes(cx);
             }),
+            // Density changes rescale rows and repaint the pane.
+            cx.observe_global_in::<crate::design::resolve::ResolvedDesign>(window, |this, _window, cx| {
+                this.row_height_scale = crate::design::resolve::ResolvedDesign::get(cx).row_height_scale;
+                cx.notify();
+            }),
             // Redraw when icons and thumbnails finish loading.
             cx.observe(&icons::IconCache::global(cx), |_, _, cx| cx.notify()),
             cx.observe(&crate::preview::ThumbCache::global(cx), |_, _, cx| cx.notify()),
@@ -953,6 +960,7 @@ impl FilePane {
             sel_stats: (0, 0, None),
             side_active: true,
             list_w: std::cell::Cell::new(0.),
+            row_height_scale: crate::design::resolve::ResolvedDesign::get(cx).row_height_scale,
             date_width: 0.,
             cursor: None,
             cursor_shown: false,
@@ -3052,9 +3060,17 @@ impl FilePane {
         point(b.origin.x + off.x + px(50.), b.origin.y + off.y + px(self.row_height() * (row as f32 + 0.5)))
     }
 
+    fn list_top_pad(&self) -> Pixels {
+        if self.level().kind != ViewKind::Details || self.special.is_some() {
+            crate::ui::s(4.)
+        } else {
+            px(0.)
+        }
+    }
+
     fn to_content(&self, pos: Point<Pixels>) -> Point<Pixels> {
         let (b, off) = self.list_geometry();
-        point(pos.x - b.origin.x - off.x, pos.y - b.origin.y - off.y)
+        point(pos.x - b.origin.x - off.x, pos.y - b.origin.y - off.y - self.list_top_pad())
     }
 
     fn arm_band(&mut self, pos: Point<Pixels>, ctrl: bool, shift: bool) {
@@ -3325,7 +3341,8 @@ impl FilePane {
     fn render_band(&self, cx: &App) -> Option<AnyElement> {
         let band = self.band.as_ref().filter(|b| b.live)?;
         let (b, off) = self.list_geometry();
-        let to_win = |p: Point<Pixels>| point(p.x + b.origin.x + off.x, p.y + b.origin.y + off.y);
+        let top_pad = self.list_top_pad();
+        let to_win = |p: Point<Pixels>| point(p.x + b.origin.x + off.x, p.y + b.origin.y + off.y + top_pad);
         let (a, c) = (to_win(band.start), to_win(band.cur));
         let clamp_x = |x: Pixels| x.max(b.origin.x).min(b.origin.x + b.size.width);
         let clamp_y = |y: Pixels| y.max(b.origin.y).min(b.origin.y + b.size.height);
@@ -5119,8 +5136,13 @@ impl FilePane {
             return None;
         }
         let theme = cx.theme();
-        let (primary, warning, muted, border, hover) =
-            (theme.primary, theme.warning, theme.muted_foreground, theme.border, theme.list_hover);
+        let (primary, warning, muted, border, hover) = (
+            theme.primary,
+            theme.warning,
+            theme.muted_foreground,
+            crate::design::resolve::ResolvedDesign::get(cx).border_color(theme.border),
+            theme.list_hover,
+        );
         let mut row = h_flex()
             .id("pane-badges")
             .flex_shrink_0()
@@ -5203,8 +5225,13 @@ impl FilePane {
             return None;
         }
         let theme = cx.theme();
-        let (fg, muted, border, hover, primary) =
-            (theme.foreground, theme.muted_foreground, theme.border, theme.list_hover, theme.primary);
+        let (fg, muted, border, hover, primary) = (
+            theme.foreground,
+            theme.muted_foreground,
+            crate::design::resolve::ResolvedDesign::get(cx).border_color(theme.border),
+            theme.list_hover,
+            theme.primary,
+        );
         let label = format!("{} {} · {}", tr("Вернуть"), tr("Выделение").to_lowercase(), count);
         Some(
             h_flex()
@@ -5317,7 +5344,11 @@ impl FilePane {
     /// and quiet inline view/create controls (no Explorer double toolbar).
     fn render_canvas_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (fg, muted, border) = (theme.foreground, theme.muted_foreground, theme.border);
+        let (fg, muted, border) = (
+            theme.foreground,
+            theme.muted_foreground,
+            crate::design::resolve::ResolvedDesign::get(cx).border_color(theme.border),
+        );
         let title = self.title();
         let total = self.listing.rows.len().saturating_sub(usize::from(self.listing.has_parent_row()));
         let hidden_on = crate::settings::General::get(cx).show_hidden;
@@ -5467,7 +5498,10 @@ impl FilePane {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, border) = (theme.muted_foreground, theme.border);
+        let (muted, border) = (
+            theme.muted_foreground,
+            crate::design::resolve::ResolvedDesign::get(cx).border_color(theme.border),
+        );
         let (sort_col, desc) = (self.listing.sort_col, self.listing.sort_desc);
         let sort_secondary = self.listing.sort_secondary;
         let shown = self.shown_cols(cx);
@@ -6083,6 +6117,8 @@ impl FilePane {
         let (active_fg, active_muted) = crate::glass::selection_ink(theme.background, active, theme.foreground, muted);
         let drop_bg = theme.drag_border;
         let k = crate::ui::scale();
+        let design = crate::design::resolve::ResolvedDesign::get(cx);
+        let selection_style = design.selection_style;
         let level = self.level();
         let cols = self.columns(cx);
         let shown = self.shown_cols(cx);
@@ -6098,7 +6134,8 @@ impl FilePane {
         let zebra_bg = theme.foreground.opacity(0.035);
 
         if level.kind != ViewKind::Details {
-            let (cell_w, cell_h) = (px(level.cell_w), px(level.cell_h));
+            let cell_w = px(level.cell_w);
+            let cell_h = if level.kind == ViewKind::List { px(self.row_height()) } else { px(level.cell_h) };
             let visual = px(level.visual);
             let hide_labels = grid_hide_labels && level.kind == ViewKind::Icons;
             let lines = self.lines.clone();
@@ -6144,7 +6181,33 @@ impl FilePane {
                                 .border_color(if is_cursor { active_border } else { transparent_black() })
                                 .when(!selected && zebra_here, |d| d.bg(zebra_bg))
                                 .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
-                                .when(selected, |d| d.bg(active).text_color(active_fg))
+                                .when(selected, |d| match selection_style {
+                                    crate::design::style::SelectionStyle::Fill => {
+                                        d.bg(active).text_color(active_fg)
+                                    }
+                                    crate::design::style::SelectionStyle::Outline => d
+                                        .bg(active.opacity(0.45))
+                                        .text_color(active_fg)
+                                        .border_1()
+                                        .border_color(primary)
+                                        .rounded(px(design.radius.min(8.))),
+                                    crate::design::style::SelectionStyle::LeftBar => d
+                                        .bg(active.opacity(0.55))
+                                        .text_color(active_fg)
+                                        .border_t_0()
+                                        .border_r_0()
+                                        .border_b_0()
+                                        .border_l_2()
+                                        .border_color(primary),
+                                    crate::design::style::SelectionStyle::Pill => {
+                                        let pill = if matches!(level.kind, ViewKind::Tiles | ViewKind::Icons) {
+                                            d.rounded(px(design.radius.max(8.)))
+                                        } else {
+                                            d.rounded_full()
+                                        };
+                                        pill.bg(active).text_color(active_fg)
+                                    }
+                                })
                                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                                 .when(e.hidden, |d| d.opacity(0.55))
                                 .when(ignored, |d| d.opacity(0.5))
@@ -6379,6 +6442,7 @@ impl FilePane {
                 };
                 let mono = cx.theme().mono_font_family.clone();
                 let zebra_here = zebra_rows && d % 2 == 1;
+                let multi_line = snippet.is_some();
                 let el = h_flex()
                     .id(("row", row))
                     // For screen readers: an item named by the file, its
@@ -6406,7 +6470,31 @@ impl FilePane {
                     })
                     .when(!selected && zebra_here, |d| d.bg(zebra_bg))
                     .when_some(mark, |d, c| d.bg(c.opacity(0.16)))
-                    .when(selected, |d| d.bg(active).text_color(active_fg))
+                    .when(selected, |d| match selection_style {
+                        crate::design::style::SelectionStyle::Fill => d.bg(active).text_color(active_fg),
+                        crate::design::style::SelectionStyle::Outline => d
+                            .bg(active.opacity(0.45))
+                            .text_color(active_fg)
+                            .border_1()
+                            .border_color(primary)
+                            .rounded(px(design.radius.min(8.))),
+                        crate::design::style::SelectionStyle::LeftBar => d
+                            .bg(active.opacity(0.55))
+                            .text_color(active_fg)
+                            .border_t_0()
+                            .border_r_0()
+                            .border_b_0()
+                            .border_l_2()
+                            .border_color(primary),
+                        crate::design::style::SelectionStyle::Pill => {
+                            let pill = if multi_line {
+                                d.rounded(px(design.radius.max(8.)))
+                            } else {
+                                d.rounded_full()
+                            };
+                            pill.bg(active).text_color(active_fg).mx_1()
+                        }
+                    })
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                     .when(e.hidden, |d| d.opacity(0.55))
                     .when(ignored, |d| d.opacity(0.5))
@@ -6624,18 +6712,25 @@ impl FilePane {
         }
     }
 
-    /// Row height for the details list in window px: content-search hits
-    /// reserve a second line for the matched line snippet.
+    /// Row height for Details and compact List rows in window px. Both
+    /// rendering and hit-testing / marquee / scroll math read this same helper
+    /// so pointer targets never drift; rows scale with the resolved density
+    /// and keep a legible minimum (22 unscaled px). Content-search hits reserve
+    /// a second line for the matched line snippet.
     fn row_height(&self) -> f32 {
         let level = self.level();
-        if level.kind == ViewKind::Details
+        if !matches!(level.kind, ViewKind::Details | ViewKind::List) {
+            return level.cell_h;
+        }
+        let base = if level.kind == ViewKind::Details
             && !self.search_snippets.is_empty()
             && self.special != Some(ViewMode::Columns)
         {
             level.cell_h.max(crate::ui::sf(44.))
         } else {
             level.cell_h
-        }
+        };
+        (base * self.row_height_scale).max(crate::ui::sf(22.))
     }
 
     /// The columns left of the list in the Columns view.
@@ -6785,6 +6880,7 @@ impl Render for FilePane {
             }
             self.spring_back = None;
         }
+        self.row_height_scale = crate::design::resolve::ResolvedDesign::get(cx).row_height_scale;
         self.list_w.set(f32::from(self.scroll.0.borrow().base_handle.bounds().size.width));
         if crate::perf::spin() == Some("pane") && self.focus_handle.is_focused(window) {
             window.request_animation_frame();

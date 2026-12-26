@@ -110,6 +110,194 @@ where
     }
 }
 
+/// Reads and deserializes a JSON config file, recovering valid fields from a
+/// partially invalid JSON object instead of discarding the whole file.
+///
+/// - Missing file: `(T::default(), [])`.
+/// - Unreadable (sharing/permissions/invalid UTF-8): marked unreadable,
+///   `(T::default(), [])`.
+/// - Empty/whitespace-only: moved aside via [`backup_corrupt`], then
+///   `(T::default(), [])`.
+/// - Valid JSON matching `T`: `(value, [])`.
+/// - Valid JSON object with individual invalid/unknown fields: valid fields
+///   are merged onto `T::default()` (recursing into nested objects) and the
+///   dotted paths of rejected fields are returned. Non-object JSON or invalid
+/// Reads and deserializes a JSON object config file with per-field recovery,
+/// also returning the parsed top-level JSON value from the same single read.
+pub fn load_json_field_resilient_with_raw<T>(
+    path: &Path,
+) -> (T, Vec<String>, Option<serde_json::Value>)
+where
+    T: serde::de::DeserializeOwned + serde::Serialize + Default,
+{
+    let text = match read_config_retry(path) {
+        Ok(t) => {
+            clear_unreadable(path);
+            t
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (T::default(), Vec::new(), None);
+        }
+        Err(_) => {
+            mark_unreadable(path);
+            return (T::default(), Vec::new(), None);
+        }
+    };
+    if text.trim().is_empty() {
+        if backup_corrupt(path).is_none() && path.is_file() {
+            mark_unreadable(path);
+        }
+        return (T::default(), Vec::new(), None);
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => {
+            if backup_corrupt(path).is_none() && path.is_file() {
+                mark_unreadable(path);
+            }
+            return (T::default(), Vec::new(), None);
+        }
+    };
+    if let Ok(v) = serde_json::from_value::<T>(parsed.clone()) {
+        return (v, Vec::new(), Some(parsed));
+    }
+    let serde_json::Value::Object(ref src) = parsed else {
+        if backup_corrupt(path).is_none() && path.is_file() {
+            mark_unreadable(path);
+        }
+        return (T::default(), Vec::new(), None);
+    };
+    let mut root = match serde_json::to_value(T::default()) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return (T::default(), Vec::new(), Some(parsed)),
+    };
+    let mut recovered = Vec::new();
+    merge_valid_fields::<T>(&mut root, &[], src, &mut recovered);
+    let val = serde_json::from_value::<T>(serde_json::Value::Object(root)).unwrap_or_default();
+    (val, recovered, Some(parsed))
+}
+
+/// Reads and deserializes a JSON object config file with per-field recovery.
+///
+/// - Missing file: `(T::default(), [])`.
+/// - Read errors: marked unreadable via [`mark_unreadable`], returns defaults.
+/// - Valid JSON object with one or more invalid fields: valid fields (including
+///   valid siblings inside nested or optional objects) are merged onto
+///   `T::default()`, invalid field paths are returned, and the file is NOT
+///   quarantined.
+/// - Empty/whitespace or invalid/non-object JSON: moved aside via
+///   [`backup_corrupt`] (or marked unreadable if the backup could not be made).
+pub fn load_json_field_resilient<T>(path: &Path) -> (T, Vec<String>)
+where
+    T: serde::de::DeserializeOwned + serde::Serialize + Default,
+{
+    let (val, recovered, _) = load_json_field_resilient_with_raw(path);
+    (val, recovered)
+}
+
+fn candidate_valid<T: serde::de::DeserializeOwned>(
+    root: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    serde_json::from_value::<T>(serde_json::Value::Object(root.clone())).is_ok()
+}
+
+fn value_at_path<'a>(
+    root: &'a serde_json::Map<String, serde_json::Value>,
+    path: &[String],
+) -> Option<&'a serde_json::Value> {
+    let (first, rest) = path.split_first()?;
+    let mut cur = root.get(first)?;
+    for key in rest {
+        cur = cur.as_object()?.get(key)?;
+    }
+    Some(cur)
+}
+
+fn map_at_path_mut<'a>(
+    root: &'a mut serde_json::Map<String, serde_json::Value>,
+    path: &[String],
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let mut cur = root;
+    for key in path {
+        cur = cur.get_mut(key)?.as_object_mut()?;
+    }
+    Some(cur)
+}
+
+fn set_at_path(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    path: &[String],
+    value: serde_json::Value,
+) -> bool {
+    let Some((last, parents)) = path.split_last() else {
+        return false;
+    };
+    let Some(parent) = map_at_path_mut(root, parents) else {
+        return false;
+    };
+    parent.insert(last.clone(), value);
+    true
+}
+
+fn merge_valid_fields<T>(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    prefix: &[String],
+    src: &serde_json::Map<String, serde_json::Value>,
+    recovered: &mut Vec<String>,
+) where
+    T: serde::de::DeserializeOwned,
+{
+    for (key, value) in src {
+        let mut path = prefix.to_vec();
+        path.push(key.clone());
+        let base_exists = value_at_path(root, &path).is_some();
+        if !base_exists {
+            // Optional fields skipped when serializing `T::default()` (e.g.
+            // `skip_serializing_if = "Option::is_none"`) are absent from the
+            // base map. Try the whole value first; if it is an object and fails,
+            // seed an empty object `{}` and recurse so valid nested fields
+            // survive while only the bad child path is recorded.
+            let mut candidate = root.clone();
+            if set_at_path(&mut candidate, &path, value.clone()) && candidate_valid::<T>(&candidate) {
+                *root = candidate;
+                continue;
+            }
+            if let Some(src_obj) = value.as_object() {
+                let mut empty_candidate = root.clone();
+                if set_at_path(
+                    &mut empty_candidate,
+                    &path,
+                    serde_json::Value::Object(serde_json::Map::new()),
+                ) && candidate_valid::<T>(&empty_candidate)
+                {
+                    *root = empty_candidate;
+                    merge_valid_fields::<T>(root, &path, src_obj, recovered);
+                    continue;
+                }
+            }
+            recovered.push(path.join("."));
+            continue;
+        }
+        if value_at_path(root, &path).is_some_and(|v| v.is_object())
+            && let Some(src_obj) = value.as_object()
+        {
+            let mut candidate = root.clone();
+            if set_at_path(&mut candidate, &path, value.clone()) && candidate_valid::<T>(&candidate) {
+                *root = candidate;
+            } else {
+                merge_valid_fields::<T>(root, &path, src_obj, recovered);
+            }
+            continue;
+        }
+        let mut candidate = root.clone();
+        if set_at_path(&mut candidate, &path, value.clone()) && candidate_valid::<T>(&candidate) {
+            *root = candidate;
+        } else {
+            recovered.push(path.join("."));
+        }
+    }
+}
+
 /// Resolves the config directory, honoring:
 /// 1. `FOLDERFOX_CONFIG_DIR` environment override
 /// 2. Portable mode: a `portable` file or `folderfox-portable` folder or `general.json`
@@ -285,6 +473,87 @@ mod tests {
         let good = dir.join("good.json");
         std::fs::write(&good, "  ok\n").unwrap();
         assert_eq!(read_config_retry(&good).unwrap(), "  ok\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn field_resilient_recovers_bad_top_level_field_and_keeps_siblings() {
+        #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Sample {
+            name: String,
+            count: i32,
+            flag: bool,
+        }
+        let dir = temp_dir("field-top");
+        let file = dir.join("sample.json");
+        std::fs::write(&file, r#"{"name":"kept","count":"not-a-number","flag":true}"#).unwrap();
+        let (loaded, recovered): (Sample, Vec<String>) = load_json_field_resilient(&file);
+        assert_eq!(loaded, Sample { name: "kept".into(), count: 0, flag: true });
+        assert_eq!(recovered, vec!["count".to_string()]);
+        assert!(file.exists(), "recoverable file must not be moved aside");
+        assert_eq!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+                .count(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn field_resilient_recurses_into_nested_objects() {
+        #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Inner {
+            good: String,
+            bad: i32,
+            other: bool,
+        }
+        #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Outer {
+            top: i32,
+            nested: Inner,
+        }
+        let dir = temp_dir("field-nested");
+        let file = dir.join("nested.json");
+        std::fs::write(
+            &file,
+            r#"{"top":7,"nested":{"good":"ok","bad":"wrong","other":true}}"#,
+        )
+        .unwrap();
+        let (loaded, recovered): (Outer, Vec<String>) = load_json_field_resilient(&file);
+        assert_eq!(
+            loaded,
+            Outer {
+                top: 7,
+                nested: Inner { good: "ok".into(), bad: 0, other: true }
+            }
+        );
+        assert_eq!(recovered, vec!["nested.bad".to_string()]);
+        assert!(file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn field_resilient_backs_up_non_json_garbage() {
+        #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct Sample {
+            x: i32,
+        }
+        let dir = temp_dir("field-garbage");
+        let file = dir.join("garbage.json");
+        std::fs::write(&file, "{not json at all").unwrap();
+        let (loaded, recovered): (Sample, Vec<String>) = load_json_field_resilient(&file);
+        assert_eq!(loaded, Sample::default());
+        assert!(recovered.is_empty());
+        assert!(!file.exists(), "non-JSON garbage must be moved aside");
+        let backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("garbage.json.corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

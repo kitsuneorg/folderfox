@@ -2864,3 +2864,129 @@ SFTP: замена не завершена	SFTP: Ersetzen nicht abgeschlossen
 Профиль был изменён в другом окне. Обновите данные и сохраните снова.	Das Profil wurde in einem anderen Fenster geändert. Aktualisieren Sie die Daten und speichern Sie erneut.
 Закрепить масштаб и позицию  L	Zoom und Position sperren  L
 Размер значков: {} пикс.	Symbolgröße: {} px
+Контрастная тёмная	Hoher Kontrast (Dunkel)
+Системное размытие	System-Unschärfe
+Прозрачное стекло	Klarglas
+Стиль и поверхность	Stil und Oberfläche
+Стиль интерфейса	Oberflächenstil
+Поверхность окна	Fensteroberfläche
+Зазор между островками	Abstand zwischen Inseln
+Компактная	Kompakt
+Свободная	Großzügig
+Плотность	Dichte
+Без рамок	Rahmenlos
+Тонкие	Fein
+Чёткие	Klar
+Заливка	Füllung
+Контур	Umriss
+Полоса слева	Linker Balken
+Капсула	Kapsel
+Подчёркнутые	Unterstrichen
+Сейчас включены вертикальные вкладки в боковой панели: они заменяют верхние вкладки.	Vertikale Tabs in der Seitenleiste sind aktiv: Sie ersetzen die obere Tableiste.
+Сбросить стиль	Stil zurücksetzen
+Предупреждать	Warnen
+Защищать	Schützen
+Высокий контраст	Hoher Kontrast
+Контраст текста	Textkontrast
+Контраст текста может быть ниже нормы ({}:1)	Textkontrast liegt möglicherweise unter dem Richtwert ({}:1)
+Включить защиту	Schutz aktivieren
+Предупреждать — ползунок остаётся как есть, низкий контраст показывается предупреждением. Защищать — непрозрачность сама поднимается до читаемой. Высокий контраст — сплошной фон окна.	Warnen belässt den Regler unverändert und warnt bei geringem Kontrast. Schützen erhöht die Deckkraft automatisch für Lesbarkeit. Hoher Kontrast erzwingt einen deckenden Fensterhintergrund.
+Верхний блик	Oberer Lichtrand
+Политика контраста стекла	Glas-Kontrastrichtlinie
+Изменённые ({})	Geändert ({})
+Изменённые настройки	Geänderte Einstellungen
+Все настройки соответствуют значениям по умолчанию	Alle Einstellungen entsprechen den Standardwerten
+Сейчас	Aktuell
+По умолчанию	Standard
+Включено	Ein
+Выключено	Aus
+Обход папки	Ordnerdurchlauf
+В новой вкладке	In neuem Tab
+Своих цветов: {}	Eigene Farben: {}
+Все форматы	Alle Formate
+Скрыто форматов: {}	Ausgeblendete Formate: {}
+{} МБ	{} MB
+Все диски	Alle Laufwerke
+Скрыто дисков: {}	Ausgeblendete Laufwerke: {}
+Открытие папок из других программ	Ordner aus anderen Apps öffnen
+Одновременных операций на один диск	Gleichzeitige Vorgänge pro Laufwerk
+Поля поиска всегда открыты	Suchfelder immer geöffnet lassen
+Показывать скрытые файлы	Versteckte Dateien anzeigen
+Строка перехода к родителю	Übergeordneter Ordner (..)
+Автоочистка имён при переименовании	Namen beim Umbenennen bereinigen
+Показывать размеры в КБ	Größen in KB anzeigen
+Показывать FPS и память	FPS und Speicher anzeigen
+Фоновый режим в трее	Im Infobereich weiterlaufen
+Перехватывать окна Проводника	Explorer-Fenster abfangen
+Своё контекстное меню	Eigenes Kontextmenü
+Заранее искать программы меню	Menüprogramme vorab laden
+Быстрое удаление в корзину	Schnelles Löschen in den Papierkorb
+Показывать «Что нового»	„Was ist neu“ anzeigen
+Копировать файлы как URI	Dateien als URI-Liste kopieren
+Жесты правой кнопкой мыши	Mausgesten mit rechter Taste
+Полоса прокрутки списка	Bildlaufleiste der Dateiliste
+Автопрокрутка средней кнопкой	Autoscroll mit mittlerer Taste
+Плавное масштабирование	Sanftes Zoomen
+Показывать расширения файлов	Dateierweiterungen anzeigen
+Сокращать имена в середине	Namen in der Mitte kürzen
+Подсказки в пустых папках	Hinweise in leeren Ordnern
+Показывать системные файлы	Systemdateien anzeigen
+Локализованные имена (desktop.ini)	Lokalisierte Namen (desktop.ini)
+Сетка для папок с фото	Rasteransicht für Fotoordner
+Предпросмотр на широком экране	Automatische Vorschau auf breiten Bildschirmen
+Вторая панель на широком экране	Automatische Zweifachansicht auf breiten Bildschirmen
+Боковая панель	Seitenleiste
+Инструменты в боковой панели	Werkzeugleiste in der Seitenleiste
+Разворачивать боковую панель при наведении	Seitenleiste beim Überfahren erweitern
+Кнопка файловых операций	Schaltfläche für Dateivorgänge
+Строка состояния	Statusleiste
+Ветка Git в строке состояния	Git-Branch in der Statusleiste
+Загрузки в строке состояния	Downloads in der Statusleiste
+Карточка файла при наведении	Dateikarte beim Überfahren
+Чередование строк	Abwechselnde Zeilenfarben
+Скрывать подписи в сетке	Beschriftungen im Raster ausblenden
+Спрашивать пароли Git	Nach Git-Passwörtern fragen
+Анализ занятого места	Speicherplatzanalyse
+Полка файлов	Dateiablage
+Метки	Tags
+Органайзер	Organisator
+Создание файлов	Dateivorlagen
+Открыть расположение	Dateispeicherort öffnen
+Лента Immich	Immich-Feed
+Кольца в анализе диска	Ringe in der Speicheranalyse
+Цвет по возрасту в анализе диска	Nach Alter färben in der Speicheranalyse
+Запуск от администратора	Als Administrator ausführen
+Закрепить в Пуске	An Start anheften
+Главная: быстрый доступ	Startseite: Schnellzugriff
+Главная: закреплённые	Startseite: Angeheftet
+Главная: облака и сеть	Startseite: Cloud & Netzwerk
+Главная: недавние папки	Startseite: Zuletzt verwendet
+Главная: хранилище	Startseite: Speicher
+Тема оформления	Farbmodus
+Тёмная палитра	Dunkle Palette
+Светлая палитра	Helle Palette
+Что показывать в предпросмотре	Vorschauformate
+Подсказки предпросмотра	Vorschau-Hinweise
+Свойства формата	Formateigenschaften
+Сведения о файле под предпросмотром	Dateidetails unter der Vorschau
+Файлы внутри архивов	Dateien in Archiven anzeigen
+Видеоплеер в предпросмотре	Videoplayer in der Vorschau
+Предельный размер файла для предпросмотра	Maximale Dateigröße für Vorschau
+зазор между островками вне диапазона 0..={}: {}	layout.islands_gap außerhalb des Bereichs 0..={}: {}
+радиус скругления вне диапазона 0..={}: {}	layout.radius außerhalb des Bereichs 0..={}: {}
+непрозрачность поверхности вне диапазона 0..=1: {}	surface.opacity außerhalb des Bereichs 0..=1: {}
+интенсивность блика вне диапазона 0..=1: {}	surface.rim außerhalb des Bereichs 0..=1: {}
+некорректный цвет surface.tint_bottom: {}	Ungültige Farbe surface.tint_bottom: {}
+некорректный цвет surface.tint_top: {}	Ungültige Farbe surface.tint_top: {}
+имя темы должно содержать от 1 до 40 символов без управляющих символов	Themenname muss 1..=40 Zeichen ohne Steuerzeichen enthalten
+имя темы должно содержать от 1 до 40 символов	Themenname muss 1..=40 Zeichen lang sein
+некорректный объект "states"	Ungültiges "states"-Objekt
+некорректный блок layout: {}	Ungültiges layout: {}
+некорректный блок surface: {}	Ungültige surface: {}
+отсутствует поле states.{}	Fehlendes Feld states.{}
+отсутствует блок "colors"	Kein "colors"-Abschnitt
+JSON темы должен быть объектом	Theme-JSON muss ein Objekt sein
+неизвестная роль цвета "{}"	Unbekannte Farbrolle "{}"
+неизвестное поле states "{}"	Unbekanntes states-Feld "{}"
+неизвестное поле темы "{}"	Unbekanntes Theme-Feld "{}"
+неподдерживаемая версия design_version	Nicht unterstützte design_version

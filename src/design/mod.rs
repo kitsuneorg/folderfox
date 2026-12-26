@@ -5,6 +5,8 @@
 
 #[cfg(feature = "dev")]
 pub mod gallery;
+pub mod resolve;
+pub mod style;
 pub mod theme_bridge;
 pub mod tokens;
 

@@ -165,8 +165,9 @@ impl ThemeFileV1 {
             ));
         }
         let name = file.name.trim().to_string();
-        if name.is_empty() || name.len() > 64 {
-            return Err("theme name must be 1..=64 characters".into());
+        let name_chars = name.chars().count();
+        if name_chars == 0 || name_chars > 40 || name.chars().any(|c| c.is_control()) {
+            return Err("theme name must be 1..=40 characters without control characters".into());
         }
         let mut tokens = DesignTokens::CARBON;
         tokens.dark = file.dark;
@@ -252,5 +253,17 @@ mod tests {
 
         assert!(ThemeFileV1::parse_json(&valid.replace("\"schema_version\": 1", "\"schema_version\": 9")).is_err());
         assert!(ThemeFileV1::parse_json(&valid.replace("#829DE0", "not-a-color")).is_err());
+        assert!(
+            ThemeFileV1::parse_json(&valid.replace(
+                "\"Carbon Custom\"",
+                &format!("\"{}\"", "x".repeat(41))
+            ))
+            .is_err()
+        );
+        assert!(
+            ThemeFileV1::parse_json(&valid.replace("\"Carbon Custom\"", "\"Bad\\u0007Name\"")).is_err()
+        );
+        let forty = format!("\"{}\"", "я".repeat(40));
+        assert!(ThemeFileV1::parse_json(&valid.replace("\"Carbon Custom\"", &forty)).is_ok());
     }
 }
