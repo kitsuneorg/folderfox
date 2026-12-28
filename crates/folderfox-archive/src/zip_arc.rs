@@ -184,14 +184,21 @@ pub fn unpack(
         return Err(ArchiveError::Cancelled);
     }
     crate::check_free_space(root, required.min(limit))?;
+    // Validate and create each directory once: archives repeat explicit dir
+    // entries and files sharing a parent would otherwise re-check the same path.
+    let mut made: std::collections::HashSet<&Path> = std::collections::HashSet::new();
     for dir in &dirs {
-        crate::create_dir_all_no_symlink(root, dir)?;
+        if made.insert(dir.as_path()) {
+            crate::create_dir_all_no_symlink(root, dir)?;
+        }
     }
 
     if tasks.len() >= 8 {
         for (_, out) in &tasks {
             if let Some(dir) = out.parent() {
-                crate::create_dir_all_no_symlink(root, dir)?;
+                if made.insert(dir) {
+                    crate::create_dir_all_no_symlink(root, dir)?;
+                }
             }
         }
         let workers = std::thread::available_parallelism()
@@ -594,6 +601,52 @@ mod tests {
         unpack_all(&arc, &out).unwrap();
         assert_eq!(std::fs::read_to_string(out.join("f3.txt")).unwrap(), "precious");
         assert_eq!(std::fs::read_to_string(out.join("f3 (2).txt")).unwrap(), "zip3");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shared_parents_and_duplicate_dir_entries_extract_cleanly() {
+        let d = tmp("dup-dirs");
+        let arc = d.join("t.zip");
+        // The zip writer rejects identical entry names, so the duplicate directory
+        // entries reach the same target through an interior `.` component.
+        let mut owned: Vec<(String, Vec<u8>)> = vec![
+            ("tree/dup/".to_string(), Vec::new()),
+            ("tree/./dup/".to_string(), Vec::new()),
+            ("tree/a/".to_string(), Vec::new()),
+            ("tree/./a/".to_string(), Vec::new()),
+        ];
+        for i in 0..10u8 {
+            let sub = if i % 2 == 0 { "a" } else { "b" };
+            owned.push((format!("tree/{sub}/f{i}.txt"), format!("body-{i}").into_bytes()));
+        }
+        let refs: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        write_memory_entries(&arc, &refs).unwrap();
+        let items = list(&arc).unwrap();
+        let dup_dirs = items.iter().filter(|i| i.is_dir && i.path.ends_with("dup/")).count();
+        assert_eq!(dup_dirs, 2, "fixture must contain duplicate directory entries");
+
+        let out = d.join("out");
+        unpack_all(&arc, &out).unwrap();
+        for i in 0..10u8 {
+            let sub = if i % 2 == 0 { "a" } else { "b" };
+            let body = std::fs::read(out.join(format!("tree/{sub}/f{i}.txt"))).unwrap();
+            assert_eq!(body, format!("body-{i}").into_bytes());
+        }
+        let top: Vec<String> =
+            std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(top, ["tree"]);
+        let mut subdirs: Vec<String> =
+            std::fs::read_dir(out.join("tree")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        subdirs.sort();
+        assert_eq!(subdirs, ["a", "b", "dup"]);
+        assert_eq!(std::fs::read_dir(out.join("tree/dup")).unwrap().count(), 0);
+        let mut a_files: Vec<String> = std::fs::read_dir(out.join("tree/a"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        a_files.sort();
+        assert_eq!(a_files, ["f0.txt", "f2.txt", "f4.txt", "f6.txt", "f8.txt"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
