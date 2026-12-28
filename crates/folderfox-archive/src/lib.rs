@@ -46,25 +46,21 @@ fn available_bytes(dir: &Path) -> Option<u64> {
 
 #[cfg(unix)]
 fn available_bytes(dir: &Path) -> Option<u64> {
-    // POSIX df avoids binding platform-specific statvfs layouts without libc.
-    let output = std::process::Command::new("/bin/df")
-        .env("LC_ALL", "C")
-        .arg("-Pk")
-        .arg(dir)
-        .output().ok()?;
-    if !output.status.success() {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs is a plain C struct; zeroed is a valid initial value that
+    // statvfs fully writes on success.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a valid NUL-terminated path and st is writable.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let row = text.lines().nth(1)?;
-    let mut prev = None;
-    for field in row.split_ascii_whitespace() {
-        if field.strip_suffix('%').is_some_and(|s| s.parse::<u64>().is_ok()) {
-            return prev.map(|blocks: u64| blocks.saturating_mul(1024));
-        }
-        prev = field.parse().ok();
+    let block = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    // Pseudo-filesystems may report no space at all (df shows '-'/'*'): unknown.
+    if st.f_blocks == 0 || block == 0 {
+        return None;
     }
-    None
+    Some((st.f_bavail as u64).saturating_mul(block))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -611,6 +607,37 @@ pub fn create_new_unique_rw(path: &Path) -> std::io::Result<(std::fs::File, Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn available_bytes_uses_statvfs_on_temp_dir() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tempfile::tempdir().unwrap();
+        // A normal temporary filesystem reports usable space; pseudo-filesystems
+        // that report none are treated as unknown and never block extraction.
+        match available_bytes(d.path()) {
+            Some(free) => {
+                assert!(free > 0);
+                assert!(check_free_space(d.path(), 1).is_ok());
+                assert!(check_free_space(d.path(), u64::MAX).is_err());
+            }
+            None => assert!(check_free_space(d.path(), u64::MAX).is_ok()),
+        }
+        // Paths that do not exist yet fall back to the nearest existing ancestor.
+        assert!(check_free_space(&d.path().join("missing/deep"), 1).is_ok());
+        // Embedded NUL and missing paths report None (unknown space, so the
+        // best-effort preflight does not block extraction).
+        assert_eq!(available_bytes(Path::new("bad\0path")), None);
+        assert_eq!(available_bytes(Path::new("/nonexistent-folderfox-statvfs-probe")), None);
+        // Non-UTF8 paths are passed through as raw bytes.
+        let odd = d.path().join(std::ffi::OsStr::from_bytes(b"dir-\xff"));
+        std::fs::create_dir(&odd).unwrap();
+        if available_bytes(d.path()).is_some() {
+            assert!(available_bytes(&odd).is_some());
+            assert!(check_free_space(&odd, 1).is_ok());
+        }
+        assert_eq!(check_free_space(d.path(), 0), Ok(()));
+    }
 
     #[test]
     fn create_new_unique_keeps_existing_files() {

@@ -24,5 +24,8 @@ lzma-rust2 = "0.26"
 bzip2 = "0.6"
 sevenz-rust2 = { version = "0.27.0", default-features = false, features = ["util", "ppmd", "bzip2", "aes256", "compress"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
