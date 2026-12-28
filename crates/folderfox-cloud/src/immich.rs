@@ -135,21 +135,37 @@ pub(crate) fn evict(p: &CloudProfile) {
 }
 
 /// Builds the HTTP agent. Certificate verification is on unless the profile
-/// explicitly opted out (`insecure_tls`, for self-signed servers).
-fn http_agent(p: &CloudProfile) -> ureq::Agent {
-    build_agent(p, Some(std::time::Duration::from_secs(30)))
+/// explicitly opted out (`insecure_tls`, for self-signed servers). One static
+/// agent per config keeps its connection pool; verified and insecure variants
+/// are never shared.
+fn http_agent(p: &CloudProfile) -> &'static ureq::Agent {
+    let global = Some(std::time::Duration::from_secs(30));
+    if p.insecure_tls {
+        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        AGENT.get_or_init(|| build_agent(true, global))
+    } else {
+        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        AGENT.get_or_init(|| build_agent(false, global))
+    }
 }
 
 /// Agent for file transfers: no overall deadline (large files), only
 /// per-phase and idle read/write timeouts.
-fn transfer_agent(p: &CloudProfile) -> ureq::Agent {
-    build_agent(p, None)
+fn transfer_agent(p: &CloudProfile) -> &'static ureq::Agent {
+    if p.insecure_tls {
+        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        AGENT.get_or_init(|| build_agent(true, None))
+    } else {
+        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        AGENT.get_or_init(|| build_agent(false, None))
+    }
 }
 
-fn build_agent(p: &CloudProfile, global: Option<std::time::Duration>) -> ureq::Agent {
+fn build_agent(insecure_tls: bool, global: Option<std::time::Duration>) -> ureq::Agent {
     crate::ensure_tls_provider();
+    // Proxy env vars are read once when the static agent is first built.
     let tls = ureq::tls::TlsConfig::builder()
-        .disable_verification(p.insecure_tls)
+        .disable_verification(insecure_tls)
         .build();
     let mut builder = ureq::Agent::config_builder()
         .max_redirects(0)
@@ -999,6 +1015,21 @@ mod tests {
         assert_eq!(api_base(&prof("192.168.1.50:2283")), "http://192.168.1.50:2283/api");
         assert_eq!(api_base(&prof("localhost:2283")), "http://localhost:2283/api");
         assert_eq!(api_base(&prof("http://imm.local/")), "http://imm.local/api");
+    }
+
+    #[test]
+    fn agents_are_reused_and_isolated_by_config() {
+        let secure = prof("https://imm.example.dev");
+        let mut insecure = prof("https://imm.example.dev");
+        insecure.insecure_tls = true;
+        assert!(std::ptr::eq(http_agent(&secure), http_agent(&secure)));
+        assert!(std::ptr::eq(transfer_agent(&secure), transfer_agent(&secure)));
+        assert!(std::ptr::eq(http_agent(&insecure), http_agent(&insecure)));
+        assert!(std::ptr::eq(transfer_agent(&insecure), transfer_agent(&insecure)));
+        assert!(!std::ptr::eq(http_agent(&secure), http_agent(&insecure)));
+        assert!(!std::ptr::eq(transfer_agent(&secure), transfer_agent(&insecure)));
+        assert!(!std::ptr::eq(http_agent(&secure), transfer_agent(&secure)));
+        assert!(!std::ptr::eq(http_agent(&insecure), transfer_agent(&insecure)));
     }
 
     #[test]

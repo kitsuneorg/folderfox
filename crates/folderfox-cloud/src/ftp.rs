@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use suppaftp::list::File as FtpFile;
 use suppaftp::types::FileType;
@@ -47,12 +47,17 @@ fn parse_target(endpoint: &str) -> Target {
 
 #[allow(deprecated)] // ring is required to keep aws-lc-rs out of the build
 fn tls_connector() -> RustlsConnector {
-    crate::ensure_tls_provider();
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    RustlsConnector::from(Arc::new(cfg))
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let cfg = CONFIG.get_or_init(|| {
+        crate::ensure_tls_provider();
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    });
+    RustlsConnector::from(Arc::clone(cfg))
 }
 
 /// Plain FTP or explicit FTPS connection behind one type.

@@ -21,35 +21,41 @@ fn auth_header(p: &CloudProfile) -> Option<String> {
 
 /// Agent for WebDAV verbs (`PROPFIND`, `MKCOL`, `MOVE`), which ureq refuses
 /// unless non-standard methods are allowed.
-fn dav_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .allow_non_standard_methods(true)
-        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
-        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
-        .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
-        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
-        .timeout_global(Some(crate::HTTP_API_TIMEOUT))
-        .build()
-        .into()
+fn dav_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .allow_non_standard_methods(true)
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_global(Some(crate::HTTP_API_TIMEOUT))
+            .build()
+            .into()
+    })
 }
 
 /// Short-timeout agent for best-effort temporary file cleanup so cancelling
 /// a transfer does not stall behind a hung server for 60 seconds.
-fn cleanup_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    let short = std::time::Duration::from_secs(5);
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .allow_non_standard_methods(true)
-        .timeout_connect(Some(short))
-        .timeout_send_request(Some(short))
-        .timeout_recv_response(Some(short))
-        .timeout_global(Some(short))
-        .build()
-        .into()
+fn cleanup_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        let short = std::time::Duration::from_secs(5);
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .allow_non_standard_methods(true)
+            .timeout_connect(Some(short))
+            .timeout_send_request(Some(short))
+            .timeout_recv_response(Some(short))
+            .timeout_global(Some(short))
+            .build()
+            .into()
+    })
 }
 
 /// Aligns a WebDAV `Destination` URL with the active post-redirect request
@@ -174,17 +180,20 @@ fn delete_temp_best_effort(p: &CloudProfile, tmp_rel: &str) {
 /// Agent for file bodies: no overall deadline (large files), only per-phase
 /// and per-read/write idle timeouts, so a dead server fails cleanly while an
 /// active transfer keeps streaming.
-fn transfer_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
-        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
-        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
-        .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
-        .build()
-        .into()
+fn transfer_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
+            .build()
+            .into()
+    })
 }
 
 // Resolve before rebuilding the request with credentials. Compare the entire
@@ -891,6 +900,16 @@ mod tests {
             assert_eq!(requests, 6);
             assert_eq!(response.is_ok(), redirects == 5);
         }
+    }
+
+    #[test]
+    fn agents_are_reused_per_role() {
+        assert!(std::ptr::eq(dav_agent(), dav_agent()));
+        assert!(std::ptr::eq(cleanup_agent(), cleanup_agent()));
+        assert!(std::ptr::eq(transfer_agent(), transfer_agent()));
+        assert!(!std::ptr::eq(dav_agent(), cleanup_agent()));
+        assert!(!std::ptr::eq(dav_agent(), transfer_agent()));
+        assert!(!std::ptr::eq(cleanup_agent(), transfer_agent()));
     }
 
     #[test]

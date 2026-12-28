@@ -50,31 +50,37 @@ fn v4_cache() -> &'static Mutex<HashMap<String, bool>> {
 }
 
 /// Short-timeout agent for API calls; transfers use `transfer_agent`.
-fn api_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
-        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
-        .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
-        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
-        .timeout_global(Some(crate::HTTP_API_TIMEOUT))
-        .build()
-        .into()
+fn api_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(crate::HTTP_API_BODY_TIMEOUT))
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_global(Some(crate::HTTP_API_TIMEOUT))
+            .build()
+            .into()
+    })
 }
 
 /// Agent for file transfers: no overall deadline (large files), only
 /// per-phase and idle read/write timeouts.
-fn transfer_agent() -> ureq::Agent {
-    crate::ensure_tls_provider();
-    ureq::Agent::config_builder()
-        .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
-        .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
-        .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
-        .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
-        .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
-        .build()
-        .into()
+fn transfer_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::ensure_tls_provider();
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(crate::HTTP_CONNECT_TIMEOUT))
+            .timeout_send_request(Some(crate::HTTP_SEND_REQUEST_TIMEOUT))
+            .timeout_recv_response(Some(crate::HTTP_RESPONSE_TIMEOUT))
+            .timeout_per_read(Some(crate::HTTP_IDLE_TIMEOUT))
+            .timeout_per_write(Some(crate::HTTP_IDLE_TIMEOUT))
+            .build()
+            .into()
+    })
 }
 
 fn uses_webdav_endpoint(p: &CloudProfile) -> bool {
@@ -690,6 +696,13 @@ mod tests {
             key_file: String::new(),
             jumps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn agents_are_reused_per_role() {
+        assert!(std::ptr::eq(api_agent(), api_agent()));
+        assert!(std::ptr::eq(transfer_agent(), transfer_agent()));
+        assert!(!std::ptr::eq(api_agent(), transfer_agent()));
     }
 
     #[test]
