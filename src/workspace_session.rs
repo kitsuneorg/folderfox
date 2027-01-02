@@ -30,7 +30,9 @@ impl Workspace {
         } else {
             (Vec::new(), Vec::new())
         };
-        let saved = session::load().filter(|_| self.owner).filter(|s| !s.tabs.is_empty());
+        let saved = session::load()
+            .filter(|_| self.owner && !crate::no_session())
+            .filter(|s| !s.tabs.is_empty());
         let Some(saved) = saved else {
             let has_ready = !args.is_empty();
             if !has_ready {
@@ -114,8 +116,8 @@ impl Workspace {
                 _ => None,
             };
             let layout = self.open_layout(&tab.layout_or_pair(ratio), restore_session_path, window, cx);
-            let apply_view = |pane: &Entity<FilePane>, cx: &mut Context<Self>| {
-                if zoom.is_some() || sort_col.is_some() || view.is_some() {
+            let apply_view = |pane: &Entity<FilePane>, window: &mut Window, cx: &mut Context<Self>| {
+                if zoom.is_some() || sort_col.is_some() || view.is_some() || tab.search_query.is_some() {
                     pane.update(cx, |p, cx| {
                         p.restore_session_view(
                             zoom,
@@ -124,11 +126,19 @@ impl Workspace {
                             sort_col.map(|col| (col, sort_desc.unwrap_or(false))),
                             cx,
                         );
+                        if let Some(q) = tab.search_query.clone()
+                            && !q.trim().is_empty()
+                        {
+                            p.filter_open = true;
+                            let val = q.clone();
+                            p.filter.update(cx, |s, cx| s.set_value(val, window, cx));
+                            p.set_filter(q, cx);
+                        }
                     });
                 }
             };
             for pane in layout.all_panes() {
-                apply_view(pane, cx);
+                apply_view(pane, window, cx);
             }
             self.tabs.push(TabPanes {
                 layout,
@@ -261,7 +271,7 @@ impl Workspace {
         true
     }
 
-    fn apply_saved_tab_view(pane: &Entity<FilePane>, tab: &SessionTab, cx: &mut Context<Self>) {
+    fn apply_saved_tab_view(pane: &Entity<FilePane>, tab: &SessionTab, window: &mut Window, cx: &mut Context<Self>) {
         let (zoom, sort_col, sort_desc) = (tab.zoom_level(), tab.sort_col, tab.sort_desc);
         let view = match tab.view.as_deref() {
             Some("list") => Some(crate::pane::ViewMode::List),
@@ -269,10 +279,11 @@ impl Workspace {
             Some(v) if v.starts_with("timeline") => Some(crate::pane::ViewMode::Timeline),
             _ => None,
         };
-        if zoom.is_none() && sort_col.is_none() && view.is_none() {
+        if zoom.is_none() && sort_col.is_none() && view.is_none() && tab.search_query.is_none() {
             return;
         }
         let timeline = tab.view.clone().unwrap_or_default();
+        let saved_search = tab.search_query.clone();
         pane.update(cx, |p, cx| {
             if let Some(z) = zoom {
                 p.set_zoom(z, cx);
@@ -284,6 +295,14 @@ impl Workspace {
             }
             if let Some(col) = sort_col {
                 p.set_sort_state(col, sort_desc.unwrap_or(false), cx);
+            }
+            if let Some(q) = saved_search
+                && !q.trim().is_empty()
+            {
+                p.filter_open = true;
+                let val = q.clone();
+                p.filter.update(cx, |s, cx| s.set_value(val, window, cx));
+                p.set_filter(q, cx);
             }
         });
     }
@@ -372,10 +391,10 @@ impl Workspace {
             if pane_views.is_none() && saved.tabs.len() == 1 {
                 let tab = &saved.tabs[0];
                 if let Some(pane) = self.side_tabs[0].get(self.side_active[0]) {
-                    Self::apply_saved_tab_view(pane, tab, cx);
+                    Self::apply_saved_tab_view(pane, tab, window, cx);
                 }
                 if let Some(pane) = self.side_tabs[1].get(self.side_active[1]) {
-                    Self::apply_saved_tab_view(pane, tab, cx);
+                    Self::apply_saved_tab_view(pane, tab, window, cx);
                 }
             }
             self.show_sides(saved.tabs.get(saved.active).is_some_and(|t| t.right_active));
@@ -396,7 +415,7 @@ impl Workspace {
                 }
             } else {
                 for pane in layout.all_panes() {
-                    Self::apply_saved_tab_view(pane, tab, cx);
+                    Self::apply_saved_tab_view(pane, tab, window, cx);
                 }
             }
             self.tabs.push(TabPanes {
@@ -465,6 +484,11 @@ impl Workspace {
                         sort_desc: Some(sort_desc),
                         pinned: t.pinned,
                         custom_title: t.custom_title.clone(),
+                        search_query: {
+                            let q = p.filter.read(cx).value();
+                            (!q.trim().is_empty()).then(|| q.to_string())
+                        },
+                        search_mode: None,
                         view: match p.view_mode() {
                             crate::pane::ViewMode::List => Some("list".into()),
                             crate::pane::ViewMode::Columns => Some("columns".into()),

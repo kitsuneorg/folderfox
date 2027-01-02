@@ -32,6 +32,9 @@ const CHECK_EVERY: usize = 8192;
 /// The segment with the changes made since: as [`search`] does, `limit` hits
 /// at most, the first ones of `order` (sizes and dates that are not known
 /// come last, and folders have no size).
+///
+/// Uses diacritic-aware folding and falls back to the flipped EN<->RU keyboard
+/// layout when the direct query produces no hits.
 pub(super) fn search(
     seg: &Segment,
     changes: &Changes,
@@ -40,12 +43,39 @@ pub(super) fn search(
     order: Option<Order>,
     cancelled: &dyn Fn() -> bool,
 ) -> Vec<(PathBuf, bool)> {
-    let q = query.trim().to_lowercase();
+    let raw = query.trim();
+    let q = crate::fold::fold_for_search(raw);
     if q.is_empty() || limit == 0 {
         return Vec::new();
     }
+    let hits = search_once(seg, changes, &q, limit, order, cancelled);
+    if !hits.is_empty() || cancelled() {
+        return hits;
+    }
+    let Some(flipped) = crate::fold::flip_en_ru_layout(raw) else {
+        return hits;
+    };
+    let fq = crate::fold::fold_for_search(&flipped);
+    if fq.is_empty() || fq == q {
+        return hits;
+    }
+    search_once(seg, changes, &fq, limit, order, cancelled)
+}
+
+fn search_once(
+    seg: &Segment,
+    changes: &Changes,
+    q: &str,
+    limit: usize,
+    order: Option<Order>,
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<(PathBuf, bool)> {
     let (whole_path, wild) = (q.contains(['/', '\\']), q.contains(['*', '?']));
-    let query = Query { text: if whole_path { q.replace('\\', "/") } else { q }, whole_path, wild };
+    let query = Query {
+        text: if whole_path { q.replace('\\', "/") } else { q.to_string() },
+        whole_path,
+        wild,
+    };
 
     // Entries of the changed folders.
     let mut found: Vec<(Key, PathBuf, bool)> = Vec::new();
@@ -149,7 +179,7 @@ enum Key {
 impl Key {
     fn new(order: Order, name: &str, is_dir: bool, meta: Option<(u64, u32)>) -> Key {
         match order.by {
-            SortBy::Name => Key::Name(name.to_lowercase()),
+            SortBy::Name => Key::Name(crate::fold::fold_for_search(name)),
             _ => Key::Number(number(order, is_dir, meta)),
         }
     }
@@ -240,8 +270,8 @@ fn lower_path(seg: &Segment, i: u32, out: &mut String) {
     out.clear();
     for (n, &p) in parts.iter().rev().enumerate() {
         if n == 0 {
-            // A root is a whole path; its lowercased name is only the end.
-            let root = seg.name(p).to_lowercase();
+            // A root is a whole path; its folded name is only the end.
+            let root = crate::fold::fold_for_search(seg.name(p));
             out.push_str(&if cfg!(windows) { root.replace('\\', "/") } else { root });
         } else {
             if !out.ends_with('/') {

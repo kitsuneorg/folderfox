@@ -7,6 +7,9 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 #[path = "sidebar_pins.rs"]
 mod sidebar_pins;
 
+/// Drag payload for reordering pinned folders inside the sidebar.
+struct DraggedPin(PathBuf);
+
 #[cfg(not(target_os = "macos"))]
 static TRASH_REFRESH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -841,8 +844,11 @@ impl Workspace {
             };
             let target = pin.clone();
             let unpin_target = pin.clone();
+            let drag_path = pin.clone();
+            let drop_pin = pin.clone();
             let def_name = fs::display_name(&pin);
             let shown = crate::place_names::display_or(&pin, def_name.clone(), cx);
+            let drag_label = shown.clone();
             let (alias_p, alias_def) = (pin.clone(), def_name);
             let (alias_p_btn, alias_def_btn) = (alias_p.clone(), alias_def.clone());
             let pin_group: SharedString = format!("pin-row-{i}").into();
@@ -850,6 +856,24 @@ impl Workspace {
             let menu_ws = cx.weak_entity();
             item(("pin", i).into(), pin, cx)
                 .group(pin_group.clone())
+                .on_drag(DraggedPin(drag_path), move |_, _, _, cx| {
+                    let label = drag_label.clone();
+                    let preview = pane::DragPreview::new(
+                        SharedString::from(label),
+                        false,
+                        pane::DragVisual::Icon(Lucide::Pin),
+                        cx,
+                    );
+                    cx.new(move |_| preview)
+                })
+                .drag_over::<DraggedPin>(move |s, _, _, _| s.border_t_2().border_color(drop_bg))
+                .on_drop(cx.listener(move |this, dragged: &DraggedPin, _, cx| {
+                    cx.stop_propagation();
+                    if sidebar_pins::reorder(&mut this.pins, &dragged.0, &drop_pin) {
+                        this.schedule_save(cx);
+                        cx.notify();
+                    }
+                }))
                 .context_menu(move |menu, _, _| {
                     let mut menu = menu.min_w(crate::ui::s(220.));
                     let a_path = alias_p.clone();

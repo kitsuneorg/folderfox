@@ -2,6 +2,188 @@
 
 use super::*;
 
+/// Rewrites global tag prefixes (`alltag:` / `tag*:`) at token boundaries to
+/// `tag:` and returns `(true, rewritten)` when at least one was present.
+fn strip_global_tag_prefix(input: &str) -> (bool, String) {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains("alltag:") && !lower.contains("tag*:") {
+        return (false, input.to_string());
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut is_global = false;
+    let matches_ascii = |start: usize, pat: &str| -> bool {
+        let mut idx = start;
+        for b in pat.bytes() {
+            let Some(&ch) = chars.get(idx) else { return false };
+            if !ch.is_ascii() || ch.to_ascii_lowercase() as u8 != b {
+                return false;
+            }
+            idx += 1;
+        }
+        true
+    };
+    while i < chars.len() {
+        let at_boundary = i == 0 || {
+            let prev = chars[i - 1];
+            !prev.is_alphanumeric() && prev != '_'
+        };
+        if at_boundary && matches_ascii(i, "alltag:") {
+            out.push_str("tag:");
+            is_global = true;
+            i += 7;
+        } else if at_boundary && matches_ascii(i, "tag*:") {
+            out.push_str("tag:");
+            is_global = true;
+            i += 5;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    (is_global, out)
+}
+
+/// True when `query` uses an explicit search prefix (`tag:`, `alltag:`,
+/// `tag*:`, `тег:`, `content:`, `text:`, `disk:`) that must bypass NLQ parsing.
+fn has_explicit_search_prefix(query: &str) -> bool {
+    query.split_whitespace().any(|tok| {
+        let lower = tok.to_lowercase();
+        lower.starts_with("tag:")
+            || lower.starts_with("alltag:")
+            || lower.starts_with("tag*:")
+            || lower.starts_with("тег:")
+            || lower.starts_with("content:")
+            || lower.starts_with("text:")
+            || lower.starts_with("disk:")
+    })
+}
+
+fn nlq_kind_matches(kind: folderfox_core::nlq::NlqKind, entry: &Entry) -> bool {
+    use folderfox_core::nlq::NlqKind;
+    use fs::Category;
+    if entry.is_dir {
+        return false;
+    }
+    let cat = Category::of_ext(&entry.ext);
+    match kind {
+        NlqKind::Image => cat == Category::Image,
+        NlqKind::Video => cat == Category::Video,
+        NlqKind::Audio => cat == Category::Audio,
+        NlqKind::Document => cat == Category::Document,
+        NlqKind::Archive => cat == Category::Archive,
+        NlqKind::Code => cat == Category::Code,
+    }
+}
+
+fn nlq_date_matches(
+    range: folderfox_core::nlq::DateRange,
+    modified: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> bool {
+    use folderfox_core::nlq::DateRange;
+    if range == DateRange::Any {
+        return true;
+    }
+    let Some(mtime) = modified else {
+        return false;
+    };
+    let secs = now.duration_since(mtime).unwrap_or_default().as_secs();
+    const DAY: u64 = 24 * 3600;
+    match range {
+        DateRange::Any => true,
+        DateRange::Today => secs < DAY,
+        // Rolling 24–48h window so "yesterday" works consistently without local timezone I/O.
+        DateRange::Yesterday => (DAY..2 * DAY).contains(&secs),
+        DateRange::Week => secs < 7 * DAY,
+        DateRange::Month => secs < 31 * DAY,
+        DateRange::Year => secs < 366 * DAY,
+    }
+}
+
+fn nlq_ext_parent_kind(ext: &str) -> Option<folderfox_core::nlq::NlqKind> {
+    use folderfox_core::nlq::NlqKind;
+    match fs::Category::of_ext(ext) {
+        fs::Category::Image => Some(NlqKind::Image),
+        fs::Category::Video => Some(NlqKind::Video),
+        fs::Category::Audio => Some(NlqKind::Audio),
+        fs::Category::Document => Some(NlqKind::Document),
+        fs::Category::Archive => Some(NlqKind::Archive),
+        fs::Category::Code => Some(NlqKind::Code),
+        _ => None,
+    }
+}
+
+/// Checks whether a search result entry satisfies a parsed natural-language query.
+pub(crate) fn entry_matches_nlq(
+    entry: &Entry,
+    parsed: &folderfox_core::nlq::NlqParsed,
+    now: std::time::SystemTime,
+) -> bool {
+    if !parsed.matched {
+        return true;
+    }
+    let spec = &parsed.spec;
+    if !spec.kinds.is_empty() || !spec.extensions.is_empty() {
+        if entry.is_dir {
+            return false;
+        }
+        let ext_ok = !spec.extensions.is_empty()
+            && spec.extensions.contains(&entry.ext.to_ascii_lowercase());
+        // An explicit extension (e.g. `pdf`) narrows its parent kind (`Document`),
+        // while any other requested kind (e.g. `Image` in `pdf фото`) still matches.
+        let kind_ok = spec.kinds.iter().any(|&k| {
+            let narrowed = spec
+                .extensions
+                .iter()
+                .any(|e| nlq_ext_parent_kind(e) == Some(k));
+            !narrowed && nlq_kind_matches(k, entry)
+        });
+        if !ext_ok && !kind_ok {
+            return false;
+        }
+    }
+    if let Some(min) = spec.size.min_bytes
+        && (entry.is_dir || entry.size < min)
+    {
+        return false;
+    }
+    if let Some(max) = spec.size.max_bytes
+        && (entry.is_dir || entry.size > max)
+    {
+        return false;
+    }
+    if !nlq_date_matches(spec.date, entry.modified, now) {
+        return false;
+    }
+    if !parsed.residual_query.is_empty() {
+        let full_lower = entry.full().map(|p| p.to_string_lossy().to_lowercase());
+        let ok = parsed.residual_query.split_whitespace().all(|term| {
+            let needle = term.to_lowercase();
+            entry.name_lower.contains(&needle)
+                || full_lower.as_deref().is_some_and(|f| f.contains(&needle))
+        });
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Picks the query string sent to the underlying search engine for an NLQ query.
+fn nlq_backend_query(parsed: &folderfox_core::nlq::NlqParsed) -> String {
+    if !parsed.residual_query.is_empty() {
+        return parsed.residual_query.clone();
+    }
+    if parsed.spec.extensions.len() == 1
+        && let Some(ext) = parsed.spec.extensions.iter().next()
+    {
+        return format!(".{ext}");
+    }
+    String::new()
+}
+
 /// The order of a column as the index knows it.
 fn index_order(col: usize, desc: bool) -> Option<crate::index::Order> {
     use crate::index::{Order, SortBy};
@@ -109,13 +291,14 @@ impl FilePane {
         self.cancel_content_search();
         let generation = self.search_gen;
         let (prefixed, stripped) = crate::content_search::parse_query(&query);
-        // Check tag queries BEFORE `self.search_content` so `tag:` / `тег:`
-        // works even when the content-search toggle was left enabled.
-        let normalized = crate::tags::normalize_tag_prefixes(&query);
+        // Check tag queries BEFORE `self.search_content` so `tag:` / `тег:` /
+        // `alltag:` / `tag*:` work even when the content-search toggle was left enabled.
+        let (force_global, without_global) = strip_global_tag_prefix(&query);
+        let normalized = crate::tags::normalize_tag_prefixes(&without_global);
         if !prefixed
             && let Some(tag_query) = folderfox_core::tags::parse_tag_query(&normalized)
         {
-            self.run_tag_search(tag_query, generation, cx);
+            self.run_tag_search(tag_query, force_global, generation, cx);
             return;
         }
         if prefixed || self.search_content {
@@ -124,8 +307,21 @@ impl FilePane {
             return;
         }
         self.search_snippets.clear();
+        let nlq = if !has_explicit_search_prefix(&query) {
+            let parsed = folderfox_core::nlq::parse_nlq(&query);
+            parsed.matched.then_some(parsed)
+        } else {
+            None
+        };
+        let backend_query = nlq.as_ref().map_or(query, nlq_backend_query);
+        if let Some(parsed) = nlq.clone()
+            && backend_query.is_empty()
+        {
+            self.run_nlq_walk_search(parsed, generation, cx);
+            return;
+        }
         let reply = everything::search(
-            query,
+            backend_query,
             self.path.clone(),
             crate::settings::General::get(cx).search_engine(),
             index_order(self.listing.sort_col, self.listing.sort_desc),
@@ -136,7 +332,19 @@ impl FilePane {
                 if this.search_gen != generation {
                     return;
                 }
-                let result = result.map_err(|e| std::io::Error::other(trf("Поиск: {}", &[&crate::i18n::say(&e)])));
+                let result = result
+                    .map(|entries| {
+                        if let Some(ref parsed) = nlq {
+                            let now = std::time::SystemTime::now();
+                            entries
+                                .into_iter()
+                                .filter(|e| entry_matches_nlq(e, parsed, now))
+                                .collect()
+                        } else {
+                            entries
+                        }
+                    })
+                    .map_err(|e| std::io::Error::other(trf("Поиск: {}", &[&crate::i18n::say(&e)])));
                 this.apply_listing(result.map(|e| (e, None)), cx);
             });
         }));
@@ -165,20 +373,99 @@ impl FilePane {
         self.search_content = false;
     }
 
-    /// Evaluates a `tag:` / `тег:` query from the search bar against `TagsGlobal`,
-    /// scoped to the active local folder (or across all tagged paths from Home),
-    /// filtering and resolving filesystem metadata + true on-disk casing off the UI thread.
+    /// Walks the current local directory recursively for pure-attribute NLQ
+    /// queries (e.g. "фото вчера", "видео > 100 мб") that have no text term to
+    /// send to the index backend.
+    fn run_nlq_walk_search(
+        &mut self,
+        parsed: folderfox_core::nlq::NlqParsed,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = fs::local_folder(&self.path) else {
+            self.apply_listing(Ok((Vec::new(), None)), cx);
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = Some(cancel.clone());
+        self._load_task = Some(cx.spawn(async move |this, cx| {
+            let entries: Vec<Entry> = cx
+                .background_spawn(async move {
+                    const NLQ_WALK_CAP: usize = 10_000;
+                    let max_hits = everything::MAX_RESULTS as usize;
+                    let now = std::time::SystemTime::now();
+                    let mut stack = vec![root];
+                    let mut visited = 0usize;
+                    let mut out = Vec::new();
+                    while let Some(dir) = stack.pop() {
+                        if cancel.load(AtomicOrdering::Relaxed)
+                            || visited >= NLQ_WALK_CAP
+                            || out.len() >= max_hits
+                        {
+                            break;
+                        }
+                        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                        for item in rd.flatten() {
+                            if cancel.load(AtomicOrdering::Relaxed)
+                                || visited >= NLQ_WALK_CAP
+                                || out.len() >= max_hits
+                            {
+                                break;
+                            }
+                            visited += 1;
+                            let path = item.path();
+                            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+                            let is_link = meta.file_type().is_symlink();
+                            let is_dir = meta.is_dir();
+                            if is_dir && !is_link {
+                                stack.push(path.clone());
+                            }
+                            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                                continue;
+                            };
+                            let hidden = name.starts_with('.');
+                            let size = if is_dir { 0 } else { meta.len() };
+                            let mut entry = Entry::new(name, is_dir, hidden, size, meta.modified().ok());
+                            entry.link = is_link;
+                            if entry_matches_nlq(&entry, &parsed, now) {
+                                if let Some(parent) = path.parent() {
+                                    entry.set_dir(parent.to_path_buf());
+                                }
+                                out.push(entry);
+                            }
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_gen != generation {
+                    return;
+                }
+                this.apply_listing(Ok((entries, None)), cx);
+            });
+        }));
+        cx.emit(PaneEvent::Changed);
+        cx.notify();
+    }
+
+    /// Evaluates a `tag:` / `тег:` / `alltag:` / `tag*:` query from the search bar
+    /// against `TagsGlobal`, scoped to the active local folder (or across all tagged
+    /// paths when `force_global` is true or from Home), filtering and resolving
+    /// filesystem metadata + true on-disk casing off the UI thread.
     fn run_tag_search(
         &mut self,
         tag_query: folderfox_core::tags::TagQuery,
+        force_global: bool,
         generation: u64,
         cx: &mut Context<Self>,
     ) {
         self.search_snippets.clear();
         let is_home = self.loc.is_home();
-        let scope_root = if is_home { None } else { fs::local_folder(&self.path) };
-        // Non-local locations (Cloud/GVfs/Shell) must not leak all local tagged files.
-        if !is_home && scope_root.is_none() {
+        let scope_root = if force_global || is_home { None } else { fs::local_folder(&self.path) };
+        // Non-local locations (Cloud/GVfs/Shell) must not leak all local tagged files
+        // unless a global tag search was explicitly requested.
+        if !force_global && !is_home && scope_root.is_none() {
             self.apply_listing(Ok((Vec::new(), None)), cx);
             return;
         }
@@ -334,6 +621,43 @@ impl FilePane {
                             }
                         }
                     } else {
+                        fn drive_key(path: &Path) -> Option<String> {
+                            #[cfg(windows)]
+                            {
+                                use std::path::Component;
+                                match path.components().next() {
+                                    Some(Component::Prefix(p)) => {
+                                        Some(p.as_os_str().to_string_lossy().to_lowercase())
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = path;
+                                None
+                            }
+                        }
+
+                        fn is_offline_drive_error(err: &std::io::Error) -> bool {
+                            #[cfg(windows)]
+                            {
+                                // ERROR_NOT_READY, ERROR_BAD_NETPATH, ERROR_DEV_NOT_EXIST,
+                                // ERROR_UNEXP_NET_ERR, ERROR_NETNAME_DELETED,
+                                // ERROR_DEVICE_NOT_CONNECTED, ERROR_NETWORK_UNREACHABLE.
+                                matches!(err.raw_os_error(), Some(21 | 53 | 55 | 59 | 64 | 1167 | 1231))
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = err;
+                                false
+                            }
+                        }
+
+                        // Cache offline/disconnected drives during a single search pass so
+                        // remaining tagged paths on an unplugged volume are skipped quickly.
+                        let mut offline_drives: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         for key in store.files.keys() {
                             if cancel.load(AtomicOrdering::Relaxed) {
                                 break;
@@ -341,6 +665,12 @@ impl FilePane {
                             let path = PathBuf::from(key);
                             if let Some(root) = scope_root.as_ref()
                                 && !crate::util::path_starts_with(&path, root)
+                            {
+                                continue;
+                            }
+                            let dkey = drive_key(&path);
+                            if let Some(dk) = dkey.as_ref()
+                                && offline_drives.contains(dk)
                             {
                                 continue;
                             }
@@ -353,7 +683,17 @@ impl FilePane {
                             }) {
                                 continue;
                             }
-                            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+                            let meta = match std::fs::symlink_metadata(&path) {
+                                Ok(meta) => meta,
+                                Err(err) => {
+                                    if is_offline_drive_error(&err)
+                                        && let Some(dk) = dkey
+                                    {
+                                        offline_drives.insert(dk);
+                                    }
+                                    continue;
+                                }
+                            };
                             push_entry(path, meta, true, &mut out);
                         }
                     }
@@ -645,7 +985,7 @@ impl FilePane {
         self.select_name(name);
     }
 
-    pub(super) fn set_filter(&mut self, filter: String, cx: &mut Context<Self>) {
+    pub(crate) fn set_filter(&mut self, filter: String, cx: &mut Context<Self>) {
         let keep = self.cursor_entry().map(|e| e.key());
         self.listing.filter = filter;
         self.after_rebuild(keep, None, true, true, false, cx);
@@ -690,7 +1030,23 @@ impl FilePane {
         Some(store.0.clone())
     }
 
-    /// Sidebar tag click: sets the filter to `tag:<id>` (or clears it when
+    /// Sidebar tag click: runs a global `alltag:<id>` search across all tagged
+    /// files on this PC, or leaves search when that tag is already active.
+    pub(crate) fn search_tag_global(&mut self, tag_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let query = format!("alltag:{}", tag_id.to_lowercase());
+        let already = self
+            .search
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(&query));
+        if already {
+            self.leave_search(cx);
+            self.focus(window, cx);
+        } else {
+            self.search(query, window, cx);
+        }
+    }
+
+    /// Filter-bar tag click: sets the filter to `tag:<id>` (or clears it when
     /// that tag is already the whole filter) and shows the filter bar.
     pub(crate) fn toggle_tag_filter(&mut self, tag_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let query = format!("tag:{}", tag_id.to_lowercase());
@@ -787,5 +1143,77 @@ impl FilePane {
         }
         cx.emit(PaneEvent::Changed);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod nlq_tests {
+    use super::{entry_matches_nlq, has_explicit_search_prefix, nlq_backend_query};
+    use crate::fs::Entry;
+    use folderfox_core::nlq::parse_nlq;
+    use std::time::{Duration, SystemTime};
+
+    fn make_entry(name: &str, is_dir: bool, size: u64, modified: Option<SystemTime>) -> Entry {
+        Entry::new(name.to_string(), is_dir, false, size, modified)
+    }
+
+    #[test]
+    fn explicit_prefixes_bypass_nlq() {
+        assert!(has_explicit_search_prefix("tag:work pdf"));
+        assert!(has_explicit_search_prefix("alltag:red"));
+        assert!(has_explicit_search_prefix("tag*:photo"));
+        assert!(has_explicit_search_prefix("тег:дом"));
+        assert!(has_explicit_search_prefix("content:invoice"));
+        assert!(has_explicit_search_prefix("text:report"));
+        assert!(has_explicit_search_prefix("disk:c"));
+        assert!(!has_explicit_search_prefix("pdf report > 5 mb"));
+        assert!(!has_explicit_search_prefix("фото вчера"));
+    }
+
+    #[test]
+    fn nlq_matches_kind_extension_size_date_and_residual() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100 * 24 * 3600);
+        let today = Some(now - Duration::from_secs(2 * 3600));
+        let yesterday = Some(now - Duration::from_secs(30 * 3600));
+        let old = Some(now - Duration::from_secs(40 * 24 * 3600));
+
+        let parsed = parse_nlq("pdf report > 5 mb сегодня");
+        assert!(parsed.matched);
+        assert_eq!(nlq_backend_query(&parsed), "report");
+
+        let hit = make_entry("Annual_Report.pdf", false, 6 * 1024 * 1024, today);
+        let wrong_ext = make_entry("Annual_Report.docx", false, 6 * 1024 * 1024, today);
+        let too_small = make_entry("Annual_Report.pdf", false, 1024, today);
+        let too_old = make_entry("Annual_Report.pdf", false, 6 * 1024 * 1024, old);
+        let wrong_name = make_entry("Budget.pdf", false, 6 * 1024 * 1024, today);
+        let dir = make_entry("report.pdf", true, 0, today);
+
+        assert!(entry_matches_nlq(&hit, &parsed, now));
+        assert!(!entry_matches_nlq(&wrong_ext, &parsed, now));
+        assert!(!entry_matches_nlq(&too_small, &parsed, now));
+        assert!(!entry_matches_nlq(&too_old, &parsed, now));
+        assert!(!entry_matches_nlq(&wrong_name, &parsed, now));
+        assert!(!entry_matches_nlq(&dir, &parsed, now));
+
+        let y_parsed = parse_nlq("фото вчера");
+        assert_eq!(nlq_backend_query(&y_parsed), "");
+        let photo_y = make_entry("cat.jpg", false, 100_000, yesterday);
+        let photo_t = make_entry("cat.jpg", false, 100_000, today);
+        let doc_y = make_entry("notes.txt", false, 100_000, yesterday);
+        assert!(entry_matches_nlq(&photo_y, &y_parsed, now));
+        assert!(!entry_matches_nlq(&photo_t, &y_parsed, now));
+        assert!(!entry_matches_nlq(&doc_y, &y_parsed, now));
+
+        let ext_only = parse_nlq("pdf");
+        assert_eq!(nlq_backend_query(&ext_only), ".pdf");
+
+        let mixed = parse_nlq("pdf фото");
+        assert!(mixed.matched);
+        let pdf = make_entry("doc.pdf", false, 100, today);
+        let jpg = make_entry("pic.jpg", false, 100, today);
+        let txt = make_entry("notes.txt", false, 100, today);
+        assert!(entry_matches_nlq(&pdf, &mixed, now));
+        assert!(entry_matches_nlq(&jpg, &mixed, now));
+        assert!(!entry_matches_nlq(&txt, &mixed, now));
     }
 }

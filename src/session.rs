@@ -163,6 +163,12 @@ pub struct SessionTab {
     pub pinned: bool,
     #[serde(default)]
     pub custom_title: Option<String>,
+    /// Active search query restored into the pane (`None` = normal folder view).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_query: Option<String>,
+    /// Active search mode key ("auto", "name", "content", "tags", "semantic").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_mode: Option<String>,
     /// All panes of the tab; `None` in files of older builds. Read it with
     /// [`SessionTab::layout_or_pair`].
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_layout")]
@@ -662,12 +668,37 @@ mod tests {
             sort_desc: None,
             pinned: false,
             custom_title: None,
+            search_query: None,
+            search_mode: None,
             layout: None,
         })
         .unwrap();
         assert!(json.contains(&format!("\"zoom\":{}", crate::pane::zoom_to_old(4.5))), "{json}");
         let back = tab(&json);
         assert_eq!(back.zoom_level(), Some(4.5));
+    }
+
+    #[test]
+    fn session_tab_search_serde_roundtrip_and_compat() {
+        // Legacy session JSON without search fields still parses cleanly.
+        let legacy: SessionTab = serde_json::from_str(r#"{"left":"/a","right":null}"#).unwrap();
+        assert_eq!(legacy.search_query, None);
+        assert_eq!(legacy.search_mode, None);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("search_query"));
+        assert!(!legacy_json.contains("search_mode"));
+
+        // New fields roundtrip accurately.
+        let active = SessionTab {
+            left: "/projects".into(),
+            search_query: Some("report 2027".into()),
+            search_mode: Some("content".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&active).unwrap();
+        let back: SessionTab = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.search_query.as_deref(), Some("report 2027"));
+        assert_eq!(back.search_mode.as_deref(), Some("content"));
     }
 
     #[test]
@@ -760,6 +791,8 @@ mod tests {
                     sort_desc: Some(true),
                     pinned: true,
                     custom_title: Some("Project".into()),
+                    search_query: Some("*.rs".into()),
+                    search_mode: Some("name".into()),
                     layout: None,
                 },
                 SessionTab {
@@ -773,6 +806,8 @@ mod tests {
                     sort_desc: None,
                     pinned: false,
                     custom_title: None,
+                    search_query: None,
+                    search_mode: None,
                     layout: None,
                 },
             ],
@@ -860,6 +895,8 @@ mod tests {
             sort_desc: None,
             pinned: false,
             custom_title: None,
+            search_query: None,
+            search_mode: None,
             layout: None,
         }];
         let updated = NamedWorkspace { name: "Work".into(), tabs: tabs.clone(), split: Some(0.6), ..Default::default() };
@@ -900,6 +937,8 @@ mod tests {
                         sort_desc: None,
                         pinned: true,
                         custom_title: None,
+                        search_query: None,
+                        search_mode: None,
                         layout: None,
                     },
                 ],

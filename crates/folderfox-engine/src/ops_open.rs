@@ -19,27 +19,214 @@ pub(super) enum OpenOutcome {
     },
 }
 
-/// Resolves cloud items and opens `paths` with bounded concurrency. Both
-/// initial launch failures and (on Linux) late `xdg-open` completions go to
-/// `on_failed` immediately without waiting on slow cloud downloads or
-/// long-lived applications, while burst errors are coalesced. Run it on a
-/// background executor; `make_timer` sleeps there.
-pub async fn open_batch<TimerFn, TimerFut, BatchFn>(paths: Vec<PathBuf>, make_timer: TimerFn, on_failed: BatchFn)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BatchCategory {
+    Audio,
+    Video,
+    Image,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenBatchGroup {
+    Single(PathBuf),
+    Multi(Vec<PathBuf>),
+}
+
+/// Classifies a local regular file into a multi-file open category so players
+/// and viewers receive a playlist instead of N separate windows.
+fn batch_open_category(path: &Path) -> Option<BatchCategory> {
+    if crate::cloud_vfs::is_cloud(path)
+        || crate::fs::archive::split(path).is_some_and(|(_, inner)| !inner.is_empty())
+    {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp3" | "flac" | "wav" | "ogg" | "oga" | "opus" | "m4a" | "aac" | "wma" | "aiff"
+        | "aif" | "alac" | "ape" | "mka" | "wv" | "mpc" | "mid" | "midi" => {
+            Some(BatchCategory::Audio)
+        }
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv" | "flv" | "ts" | "mts"
+        | "m2ts" | "mpg" | "mpeg" | "3gp" | "ogv" | "vob" => Some(BatchCategory::Video),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+        | "avif" | "jxl" | "svg" => Some(BatchCategory::Image),
+        _ => None,
+    }
+}
+
+/// Groups local media files of the same category (preserving original selection
+/// order within each group) while leaving cloud items, archive members, and
+/// other file types as single-file launches.
+fn group_open_paths(paths: &[PathBuf]) -> Vec<OpenBatchGroup> {
+    if paths.len() <= 1 {
+        return paths.iter().cloned().map(OpenBatchGroup::Single).collect();
+    }
+    let mut groups: Vec<OpenBatchGroup> = Vec::with_capacity(paths.len());
+    let mut cat_slot: std::collections::HashMap<BatchCategory, usize> =
+        std::collections::HashMap::new();
+    for path in paths {
+        if let Some(cat) = batch_open_category(path) {
+            if let Some(&idx) = cat_slot.get(&cat) {
+                if let Some(group) = groups.get_mut(idx) {
+                    match group {
+                        OpenBatchGroup::Single(first) => {
+                            let first = std::mem::take(first);
+                            *group = OpenBatchGroup::Multi(vec![first, path.clone()]);
+                        }
+                        OpenBatchGroup::Multi(items) => items.push(path.clone()),
+                    }
+                }
+            } else {
+                cat_slot.insert(cat, groups.len());
+                groups.push(OpenBatchGroup::Single(path.clone()));
+            }
+        } else {
+            groups.push(OpenBatchGroup::Single(path.clone()));
+        }
+    }
+    groups
+}
+
+/// Resolves cloud items and opens `paths` with bounded concurrency. Local media
+/// files sharing a category (audio/video/image) are passed together in a single
+/// opener invocation where supported. Both initial launch failures and (on
+/// Linux) late opener completions go to `on_failed` immediately while burst
+/// errors are coalesced. Run it on a background executor; `make_timer` sleeps
+/// there.
+pub async fn open_batch<TimerFn, TimerFut, BatchFn>(paths: Vec<PathBuf>, make_timer: TimerFn, mut on_failed: BatchFn)
 where
     TimerFn: Fn(std::time::Duration) -> TimerFut,
     TimerFut: std::future::Future<Output = ()>,
     BatchFn: FnMut(Vec<(String, String)>),
 {
-    run_open_batch(
-        paths,
-        MAX_CONCURRENT_OPENS,
-        std::time::Duration::from_millis(350),
-        |path| async move { open_for_report(&path).await },
-        make_timer,
-        |p| crate::recent_files::add(&p),
-        on_failed,
-    )
-    .await;
+    let groups = group_open_paths(&paths);
+    let mut singles = Vec::new();
+    let mut multis = Vec::new();
+    for group in groups {
+        match group {
+            OpenBatchGroup::Single(p) => singles.push(p),
+            OpenBatchGroup::Multi(ps) => multis.push(ps),
+        }
+    }
+    for group in multis {
+        let failures = open_group_for_report(group).await;
+        if !failures.is_empty() {
+            on_failed(failures);
+        }
+    }
+    if !singles.is_empty() {
+        run_open_batch(
+            singles,
+            MAX_CONCURRENT_OPENS,
+            std::time::Duration::from_millis(350),
+            |path| async move { open_for_report(&path).await },
+            make_timer,
+            |p| crate::recent_files::add(&p),
+            on_failed,
+        )
+        .await;
+    }
+}
+
+async fn open_group_for_report(paths: Vec<PathBuf>) -> Vec<(String, String)> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let thread_paths = paths.clone();
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
+        let res = open_group_sync(&thread_paths);
+        let _ = tx.send(res);
+    }) {
+        return paths
+            .iter()
+            .map(|p| (crate::fs::display_name(p), e.to_string()))
+            .collect();
+    }
+    match rx.await {
+        Ok(failures) => failures,
+        Err(e) => paths
+            .iter()
+            .map(|p| (crate::fs::display_name(p), e.to_string()))
+            .collect(),
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn open_group_sync(paths: &[PathBuf]) -> Vec<(String, String)> {
+    use std::process::{Command, Stdio};
+    // `gio open` natively accepts multiple paths and dispatches via the
+    // desktop default app's %F/%U Exec field so players open a playlist.
+    let spawn = Command::new("gio")
+        .arg("open")
+        .arg("--")
+        .args(paths)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match spawn {
+        Ok(mut child) => {
+            let status = child.wait();
+            match status {
+                Ok(st) if st.success() => {
+                    for p in paths {
+                        crate::recent_files::add(p);
+                    }
+                    Vec::new()
+                }
+                Ok(st) => {
+                    let msg = match st.code() {
+                        Some(code) => crate::i18n::trf("gio open завершился с кодом {}", &[&code]),
+                        None => tr("прервано").to_string(),
+                    };
+                    paths
+                        .iter()
+                        .map(|p| (crate::fs::display_name(p), msg.clone()))
+                        .collect()
+                }
+                Err(e) => paths
+                    .iter()
+                    .map(|p| (crate::fs::display_name(p), e.to_string()))
+                    .collect(),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => open_group_individually(paths),
+        Err(e) => paths
+            .iter()
+            .map(|p| (crate::fs::display_name(p), e.to_string()))
+            .collect(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_group_sync(paths: &[PathBuf]) -> Vec<(String, String)> {
+    match crate::macos::open(&[], paths) {
+        Ok(()) => {
+            for p in paths {
+                crate::recent_files::add(p);
+            }
+            Vec::new()
+        }
+        Err(e) => paths
+            .iter()
+            .map(|p| (crate::fs::display_name(p), e.clone()))
+            .collect(),
+    }
+}
+
+#[cfg(windows)]
+fn open_group_sync(paths: &[PathBuf]) -> Vec<(String, String)> {
+    // ShellExecuteW only takes a single file per call, so fall back to per-file opens.
+    open_group_individually(paths)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_group_individually(paths: &[PathBuf]) -> Vec<(String, String)> {
+    let mut failures = Vec::new();
+    for p in paths {
+        if let Err(e) = open(p) {
+            failures.push((crate::fs::display_name(p), e));
+        }
+    }
+    failures
 }
 
 /// Streams bounded-concurrency launches together with late opener outcomes:
@@ -300,4 +487,60 @@ fn open_with(path: &Path, open: fn(&Path) -> Result<(), String>) -> Result<(), S
         crate::recent_files::add(path);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod batch_group_tests {
+    use super::*;
+
+    #[test]
+    fn single_file_stays_single() {
+        let paths = vec![PathBuf::from("/tmp/a.mp3")];
+        assert_eq!(group_open_paths(&paths), vec![OpenBatchGroup::Single(paths[0].clone())]);
+    }
+
+    #[test]
+    fn groups_same_media_category_preserving_order() {
+        let paths = vec![
+            PathBuf::from("/tmp/1.MP3"),
+            PathBuf::from("/tmp/cover.jpg"),
+            PathBuf::from("/tmp/2.flac"),
+            PathBuf::from("/tmp/notes.txt"),
+            PathBuf::from("/tmp/3.wav"),
+            PathBuf::from("/tmp/clip.mp4"),
+            PathBuf::from("/tmp/back.png"),
+            PathBuf::from("/tmp/clip2.mkv"),
+        ];
+        assert_eq!(
+            group_open_paths(&paths),
+            vec![
+                OpenBatchGroup::Multi(vec![
+                    PathBuf::from("/tmp/1.MP3"),
+                    PathBuf::from("/tmp/2.flac"),
+                    PathBuf::from("/tmp/3.wav"),
+                ]),
+                OpenBatchGroup::Multi(vec![
+                    PathBuf::from("/tmp/cover.jpg"),
+                    PathBuf::from("/tmp/back.png"),
+                ]),
+                OpenBatchGroup::Single(PathBuf::from("/tmp/notes.txt")),
+                OpenBatchGroup::Multi(vec![
+                    PathBuf::from("/tmp/clip.mp4"),
+                    PathBuf::from("/tmp/clip2.mkv"),
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_and_non_media_extensions_stay_individual() {
+        let paths = vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")];
+        assert_eq!(
+            group_open_paths(&paths),
+            vec![
+                OpenBatchGroup::Single(PathBuf::from("/tmp/a.txt")),
+                OpenBatchGroup::Single(PathBuf::from("/tmp/b.txt")),
+            ]
+        );
+    }
 }

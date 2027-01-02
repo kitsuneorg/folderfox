@@ -539,6 +539,48 @@ fn plugin_rows(rows: &mut Rows, g: &General, at: folderfox_plugin::Place, here: 
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CustomActionGroup {
+    Flat(crate::custom_actions_ui::ActionEntry),
+    Submenu {
+        name: String,
+        entries: Vec<crate::custom_actions_ui::ActionEntry>,
+    },
+}
+
+/// Groups custom actions with a non-empty `submenu` into named submenus while
+/// keeping actions without a submenu flat at the top level. Preserves order of
+/// first appearance.
+pub(crate) fn group_custom_actions(
+    entries: Vec<crate::custom_actions_ui::ActionEntry>,
+) -> Vec<CustomActionGroup> {
+    let mut out: Vec<CustomActionGroup> = Vec::new();
+    let mut submenus: HashMap<String, usize> = HashMap::new();
+    for entry in entries {
+        let sub_name = entry
+            .submenu
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        match sub_name {
+            Some(name) => {
+                if let Some(&idx) = submenus.get(&name) {
+                    if let CustomActionGroup::Submenu { entries, .. } = &mut out[idx] {
+                        entries.push(entry);
+                    }
+                } else {
+                    let idx = out.len();
+                    submenus.insert(name.clone(), idx);
+                    out.push(CustomActionGroup::Submenu { name, entries: vec![entry] });
+                }
+            }
+            None => out.push(CustomActionGroup::Flat(entry)),
+        }
+    }
+    out
+}
+
 /// User-defined custom actions matching the selection.
 fn custom_action_rows(rows: &mut Rows, files: &[PathBuf], selection_dirs: usize) {
     if files.is_empty() {
@@ -549,19 +591,56 @@ fn custom_action_rows(rows: &mut Rows, files: &[PathBuf], selection_dirs: usize)
         return;
     }
     rows.group();
-    for entry in entries {
-        let id = entry.label.clone();
+    for group in group_custom_actions(entries) {
         let targets = files.to_vec();
-        rows.put(id, move |menu, _, _| {
-            let (entry, targets) = (entry.clone(), targets.clone());
-            let label = entry.label.clone();
-            menu.item(PopupMenuItem::new(label).icon(Lucide::Terminal).on_click(move |_, window, cx| {
-                let (entry, targets) = (entry.clone(), targets.clone());
-                window.defer(cx, move |window, cx| {
-                    crate::custom_actions_ui::run_entry(&entry, targets, window, cx);
+        match group {
+            CustomActionGroup::Flat(entry) => {
+                let id = entry.label.clone();
+                rows.put(id, move |menu, _, _| {
+                    let (entry, targets) = (entry.clone(), targets.clone());
+                    let label = entry.label.clone();
+                    menu.item(PopupMenuItem::new(label).icon(Lucide::Terminal).on_click(
+                        move |_, window, cx| {
+                            let (entry, targets) = (entry.clone(), targets.clone());
+                            window.defer(cx, move |window, cx| {
+                                crate::custom_actions_ui::run_entry(&entry, targets, window, cx);
+                            });
+                        },
+                    ))
                 });
-            }))
-        });
+            }
+            CustomActionGroup::Submenu { name, entries } => {
+                let id = name.clone();
+                rows.put(id, move |menu, window, cx| {
+                    let (name, entries, targets) = (name.clone(), entries.clone(), targets.clone());
+                    menu.submenu_with_icon(
+                        Some(Lucide::Terminal.into()),
+                        name,
+                        window,
+                        cx,
+                        move |mut sub, _, _| {
+                            for entry in &entries {
+                                let (entry, targets) = (entry.clone(), targets.clone());
+                                let label = entry.label.clone();
+                                sub = sub.item(
+                                    PopupMenuItem::new(label).icon(Lucide::Terminal).on_click(
+                                        move |_, window, cx| {
+                                            let (entry, targets) = (entry.clone(), targets.clone());
+                                            window.defer(cx, move |window, cx| {
+                                                crate::custom_actions_ui::run_entry(
+                                                    &entry, targets, window, cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            sub
+                        },
+                    )
+                });
+            }
+        }
     }
 }
 
@@ -1317,5 +1396,47 @@ mod tests {
         }
         // The disabled one does nothing.
         host.read_with(cx, |h, _| assert_eq!(h.ran, ["copy", "delete"]));
+    }
+
+    #[test]
+    fn custom_actions_group_into_submenus_preserving_order() {
+        use super::{CustomActionGroup, group_custom_actions};
+        use crate::custom_actions_ui::ActionEntry;
+        use folderfox_core::custom_actions::ActionScope;
+
+        let make = |id: &str, submenu: Option<&str>| ActionEntry {
+            id: id.into(),
+            label: id.into(),
+            command: "echo {path}".into(),
+            extensions: String::new(),
+            scope: ActionScope::Any,
+            enabled: true,
+            confirm_before_run: false,
+            submenu: submenu.map(str::to_string),
+        };
+
+        let grouped = group_custom_actions(vec![
+            make("flat-1", None),
+            make("git-status", Some("Git")),
+            make("flat-ws", Some("   ")),
+            make("img-opt", Some("Images")),
+            make("git-diff", Some(" Git ")),
+            make("flat-2", Some("")),
+        ]);
+
+        assert_eq!(grouped.len(), 5);
+        assert!(matches!(&grouped[0], CustomActionGroup::Flat(e) if e.id == "flat-1"));
+        assert!(matches!(
+            &grouped[1],
+            CustomActionGroup::Submenu { name, entries }
+                if name == "Git" && entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>() == ["git-status", "git-diff"]
+        ));
+        assert!(matches!(&grouped[2], CustomActionGroup::Flat(e) if e.id == "flat-ws"));
+        assert!(matches!(
+            &grouped[3],
+            CustomActionGroup::Submenu { name, entries }
+                if name == "Images" && entries.len() == 1 && entries[0].id == "img-opt"
+        ));
+        assert!(matches!(&grouped[4], CustomActionGroup::Flat(e) if e.id == "flat-2"));
     }
 }

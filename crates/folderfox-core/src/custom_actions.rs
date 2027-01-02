@@ -32,6 +32,9 @@ pub struct CustomAction {
     pub scope: ActionScope,
     #[serde(default = "default_true")]
     pub confirm_before_run: bool,
+    /// Optional submenu name used to group actions in the context menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submenu: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -97,6 +100,7 @@ mod tests {
             args: vec![ArgTemplate::Literal("--reuse-window".into()), ArgTemplate::SelectedPath],
             scope: ActionScope::FilesOnly,
             confirm_before_run: false,
+            submenu: None,
         };
         assert!(act.applies_to(false));
         assert!(!act.applies_to(true));
@@ -104,5 +108,24 @@ mod tests {
         let (prog, argv) = act.resolve_argv(evil).unwrap();
         assert_eq!(prog, "code");
         assert_eq!(argv, vec!["--reuse-window", r"C:\tmp\a & calc.exe"]);
+    }
+
+    #[test]
+    fn submenu_serde_is_backwards_compatible() {
+        let legacy = r#"{"id":"a","label":"Open","program":"code","args":["SelectedPath"],"scope":"Any"}"#;
+        let parsed: CustomAction = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.submenu, None);
+        assert!(parsed.confirm_before_run);
+
+        let json_without = serde_json::to_value(&parsed).unwrap();
+        assert!(json_without.get("submenu").is_none());
+
+        let with_submenu = CustomAction {
+            submenu: Some("Git".into()),
+            ..parsed
+        };
+        let encoded = serde_json::to_string(&with_submenu).unwrap();
+        let roundtrip: CustomAction = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip.submenu.as_deref(), Some("Git"));
     }
 }

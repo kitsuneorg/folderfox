@@ -100,14 +100,14 @@ pub fn actions() -> Vec<ActionDef> {
         def!("TypePath", "Ввести путь (с /)", "Навигация", PANE, ["/"], TypePath),
         def!("CopyOrRefresh", "Копировать в другую панель (в одной панели: обновить)", "Файлы", PANE, ["f5"], CopyOrRefresh),
         def!("MoveToOther", "Переместить в другую панель", "Файлы", PANE, ["f6"], MoveToOther),
-        def!("CopyFiles", "Копировать", "Файлы", PANE, ["ctrl-c"], CopyFiles),
+        def!("CopyFiles", "Копировать", "Файлы", PANE, ["ctrl-c", "ctrl-insert"], CopyFiles),
         def!("DuplicateFiles", "Дублировать", "Файлы", PANE, [], DuplicateFiles),
         def!("OpenInNewWindow", "Открыть в новом окне", "Файлы", PANE, ["ctrl-shift-enter"], OpenInNewWindow),
         def!("OpenInNewTab", "Открыть в новой вкладке", "Файлы", PANE, ["ctrl-enter"], OpenInNewTab),
         def!("CopyPath", "Копировать путь", "Файлы", PANE, ["ctrl-shift-c"], CopyPath),
         def!("CopyNames", "Копировать имена", "Файлы", PANE, [], CopyNames),
         def!("CutFiles", "Вырезать", "Файлы", PANE, ["ctrl-x"], CutFiles),
-        def!("PasteFiles", "Вставить", "Файлы", PANE, ["ctrl-v"], PasteFiles),
+        def!("PasteFiles", "Вставить", "Файлы", PANE, ["ctrl-v", "shift-insert"], PasteFiles),
         def!("Undo", "Отменить", "Файлы", WS_NO_INPUT, ["ctrl-z"], Undo),
         def!("Redo", "Повторить", "Файлы", WS_NO_INPUT, ["ctrl-shift-z", "ctrl-y"], Redo),
         def!("Rename", "Переименовать", "Файлы", PANE, ["f2"], Rename),
@@ -614,6 +614,20 @@ mod tests {
             assert_eq!(redo.defaults, ["cmd-shift-z"]);
         } else {
             assert_eq!(redo.defaults, ["ctrl-shift-z", "ctrl-y"]);
+        }
+    }
+
+    #[test]
+    fn copy_and_paste_include_insert_bindings_off_macos() {
+        let defs = super::actions();
+        let copy = defs.iter().find(|a| a.id == "CopyFiles").unwrap();
+        let paste = defs.iter().find(|a| a.id == "PasteFiles").unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(copy.defaults, ["cmd-c"]);
+            assert_eq!(paste.defaults, ["cmd-v"]);
+        } else {
+            assert!(copy.defaults.contains(&"ctrl-c") && copy.defaults.contains(&"ctrl-insert"));
+            assert!(paste.defaults.contains(&"ctrl-v") && paste.defaults.contains(&"shift-insert"));
         }
     }
 

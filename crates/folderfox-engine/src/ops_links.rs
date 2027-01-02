@@ -310,6 +310,176 @@ pub fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
     imp::resolve_shortcut(path)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum ShortcutError {
+    UnsupportedPlatform,
+    InvalidPath(String),
+    AlreadyExists(PathBuf),
+    Os(String),
+}
+
+impl std::fmt::Display for ShortcutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedPlatform => {
+                f.write_str("Windows shortcuts (.lnk) are only supported on Windows")
+            }
+            Self::InvalidPath(msg) => write!(f, "invalid shortcut path: {msg}"),
+            Self::AlreadyExists(path) => write!(f, "shortcut already exists: {}", path.display()),
+            Self::Os(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for ShortcutError {}
+
+/// Appends `.lnk` when missing (preserving dots inside the base name, e.g.
+/// `MyApp.v2` -> `MyApp.v2.lnk`) and rejects empty or directory-only paths.
+#[allow(dead_code)]
+fn normalize_shortcut_path(link_path: &Path) -> Result<PathBuf, ShortcutError> {
+    if link_path.as_os_str().is_empty() {
+        return Err(ShortcutError::InvalidPath("destination path is empty".into()));
+    }
+    let Some(name) = link_path.file_name() else {
+        return Err(ShortcutError::InvalidPath("destination path has no file name".into()));
+    };
+    let name_str = name.to_string_lossy();
+    if name_str.is_empty() || name_str == "." || name_str == ".." {
+        return Err(ShortcutError::InvalidPath("destination path has no file name".into()));
+    }
+    let has_lnk = link_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if has_lnk {
+        Ok(link_path.to_path_buf())
+    } else {
+        let mut out = link_path.as_os_str().to_os_string();
+        out.push(".lnk");
+        Ok(PathBuf::from(out))
+    }
+}
+
+/// Creates a Windows `.lnk` shortcut pointing to `target` at `link_path`.
+/// Appends `.lnk` if missing and refuses to overwrite an existing entry.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn create_shortcut(target: &Path, link_path: &Path) -> Result<PathBuf, ShortcutError> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{Interface as _, PCWSTR};
+
+    if target.as_os_str().is_empty() {
+        return Err(ShortcutError::InvalidPath("target path is empty".into()));
+    }
+    let final_path = normalize_shortcut_path(link_path)?;
+    if final_path.symlink_metadata().is_ok() {
+        return Err(ShortcutError::AlreadyExists(final_path));
+    }
+    let abs_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|c| c.join(target))
+            .unwrap_or_else(|_| target.to_path_buf())
+    };
+    let work_dir = if abs_target.is_dir() {
+        Some(abs_target.as_path())
+    } else {
+        abs_target.parent().filter(|p| !p.as_os_str().is_empty())
+    };
+    let target_wide: Vec<u16> = abs_target.as_os_str().encode_wide().chain(Some(0)).collect();
+    let link_wide: Vec<u16> = final_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let work_wide: Option<Vec<u16>> =
+        work_dir.map(|d| d.as_os_str().encode_wide().chain(Some(0)).collect());
+
+    unsafe {
+        let _com = crate::winutil::ComGuard::sta();
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| ShortcutError::Os(e.message()))?;
+        link.SetPath(PCWSTR(target_wide.as_ptr()))
+            .map_err(|e| ShortcutError::Os(e.message()))?;
+        if let Some(wd) = &work_wide {
+            link.SetWorkingDirectory(PCWSTR(wd.as_ptr()))
+                .map_err(|e| ShortcutError::Os(e.message()))?;
+        }
+        let persist: IPersistFile = link.cast().map_err(|e| ShortcutError::Os(e.message()))?;
+        persist
+            .Save(PCWSTR(link_wide.as_ptr()), true)
+            .map_err(|e| ShortcutError::Os(e.message()))?;
+    }
+    Ok(final_path)
+}
+
+/// Creates a Windows `.lnk` shortcut pointing to `target` at `link_path`.
+/// Always returns `ShortcutError::UnsupportedPlatform` on non-Windows targets.
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn create_shortcut(target: &Path, link_path: &Path) -> Result<PathBuf, ShortcutError> {
+    if target.as_os_str().is_empty() {
+        return Err(ShortcutError::InvalidPath("target path is empty".into()));
+    }
+    let _ = normalize_shortcut_path(link_path)?;
+    Err(ShortcutError::UnsupportedPlatform)
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_appends_lnk_preserving_dots() {
+        assert_eq!(
+            normalize_shortcut_path(Path::new("/tmp/MyApp")).unwrap(),
+            PathBuf::from("/tmp/MyApp.lnk")
+        );
+        assert_eq!(
+            normalize_shortcut_path(Path::new("/tmp/MyApp.v2")).unwrap(),
+            PathBuf::from("/tmp/MyApp.v2.lnk")
+        );
+        assert_eq!(
+            normalize_shortcut_path(Path::new("/tmp/MyApp.lnk")).unwrap(),
+            PathBuf::from("/tmp/MyApp.lnk")
+        );
+        assert_eq!(
+            normalize_shortcut_path(Path::new("/tmp/MyApp.LNK")).unwrap(),
+            PathBuf::from("/tmp/MyApp.LNK")
+        );
+    }
+
+    #[test]
+    fn normalize_rejects_empty_and_root_paths() {
+        assert!(matches!(
+            normalize_shortcut_path(Path::new("")),
+            Err(ShortcutError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_shortcut_path(Path::new("/")),
+            Err(ShortcutError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_shortcut_path(Path::new(".")),
+            Err(ShortcutError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_shortcut_path(Path::new("..")),
+            Err(ShortcutError::InvalidPath(_))
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn create_shortcut_errors_cleanly_on_non_windows() {
+        let err = create_shortcut(Path::new("/bin/sh"), Path::new("/tmp/sh")).unwrap_err();
+        assert_eq!(err, ShortcutError::UnsupportedPlatform);
+        assert_eq!(
+            err.to_string(),
+            "Windows shortcuts (.lnk) are only supported on Windows"
+        );
+    }
+}
+
 /// The share window of Windows for one file.
 pub fn share(files: &[PathBuf]) -> Result<(), String> {
     match files {

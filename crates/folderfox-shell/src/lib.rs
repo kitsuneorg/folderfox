@@ -8,6 +8,7 @@ pub mod prevhandler;
 pub mod shellmenu;
 pub mod sysaccent;
 pub mod wallpaper;
+pub mod win11_menu;
 
 #[cfg(windows)]
 pub(crate) use folderfox_core::{debug_log, i18n};

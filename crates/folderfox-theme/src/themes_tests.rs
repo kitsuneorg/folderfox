@@ -99,6 +99,8 @@ fn export_preserves_unrelated_files_and_updates_only_the_matching_theme() {
             accent: Some(accent),
             states: None,
             design: None,
+            ui_font: None,
+            mono_font: None,
         }).unwrap()
     };
     let dark = save("a/b", true, 1);
@@ -124,6 +126,8 @@ fn exported_theme_parses_back() {
         accent: Some(0x112233),
         states: None,
         design: None,
+        ui_font: None,
+        mono_font: None,
     };
     let t = parse_theme(&theme_json(&theme)).unwrap();
     assert_eq!((t.colors, t.accent, t.name.as_str()), (colors, Some(0x112233), "My"));
@@ -307,6 +311,8 @@ fn light_v1_derives_hover_and_retains_explicit_states_on_export() {
         accent: t.accent,
         states: t.states,
         design: None,
+        ui_font: None,
+        mono_font: None,
     };
     let saved = theme_json(&theme);
     let again = parse_theme(&saved).unwrap();

@@ -619,7 +619,7 @@ pub struct FilePane {
     reveal: bool,
     loading: bool,
     /// Everything query whose results are shown instead of the folder.
-    search: Option<String>,
+    pub(crate) search: Option<String>,
     /// Search looks inside file contents (`text:` prefix or the toggle).
     search_content: bool,
     /// Matched line number and snippet by result path, for content search.
@@ -708,6 +708,8 @@ pub struct FilePane {
     prop_cache: HashMap<PathBuf, Vec<folderfox_core::propcols::PropValue>>,
     prop_pending: HashSet<PathBuf>,
     prop_cache_key: (Vec<String>, crate::plugins::Prefs, u64),
+    /// Active sort on a dynamic property column: `(canonical_name, desc)`.
+    prop_sort: Option<(String, bool)>,
     _name_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
@@ -756,6 +758,12 @@ impl FilePane {
                 this.filter.update(cx, |f, cx| f.set_placeholder(tr("Фильтр этой папки  Ctrl+F"), window, cx));
                 this.sync_hidden(cx);
                 this.sync_sizes(cx);
+                let folder_sort = crate::settings::General::get(cx).folder_sort;
+                if this.listing.folder_sort != folder_sort {
+                    this.listing.folder_sort = folder_sort;
+                    let keep = this.cursor_entry().map(|e| e.key());
+                    this.after_rebuild(keep, None, false, false, false, cx);
+                }
             }),
             // Density changes rescale rows and repaint the pane.
             cx.observe_global_in::<crate::design::resolve::ResolvedDesign>(window, |this, _window, cx| {
@@ -814,6 +822,9 @@ impl FilePane {
                 sort_col: COL_NAME,
                 sort_desc: false,
                 sort_secondary: None,
+                folder_sort: crate::settings::General::get(cx).folder_sort,
+                dir_count: 0,
+                file_count: 0,
                 sorted: None,
             },
             selected: HashSet::new(),
@@ -931,6 +942,7 @@ impl FilePane {
             prop_cache: HashMap::new(),
             prop_pending: HashSet::new(),
             prop_cache_key: (Vec::new(), crate::plugins::Prefs::default(), 0),
+            prop_sort: None,
             rebuild_rev: 0,
             rows_rev: 0,
             timeline: Default::default(),
@@ -1013,6 +1025,9 @@ impl FilePane {
         let keep = self.cursor_entry().map(|e| e.key());
         let prev_group = self.listing.group;
         f(&mut self.listing.spec, &mut self.listing.group);
+        if self.listing.group != Group::None {
+            self.prop_sort = None;
+        }
         if self.listing.group != prev_group && !self.loc.is_home() {
             self.queue_layout_save(cx);
         }
@@ -1130,14 +1145,18 @@ impl FilePane {
         self.git.get(&e.name) == Some(&'!')
     }
 
-    /// A small coloured git status letter after the name.
+    /// A small coloured git status letter after the name (or subtle `✓` for clean tracked files).
     fn git_badge(&self, e: &Entry, cx: &App) -> Option<AnyElement> {
-        let c = *self.git.get(&e.name).filter(|c| **c != '!')?;
+        let in_repo = self.git_branch.is_some() && self.search.is_none();
+        let status = self.git.get(&e.name).copied();
+        let badge = git_badge_symbol(in_repo, e.is_dir, is_parent_entry(e), status)?;
         let theme = cx.theme();
-        let color = match c {
+        let color = match badge {
+            '✓' => theme.success.opacity(0.65),
             'M' => theme.warning,
-            'A' | '?' => theme.success,
-            'D' | 'U' => theme.danger,
+            'A' | 'U' if status == Some('U') => theme.danger,
+            'A' | 'U' => theme.success,
+            'D' => theme.danger,
             _ => theme.info,
         };
         Some(
@@ -1147,7 +1166,7 @@ impl FilePane {
                 .text_size(crate::ui::s(LIST_SMALL))
                 .text_color(color)
                 .flex_shrink_0()
-                .child(if c == '?' { "U".into() } else { c.to_string() })
+                .child(badge.to_string())
                 .into_any_element(),
         )
     }
@@ -1233,6 +1252,9 @@ impl FilePane {
         let label = if self.search.is_some() { tr("Найдено") } else { tr("Элементов") };
         let shown = l.rows.len().saturating_sub(usize::from(l.has_parent_row()));
         let mut s = format!("{label}: {shown}");
+        if l.dir_count > 0 && l.file_count > 0 {
+            s.push_str(&format!(" ({})", trf("{} папок, {} файлов", &[&l.dir_count, &l.file_count])));
+        }
         if shown != l.entries.len() {
             s.push_str(&trf(" из {}", &[&l.entries.len()]));
         }
@@ -1361,6 +1383,39 @@ impl FilePane {
 
 include!("pane_watch.rs");
 include!("pane_dialogs.rs");
+
+/// Computes the badge character for a pane entry given its Git status.
+/// Returns `Some('✓')` for clean tracked files inside a repository, and `None`
+/// for ignored entries, directories without status, parent rows, or non-repos.
+fn git_badge_symbol(in_repo: bool, is_dir: bool, is_parent: bool, status: Option<char>) -> Option<char> {
+    if is_parent {
+        return None;
+    }
+    match status {
+        Some('!') => None,
+        Some('?') => Some('U'),
+        Some(c) => Some(c),
+        None if in_repo && !is_dir => Some('✓'),
+        None => None,
+    }
+}
+
+#[cfg(test)]
+mod git_badge_tests {
+    use super::git_badge_symbol;
+
+    #[test]
+    fn maps_git_status_and_clean_files() {
+        assert_eq!(git_badge_symbol(true, false, false, None), Some('✓'));
+        assert_eq!(git_badge_symbol(false, false, false, None), None);
+        assert_eq!(git_badge_symbol(true, true, false, None), None);
+        assert_eq!(git_badge_symbol(true, false, true, None), None);
+        assert_eq!(git_badge_symbol(true, false, false, Some('!')), None);
+        assert_eq!(git_badge_symbol(true, false, false, Some('?')), Some('U'));
+        assert_eq!(git_badge_symbol(true, false, false, Some('M')), Some('M'));
+        assert_eq!(git_badge_symbol(true, true, false, Some('M')), Some('M'));
+    }
+}
 
 #[cfg(test)]
 #[path = "pane_tests.rs"]

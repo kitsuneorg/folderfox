@@ -183,20 +183,54 @@ fn load_jump_peek(path: PathBuf, is_file: bool) -> JumpPeek {
     peek
 }
 
+/// Enabled, usable plugin advertising `Capability::Search`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SearchProvider {
+    id: String,
+    name: String,
+}
+
+fn discover_search_providers(cx: &App) -> Vec<SearchProvider> {
+    let g = crate::settings::General::get(cx);
+    crate::plugins::list()
+        .iter()
+        .filter(|p| {
+            p.usable_for(&g.plugins)
+                && g.plugins.active(&p.manifest.id)
+                && p.manifest
+                    .capabilities
+                    .contains(&folderfox_plugin::Capability::Search)
+        })
+        .map(|p| {
+            let localized = p.manifest.name.get(&g.language).trim();
+            let name = if localized.is_empty() {
+                p.manifest.id.clone()
+            } else {
+                localized.to_string()
+            };
+            SearchProvider {
+                id: p.manifest.id.clone(),
+                name,
+            }
+        })
+        .collect()
+}
+
 /// Ctrl+P: universal fuzzy jump to known folders AND indexed files, plus optional
-/// semantic search when a `Capability::Search` plugin is active. Ctrl+Enter opens in split.
+/// search plugins advertising `Capability::Search`. Ctrl+Enter opens in split.
 pub(in crate::workspace) struct QuickJump {
     pub(in crate::workspace) input: Entity<InputState>,
     items: Vec<PathBuf>,
     root: PathBuf,
     file_results: Vec<PathBuf>,
     file_error: Option<String>,
-    has_semantic: bool,
-    semantic_mode: bool,
+    search_providers: Vec<SearchProvider>,
+    active_provider: Option<usize>,
     semantic_loading: bool,
     semantic_searched: bool,
     semantic_error: String,
     semantic_results: Vec<folderfox_plugin::SearchHit>,
+    search_gen: u64,
     _search_task: Option<Task<()>>,
     peek: Option<JumpPeek>,
     peek_hold_space: bool,
@@ -212,7 +246,7 @@ pub(in crate::workspace) struct QuickJump {
 impl QuickJump {
     pub(in crate::workspace) fn new(items: Vec<PathBuf>, root: PathBuf, workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Папка или файл: часть пути или имени")));
-        let has_semantic = crate::plugins::search_plugin_id().is_some();
+        let search_providers = discover_search_providers(cx);
         let subs = vec![cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => {
                 this.selected = 0;
@@ -236,12 +270,13 @@ impl QuickJump {
             root,
             file_results: Vec::new(),
             file_error: None,
-            has_semantic,
-            semantic_mode: false,
+            search_providers,
+            active_provider: None,
             semantic_loading: false,
             semantic_searched: false,
             semantic_error: String::new(),
             semantic_results: Vec::new(),
+            search_gen: 0,
             _search_task: None,
             peek: None,
             peek_hold_space: false,
@@ -255,11 +290,16 @@ impl QuickJump {
         }
     }
 
-    fn set_semantic_mode(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_semantic || self.semantic_mode == on {
+    fn current_provider(&self) -> Option<&SearchProvider> {
+        self.active_provider.and_then(|idx| self.search_providers.get(idx))
+    }
+
+    fn set_provider(&mut self, provider: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let next = provider.filter(|idx| *idx < self.search_providers.len());
+        if self.active_provider == next {
             return;
         }
-        self.semantic_mode = on;
+        self.active_provider = next;
         self.selected = 0;
         self.keyboard_nav = false;
         self.peek = None;
@@ -267,17 +307,34 @@ impl QuickJump {
         self.scroll.scroll_to_item(0);
         self.semantic_error.clear();
         self.semantic_searched = false;
-        let placeholder = if on {
-            tr("Поиск по смыслу: опишите содержимое файла")
-        } else {
-            tr("Папка или файл: часть пути или имени")
+        self.semantic_results.clear();
+        let placeholder = match self.current_provider() {
+            None => tr("Папка или файл: часть пути или имени").to_string(),
+            Some(p) if self.search_providers.len() == 1 || p.id == "semantic" => {
+                tr("Поиск по смыслу: опишите содержимое файла").to_string()
+            }
+            Some(p) => trf("Поиск: {}", &[&p.name]),
         };
         self.input.update(cx, |inp, cx| inp.set_placeholder(placeholder, window, cx));
         self.schedule_search(cx);
         cx.notify();
     }
 
+    fn cycle_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_providers.is_empty() {
+            return;
+        }
+        let next = match self.active_provider {
+            None => Some(0),
+            Some(idx) if idx + 1 < self.search_providers.len() => Some(idx + 1),
+            Some(_) => None,
+        };
+        self.set_provider(next, window, cx);
+    }
+
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        let generation = self.search_gen;
         self.file_results.clear();
         self.file_error = None;
         let query = self.input.read(cx).value().trim().to_string();
@@ -290,7 +347,7 @@ impl QuickJump {
             self.semantic_error.clear();
             return;
         }
-        if self.semantic_mode {
+        if let Some(provider) = self.current_provider().cloned() {
             self.semantic_loading = true;
             self.semantic_searched = false;
             self.semantic_error.clear();
@@ -298,11 +355,20 @@ impl QuickJump {
                 cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
                 let (tx, rx) = futures::channel::oneshot::channel();
                 std::thread::spawn(move || {
-                    let res = crate::plugins::search(&query, None, 25, std::time::Duration::from_secs(20));
+                    let res = crate::plugins::search_with(
+                        &provider.id,
+                        &query,
+                        None,
+                        25,
+                        std::time::Duration::from_secs(20),
+                    );
                     let _ = tx.send(res);
                 });
                 if let Ok(res) = rx.await {
                     let _ = this.update(cx, |this, cx| {
+                        if this.search_gen != generation {
+                            return;
+                        }
                         this.semantic_loading = false;
                         this.semantic_searched = true;
                         match res {
@@ -331,6 +397,9 @@ impl QuickJump {
             match result {
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
+                        if this.search_gen != generation {
+                            return;
+                        }
                         this.file_error = Some(e);
                         cx.notify();
                     });
@@ -343,6 +412,9 @@ impl QuickJump {
                     .filter_map(|e| e.full().cloned())
                     .collect();
                 let _ = this.update(cx, |this, cx| {
+                    if this.search_gen != generation {
+                        return;
+                    }
                     this.file_results = files;
                     cx.notify();
                 });
@@ -383,7 +455,7 @@ impl QuickJump {
     }
 
     fn rows(&self, cx: &App) -> (Vec<JumpRow>, usize) {
-        if self.semantic_mode {
+        if self.active_provider.is_some() {
             let out = self
                 .semantic_results
                 .iter()
@@ -512,8 +584,8 @@ impl QuickJump {
     }
 
     fn accept(&mut self, in_split: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Avoid jumping to a stale semantic result while a new query is in flight.
-        if self.semantic_mode && self.semantic_loading {
+        // Avoid jumping to a stale provider result while a new query is in flight.
+        if self.active_provider.is_some() && self.semantic_loading {
             return;
         }
         let rows = self.display_rows(cx);
@@ -656,7 +728,7 @@ impl Render for QuickJump {
             crate::ui::s(380.)
         };
         let mut list_children: Vec<AnyElement> = Vec::with_capacity(rows.len() + 2);
-        if self.semantic_mode {
+        if self.active_provider.is_some() {
             if self.semantic_loading {
                 list_children.push(
                     div()
@@ -713,7 +785,7 @@ impl Render for QuickJump {
             Row { row: JumpRow, index: usize, indented: bool },
         }
         let mut entries: Vec<JumpEntry> = Vec::with_capacity(rows.len() + 4);
-        if self.semantic_mode {
+        if self.active_provider.is_some() {
             if self.group_by_folder {
                 let mut index = 0usize;
                 for group in group_jump_rows(&rows) {
@@ -822,7 +894,7 @@ impl Render for QuickJump {
                                     .child(group_count.to_string()),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.semantic_mode && this.semantic_loading {
+                                if this.active_provider.is_some() && this.semantic_loading {
                                     return;
                                 }
                                 window.close_dialog(cx);
@@ -916,15 +988,28 @@ impl Render for QuickJump {
                 }
             }
         }
-        let semantic_mode = self.semantic_mode;
-        let has_semantic = self.has_semantic;
+        let active_provider = self.active_provider;
+        let semantic_mode = active_provider.is_some();
+        let has_providers = !self.search_providers.is_empty();
+        let single_provider = self.search_providers.len() == 1;
+        let provider_buttons: Vec<(usize, String)> = self
+            .search_providers
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let label = if single_provider && p.id == "semantic" {
+                    tr("По смыслу").to_string()
+                } else {
+                    p.name.clone()
+                };
+                (idx, label)
+            })
+            .collect();
         v_flex()
             .gap_2()
             .key_context("QuickJump")
             .on_action(cx.listener(|this, _: &QuickJumpToggleMode, window, cx| {
-                if this.has_semantic {
-                    this.set_semantic_mode(!this.semantic_mode, window, cx);
-                }
+                this.cycle_provider(window, cx);
             }))
             .on_action(cx.listener(|this, _: &super::QuickJumpClosePeek, _window, cx| {
                 if this.peek.is_some() {
@@ -991,7 +1076,7 @@ impl Render for QuickJump {
                     this.close_peek(cx);
                 }
             }))
-            .when(has_semantic, |d| {
+            .when(has_providers, |d| {
                 d.child(
                     h_flex()
                         .gap_1()
@@ -1001,17 +1086,20 @@ impl Render for QuickJump {
                                 .when(!semantic_mode, |b| b.primary())
                                 .when(semantic_mode, |b| b.ghost())
                                 .label(tr("Файлы и папки"))
-                                .on_click(cx.listener(|this, _, window, cx| this.set_semantic_mode(false, window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| this.set_provider(None, window, cx))),
                         )
-                        .child(
-                            Button::new("jump-mode-sem")
+                        .children(provider_buttons.into_iter().map(|(idx, label)| {
+                            let is_active = active_provider == Some(idx);
+                            Button::new(("jump-mode-provider", idx))
                                 .xsmall()
-                                .when(semantic_mode, |b| b.primary())
-                                .when(!semantic_mode, |b| b.ghost())
+                                .when(is_active, |b| b.primary())
+                                .when(!is_active, |b| b.ghost())
                                 .icon(Lucide::Search)
-                                .label(tr("По смыслу"))
-                                .on_click(cx.listener(|this, _, window, cx| this.set_semantic_mode(true, window, cx))),
-                        )
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.set_provider(Some(idx), window, cx);
+                                }))
+                        }))
                         .child(div().flex_1())
                         .child(
                             Button::new("jump-open-sem-full")
@@ -1057,7 +1145,7 @@ impl Render for QuickJump {
                     .children(list_children),
             )
             .when_some(peek_view, |d, peek| d.child(peek))
-            .child(div().text_xs().text_color(muted).child(if has_semantic {
+            .child(div().text_xs().text_color(muted).child(if has_providers {
                 tr("↑↓ — выбор · Tab — по смыслу · Enter — перейти · Ctrl+Enter — в сплит")
             } else {
                 tr("↑↓ — выбор · Enter — перейти · Ctrl+Enter — в сплит")

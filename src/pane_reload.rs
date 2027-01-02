@@ -568,6 +568,12 @@ impl FilePane {
     /// Restores selection and cursor on freshly rebuilt rows.
     pub(super) fn finish_rebuild(&mut self, goal: RebuildGoal, cx: &mut Context<Self>) {
         let RebuildGoal { cursor_name, fallback_row, select_first, reveal, fresh, moved, .. } = goal;
+        if self.listing.group == Group::None
+            && let Some((canon, desc)) = self.prop_sort.clone()
+        {
+            let prop_cols = crate::prop_chooser::active_columns(cx);
+            self.listing.apply_prop_sort(&canon, desc, &prop_cols, &self.prop_cache, &self.path);
+        }
         self.rows_rev = self.rows_rev.wrapping_add(1);
         // Selection keys are names, or full paths for search results: the
         // index of the rows has them all already.

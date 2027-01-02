@@ -16,7 +16,7 @@ use super::*;
 use std::sync::Arc;
 
 const SEG_MAGIC: &[u8; 8] = b"FNRIDX02";
-const SEG_VERSION: u32 = 2;
+const SEG_VERSION: u32 = 3;
 /// "No entry": the parent of a root, the first child of an empty folder, the
 /// name offset of a name that is lowercase already.
 pub(super) const NONE: u32 = u32::MAX;
@@ -49,15 +49,15 @@ pub(crate) fn meta_of(m: &std::fs::Metadata) -> (u64, u32) {
     (if m.is_dir() || m.is_symlink() { 0 } else { m.len() }, secs)
 }
 
-/// Appends what a search compares: the lowercased name, for a root the last
+/// Appends what a search compares: the folded name, for a root the last
 /// part of its path (as `path_matches_query` does).
 fn fold_into(out: &mut Vec<u8>, name: &str, root: bool) {
     if !root && name.is_ascii() {
         out.extend(name.bytes().map(|b| b.to_ascii_lowercase()));
         return;
     }
-    let lower = name.to_lowercase();
-    let part = if root { last_part(&lower) } else { &lower };
+    let folded = crate::fold::fold_for_search(name);
+    let part = if root { last_part(&folded) } else { &folded };
     out.extend_from_slice(part.as_bytes());
 }
 
@@ -456,13 +456,20 @@ impl Segment {
     }
 
     pub(super) fn child(&self, dir: u32, name: &str) -> Option<u32> {
-        let fold = name.to_lowercase();
+        let fold = crate::fold::fold_for_search(name);
         let list = self.children(dir);
         let first = partition(list.start, list.end, |c| self.folded(c) < fold.as_str());
         (first..list.end)
             .take_while(|&c| self.folded(c) == fold)
-            // Windows: `name` is a lowercased key already.
-            .find(|&c| cfg!(windows) || self.name(c) == name)
+            // Windows: `name` is a lowercased key already; compare exact lowercase
+            // so siblings differing only by diacritics remain distinct.
+            .find(|&c| {
+                if cfg!(windows) {
+                    self.name(c).to_lowercase() == name
+                } else {
+                    self.name(c) == name
+                }
+            })
     }
 
     /// The entries as a new tree without what is at or under `dirs`, and where

@@ -3199,3 +3199,46 @@ MFT не содержит размеров и дат: после «Быстро 
 После выхода из FolderFox и при входе в систему работает небольшой фоновый процесс без окна с низким приоритетом: изменения попадают в поиск и без открытой программы. Пока FolderFox запущен, этот процесс не работает.	After you quit FolderFox and at sign-in, a small background process without a window runs at low priority, so changes reach the search without the program being open. It does not run while FolderFox is running.
 Фоновое обновление индекса здесь не поддерживается	Updating the index in the background is not supported here
 Путь к программе не в UTF-8	The program path is not UTF-8
+Всегда сверху	Always first
+Только по имени	Only by name
+Вперемешку	Mixed
+Расположение папок при сортировке	Folder sort placement
+Всегда сверху (как в Проводнике), только при сортировке по имени или вперемешку с файлами.	Always above files (Explorer behavior), only when sorting by name, or mixed with files.
+Флажки выделения в таблице	Selection checkboxes in Details view
+Показывает флажки у строк в режиме «Таблица» и общий флажок «Выделить всё» в заголовке колонки «Имя».	Shows checkboxes next to rows in Details view and a Select All checkbox in the Name header.
+{} папок, {} файлов	{} folders, {} files
+gio open завершился с кодом {}	gio open exited with code {}
+Выбрать все	Select all
+Не закрывать	Keep open
+Убрать ({})	Remove ({})
+Подменю (необязательно)	Submenu (optional)
+Название тега не может быть пустым	Tag name cannot be empty
+Цвет должен быть в формате HEX (6 символов)	Color must be a 6-character HEX code
+Тег не найден	Tag not found
+Управлять тегами…	Manage tags…
+Управление тегами	Manage tags
+Название тега	Tag name
+Нет тегов	No tags
+Снять со всех файлов	Remove from all files
+Удалить тег	Delete tag
+Новый тег	New tag
+Поле «{}» должно быть строкой	Field “{}” must be a string
+Поле «{}» должно содержать 1–128 символов без управляющих символов	Field “{}” must be 1–128 characters without control characters
+Провайдер поиска пока недоступен для прямого запроса	This search provider is not yet available for direct queries
+Разрядность	Bit width
+Порядок байт	Byte order
+не указан	unspecified
+Объектный файл	Object file
+Исполняемый файл	Executable
+Разделяемая библиотека	Shared library
+Дамп памяти (core)	Core dump
+Динамический загрузчик	Dynamic linker
+Пакет (bundle)	Bundle
+Расширение ядра (kext)	Kernel extension (kext)
+Универсальный бинарный файл	Universal binary
+Язык	Language
+Не удалось открыть EPUB-архив	Could not open EPUB archive
+В EPUB отсутствует META-INF/container.xml	EPUB is missing META-INF/container.xml
+Не удалось найти файл содержания OPF в EPUB	Could not locate OPF package file in EPUB
+Не удалось прочитать файл содержания OPF в EPUB	Could not read OPF package file in EPUB
+Плагин не поддерживает поиск	Plugin does not support search

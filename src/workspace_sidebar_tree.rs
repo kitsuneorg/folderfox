@@ -348,26 +348,50 @@ impl Workspace {
             return None;
         }
         let theme = cx.theme();
-        let (accent, muted) = (theme.accent, theme.muted_foreground);
-        let current_filter = self.pane().read(cx).filter.read(cx).value().trim().to_lowercase();
-        let mut section = v_flex().flex_shrink_0().gap_0p5().child(
-            div()
-                .px_2()
-                .pt_5()
-                .pb_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if compact { transparent_black() } else { muted })
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .when(crate::ui::fluent(), |d| {
-                    let fg = cx.theme().foreground;
-                    d.px(crate::ui::s(16.)).pt_4().pb_2().text_sm().when(!compact, |d| d.text_color(fg))
-                })
-                .child(tr("Теги")),
-        );
+        let (accent, muted, fg) = (theme.accent, theme.muted_foreground, theme.foreground);
+        let (current_filter, current_search) = {
+            let p = self.pane().read(cx);
+            (
+                p.filter.read(cx).value().trim().to_lowercase(),
+                p.search.as_deref().unwrap_or("").trim().to_lowercase(),
+            )
+        };
+        let mut header = h_flex()
+            .px_2()
+            .pt_5()
+            .pb_1()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .when(crate::ui::fluent(), |d| d.px(crate::ui::s(16.)).pt_4().pb_2())
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if compact { transparent_black() } else { muted })
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .when(crate::ui::fluent(), |d| {
+                        d.text_sm().when(!compact, |d| d.text_color(fg))
+                    })
+                    .child(tr("Теги")),
+            );
+        if !compact {
+            header = header.child(
+                Button::new("sidebar-tags-manage")
+                    .xsmall()
+                    .ghost()
+                    .tooltip(tr("Управление тегами"))
+                    .icon(Lucide::Settings2)
+                    .on_click(|_, window, cx| crate::tags::open_manager(window, cx)),
+            );
+        }
+        let mut section = v_flex().flex_shrink_0().gap_0p5().child(header);
         for (i, def) in defs.into_iter().enumerate() {
-            let active = current_filter == format!("tag:{}", def.id.to_lowercase());
+            let id_low = def.id.to_lowercase();
+            let active = current_search == format!("alltag:{id_low}")
+                || current_search == format!("tag*:{id_low}")
+                || current_filter == format!("tag:{id_low}");
             let tag_id = def.id.clone();
             let rgb_val = u32::from_str_radix(&def.color, 16).unwrap_or(0x3b82f6);
             let count = counts.get(&def.id).copied().unwrap_or(0);
@@ -392,7 +416,7 @@ impl Workspace {
                     .map(|d| crate::design::fluent_ui::nav_selected(d, active, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let pane = this.pane().clone();
-                        pane.update(cx, |p, cx| p.toggle_tag_filter(&tag_id, window, cx));
+                        pane.update(cx, |p, cx| p.search_tag_global(&tag_id, window, cx));
                         cx.notify();
                     }))
                     .child(

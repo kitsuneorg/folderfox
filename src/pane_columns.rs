@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Drag payload for reordering dynamic Windows/plugin property columns.
+struct DraggedPropColumn(String);
+
 impl FilePane {
     pub fn sort_state(&self) -> (usize, bool) {
         self.sort_before_feed.unwrap_or((self.listing.sort_col, self.listing.sort_desc))
@@ -14,7 +17,8 @@ impl FilePane {
             }
             return;
         }
-        if col <= COL_CLOUD_STATUS && (self.listing.sort_col != col || self.listing.sort_desc != desc) {
+        if col <= COL_CLOUD_STATUS && (self.listing.sort_col != col || self.listing.sort_desc != desc || self.prop_sort.is_some()) {
+            self.prop_sort = None;
             self.listing.sort_col = col;
             self.listing.sort_desc = desc;
             if self.listing.sort_secondary.is_some_and(|(c, _)| c == col) {
@@ -32,6 +36,7 @@ impl FilePane {
     }
 
     pub fn sort_as(&mut self, col: usize, desc: bool, cx: &mut Context<Self>) {
+        self.prop_sort = None;
         (self.listing.sort_col, self.listing.sort_desc) = (col, desc);
         if self.listing.sort_secondary.is_some_and(|(c, _)| c == col) {
             self.listing.sort_secondary = None;
@@ -48,6 +53,7 @@ impl FilePane {
     }
 
     fn sort_by_with_shift(&mut self, col: usize, shift: bool, cx: &mut Context<Self>) {
+        self.prop_sort = None;
         apply_header_sort(
             &mut self.listing.sort_col,
             &mut self.listing.sort_desc,
@@ -59,6 +65,22 @@ impl FilePane {
         let keep = self.cursor_entry().map(|e| e.key());
         self.after_rebuild(keep, None, false, true, false, cx);
         self.resort_search(cx);
+    }
+
+    fn sort_by_prop(&mut self, canon: String, cx: &mut Context<Self>) {
+        if self.listing.group != Group::None {
+            return;
+        }
+        let desc = match &self.prop_sort {
+            Some((cur, cur_desc)) if cur == &canon => !*cur_desc,
+            _ => false,
+        };
+        self.prop_sort = Some((canon.clone(), desc));
+        self.freeze_order = false;
+        let prop_cols = crate::prop_chooser::active_columns(cx);
+        self.listing.apply_prop_sort(&canon, desc, &prop_cols, &self.prop_cache, &self.path);
+        self.rows_rev = self.rows_rev.wrapping_add(1);
+        cx.notify();
     }
 
     /// FolderFox Canvas-First folder header: 20px folder title, subtle item count,
@@ -228,6 +250,10 @@ impl FilePane {
         );
         let (sort_col, desc) = (self.listing.sort_col, self.listing.sort_desc);
         let sort_secondary = self.listing.sort_secondary;
+        let prop_sort = self.prop_sort.clone();
+        let show_checkboxes = crate::settings::General::get(cx).selection_checkboxes;
+        let selectable_count = self.listing.rows.len().saturating_sub(usize::from(self.listing.has_parent_row()));
+        let all_selected = selectable_count > 0 && self.sel_stats.0 >= selectable_count;
         let shown = self.shown_cols(cx);
         let cols = self.columns(cx);
         let name_w = self.name_col_w(&cols, shown, cx);
@@ -302,13 +328,37 @@ impl FilePane {
                     .cursor_pointer()
                     .when(has_props || Some(c) != last_own, |d| d.border_r_1().border_color(border))
                     .when(c == COL_SIZE, |d| d.justify_end())
+                    .when(c == COL_NAME && show_checkboxes, |d| {
+                        d.child(
+                            div()
+                                .id("th-select-all-wrap")
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if all_selected {
+                                        this.selected.clear();
+                                        this.refresh_sel_stats();
+                                        cx.notify();
+                                    } else {
+                                        this.on_select_all(&SelectAll, window, cx);
+                                    }
+                                }))
+                                .child(
+                                    gpui_kit::component::checkbox::Checkbox::new("th-select-all")
+                                        .checked(all_selected)
+                                        .accessibility_label(if all_selected { tr("Снять выделение") } else { tr("Выделить всё") }),
+                                ),
+                        )
+                    })
                     .child(match c {
                         COL_TYPE if self.search.is_some() => tr("Папка"),
                         COL_TYPE if self.in_trash() => tr("Откуда"),
                         COL_MODIFIED if self.in_trash() => tr("Удалён"),
                         _ => tr(COLUMNS[c]),
                     })
-                    .when(c == sort_col, |d| {
+                    .when(c == sort_col && prop_sort.is_none(), |d| {
                         d.child(
                             Icon::new(if desc { IconName::ChevronDown } else { IconName::ChevronUp })
                                 .size_3(),
@@ -396,14 +446,57 @@ impl FilePane {
                     )
             }))
             .children(prop_cols.into_iter().enumerate().map(|(pi, col)| {
+                let canon_click = col.canonical.clone();
+                let canon_drag = col.canonical.clone();
+                let canon_drop = col.canonical.clone();
+                let label_text = crate::i18n::label(&col.label).to_string();
+                let drag_label = label_text.clone();
+                let active_dir = prop_sort
+                    .as_ref()
+                    .filter(|(c, _)| c == &col.canonical)
+                    .map(|(_, d)| *d);
                 h_flex()
                     .id(("th-prop", pi))
                     .w(crate::ui::s(col.width))
                     .h_full()
                     .flex_shrink_0()
                     .px_2()
-                    .truncate()
-                    .child(crate::i18n::label(&col.label).to_string())
+                    .gap_1()
+                    .items_center()
+                    .cursor_pointer()
+                    .border_r_1()
+                    .border_color(border)
+                    .overflow_hidden()
+                    .child(div().min_w_0().truncate().child(label_text))
+                    .when_some(active_dir, |d, is_desc| {
+                        d.child(
+                            Icon::new(if is_desc { IconName::ChevronDown } else { IconName::ChevronUp })
+                                .size_3()
+                                .flex_shrink_0(),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sort_by_prop(canon_click.clone(), cx);
+                    }))
+                    .on_drag(DraggedPropColumn(canon_drag), move |_, _, _, cx| {
+                        let preview = DragPreview::new(
+                            SharedString::from(drag_label.clone()),
+                            false,
+                            DragVisual::Icon(Lucide::Columns3),
+                            cx,
+                        );
+                        cx.new(move |_| preview)
+                    })
+                    .drag_over::<DraggedPropColumn>(move |s, _, _, _| s.bg(drop_bg))
+                    .on_drop(cx.listener(move |_, drag: &DraggedPropColumn, _, cx| {
+                        let g = cx.default_global::<crate::prop_chooser::PropColsGlobal>();
+                        if folderfox_core::propcols::move_column(&mut g.columns, &drag.0, &canon_drop) {
+                            if let Some(path) = crate::util::config_dir().map(|d| d.join("propcols.json")) {
+                                let _ = crate::util::write_json_atomic(&path, g, false);
+                            }
+                            cx.refresh_windows();
+                        }
+                    }))
             }))
             )
             .child(

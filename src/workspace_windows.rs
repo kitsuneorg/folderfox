@@ -127,7 +127,7 @@ fn window_options(cx: &App) -> WindowOptions {
     });
     WindowOptions {
         window_bounds: Some(window_bounds),
-        window_min_size: Some(size(px(640.), px(420.))),
+        window_min_size: Some(size(px(500.), px(420.))),
         window_background: crate::glass::behind(cx),
         // Matches folderfox.desktop, so Linux docks show the icon.
         app_id: Some("folderfox".into()),

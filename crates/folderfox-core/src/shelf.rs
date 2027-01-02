@@ -117,6 +117,52 @@ impl Shelf {
         self.items.clear();
         self.index.clear();
     }
+
+    /// Returns items matching `selected` in shelf order, or all items when
+    /// `selected` is empty.
+    pub fn subset_or_all(&self, selected: &HashSet<PathBuf>) -> Vec<PathBuf> {
+        if selected.is_empty() {
+            return self.items.clone();
+        }
+        #[cfg(windows)]
+        let keys: HashSet<String> = selected.iter().map(|p| path_key(p)).collect();
+        self.items
+            .iter()
+            .filter(|p| {
+                #[cfg(windows)]
+                {
+                    keys.contains(&path_key(p))
+                }
+                #[cfg(not(windows))]
+                {
+                    selected.contains(p.as_path())
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Removes items matching `selected` (or all items when `selected` is empty)
+    /// and returns how many items were removed.
+    pub fn remove_subset_or_all(&mut self, selected: &HashSet<PathBuf>) -> usize {
+        if selected.is_empty() {
+            let count = self.items.len();
+            self.clear();
+            return count;
+        }
+        let targets = self.subset_or_all(selected);
+        if targets.is_empty() {
+            return 0;
+        }
+        let before = self.items.len();
+        self.remove_many(&targets);
+        before.saturating_sub(self.items.len())
+    }
+
+    /// Drops any paths from `selected` that are no longer on the shelf.
+    pub fn prune_selection(&self, selected: &mut HashSet<PathBuf>) {
+        selected.retain(|p| self.contains(p));
+    }
 }
 
 // Match same_path, including lossy conversion and ASCII-only folding on Windows.
@@ -232,5 +278,68 @@ mod tests {
             shelf.remove_many(&paths[..n]);
             assert_eq!(shelf, expected);
         }
+    }
+
+    #[test]
+    fn subset_or_all_returns_all_when_selection_empty() {
+        let mut s = Shelf::default();
+        s.add_many(["/a", "/b", "/c"].map(PathBuf::from));
+        let empty = HashSet::new();
+        assert_eq!(s.subset_or_all(&empty), s.items());
+    }
+
+    #[test]
+    fn subset_or_all_filters_in_shelf_order_and_ignores_missing() {
+        let mut s = Shelf::default();
+        s.add_many(["/a", "/b", "/c", "/d"].map(PathBuf::from));
+        let selected: HashSet<PathBuf> = ["/d", "/b", "/missing"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            s.subset_or_all(&selected),
+            vec![PathBuf::from("/b"), PathBuf::from("/d")]
+        );
+    }
+
+    #[test]
+    fn remove_subset_or_all_removes_only_selected_or_clears_all() {
+        let mut s = Shelf::default();
+        s.add_many(["/a", "/b", "/c", "/d"].map(PathBuf::from));
+        let selected: HashSet<PathBuf> = ["/b", "/d", "/missing"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(s.remove_subset_or_all(&selected), 2);
+        assert_eq!(s.items(), &[PathBuf::from("/a"), PathBuf::from("/c")]);
+        assert!(!s.contains(Path::new("/b")));
+        assert!(s.contains(Path::new("/a")));
+
+        let empty = HashSet::new();
+        assert_eq!(s.remove_subset_or_all(&empty), 2);
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn remove_subset_or_all_with_only_missing_keeps_shelf_intact() {
+        let mut s = Shelf::default();
+        s.add_many(["/a", "/b"].map(PathBuf::from));
+        let selected: HashSet<PathBuf> = [PathBuf::from("/missing")].into_iter().collect();
+        assert_eq!(s.remove_subset_or_all(&selected), 0);
+        assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn prune_selection_drops_missing_paths() {
+        let mut s = Shelf::default();
+        s.add_many(["/a", "/c"].map(PathBuf::from));
+        let mut selected: HashSet<PathBuf> = ["/a", "/b", "/c", "/z"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        s.prune_selection(&mut selected);
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains(Path::new("/a")));
+        assert!(selected.contains(Path::new("/c")));
     }
 }

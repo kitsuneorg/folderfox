@@ -18,7 +18,8 @@ impl Built {
 
     /// A drive read from its MFT: names, sizes and dates.
     pub(crate) fn add_mft(&mut self, root: &str, mft: &Mft, skip: &[PathBuf]) {
-        if !keeps(root, skip) {
+        let skip_build = config().skip_build_dirs;
+        if !keeps_with_opts(root, skip, skip_build, true) {
             return;
         }
         let top = if self.fast { self.tree.push(NONE, root, true, mft.root_meta()) } else { 0 };
@@ -26,7 +27,7 @@ impl Built {
             self.records.push(true, root);
         }
         mft.for_each(root, top, |parent, name, path, is_dir, meta: Meta| {
-            if !keeps(path, skip) {
+            if !keeps_with_opts(path, skip, skip_build, is_dir) {
                 return None;
             }
             PROGRESS.fetch_add(1, Ordering::Relaxed);
@@ -42,13 +43,14 @@ impl Built {
     /// A drive of which only names are known: `list` hands out every full
     /// path, the root apart.
     pub(crate) fn add_names(&mut self, root: &str, skip: &[PathBuf], list: impl FnOnce(&mut dyn FnMut(&str, bool))) {
+        let skip_build = config().skip_build_dirs;
         let mut own = Records::default();
         let records = if self.fast { &mut own } else { &mut self.records };
-        if keeps(root, skip) {
+        if keeps_with_opts(root, skip, skip_build, true) {
             records.push(true, root);
         }
         list(&mut |path, is_dir| {
-            if keeps(path, skip) {
+            if keeps_with_opts(path, skip, skip_build, is_dir) {
                 records.push(is_dir, path);
             }
         });

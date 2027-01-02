@@ -245,6 +245,38 @@ impl SettingsView {
                 cx,
             ))
             .child(self.switch(
+                "selection-checkboxes",
+                "Флажки выделения в таблице",
+                "Показывает флажки у строк в режиме «Таблица» и общий флажок «Выделить всё» в заголовке колонки «Имя».",
+                |g| &mut g.selection_checkboxes,
+                cx,
+            ))
+            .child({
+                let general = General::get(cx);
+                let current = general.folder_sort;
+                let mut btns = h_flex().gap_1().flex_wrap();
+                for (i, mode) in crate::settings::FolderSortMode::ALL.into_iter().enumerate() {
+                    let g = general.clone();
+                    btns = btns.child(
+                        Button::new(("folder-sort", i))
+                            .xsmall()
+                            .label(tr(mode.label()))
+                            .selected(current == mode)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                let mut next = g.clone();
+                                next.folder_sort = mode;
+                                set_general(next, cx);
+                            })),
+                    );
+                }
+                v_flex()
+                    .gap_1()
+                    .py_2()
+                    .child(div().text_sm().child(tr("Расположение папок при сортировке")))
+                    .child(div().text_xs().text_color(muted).child(tr("Всегда сверху (как в Проводнике), только при сортировке по имени или вперемешку с файлами.")))
+                    .child(btns)
+            })
+            .child(self.switch(
                 "show-hidden",
                 "Показывать скрытые файлы (Ctrl+H)",
                 if cfg!(windows) {

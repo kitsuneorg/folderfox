@@ -22,7 +22,7 @@ use crate::i18n::{tr, trf};
 
 /// One stored custom action. `command` is a command line with optional
 /// `{path}` / `{dir}` / `{name}` placeholders.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ActionEntry {
     pub id: String,
     pub label: String,
@@ -32,6 +32,9 @@ pub struct ActionEntry {
     pub scope: ActionScope,
     pub enabled: bool,
     pub confirm_before_run: bool,
+    /// Optional submenu name used to group actions in the context menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submenu: Option<String>,
 }
 
 /// Older dev builds stored `CustomAction` with `program` + typed `args`.
@@ -55,6 +58,8 @@ struct RawEntry {
     enabled: Option<bool>,
     #[serde(default)]
     confirm_before_run: Option<bool>,
+    #[serde(default)]
+    submenu: Option<String>,
 }
 
 fn quote_arg(s: &str) -> String {
@@ -105,6 +110,7 @@ impl<'de> serde::Deserialize<'de> for ActionEntry {
             scope: raw.scope.unwrap_or(ActionScope::Any),
             enabled: raw.enabled.unwrap_or(true),
             confirm_before_run: raw.confirm_before_run.unwrap_or(false),
+            submenu: raw.submenu.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         })
     }
 }
@@ -468,6 +474,7 @@ pub struct CustomActionsModal {
     label_in: Entity<InputState>,
     command_in: Entity<InputState>,
     extensions_in: Entity<InputState>,
+    submenu_in: Entity<InputState>,
     scope: ActionScope,
     confirm: bool,
     status: String,
@@ -494,6 +501,9 @@ impl CustomActionsModal {
             extensions_in: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(tr("Расширения (png, pdf, rs)"))
             }),
+            submenu_in: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr("Подменю (необязательно)"))
+            }),
             scope: ActionScope::Any,
             confirm: false,
             status: String::new(),
@@ -505,6 +515,7 @@ impl CustomActionsModal {
         self.label_in.update(cx, |i, cx| i.set_value("", window, cx));
         self.command_in.update(cx, |i, cx| i.set_value("", window, cx));
         self.extensions_in.update(cx, |i, cx| i.set_value("", window, cx));
+        self.submenu_in.update(cx, |i, cx| i.set_value("", window, cx));
         self.scope = ActionScope::Any;
         self.confirm = false;
         self.editing = None;
@@ -526,6 +537,9 @@ impl CustomActionsModal {
         self.label_in.update(cx, |i, cx| i.set_value(entry.label.clone(), window, cx));
         self.command_in.update(cx, |i, cx| i.set_value(entry.command.clone(), window, cx));
         self.extensions_in.update(cx, |i, cx| i.set_value(entry.extensions.clone(), window, cx));
+        self.submenu_in.update(cx, |i, cx| {
+            i.set_value(entry.submenu.clone().unwrap_or_default(), window, cx)
+        });
         self.scope = entry.scope;
         self.confirm = entry.confirm_before_run;
         self.editing = Some(idx);
@@ -537,6 +551,7 @@ impl CustomActionsModal {
         let label = self.label_in.read(cx).value().trim().to_string();
         let command = self.command_in.read(cx).value().trim().to_string();
         let extensions = self.extensions_in.read(cx).value().trim().to_string();
+        let submenu = Some(self.submenu_in.read(cx).value().trim().to_string()).filter(|s| !s.is_empty());
         if label.is_empty() || command.is_empty() {
             self.status = tr("Укажите название и команду").to_string();
             cx.notify();
@@ -556,6 +571,7 @@ impl CustomActionsModal {
             entry.extensions = extensions;
             entry.scope = self.scope;
             entry.confirm_before_run = self.confirm;
+            entry.submenu = submenu;
         } else {
             let id = self.fresh_id();
             self.store.actions.push(ActionEntry {
@@ -566,6 +582,7 @@ impl CustomActionsModal {
                 scope: self.scope,
                 enabled: true,
                 confirm_before_run: self.confirm,
+                submenu,
             });
         }
         save_store(&self.store);
@@ -694,6 +711,10 @@ impl Render for CustomActionsModal {
                     summary.push_str(" · ");
                     summary.push_str(act.extensions.trim());
                 }
+                if let Some(sub) = act.submenu.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    summary.push_str(" · ");
+                    summary.push_str(sub);
+                }
                 h_flex()
                     .id(("ca-row", i))
                     .gap_2()
@@ -807,7 +828,8 @@ impl Render for CustomActionsModal {
                     .gap_2()
                     .items_center()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.label_in).small()))
-                    .child(div().w(crate::ui::s(210.)).child(Input::new(&self.extensions_in).small())),
+                    .child(div().w(crate::ui::s(180.)).child(Input::new(&self.extensions_in).small()))
+                    .child(div().w(crate::ui::s(180.)).child(Input::new(&self.submenu_in).small())),
             )
             .child(Input::new(&self.command_in).small())
             .child(
@@ -941,6 +963,7 @@ mod tests {
             scope: ActionScope::FilesOnly,
             enabled: true,
             confirm_before_run: false,
+            submenu: None,
         };
         assert!(act.applies_to(Path::new("/tmp/photo.JPG"), false));
         assert!(act.applies_to(Path::new("/tmp/photo.PNG"), false));
@@ -1003,5 +1026,20 @@ mod tests {
         assert_eq!(action.scope, ActionScope::FilesOnly);
         assert!(action.enabled);
         assert!(!action.confirm_before_run);
+        assert_eq!(action.submenu, None);
+    }
+
+    #[test]
+    fn submenu_serde_trims_and_omits_empty() {
+        let store: ActionsStore = serde_json::from_str(
+            r#"{"actions":[{"id":"a","label":"One","command":"echo","submenu":"  Tools  "},{"id":"b","label":"Two","command":"echo","submenu":"   "}]}"#,
+        )
+        .unwrap();
+        assert_eq!(store.actions[0].submenu.as_deref(), Some("Tools"));
+        assert_eq!(store.actions[1].submenu, None);
+
+        let serialized = serde_json::to_value(&store).unwrap();
+        assert_eq!(serialized["actions"][0]["submenu"], "Tools");
+        assert!(serialized["actions"][1].get("submenu").is_none());
     }
 }

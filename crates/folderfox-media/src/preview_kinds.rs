@@ -137,6 +137,8 @@ impl Kind {
             Kind::Torrent
         } else if has(viewers::office::EXTS) || has(HANDLER_EXTS) {
             Kind::Office
+        } else if has(viewers::epub::EXTS) {
+            Kind::Text
         } else if has(viewers::audio::EXTS) {
             Kind::Audio
         } else if has(VIDEO_EXTS) {

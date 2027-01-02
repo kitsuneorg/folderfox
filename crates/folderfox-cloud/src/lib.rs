@@ -12,6 +12,7 @@ pub mod cloudreve;
 pub mod ftp;
 pub mod immich;
 pub mod known_hosts;
+pub mod rclone;
 pub mod s3;
 pub mod sftp;
 pub mod webdav;

@@ -63,6 +63,29 @@ impl PropValue {
     }
 }
 
+/// Compares two optional cached property values; missing entries sort last.
+pub fn cmp_optional_typed(a: Option<&PropValue>, b: Option<&PropValue>, asc: bool) -> Ordering {
+    let empty = PropValue::Empty;
+    a.unwrap_or(&empty).cmp_typed(b.unwrap_or(&empty), asc)
+}
+
+/// Moves the column matching `from_canon` to the position of `to_canon`.
+/// Returns `true` if the column order changed.
+pub fn move_column(cols: &mut Vec<PropColumn>, from_canon: &str, to_canon: &str) -> bool {
+    if from_canon == to_canon {
+        return false;
+    }
+    let Some(from_ix) = cols.iter().position(|c| c.canonical == from_canon) else {
+        return false;
+    };
+    let Some(to_ix) = cols.iter().position(|c| c.canonical == to_canon) else {
+        return false;
+    };
+    let item = cols.remove(from_ix);
+    cols.insert(to_ix, item);
+    true
+}
+
 /// Plans which row indices to fetch first: visible rows, then up to `margin`
 /// rows ahead, then up to `margin` rows behind, capped at `max_batch`.
 pub fn plan_visible_requests(
@@ -164,5 +187,35 @@ mod tests {
         assert_eq!(a.cmp_typed(&b, false), Ordering::Greater);
         assert_eq!(PropValue::Empty.cmp_typed(&a, true), Ordering::Greater);
         assert_eq!(PropValue::Empty.cmp_typed(&a, false), Ordering::Greater);
+    }
+
+    #[test]
+    fn move_column_reorders_and_ignores_noop() {
+        let col = |name: &str| PropColumn {
+            canonical: name.into(),
+            label: name.into(),
+            width: 120.0,
+            right_align: false,
+        };
+        let mut cols = vec![col("a"), col("b"), col("c")];
+        assert!(move_column(&mut cols, "a", "c"));
+        let order: Vec<&str> = cols.iter().map(|c| c.canonical.as_str()).collect();
+        assert_eq!(order, vec!["b", "c", "a"]);
+
+        assert!(move_column(&mut cols, "a", "b"));
+        let order: Vec<&str> = cols.iter().map(|c| c.canonical.as_str()).collect();
+        assert_eq!(order, vec!["a", "b", "c"]);
+
+        assert!(!move_column(&mut cols, "b", "b"));
+        assert!(!move_column(&mut cols, "missing", "a"));
+    }
+
+    #[test]
+    fn cmp_optional_typed_treats_none_as_empty_last() {
+        let a = PropValue::Number { raw: 5, display: "5".into() };
+        assert_eq!(cmp_optional_typed(None, Some(&a), true), Ordering::Greater);
+        assert_eq!(cmp_optional_typed(None, Some(&a), false), Ordering::Greater);
+        assert_eq!(cmp_optional_typed(Some(&a), None, true), Ordering::Less);
+        assert_eq!(cmp_optional_typed(None, None, true), Ordering::Equal);
     }
 }

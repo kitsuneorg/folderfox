@@ -11,7 +11,7 @@ fn merge_changes(
     changes: &Changes,
     cancelled: &dyn Fn() -> bool,
 ) -> Vec<(PathBuf, bool)> {
-    let q = query.trim().to_lowercase();
+    let q = crate::fold::fold_for_search(query.trim());
     if q.is_empty() || limit == 0 {
         return Vec::new();
     }
@@ -42,7 +42,7 @@ fn merge_changes(
 }
 
 fn search_in(idx: &mut Index, query: &str, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<Vec<(PathBuf, bool)>, String> {
-    let q = query.trim().to_lowercase();
+    let q = crate::fold::fold_for_search(query.trim());
     if q.is_empty() {
         return Ok(Vec::new());
     }
@@ -503,6 +503,110 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/g/old.dem")));
         assert!(!paths.contains(&PathBuf::from("/g/deleted.dem")));
         assert_eq!(paths.len(), 2);
+    }
+
+    #[test]
+    fn compact_index_matches_diacritics_and_yo() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("index.bin");
+        let r = records(&[
+            ("/docs/Café Résumé.pdf", false),
+            ("/docs/Отчёт за год.docx", false),
+            ("/docs/привет мир.txt", false),
+        ]);
+        write_index(&r, &file, |built, _| Ok(Changes::new(built))).unwrap();
+        let mut idx = Index::open(&file).unwrap();
+        let never = || false;
+
+        let hits = search_in(&mut idx, "cafe resume", 10, &never).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].0.ends_with("Café Résumé.pdf"));
+
+        let hits = search_in(&mut idx, "отчет", 10, &never).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].0.ends_with("Отчёт за год.docx"));
+
+        let flipped = crate::fold::flip_en_ru_layout("ghbdtn").unwrap();
+        let hits = search_in(&mut idx, &flipped, 10, &never).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].0.ends_with("привет мир.txt"));
+    }
+
+    #[test]
+    fn skip_build_dirs_toggle_controls_walk_and_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let target = dir.path().join("target");
+        let node_modules = dir.path().join("node_modules");
+        let git = dir.path().join(".git");
+        let dist = dir.path().join("dist");
+        let build = dir.path().join("build");
+        let venv = dir.path().join(".venv");
+        let pycache = dir.path().join("__pycache__");
+        for d in [&src, &target, &node_modules, &git, &dist, &build, &venv, &pycache] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("item.txt"), b"x").unwrap();
+        }
+        // Regular file named `build` must still be indexed even when skip_build_dirs is true.
+        std::fs::write(src.join("build"), b"script").unwrap();
+
+        let mut with_builds = Records::default();
+        walk_with_opts(dir.path(), &[], false, &mut with_builds, &mut Vec::new(), &AtomicBool::new(false));
+        let all_paths: Vec<String> = (0..with_builds.spans.len())
+            .map(|i| String::from_utf8_lossy(&with_builds.get(i)[1..]).into_owned())
+            .collect();
+        assert!(all_paths.iter().any(|p| p.contains("target")));
+        assert!(all_paths.iter().any(|p| p.contains("node_modules")));
+        assert!(all_paths.iter().any(|p| p.contains("__pycache__")));
+
+        let mut without_builds = Records::default();
+        walk_with_opts(dir.path(), &[], true, &mut without_builds, &mut Vec::new(), &AtomicBool::new(false));
+        let filtered_paths: Vec<String> = (0..without_builds.spans.len())
+            .map(|i| String::from_utf8_lossy(&without_builds.get(i)[1..]).into_owned())
+            .collect();
+        assert!(filtered_paths.iter().any(|p| p.ends_with("src/item.txt") || p.ends_with("src\\item.txt")));
+        assert!(filtered_paths.iter().any(|p| p.ends_with("src/build") || p.ends_with("src\\build")));
+        for name in BUILD_DIR_NAMES {
+            assert!(
+                !filtered_paths.iter().any(|p| p.ends_with(&format!("{name}/item.txt")) || p.ends_with(&format!("{name}\\item.txt"))),
+                "should skip dir {name}: {filtered_paths:?}"
+            );
+        }
+
+        assert!(keeps_with_opts("/proj/node_modules/a.js", &[], false, false));
+        assert!(!keeps_with_opts("/proj/node_modules/a.js", &[], true, false));
+        assert!(keeps_with_opts("/proj/src/main.rs", &[], true, false));
+        assert!(keeps_with_opts("/proj/src/build", &[], true, false));
+        assert!(!keeps_with_opts("/proj/src/build", &[], true, true));
+    }
+
+    #[test]
+    fn windows_default_exclusions_leave_user_folders_searchable() {
+        let excluded = pruned_paths_for_windows(
+            Some(Path::new("C:/Windows")),
+            Some(Path::new("C:/ProgramData")),
+            Some(Path::new("C:/Users/Alice/AppData/Local")),
+        );
+        assert!(excluded.iter().any(|p| p.ends_with("Prefetch")));
+        assert!(excluded.iter().any(|p| p.ends_with("WinSxS")));
+        assert!(excluded.iter().any(|p| p.ends_with("SoftwareDistribution")));
+        assert!(excluded.iter().any(|p| p.ends_with("Temp")));
+        assert!(excluded.iter().any(|p| p.ends_with("Caches")));
+        for user_dir in [
+            "C:/Users/Alice/Documents/report.pdf",
+            "C:/Users/Alice/Desktop/notes.txt",
+            "C:/Users/Alice/Downloads/archive.zip",
+        ] {
+            assert!(!excluded.iter().any(|e| Path::new(user_dir).starts_with(e)), "{user_dir} should stay indexed");
+        }
+    }
+
+    #[test]
+    fn config_skip_build_dirs_defaults_false_on_missing_field() {
+        let cfg: Config = serde_json::from_str(r#"{"excluded":[]}"#).unwrap();
+        assert!(!cfg.skip_build_dirs);
+        let cfg: Config = serde_json::from_str(r#"{"excluded":[],"skip_build_dirs":true}"#).unwrap();
+        assert!(cfg.skip_build_dirs);
     }
 }
 

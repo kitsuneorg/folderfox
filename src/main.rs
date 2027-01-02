@@ -217,6 +217,10 @@ fn main() {
     }
     let start_hidden = cfg!(any(windows, target_os = "linux"))
         && std::env::args_os().any(|a| a.to_str() == Some("--no-window"));
+    NO_SESSION.store(
+        has_no_session_arg(std::env::args_os().skip(1)),
+        Ordering::Release,
+    );
     // Used by the Windows installer: make / stop being the default file manager.
     match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--set-default") => std::process::exit(exit_code(defaultfm::set())),
@@ -443,6 +447,22 @@ fn any_active_job(file_ops: bool, downloads: bool, updater_or_index: bool) -> bo
 /// GNOME without AppIndicator) closing the last window must never leave the
 /// app behind as an invisible process.
 static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
+static NO_SESSION: AtomicBool = AtomicBool::new(false);
+
+/// True when launched with `--no-session` to skip restoring previous session tabs.
+#[allow(dead_code)]
+pub(crate) fn no_session() -> bool {
+    NO_SESSION.load(Ordering::Acquire)
+}
+
+fn has_no_session_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter()
+        .any(|a| a.as_ref() == std::ffi::OsStr::new("--no-session"))
+}
 
 pub(crate) fn tray_icon_started() -> bool {
     TRAY_STARTED.load(Ordering::Acquire)
@@ -984,5 +1004,13 @@ mod tests {
         let second = wait.begin(false).unwrap();
         assert_eq!(wait.force_of(first), None);
         assert_eq!(wait.force_of(second), Some(false));
+    }
+
+    #[test]
+    fn parses_no_session_cli_flag() {
+        assert!(super::has_no_session_arg(["--no-session"]));
+        assert!(super::has_no_session_arg(["/tmp", "--no-session"]));
+        assert!(!super::has_no_session_arg(["--no-window", "/tmp"]));
+        assert!(!super::has_no_session_arg(std::iter::empty::<&str>()));
     }
 }

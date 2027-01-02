@@ -491,7 +491,6 @@ fn ffmpeg_offers(src_ext: &str) -> Vec<Offer> {
         out.push(o("ogg", "OGG (Vorbis)", true, Preset::Vorbis));
         out.push(o("flac", "FLAC", false, Preset::Flac));
         out.push(o("wav", "WAV", false, Preset::Wav));
-        out.retain(|x| x.ext != src_ext && !(src_ext == "oga" && x.ext == "ogg"));
     }
     out
 }
@@ -525,16 +524,33 @@ pub fn free_target(src: &Path, ext: &str) -> PathBuf {
     free_target_in(src.parent().unwrap_or(Path::new(".")), src, ext)
 }
 
+fn is_same_file_name(dir: &Path, src: &Path, candidate: &Path) -> bool {
+    if candidate == src {
+        return true;
+    }
+    if cfg!(any(windows, target_os = "macos"))
+        && let (Some(src_dir), Some(src_name), Some(cand_name)) =
+            (src.parent(), src.file_name(), candidate.file_name())
+    {
+        let src_dir = if src_dir.as_os_str().is_empty() { Path::new(".") } else { src_dir };
+        let dst_dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        if src_dir == dst_dir && src_name.to_string_lossy().eq_ignore_ascii_case(&cand_name.to_string_lossy()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Like `free_target`, in `dir`.
 pub fn free_target_in(dir: &Path, src: &Path, ext: &str) -> PathBuf {
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
     let first = dir.join(format!("{stem}.{ext}"));
-    if !first.exists() && first != src {
+    if first.symlink_metadata().is_err() && !is_same_file_name(dir, src, &first) {
         return first;
     }
     (2..10_000)
         .map(|n| dir.join(format!("{stem} ({n}).{ext}")))
-        .find(|p| !p.exists())
+        .find(|p| p.symlink_metadata().is_err() && !is_same_file_name(dir, src, p))
         .unwrap_or_else(|| dir.join(format!("{stem} ({}).{ext}", std::process::id())))
 }
 
@@ -1032,9 +1048,22 @@ mod tests {
     fn ffmpeg_offers_by_kind() {
         let v: Vec<_> = ffmpeg_offers("mkv").iter().map(|o| o.ext).collect();
         assert!(v.contains(&"mp4") && v.contains(&"gif") && !v.contains(&"mkv"));
+        let mp4: Vec<_> = ffmpeg_offers("mp4").iter().map(|o| o.ext).collect();
+        assert!(mp4.contains(&"mp4") && mp4.contains(&"webm"));
         let a: Vec<_> = ffmpeg_offers("mp3").iter().map(|o| o.ext).collect();
-        assert!(a.contains(&"flac") && !a.contains(&"mp3"));
+        assert!(a.contains(&"flac") && a.contains(&"mp3"));
         assert!(ffmpeg_offers("txt").is_empty());
+    }
+
+    #[test]
+    fn same_format_free_target_never_matches_source() {
+        let dir = fresh_dir("same-fmt");
+        let missing = dir.join("song.mp3");
+        // Even if the source does not exist on disk yet, never return the same path.
+        assert_eq!(free_target(&missing, "mp3"), dir.join("song (2).mp3"));
+        std::fs::write(&missing, b"x").unwrap();
+        assert_eq!(free_target(&missing, "mp3"), dir.join("song (2).mp3"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

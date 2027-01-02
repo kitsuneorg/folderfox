@@ -84,7 +84,20 @@ impl Case {
 
 fn search_live(live: Snapshot, layer: &Changes, query: &str, limit: usize, order: Option<Order>) -> Vec<PathBuf> {
     let hits = match live {
-        Snapshot::Compact(idx) => search_compact(idx, layer, &query.trim().to_lowercase(), limit, &never).unwrap(),
+        Snapshot::Compact(mut idx) => {
+            let raw = query.trim();
+            let q = crate::fold::fold_for_search(raw);
+            let mut found = search_compact(&mut idx, layer, &q, limit, &never).unwrap();
+            if found.is_empty()
+                && let Some(flipped) = crate::fold::flip_en_ru_layout(raw)
+            {
+                let fq = crate::fold::fold_for_search(&flipped);
+                if !fq.is_empty() && fq != q {
+                    found = search_compact(&mut idx, layer, &fq, limit, &never).unwrap();
+                }
+            }
+            found
+        }
         Snapshot::Fast(seg) => fast_query::search(&seg, layer, query, limit, order, &never),
     };
     hits.into_iter().map(|h| h.0).collect()
@@ -142,6 +155,10 @@ fn round_trip_keeps_every_entry_with_size_and_date() {
     assert_eq!(seg.find(&case.root.join("a/missing")), None);
     assert_eq!(seg.find(Path::new("/elsewhere")), None);
     assert_eq!(seg.child_dirs(&case.root.join("a")), HashSet::from(["x".to_string()]));
+    // Diacritics, ё->е, and EN<->RU layout fallback work on fast segments.
+    assert!(!case.search("отчет", 10, None).is_empty());
+    assert!(!case.search("jnxtn", 10, None).is_empty());
+    assert!(!case.search("istanbul", 10, None).is_empty());
     // The sweep keeps working from the same list as before.
     #[cfg(not(windows))]
     assert!(std::fs::read_to_string(case.dir().join("dirs.tsv")).unwrap().contains("Tree/a/x/y"));

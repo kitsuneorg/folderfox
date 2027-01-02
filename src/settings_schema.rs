@@ -572,6 +572,35 @@ fn default_true() -> bool {
     true
 }
 
+/// Controls where folders appear relative to files when sorting a listing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderSortMode {
+    /// Folders always stay above files (Explorer behavior).
+    #[default]
+    AlwaysFirst,
+    /// Folders stay above files only when sorting by name.
+    FirstByNameOnly,
+    /// Folders and files are mixed together according to the sort column.
+    Mixed,
+}
+
+impl FolderSortMode {
+    pub const ALL: [FolderSortMode; 3] = [
+        FolderSortMode::AlwaysFirst,
+        FolderSortMode::FirstByNameOnly,
+        FolderSortMode::Mixed,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FolderSortMode::AlwaysFirst => "Всегда сверху",
+            FolderSortMode::FirstByNameOnly => "Только по имени",
+            FolderSortMode::Mixed => "Вперемешку",
+        }
+    }
+}
+
 /// General options, in `%APPDATA%\\FolderFox\\general.json`:
 /// `{"search":"auto","language":"ru"}`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -591,6 +620,12 @@ pub struct General {
     /// A synthetic ".." row at the top of the file list opens the parent folder.
     #[serde(default)]
     pub show_parent_row: bool,
+    /// Show selection checkboxes in Details view (with Select All in header).
+    #[serde(default)]
+    pub selection_checkboxes: bool,
+    /// Where folders appear relative to files when sorting.
+    #[serde(default)]
+    pub folder_sort: FolderSortMode,
     /// Replace Windows-invalid characters when confirming a single rename.
     #[serde(default = "default_true")]
     pub sanitize_rename: bool,
@@ -708,6 +743,8 @@ impl Default for General {
             show_link_targets: false,
             show_hidden: false,
             show_parent_row: false,
+            selection_checkboxes: false,
+            folder_sort: FolderSortMode::AlwaysFirst,
             sanitize_rename: default_true(),
             copy_path_format: "raw".into(),
             size_in_kb: false,

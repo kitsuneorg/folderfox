@@ -3199,3 +3199,46 @@ MFT не содержит размеров и дат: после «Быстро 
 После выхода из FolderFox и при входе в систему работает небольшой фоновый процесс без окна с низким приоритетом: изменения попадают в поиск и без открытой программы. Пока FolderFox запущен, этот процесс не работает.	Nach dem Beenden von FolderFox und bei der Anmeldung läuft ein kleiner Hintergrundprozess ohne Fenster mit niedriger Priorität, damit Änderungen auch ohne geöffnetes Programm in der Suche erscheinen. Solange FolderFox läuft, ist er nicht aktiv.
 Фоновое обновление индекса здесь не поддерживается	Die Indexaktualisierung im Hintergrund wird hier nicht unterstützt
 Путь к программе не в UTF-8	Der Programmpfad ist kein UTF-8
+Всегда сверху	Immer oben
+Только по имени	Nur nach Name
+Вперемешку	Gemischt
+Расположение папок при сортировке	Ordnerposition beim Sortieren
+Всегда сверху (как в Проводнике), только при сортировке по имени или вперемешку с файлами.	Immer über Dateien (wie im Explorer), nur bei Namenssortierung oder gemischt mit Dateien.
+Флажки выделения в таблице	Auswahlkästchen in der Tabelle
+Показывает флажки у строк в режиме «Таблица» и общий флажок «Выделить всё» в заголовке колонки «Имя».	Zeigt Auswahlkästchen neben Zeilen in der Tabellenansicht und „Alle auswählen“ im Spaltenkopf „Name“.
+{} папок, {} файлов	{} Ordner, {} Dateien
+gio open завершился с кодом {}	gio open wurde mit Code {} beendet
+Выбрать все	Alle auswählen
+Не закрывать	Geöffnet lassen
+Убрать ({})	Entfernen ({})
+Подменю (необязательно)	Untermenü (optional)
+Название тега не может быть пустым	Tag-Name darf nicht leer sein
+Цвет должен быть в формате HEX (6 символов)	Farbe muss ein 6-stelliger HEX-Code sein
+Тег не найден	Tag nicht gefunden
+Управлять тегами…	Tags verwalten…
+Управление тегами	Tags verwalten
+Название тега	Tag-Name
+Нет тегов	Keine Tags
+Снять со всех файлов	Von allen Dateien entfernen
+Удалить тег	Tag löschen
+Новый тег	Neuer Tag
+Поле «{}» должно быть строкой	Feld „{}“ muss eine Zeichenkette sein
+Поле «{}» должно содержать 1–128 символов без управляющих символов	Feld „{}“ muss 1–128 Zeichen ohne Steuerzeichen enthalten
+Провайдер поиска пока недоступен для прямого запроса	Dieser Suchanbieter ist für direkte Abfragen noch nicht verfügbar
+Разрядность	Bitbreite
+Порядок байт	Byte-Reihenfolge
+не указан	nicht angegeben
+Объектный файл	Objektdatei
+Исполняемый файл	Ausführbare Datei
+Разделяемая библиотека	Gemeinsame Bibliothek
+Дамп памяти (core)	Speicherabbild (Core)
+Динамический загрузчик	Dynamischer Linker
+Пакет (bundle)	Bundle
+Расширение ядра (kext)	Kernelerweiterung (kext)
+Универсальный бинарный файл	Universelle Binärdatei
+Язык	Sprache
+Не удалось открыть EPUB-архив	EPUB-Archiv konnte nicht geöffnet werden
+В EPUB отсутствует META-INF/container.xml	Im EPUB fehlt META-INF/container.xml
+Не удалось найти файл содержания OPF в EPUB	OPF-Paketdatei im EPUB nicht gefunden
+Не удалось прочитать файл содержания OPF в EPUB	OPF-Paketdatei im EPUB konnte nicht gelesen werden
+Плагин не поддерживает поиск	Plugin unterstützt keine Suche

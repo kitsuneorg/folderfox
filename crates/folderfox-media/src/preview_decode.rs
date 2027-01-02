@@ -469,6 +469,9 @@ fn decode_animated_image(path: &Path) -> Option<(Vec<image::Frame>, Info)> {
 /// The start of a text file, for known text extensions or any small file
 /// without NUL bytes: (text, truncated).
 pub fn read_text(path: &Path, ext: &str) -> Option<(String, bool)> {
+    if ext.eq_ignore_ascii_case("epub") {
+        return viewers::epub::preview_text(path).ok();
+    }
     use std::io::Read as _;
     let mut file = viewers::regular::open(path).ok()?;
     let mut buf = vec![0u8; TEXT_LIMIT + 1];

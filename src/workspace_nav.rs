@@ -2,6 +2,54 @@
 
 use super::*;
 
+/// Tracks tab indices in most-recently-used order (front = most recent).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TabMru {
+    order: Vec<usize>,
+}
+
+impl TabMru {
+    /// Marks `ix` as the most recently used tab and drops out-of-range indices.
+    pub(super) fn record(&mut self, ix: usize, len: usize) {
+        self.order.retain(|&i| i < len && i != ix);
+        if ix < len {
+            self.order.insert(0, ix);
+        }
+    }
+
+    /// Removes a closed tab index and shifts higher indices down by one.
+    pub(super) fn remove(&mut self, removed: usize) {
+        self.order.retain(|&i| i != removed);
+        for i in &mut self.order {
+            if *i > removed {
+                *i -= 1;
+            }
+        }
+    }
+
+    /// Returns the most recently used tab other than `current`, if still in range.
+    pub(super) fn previous(&self, current: usize, len: usize) -> Option<usize> {
+        self.order.iter().copied().find(|&i| i != current && i < len)
+    }
+
+    /// Target tab for MRU switching; falls back to the previous tab index when
+    /// no prior history exists yet.
+    pub(super) fn switch_target(&self, current: usize, len: usize) -> Option<usize> {
+        if len <= 1 {
+            return None;
+        }
+        self.previous(current, len)
+            .or_else(|| Some((current + len - 1) % len))
+    }
+}
+
+/// UI-thread global storing per-window, per-side MRU tab histories without
+/// modifying `Workspace`'s struct layout.
+#[derive(Default)]
+struct WorkspaceTabMru(std::collections::HashMap<(EntityId, usize), TabMru>);
+
+impl Global for WorkspaceTabMru {}
+
 /// The Back / Forward history popup and where it is anchored.
 pub(super) struct HistoryMenu {
     pub(super) menu: Entity<PopupMenu>,
@@ -215,6 +263,7 @@ impl Workspace {
             return;
         }
         let removed = self.tabs.remove(ix);
+        self.remove_tab_mru(0, ix, cx);
         self.push_closed_tab(TabSpec::of_tab(&removed, cx));
         self.forget_closed_panes();
         let next = if self.active > ix || self.active == self.tabs.len() {
@@ -223,6 +272,49 @@ impl Workspace {
             self.active
         };
         self.activate(next, window, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn record_tab_mru(&self, side: usize, ix: usize, len: usize, cx: &mut Context<Self>) {
+        let key = (cx.entity_id(), side);
+        cx.default_global::<WorkspaceTabMru>()
+            .0
+            .entry(key)
+            .or_default()
+            .record(ix, len);
+    }
+
+    pub(super) fn remove_tab_mru(&self, side: usize, removed: usize, cx: &mut Context<Self>) {
+        let key = (cx.entity_id(), side);
+        if let Some(mru) = cx.default_global::<WorkspaceTabMru>().0.get_mut(&key) {
+            mru.remove(removed);
+        }
+    }
+
+    /// Switches to the most recently used previous tab (without affecting
+    /// sequential `NextTab`/`PrevTab` navigation).
+    #[allow(dead_code)]
+    pub(crate) fn switch_mru_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays(cx);
+        let (side, current, len) = if self.per_pane {
+            let side = self.active_side();
+            (side, self.side_active[side], self.side_tabs[side].len())
+        } else {
+            (0, self.active, self.tabs.len())
+        };
+        let key = (cx.entity_id(), side);
+        let target = {
+            let mru = cx.default_global::<WorkspaceTabMru>().0.entry(key).or_default();
+            mru.record(current, len);
+            mru.switch_target(current, len)
+        };
+        let Some(target) = target else { return };
+        self.record_tab_mru(side, target, len, cx);
+        if self.per_pane {
+            self.activate_side(side, target, window, cx);
+        } else {
+            self.activate(target, window, cx);
+        }
     }
 
     pub(super) fn on_reopen_tab(&mut self, _: &ReopenTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -850,5 +942,35 @@ impl Workspace {
         self.spring_side = None;
         self.spring_tree = None;
         self._spring_task = None;
+    }
+}
+
+#[cfg(test)]
+mod tab_mru_tests {
+    use super::TabMru;
+
+    #[test]
+    fn records_toggles_and_shifts_on_remove() {
+        let mut mru = TabMru::default();
+        assert_eq!(mru.switch_target(0, 1), None);
+        assert_eq!(mru.switch_target(0, 3), Some(2));
+
+        mru.record(0, 4);
+        mru.record(2, 4);
+        assert_eq!(mru.previous(2, 4), Some(0));
+        assert_eq!(mru.switch_target(2, 4), Some(0));
+
+        // Toggling back puts 0 at the front and keeps 2 as previous.
+        mru.record(0, 4);
+        assert_eq!(mru.previous(0, 4), Some(2));
+
+        // Removing tab 1 shifts index 2 down to 1.
+        mru.remove(1);
+        assert_eq!(mru.previous(0, 3), Some(1));
+
+        // Removing the active tab preserves the remaining previous tab.
+        mru.remove(0);
+        assert_eq!(mru.previous(0, 2), None);
+        assert_eq!(mru.switch_target(0, 2), Some(1));
     }
 }

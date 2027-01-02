@@ -58,11 +58,37 @@ pub struct ContentHit {
     pub snippet: String,
 }
 
+/// Configurable file-size and extracted-text limits for content search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentSearchLimits {
+    /// Largest plain text file scanned (bytes).
+    pub max_text_bytes: u64,
+    /// Largest Office document scanned (bytes).
+    pub max_office_bytes: u64,
+    /// Largest PDF scanned (bytes), checked before extraction.
+    pub max_pdf_bytes: u64,
+    /// Largest extracted PDF text scanned (bytes).
+    pub pdf_text_max_bytes: usize,
+}
+
+impl Default for ContentSearchLimits {
+    fn default() -> Self {
+        Self {
+            max_text_bytes: MAX_TEXT_SIZE,
+            max_office_bytes: MAX_OFFICE_SIZE,
+            max_pdf_bytes: MAX_PDF_SIZE,
+            pdf_text_max_bytes: PDF_TEXT_MAX_BYTES,
+        }
+    }
+}
+
 /// Summary of one completed content search.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SearchSummary {
-    /// PDF documents whose extracted text hit `PDF_TEXT_MAX_BYTES`.
+    /// PDF documents whose extracted text hit `pdf_text_max_bytes`.
     pub truncated_files: usize,
+    /// Files skipped because they exceeded the configured size limits.
+    pub skipped_large: usize,
 }
 
 /// Options of one content search.
@@ -74,11 +100,18 @@ pub struct SearchOptions {
     pub max_hits: usize,
     /// Stop scanning one file after this many hits.
     pub max_hits_per_file: usize,
+    /// File-size and extracted-text limits.
+    pub limits: ContentSearchLimits,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        Self { regex: false, max_hits: MAX_HITS, max_hits_per_file: 1 }
+        Self {
+            regex: false,
+            max_hits: MAX_HITS,
+            max_hits_per_file: 1,
+            limits: ContentSearchLimits::default(),
+        }
     }
 }
 
@@ -418,6 +451,7 @@ struct SearchShared<'a> {
     tx: &'a UnboundedSender<ContentHit>,
     total_hits: AtomicUsize,
     truncated_files: AtomicUsize,
+    skipped_large: AtomicUsize,
     queue: FileQueue,
     /// Serializes heavy external/document decoders (`scan_pdf`, `scan_office`) to
     /// one search worker, so the remaining workers keep scanning plain text and
@@ -440,6 +474,7 @@ impl<'a> SearchShared<'a> {
             tx,
             total_hits: AtomicUsize::new(0),
             truncated_files: AtomicUsize::new(0),
+            skipped_large: AtomicUsize::new(0),
             queue: FileQueue::new(queue_capacity),
             worker_gate: Mutex::new(()),
         }
@@ -542,7 +577,8 @@ fn scan_pdf(path: &Path, shared: &SearchShared<'_>, state: &mut ScanState) {
     let Ok(meta) = std::fs::metadata(path) else {
         return;
     };
-    if meta.len() > MAX_PDF_SIZE {
+    if meta.len() > shared.options.limits.max_pdf_bytes {
+        shared.skipped_large.fetch_add(1, Ordering::Relaxed);
         return;
     }
     if shared.should_stop() {
@@ -553,7 +589,11 @@ fn scan_pdf(path: &Path, shared: &SearchShared<'_>, state: &mut ScanState) {
         if shared.should_stop() {
             return;
         }
-        crate::preview_client::extract_pdf_text_cancellable(path, PDF_TEXT_MAX_BYTES, shared.cancel)
+        crate::preview_client::extract_pdf_text_cancellable(
+            path,
+            shared.options.limits.pdf_text_max_bytes,
+            shared.cancel,
+        )
     };
     let Ok(extracted) = extracted else {
         return;
@@ -568,7 +608,8 @@ fn scan_office(path: &Path, ext: &str, shared: &SearchShared<'_>, state: &mut Sc
     let Ok(meta) = std::fs::metadata(path) else {
         return;
     };
-    if meta.len() > MAX_OFFICE_SIZE {
+    if meta.len() > shared.options.limits.max_office_bytes {
+        shared.skipped_large.fetch_add(1, Ordering::Relaxed);
         return;
     }
     if shared.should_stop() {
@@ -660,7 +701,8 @@ fn scan_text_file(path: &Path, shared: &SearchShared<'_>, state: &mut ScanState)
     let Ok(meta) = file.metadata() else {
         return;
     };
-    if meta.len() > MAX_TEXT_SIZE {
+    if meta.len() > shared.options.limits.max_text_bytes {
+        shared.skipped_large.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let mut buf = std::mem::take(&mut state.buf);
@@ -841,7 +883,10 @@ pub fn search_blocking_with_summary(
         span.outcome("cancelled");
     }
     drop(span);
-    SearchSummary { truncated_files: shared.truncated_files.load(Ordering::Relaxed) }
+    SearchSummary {
+        truncated_files: shared.truncated_files.load(Ordering::Relaxed),
+        skipped_large: shared.skipped_large.load(Ordering::Relaxed),
+    }
 }
 
 /// Starts a background search and returns the streaming receiver. The caller
@@ -861,7 +906,13 @@ pub fn spawn(
             if summary.truncated_files > 0 {
                 eprintln!(
                     "folderfox: content search truncated {} PDF file(s) at {} bytes",
-                    summary.truncated_files, PDF_TEXT_MAX_BYTES
+                    summary.truncated_files, options.limits.pdf_text_max_bytes
+                );
+            }
+            if summary.skipped_large > 0 {
+                eprintln!(
+                    "folderfox: content search skipped {} oversized file(s)",
+                    summary.skipped_large
                 );
             }
         })
@@ -911,6 +962,49 @@ mod tests {
         );
         assert_eq!(summary, SearchSummary::default());
         assert_eq!(summary.truncated_files, 0);
+        assert_eq!(summary.skipped_large, 0);
+    }
+
+    #[test]
+    fn configurable_limits_skip_and_count_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.txt");
+        let large = dir.path().join("large.txt");
+        let pdf = dir.path().join("big.pdf");
+        std::fs::write(&small, "needle\n").unwrap();
+        std::fs::write(&large, "needle ".repeat(30)).unwrap();
+        std::fs::write(&pdf, vec![b'x'; 200]).unwrap();
+
+        let limits = ContentSearchLimits {
+            max_text_bytes: 50,
+            max_pdf_bytes: 100,
+            max_office_bytes: 50,
+            pdf_text_max_bytes: 1024,
+        };
+        let options = SearchOptions { limits, ..Default::default() };
+        let matcher = Matcher::new("needle", false).unwrap();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let cancel = AtomicBool::new(false);
+        let summary = search_blocking_with_summary(dir.path(), &matcher, &options, &cancel, &tx);
+        drop(tx);
+
+        let mut hits = Vec::new();
+        while let Ok(hit) = rx.try_recv() {
+            hits.push(hit);
+        }
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, small);
+        assert_eq!(summary.skipped_large, 2);
+        assert_eq!(summary.truncated_files, 0);
+    }
+
+    #[test]
+    fn default_limits_match_legacy_constants() {
+        let limits = ContentSearchLimits::default();
+        assert_eq!(limits.max_text_bytes, MAX_TEXT_SIZE);
+        assert_eq!(limits.max_office_bytes, MAX_OFFICE_SIZE);
+        assert_eq!(limits.max_pdf_bytes, MAX_PDF_SIZE);
+        assert_eq!(limits.pdf_text_max_bytes, PDF_TEXT_MAX_BYTES);
     }
 
     #[test]

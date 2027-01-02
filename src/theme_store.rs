@@ -286,6 +286,8 @@ pub fn build_submit_payload(req: &SubmitRequest) -> Result<serde_json::Value, St
         accent: Some(req.accent),
         states: None,
         design,
+        ui_font: None,
+        mono_font: None,
     };
     Ok(crate::themes::theme_to_json_value(
         &theme,

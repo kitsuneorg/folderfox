@@ -257,6 +257,10 @@ impl Render for Preview {
                 let mut kinds: Vec<(Category, (u64, u64))> = s.by_kind.iter().map(|(k, v)| (*k, *v)).collect();
                 kinds.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(b.1.0.cmp(&a.1.0)));
                 let total = s.bytes.max(1);
+                let top_entries = self
+                    .item
+                    .as_ref()
+                    .and_then(|(p, _)| load::folder_preview_entries(p));
                 v_flex()
                     .gap_2()
                     .child(big_icon(IconName::Folder))
@@ -279,6 +283,46 @@ impl Render for Preview {
                                 ),
                             )
                     }))
+                    .when_some(top_entries, |d, (items, omitted)| {
+                        if items.is_empty() {
+                            return d;
+                        }
+                        d.child(
+                            v_flex()
+                                .gap_0p5()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted)
+                                        .child(tr("Содержимое")),
+                                )
+                                .children(items.into_iter().enumerate().map(|(i, item)| {
+                                    let shown_name = fs::archive::single_line_name(&item.name);
+                                    let meta = if item.is_dir {
+                                        "/".to_string()
+                                    } else {
+                                        fs::format_size(item.size)
+                                    };
+                                    h_flex()
+                                        .id(("folder-preview-item", i))
+                                        .gap_2()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(
+                                            Icon::new(if item.is_dir { IconName::Folder } else { IconName::File })
+                                                .size_3()
+                                                .text_color(muted),
+                                        )
+                                        .child(div().flex_1().min_w_0().truncate().text_color(fg).child(shown_name))
+                                        .child(div().flex_shrink_0().text_color(muted).child(meta))
+                                }))
+                                .when(omitted > 0, |d| d.child(note(&trf("… и ещё {}", &[&omitted])))),
+                        )
+                    })
                     .into_any_element()
             }
             Content::Archive(view) => {

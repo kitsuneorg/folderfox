@@ -603,9 +603,21 @@ mod imp;
 #[path = "fs_unix.rs"]
 mod imp;
 
-/// Natural, case-insensitive comparison ("file2" < "file10"), close to
-/// Explorer's `StrCmpLogicalW`. Callers pass lowercased strings.
+/// Natural, diacritic- and case-insensitive comparison ("file2" < "file10",
+/// "café" next to "cafe", "ёжик" next to "ежик"), close to Explorer's
+/// `StrCmpLogicalW`. Tie-breaks deterministically on the original strings.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    if a.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+        && b.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return natural_cmp_raw(a, b);
+    }
+    let fa = folderfox_index::fold_for_search(a);
+    let fb = folderfox_index::fold_for_search(b);
+    natural_cmp_raw(&fa, &fb).then_with(|| a.cmp(b))
+}
+
+fn natural_cmp_raw(a: &str, b: &str) -> Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let limit = ab.len().min(bb.len());
@@ -863,6 +875,33 @@ mod tests {
         let mut v = vec!["file10", "file2", "File1", "file02b", "a"];
         v.sort_by(|a, b| natural_cmp(&a.to_lowercase(), &b.to_lowercase()));
         assert_eq!(v, vec!["a", "File1", "file2", "file02b", "file10"]);
+    }
+
+    #[test]
+    fn natural_order_folds_diacritics_and_yo() {
+        let mut latin = vec!["caff", "café", "cafe", "café2", "cafe10"];
+        latin.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(latin, vec!["cafe", "café", "café2", "cafe10", "caff"]);
+
+        let mut cyr = vec!["ж", "ёж", "еж", "ежик", "ёжик"];
+        cyr.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(cyr, vec!["еж", "ёж", "ежик", "ёжик", "ж"]);
+
+        // Equal folded forms tie-break deterministically regardless of input order.
+        assert_ne!(natural_cmp("cafe", "café"), Ordering::Equal);
+        assert_eq!(natural_cmp("cafe", "café"), natural_cmp("café", "cafe").reverse());
+        assert_eq!(natural_cmp("ежик", "ёжик"), natural_cmp("ёжик", "ежик").reverse());
+    }
+
+    #[test]
+    fn natural_order_is_strictly_transitive_with_mixed_case_and_accents() {
+        assert_eq!(natural_cmp("B", "a"), Ordering::Greater);
+        assert_eq!(natural_cmp("a", "á"), Ordering::Less);
+        assert_eq!(natural_cmp("B", "á"), Ordering::Greater);
+
+        let mut items = vec!["c", "á", "B", "a", "A", "b"];
+        items.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(items, vec!["A", "a", "á", "B", "b", "c"]);
     }
 
     #[test]

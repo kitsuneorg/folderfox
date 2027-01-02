@@ -384,6 +384,7 @@ impl FilePane {
         }
         let hover_cards = general_cfg.as_ref().is_none_or(|g| g.ui.hover_cards);
         let show_ext = general_cfg.as_ref().is_none_or(|g| g.show_extensions);
+        let show_checkboxes = general_cfg.as_ref().is_some_and(|g| g.selection_checkboxes);
         let middle_cut = general_cfg.as_ref().is_none_or(|g| g.cut_names_in_middle);
         let name_budget_chars = if middle_cut {
             let col_px = name_w.unwrap_or_else(|| cols.width(COL_NAME)) * k;
@@ -545,6 +546,24 @@ impl FilePane {
                                     .gap_2()
                                     .overflow_hidden()
                                     .when(snippet.is_some() || inline_state.is_some(), |d| d.flex_1().items_center())
+                                    .when(show_checkboxes && !is_parent_entry(&e), |d| {
+                                        d.child(
+                                            div()
+                                                .id(("row-chk-wrap", row))
+                                                .flex()
+                                                .items_center()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_row(row, cx);
+                                                }))
+                                                .child(
+                                                    gpui_kit::component::checkbox::Checkbox::new(("row-chk", row))
+                                                        .checked(selected)
+                                                        .accessibility_label(e.name.clone()),
+                                                ),
+                                        )
+                                    })
                                     .child(icon)
                                     .child(match inline_state.clone() {
                                         Some(state) => self.inline_input_el(&state, cx),

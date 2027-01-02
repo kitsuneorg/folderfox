@@ -47,7 +47,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 const MAGIC: &[u8; 8] = b"FNRIDX01";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Paths per compressed block (plocate uses 32; bigger blocks pack better
 /// and keep the trigram lists short).
 const BLOCK: usize = 256;
@@ -98,6 +98,39 @@ pub struct Config {
     /// closed (see `agent`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub agent: bool,
+    /// Skip common build, dependency, and VCS directories (`target`,
+    /// `node_modules`, `.git`, `dist`, `build`, `.venv`, `__pycache__`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_build_dirs: bool,
+}
+
+/// Directory names excluded when [`Config::skip_build_dirs`] is enabled.
+pub const BUILD_DIR_NAMES: &[&str] = &[
+    "target",
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+];
+
+/// Returns whether `name` is a known build/dependency/VCS directory name.
+pub fn is_build_dir_name(name: &str) -> bool {
+    BUILD_DIR_NAMES.iter().any(|b| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(b)
+        } else {
+            name == *b
+        }
+    })
+}
+
+/// Persists whether build/dependency/VCS folders are skipped during indexing.
+pub fn set_skip_build_dirs(skip: bool) -> Result<(), String> {
+    let mut c = config();
+    c.skip_build_dirs = skip;
+    save_config(&c)
 }
 
 pub fn config() -> Config {
@@ -296,7 +329,7 @@ impl RefreshBlocks {
 /// Direct child folders of `dir` in the snapshot (keys as in `index_changes::key`).
 fn base_child_dirs(idx: &mut Index, cache: &mut RefreshBlocks, dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
-    let text = dir.to_string_lossy().to_lowercase();
+    let text = crate::fold::fold_for_search(&dir.to_string_lossy());
     let dir_key = crate::util::path_key(dir);
     let Ok(blocks) = candidate_blocks(idx, text.trim_end_matches(['/', '\\'])) else { return out };
     for b in blocks {
@@ -487,20 +520,80 @@ const PRUNE_FS: &[&str] = &[
     "ceph", "glusterfs", "fuse.glusterfs", "fuse.gvfsd-fuse", "fuse.portal", "fuse.gvfs-fuse-daemon",
 ];
 
+/// Windows system folders that are safe to exclude without hiding user data.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn pruned_paths_for_windows(
+    system_root: Option<&Path>,
+    program_data: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local) = local_app_data {
+        out.push(local.join("Temp"));
+    }
+    if let Some(win) = system_root {
+        out.push(win.join("Prefetch"));
+        out.push(win.join("WinSxS"));
+        out.push(win.join("SoftwareDistribution"));
+        out.push(win.join("Temp"));
+    }
+    if let Some(pd) = program_data {
+        out.push(pd.join("Microsoft").join("Windows").join("Caches"));
+        out.push(pd.join("Microsoft").join("Windows").join("WER"));
+    }
+    out
+}
+
 /// Folders skipped whatever their file system.
 fn pruned_paths() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let mut out: Vec<PathBuf> =
-            ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/cache", "/lost+found"].iter().map(PathBuf::from).collect();
+            ["/proc", "/sys", "/dev", "/run", "/var/run", "/tmp", "/var/tmp", "/var/cache", "/lost+found"]
+                .iter()
+                .map(PathBuf::from)
+                .collect();
         out.extend(pruned_mounts(&|_| true));
         out
     }
     #[cfg(target_os = "macos")]
     {
-        dirs::home_dir().into_iter().flat_map(|home| [home.join(".Trash"), home.join("Library/Caches")]).collect()
+        let mut out: Vec<PathBuf> =
+            ["/System/Volumes/VM", "/private/var/vm", "/private/var/folders", "/private/tmp", "/dev"]
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+        if let Some(home) = dirs::home_dir() {
+            out.push(home.join(".Trash"));
+            out.push(home.join("Library/Caches"));
+        }
+        out
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let prog_data = std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let local_app = dirs::data_local_dir();
+        let mut out = pruned_paths_for_windows(
+            sys_root.as_deref(),
+            prog_data.as_deref(),
+            local_app.as_deref(),
+        );
+        for var in ["TEMP", "TMP"] {
+            if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                let p = PathBuf::from(dir);
+                if !out.iter().any(|existing| crate::util::path_eq(existing, &p)) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         Vec::new()
     }
@@ -558,8 +651,16 @@ pub(crate) fn skip_list() -> Vec<PathBuf> {
 /// Whether a path found some other way (the MFT) belongs in the index.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn keeps(path: &str, skip: &[PathBuf]) -> bool {
-    if path.split(['\\', '/']).any(skip_name) {
-        return false;
+    keeps_with_opts(path, skip, config().skip_build_dirs, true)
+}
+
+pub(crate) fn keeps_with_opts(path: &str, skip: &[PathBuf], skip_build_dirs: bool, is_dir: bool) -> bool {
+    let mut segs = path.split(['\\', '/']).filter(|seg| !seg.is_empty()).peekable();
+    while let Some(seg) = segs.next() {
+        let is_last = segs.peek().is_none();
+        if skip_name(seg) || (skip_build_dirs && (!is_last || is_dir) && is_build_dir_name(seg)) {
+            return false;
+        }
     }
     let p = Path::new(path);
     !skip.iter().any(|s| crate::util::path_starts_with(p, s))
@@ -567,7 +668,18 @@ pub(crate) fn keeps(path: &str, skip: &[PathBuf]) -> bool {
 
 /// Records `root` and everything under it (links are recorded, not followed).
 fn walk(root: &Path, skip: &[PathBuf], out: &mut Records, dir_times: &mut Vec<(i64, String)>, cancel: &AtomicBool) {
-    walk_with(root, skip, dir_times, cancel, &mut |found| {
+    walk_with_opts(root, skip, config().skip_build_dirs, out, dir_times, cancel);
+}
+
+fn walk_with_opts(
+    root: &Path,
+    skip: &[PathBuf],
+    skip_build_dirs: bool,
+    out: &mut Records,
+    dir_times: &mut Vec<(i64, String)>,
+    cancel: &AtomicBool,
+) {
+    walk_with_internal(root, skip, skip_build_dirs, dir_times, cancel, &mut |found| {
         out.push(found.is_dir, found.path);
         0
     });
@@ -586,6 +698,17 @@ struct Walked<'a> {
 fn walk_with(
     root: &Path,
     skip: &[PathBuf],
+    dir_times: &mut Vec<(i64, String)>,
+    cancel: &AtomicBool,
+    push: &mut dyn FnMut(Walked) -> u32,
+) {
+    walk_with_internal(root, skip, config().skip_build_dirs, dir_times, cancel, push);
+}
+
+fn walk_with_internal(
+    root: &Path,
+    skip: &[PathBuf],
+    skip_build_dirs: bool,
     dir_times: &mut Vec<(i64, String)>,
     cancel: &AtomicBool,
     push: &mut dyn FnMut(Walked) -> u32,
@@ -615,6 +738,9 @@ fn walk_with(
             let path = dir.join(name);
             let Some(text) = path.to_str() else { continue };
             let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
+            if is_dir && skip_build_dirs && is_build_dir_name(name) {
+                continue;
+            }
             if is_dir && skip.iter().any(|s| crate::util::path_eq(&path, s)) {
                 continue;
             }
@@ -704,8 +830,8 @@ fn write_index(
                 let rec = &records.data[s..s + l as usize];
                 raw.extend_from_slice(rec);
                 raw.push(0);
-                let lower = String::from_utf8_lossy(&rec[1..]).to_lowercase();
-                trigrams(lower.as_bytes(), &mut tris);
+                let folded = crate::fold::fold_for_search(&String::from_utf8_lossy(&rec[1..]));
+                trigrams(folded.as_bytes(), &mut tris);
             }
             let mut packed = Vec::new();
             ruzstd::encoding::compress(&raw[..], &mut packed, ruzstd::encoding::CompressionLevel::Fastest);
@@ -953,19 +1079,19 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
 }
 
 fn path_matches_query(path: &str, q_norm: &str, whole_path: bool, wild: bool) -> bool {
-    let lower = path.to_lowercase();
+    let folded = crate::fold::fold_for_search(path);
     let norm;
     let target = if whole_path {
         if cfg!(windows) {
-            norm = lower.replace('\\', "/");
+            norm = folded.replace('\\', "/");
             norm.as_str()
         } else {
-            lower.as_str()
+            folded.as_str()
         }
     } else if cfg!(windows) {
-        lower.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(&lower)
+        folded.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(&folded)
     } else {
-        lower.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&lower)
+        folded.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&folded)
     };
     if wild {
         crate::util::name_matches(q_norm, target)
@@ -995,7 +1121,8 @@ pub fn search_ordered(
     if !fast && !file.is_file() {
         return Err(tr("индекс FolderFox ещё не построен (Настройки → Поиск)").into());
     }
-    let q = query.trim().to_lowercase();
+    let raw = query.trim();
+    let q = crate::fold::fold_for_search(raw);
     if q.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
@@ -1008,13 +1135,25 @@ pub fn search_ordered(
     let (idx, c) = opened.map(|(idx, layer)| (idx, layer.clone())).map_err(|e| e.to_string())?;
     SORTS.store(matches!(idx, Snapshot::Fast(_)), Ordering::Relaxed);
     match idx {
-        Snapshot::Compact(idx) => search_compact(idx, &c, &q, limit, cancelled),
-        Snapshot::Fast(seg) => Ok(fast_query::search(&seg, &c, &q, limit, order, cancelled)),
+        Snapshot::Compact(mut idx) => {
+            let hits = search_compact(&mut idx, &c, &q, limit, cancelled)?;
+            if !hits.is_empty() || cancelled() {
+                return Ok(hits);
+            }
+            if let Some(flipped) = crate::fold::flip_en_ru_layout(raw) {
+                let fq = crate::fold::fold_for_search(&flipped);
+                if !fq.is_empty() && fq != q {
+                    return search_compact(&mut idx, &c, &fq, limit, cancelled);
+                }
+            }
+            Ok(hits)
+        }
+        Snapshot::Fast(seg) => Ok(fast_query::search(&seg, &c, raw, limit, order, cancelled)),
     }
 }
 
 fn search_compact(
-    mut idx: Index,
+    idx: &mut Index,
     c: &Changes,
     q: &str,
     limit: usize,
@@ -1038,10 +1177,10 @@ fn search_compact(
     if out.len() >= limit {
         return Ok(out);
     }
-    let mut candidates = candidate_blocks(&mut idx, q)?;
+    let mut candidates = candidate_blocks(idx, q)?;
     if cfg!(windows) && whole_path && q.contains('/') {
         let q_bs = q.replace('/', "\\");
-        let extra = candidate_blocks(&mut idx, &q_bs)?;
+        let extra = candidate_blocks(idx, &q_bs)?;
         if !extra.is_empty() {
             candidates.extend(extra);
             candidates.sort_unstable();

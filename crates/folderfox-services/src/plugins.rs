@@ -506,18 +506,33 @@ pub fn search_plugin_id() -> Option<String> {
         .map(|p| p.manifest.id.clone())
 }
 
-/// Starts a semantic search on the single background worker. A newer request
-/// supersedes the older pending/running one. The result arrives on the
-/// returned channel; waiting in a dedicated worker keeps UI callers free.
-pub fn search_async(
+fn is_search_plugin_usable(plugin_id: &str) -> Result<(), String> {
+    let setup = lock(&SETUP)
+        .clone()
+        .ok_or_else(|| tr("Плагин умного поиска не установлен или выключен").to_string())?;
+    let Some(plugin) = find(plugin_id) else {
+        return Err(tr("Плагин не установлен").to_string());
+    };
+    if !setup.prefs.active(&plugin.manifest.id) || !plugin.usable_for(&setup.prefs) {
+        return Err(tr("Плагин выключен").to_string());
+    }
+    if !plugin.manifest.capabilities.contains(&Capability::Search) {
+        return Err(tr("Плагин не поддерживает поиск").to_string());
+    }
+    Ok(())
+}
+
+/// Starts a search against a specific active, usable `Capability::Search` plugin
+/// on the single background worker. A newer request supersedes the older
+/// pending/running one.
+pub fn search_async_with(
+    plugin_id: &str,
     query: &str,
     root: Option<PathBuf>,
     limit: usize,
     timeout: Duration,
 ) -> Result<futures::channel::oneshot::Receiver<Result<Vec<SearchHit>, String>>, String> {
-    let Some(plugin_id) = search_plugin_id() else {
-        return Err(tr("Плагин умного поиска не установлен или выключен").into());
-    };
+    is_search_plugin_usable(plugin_id)?;
     let started = SEARCH_WORKER.get_or_init(|| {
         std::thread::Builder::new()
             .name("plugin-search".into())
@@ -531,7 +546,7 @@ pub fn search_async(
     let req_id = SEARCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = futures::channel::oneshot::channel();
     let work = SearchWork {
-        plugin_id,
+        plugin_id: plugin_id.to_string(),
         req_id,
         query: query.to_string(),
         root,
@@ -545,6 +560,37 @@ pub fn search_async(
     }
     SEARCH_WAKE.notify_all();
     Ok(rx)
+}
+
+/// Runs a blocking search against a specific active, usable `Capability::Search`
+/// plugin. Call off the UI thread.
+pub fn search_with(
+    plugin_id: &str,
+    query: &str,
+    root: Option<PathBuf>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<SearchHit>, String> {
+    let rx = search_async_with(plugin_id, query, root, limit, timeout)?;
+    match futures::executor::block_on(rx) {
+        Ok(res) => res,
+        Err(_) => Err(tr("поиск прерван").into()),
+    }
+}
+
+/// Starts a semantic search on the single background worker. A newer request
+/// supersedes the older pending/running one. The result arrives on the
+/// returned channel; waiting in a dedicated worker keeps UI callers free.
+pub fn search_async(
+    query: &str,
+    root: Option<PathBuf>,
+    limit: usize,
+    timeout: Duration,
+) -> Result<futures::channel::oneshot::Receiver<Result<Vec<SearchHit>, String>>, String> {
+    let Some(plugin_id) = search_plugin_id() else {
+        return Err(tr("Плагин умного поиска не установлен или выключен").into());
+    };
+    search_async_with(&plugin_id, query, root, limit, timeout)
 }
 
 /// Runs a blocking semantic search against the active search plugin. Call off the UI thread.

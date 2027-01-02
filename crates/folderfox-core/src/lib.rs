@@ -19,6 +19,7 @@ pub mod i18n;
 pub mod layouts;
 pub mod log;
 pub mod mime;
+pub mod nlq;
 pub mod organize;
 pub mod perf;
 pub mod propcols;

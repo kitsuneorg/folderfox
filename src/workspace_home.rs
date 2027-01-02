@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Session-scoped set of collapsed section keys on the Home page.
+#[derive(Default)]
+struct HomeCollapsed(std::collections::HashSet<&'static str>);
+impl Global for HomeCollapsed {}
+
+fn home_section_collapsed(key: &'static str, cx: &App) -> bool {
+    cx.try_global::<HomeCollapsed>().is_some_and(|s| s.0.contains(key))
+}
+
 /// Hostname for the Home screen header (cached once; falls back to "Этот компьютер").
 fn home_title() -> SharedString {
     static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -37,13 +46,29 @@ impl Workspace {
             crate::glass::panel(cx),
         );
         let ui = crate::settings::General::get(cx).ui;
-        let section_hdr = |title: &'static str| {
-            div()
+        let section_hdr = |key: &'static str, title: &'static str, cx: &App| {
+            let collapsed = home_section_collapsed(key, cx);
+            h_flex()
+                .id(SharedString::from(format!("home-sec-hdr-{key}")))
+                .role(Role::Button)
+                .aria_label(title)
+                .gap_1()
                 .pb_1p5()
+                .items_center()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(muted)
+                .cursor_pointer()
+                .hover(move |d| d.text_color(fg))
+                .child(Icon::new(if collapsed { Lucide::ChevronRight } else { Lucide::ChevronDown }).size_3())
                 .child(title)
+                .on_click(move |_, _, cx| {
+                    let state = cx.default_global::<HomeCollapsed>();
+                    if !state.0.remove(key) {
+                        state.0.insert(key);
+                    }
+                    cx.refresh_windows();
+                })
         };
         let open = |pane: &Entity<FilePane>, path: PathBuf| {
             let pane = pane.clone();
@@ -194,7 +219,12 @@ impl Workspace {
                         .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(shown)),
                 );
             }
-            left_col = left_col.child(v_flex().child(section_hdr(tr("Быстрый доступ"))).child(places_list));
+            let qa_collapsed = home_section_collapsed("quick_access", cx);
+            left_col = left_col.child(
+                v_flex()
+                    .child(section_hdr("quick_access", tr("Быстрый доступ"), cx))
+                    .when(!qa_collapsed, |d| d.child(places_list)),
+            );
             left_any = true;
         }
 
@@ -225,7 +255,12 @@ impl Workspace {
                     );
                 }
             }
-            left_col = left_col.child(v_flex().child(section_hdr(tr("Закреплённые"))).child(pins_list));
+            let pins_collapsed = home_section_collapsed("pinned", cx);
+            left_col = left_col.child(
+                v_flex()
+                    .child(section_hdr("pinned", tr("Закреплённые"), cx))
+                    .when(!pins_collapsed, |d| d.child(pins_list)),
+            );
             left_any = true;
         }
 
@@ -311,7 +346,12 @@ impl Workspace {
                             .child(div().flex_1().min_w_0().truncate().text_sm().text_color(fg).child(label.clone())),
                     );
                 }
-                left_col = left_col.child(v_flex().child(section_hdr(tr("Облака и сеть"))).child(cloud_list));
+                let clouds_collapsed = home_section_collapsed("clouds", cx);
+                left_col = left_col.child(
+                    v_flex()
+                        .child(section_hdr("clouds", tr("Облака и сеть"), cx))
+                        .when(!clouds_collapsed, |d| d.child(cloud_list)),
+                );
                 left_any = true;
             }
         }
@@ -355,7 +395,10 @@ impl Workspace {
                     );
                 }
             }
-            right_col = right_col.child(section_hdr(tr("Недавние папки"))).child(recent_list);
+            let recent_collapsed = home_section_collapsed("recent", cx);
+            right_col = right_col
+                .child(section_hdr("recent", tr("Недавние папки"), cx))
+                .when(!recent_collapsed, |d| d.child(recent_list));
             right_any = true;
         }
         let mut columns = h_flex().w_full().items_start().gap_6().flex_wrap();
@@ -450,7 +493,13 @@ impl Workspace {
             )
             // Storage Table Strip
             .when(ui.home_storage, |d| {
-                d.child(v_flex().w_full().child(section_hdr(tr("Хранилище"))).child(storage_rows))
+                let collapsed = home_section_collapsed("storage", cx);
+                d.child(
+                    v_flex()
+                        .w_full()
+                        .child(section_hdr("storage", tr("Хранилище"), cx))
+                        .when(!collapsed, |d| d.child(storage_rows)),
+                )
             })
             // Two-column Navigation & Recents split
             .when(left_any || right_any, |d| d.child(columns))

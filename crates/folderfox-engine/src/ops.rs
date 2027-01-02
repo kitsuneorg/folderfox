@@ -768,7 +768,10 @@ pub use opening::{open, open_batch, open_failures_message_with_count};
 use opening::OpenOutcome;
 #[cfg(test)]
 use opening::*;
-pub use links::{LinkKind, link_kinds, location_of, make_links, open_terminal, resolve_shortcut, share, shell_verb};
+pub use links::{
+    LinkKind, ShortcutError, create_shortcut, link_kinds, location_of, make_links, open_terminal, resolve_shortcut,
+    share, shell_verb,
+};
 pub use links::split_command;
 
 // ---------------------------------------------------------------- copy queue

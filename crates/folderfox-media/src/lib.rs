@@ -21,6 +21,7 @@ pub mod preview_kinds;
 pub mod preview_thumbs;
 pub mod util;
 pub mod viewers;
+pub mod waveform;
 
 pub(crate) use folderfox_core::{i18n, perf};
 pub(crate) use folderfox_engine::{fs, portable};

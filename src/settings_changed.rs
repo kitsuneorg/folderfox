@@ -362,6 +362,18 @@ pub fn collect_changed_settings(
     general_bool!(show_link_targets, "Показывать цель ссылок");
     general_bool!(show_hidden, "Показывать скрытые файлы");
     general_bool!(show_parent_row, "Строка перехода к родителю");
+    general_bool!(selection_checkboxes, "Флажки выделения в таблице");
+    if g.folder_sort != dg.folder_sort {
+        push_setting(
+            &mut out,
+            "folder_sort",
+            Page::General,
+            "Расположение папок при сортировке",
+            tr(g.folder_sort.label()).to_string(),
+            tr(dg.folder_sort.label()).to_string(),
+            ChangedReset::General("folder_sort"),
+        );
+    }
     general_bool!(sanitize_rename, "Автоочистка имён при переименовании");
     general_bool!(size_in_kb, "Показывать размеры в КБ");
     general_bool!(show_perf, "Показывать FPS и память");
@@ -668,6 +680,8 @@ pub fn reset_changed(
             "show_link_targets" => g.show_link_targets = dg.show_link_targets,
             "show_hidden" => g.show_hidden = dg.show_hidden,
             "show_parent_row" => g.show_parent_row = dg.show_parent_row,
+            "selection_checkboxes" => g.selection_checkboxes = dg.selection_checkboxes,
+            "folder_sort" => g.folder_sort = dg.folder_sort,
             "sanitize_rename" => g.sanitize_rename = dg.sanitize_rename,
             "size_in_kb" => g.size_in_kb = dg.size_in_kb,
             "show_perf" => g.show_perf = dg.show_perf,

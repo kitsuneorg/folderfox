@@ -2,6 +2,86 @@
 
 use super::*;
 
+/// Maximum number of direct entries displayed in the folder preview list.
+pub(super) const FOLDER_PREVIEW_LIMIT: usize = 25;
+/// Maximum number of folders whose preview entry lists are kept in memory.
+const FOLDER_PREVIEW_CACHE_KEEP: usize = 64;
+/// File extensions eligible for live-tail auto-refresh in the preview pane.
+pub(super) const LIVE_TAIL_EXTS: &[&str] = &["log", "out", "txt", "jsonl", "ndjson"];
+/// Poll interval for detecting growth/modification of live-tailed log/text files.
+pub(super) const LIVE_TAIL_POLL: Duration = Duration::from_millis(500);
+
+/// Compact entry metadata shown under the type breakdown in folder preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FolderPreviewItem {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+type FolderPreviewCacheEntry = (PathBuf, Vec<FolderPreviewItem>, usize);
+
+static FOLDER_PREVIEW_CACHE: Mutex<Vec<FolderPreviewCacheEntry>> = Mutex::new(Vec::new());
+
+/// Sorts direct folder entries (directories first alphabetically, then files
+/// largest-first with alphabetical tie-break) and caps the list to `limit`.
+/// Returns `(shown, omitted_count)`.
+pub(super) fn sort_and_cap_folder_entries(
+    mut entries: Vec<Entry>,
+    limit: usize,
+) -> (Vec<FolderPreviewItem>, usize) {
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| {
+                if a.is_dir {
+                    a.name_lower.cmp(&b.name_lower)
+                } else {
+                    b.size.cmp(&a.size).then_with(|| a.name_lower.cmp(&b.name_lower))
+                }
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let total = entries.len();
+    let shown = entries
+        .into_iter()
+        .take(limit)
+        .map(|e| FolderPreviewItem {
+            name: e.name,
+            is_dir: e.is_dir,
+            size: e.size,
+        })
+        .collect::<Vec<_>>();
+    let omitted = total.saturating_sub(shown.len());
+    (shown, omitted)
+}
+
+fn store_folder_preview_entries(dir: PathBuf, items: Vec<FolderPreviewItem>, omitted: usize) {
+    let mut cache = FOLDER_PREVIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(p, _, _)| !crate::util::path_eq(p, &dir));
+    cache.push((dir, items, omitted));
+    let extra = cache.len().saturating_sub(FOLDER_PREVIEW_CACHE_KEEP);
+    if extra > 0 {
+        cache.drain(..extra);
+    }
+}
+
+/// Returns cached direct entries for `dir` without performing any disk I/O.
+pub(super) fn folder_preview_entries(dir: &Path) -> Option<(Vec<FolderPreviewItem>, usize)> {
+    let cache = FOLDER_PREVIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .iter()
+        .find(|(p, _, _)| crate::util::path_eq(p, dir))
+        .map(|(_, items, omitted)| (items.clone(), *omitted))
+}
+
+/// Whether `ext` (without leading dot) is a text/log format suitable for live-tail.
+pub(super) fn is_live_tail_ext(ext: &str) -> bool {
+    LIVE_TAIL_EXTS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
 impl Preview {
     /// Runs `load` in the background and shows its result.
     pub(super) fn load<T: Send + 'static>(
@@ -738,11 +818,19 @@ impl Preview {
                 })
                 .detach();
             }
-            Kind::Text | Kind::Markdown => self.load_text(path, ext, kind == Kind::Markdown, &settings, dark, cx),
+            Kind::Text | Kind::Markdown => self.load_text(
+                path,
+                ext,
+                kind == Kind::Markdown,
+                !virtual_path,
+                &settings,
+                dark,
+                cx,
+            ),
             Kind::Shell => {
                 // Unknown files: text if it looks like text, else the thumbnail.
                 if settings.on("text") && !virtual_path {
-                    self.load_text(path, ext, false, &settings, dark, cx);
+                    self.load_text(path, ext, false, true, &settings, dark, cx);
                 } else {
                     self.load_thumb(path, Vec::new(), cx);
                 }
@@ -753,6 +841,28 @@ impl Preview {
     fn show_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if let Some(stats) = cached_stats(&path) {
             self.set_content(Content::Folder(stats));
+            if folder_preview_entries(&path).is_none() {
+                let list_path = path.clone();
+                let generation = self.generation;
+                self._task = Some(cx.spawn(async move |this, cx| {
+                    let scan_path = list_path.clone();
+                    let loaded = cx
+                        .background_spawn(async move {
+                            fs::list_dir(&scan_path)
+                                .ok()
+                                .map(|entries| sort_and_cap_folder_entries(entries, FOLDER_PREVIEW_LIMIT))
+                        })
+                        .await;
+                    if let Some((items, omitted)) = loaded {
+                        store_folder_preview_entries(list_path, items, omitted);
+                        let _ = this.update(cx, |this, cx| {
+                            if this.generation == generation {
+                                cx.notify();
+                            }
+                        });
+                    }
+                }));
+            }
             return;
         }
         let stats = Arc::new(Mutex::new(FolderStats::default()));
@@ -760,9 +870,19 @@ impl Preview {
         self._walk = Some(Cancel(cancel.clone()));
         self.set_content(Content::Folder(stats.clone()));
         let walk_stats = stats.clone();
+        let list_cancel = cancel.clone();
+        let list_path = path.clone();
         if std::thread::Builder::new()
             .name("folderfox-folder-size".into())
-            .spawn(move || walk(path, walk_stats, cancel))
+            .spawn(move || {
+                if !list_cancel.load(Ordering::Relaxed)
+                    && let Ok(entries) = fs::list_dir(&list_path)
+                {
+                    let (items, omitted) = sort_and_cap_folder_entries(entries, FOLDER_PREVIEW_LIMIT);
+                    store_folder_preview_entries(list_path, items, omitted);
+                }
+                walk(path, walk_stats, cancel);
+            })
             .is_err()
         {
             stats.lock().unwrap_or_else(|e| e.into_inner()).done = true;
@@ -868,6 +988,7 @@ impl Preview {
         path: PathBuf,
         ext: String,
         markdown: bool,
+        is_local: bool,
         settings: &PreviewSettings,
         dark: bool,
         cx: &mut Context<Self>,
@@ -875,6 +996,13 @@ impl Preview {
         let highlight = settings.on("highlight") && !markdown;
         let shell = settings.on("shell");
         let thumb_path = path.clone();
+        let tail_enabled = is_local
+            && !markdown
+            && is_live_tail_ext(&ext)
+            && fs::archive::split(&path).is_none()
+            && crate::location::Location::parse(&path).is_on_disk();
+        let tail_path = path.clone();
+        let tail_ext = ext.clone();
         self.load(
             true,
             move || {
@@ -924,6 +1052,10 @@ impl Preview {
                 Loaded::Text((text, truncated), spans) => {
                     this.set_content(Content::Text { text: text.into(), truncated, spans });
                     this.refresh_find(cx, false);
+                    if tail_enabled {
+                        let generation = this.generation;
+                        this.start_live_tail(tail_path, tail_ext, highlight, dark, generation, cx);
+                    }
                 }
                 Loaded::Sheet(sheet) => {
                     this.set_content(Content::Document { doc: viewers::office::Doc::Sheets(vec![sheet]), sheet: 0 });
@@ -934,6 +1066,156 @@ impl Preview {
             },
             cx,
         );
+    }
+
+    /// Watches a local text/log file for growth or edits while it stays shown
+    /// in `Content::Text`, polling at `LIVE_TAIL_POLL`. Owned by `self._task`
+    /// so switching targets or closing the preview cancels it immediately.
+    fn start_live_tail(
+        &mut self,
+        path: PathBuf,
+        ext: String,
+        highlight: bool,
+        dark: bool,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let mut last_len = self.entry.as_ref().map(|e| e.size).unwrap_or(0);
+        let mut last_mtime = self.entry.as_ref().and_then(|e| e.modified);
+        let mut nothing_streak = 0u8;
+        // Seed initial state from disk metadata when available.
+        let initial_path = path.clone();
+        self._task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(meta) = cx
+                .background_spawn(async move { std::fs::metadata(&initial_path) })
+                .await
+            {
+                last_len = meta.len();
+                last_mtime = meta.modified().ok();
+            }
+            loop {
+                cx.background_executor().timer(LIVE_TAIL_POLL).await;
+                let probe_path = path.clone();
+                let meta = cx
+                    .background_spawn(async move { std::fs::metadata(&probe_path) })
+                    .await;
+                let Ok(meta) = meta else {
+                    // File may be temporarily absent during rotation; stay idle.
+                    let alive = this.update(cx, |this, _| {
+                        this.generation == generation
+                            && !this.hex_mode
+                            && matches!(this.content, Content::Text { .. })
+                            && this
+                                .shown
+                                .as_ref()
+                                .is_some_and(|(p, _)| crate::util::path_eq(p, &path))
+                    });
+                    if !matches!(alive, Ok(true)) {
+                        return;
+                    }
+                    continue;
+                };
+                let new_len = meta.len();
+                let new_mtime = meta.modified().ok();
+                if new_len == last_len && new_mtime == last_mtime {
+                    let alive = this.update(cx, |this, _| {
+                        this.generation == generation
+                            && !this.hex_mode
+                            && matches!(this.content, Content::Text { .. })
+                            && this
+                                .shown
+                                .as_ref()
+                                .is_some_and(|(p, _)| crate::util::path_eq(p, &path))
+                    });
+                    if !matches!(alive, Ok(true)) {
+                        return;
+                    }
+                    continue;
+                }
+                let read_path = path.clone();
+                let read_ext = ext.clone();
+                let refreshed = cx
+                    .background_spawn(async move {
+                        if new_len >= STREAM_MIN {
+                            let known = TEXT_EXTS.contains(&read_ext.as_str()) || is_text_name(&read_path);
+                            if let viewers::textstream::Open::Stream(s) =
+                                viewers::textstream::open(&read_path, known, STREAM_MIN)
+                            {
+                                return Loaded::Stream(s);
+                            }
+                        }
+                        let Some((text, truncated)) = read_text(&read_path, &read_ext) else {
+                            return Loaded::Nothing;
+                        };
+                        let spans = if highlight {
+                            let name = read_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            viewers::code::highlight(&text, &name, &read_ext, dark).map(Arc::new)
+                        } else {
+                            None
+                        };
+                        Loaded::Text((text, truncated), spans)
+                    })
+                    .await;
+                let keep_polling = this.update(cx, |this, cx| {
+                    if this.generation != generation
+                        || this.hex_mode
+                        || !matches!(this.content, Content::Text { .. })
+                        || !this
+                            .shown
+                            .as_ref()
+                            .is_some_and(|(p, _)| crate::util::path_eq(p, &path))
+                    {
+                        return false;
+                    }
+                    let saved_scroll = this.text_scroll.offset();
+                    match refreshed {
+                        Loaded::Stream(stream) => {
+                            last_len = new_len;
+                            last_mtime = new_mtime;
+                            this.shown = Some((path.clone(), new_mtime));
+                            if let Some(entry) = &mut this.entry {
+                                entry.size = new_len;
+                                entry.modified = new_mtime;
+                            }
+                            this.pending_scroll = Some(saved_scroll);
+                            this.show_stream(stream, cx);
+                            cx.notify();
+                            false
+                        }
+                        Loaded::Text((text, truncated), spans) => {
+                            nothing_streak = 0;
+                            last_len = new_len;
+                            last_mtime = new_mtime;
+                            this.shown = Some((path.clone(), new_mtime));
+                            if let Some(entry) = &mut this.entry {
+                                entry.size = new_len;
+                                entry.modified = new_mtime;
+                            }
+                            this.pending_scroll = Some(saved_scroll);
+                            this.set_content(Content::Text {
+                                text: text.into(),
+                                truncated,
+                                spans,
+                            });
+                            this.refresh_find(cx, false);
+                            cx.notify();
+                            true
+                        }
+                        Loaded::Nothing => {
+                            nothing_streak = nothing_streak.saturating_add(1);
+                            nothing_streak < 3
+                        }
+                        Loaded::Sheet(_) => true,
+                    }
+                });
+                if !matches!(keep_polling, Ok(true)) {
+                    return;
+                }
+            }
+        }));
     }
 
     /// Shows the preview a plugin renders for a file extension it handles,
@@ -1289,5 +1571,87 @@ impl Preview {
             }
             None => fallback(self, path, ext, cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FOLDER_PREVIEW_LIMIT, folder_preview_entries, is_live_tail_ext, sort_and_cap_folder_entries,
+        store_folder_preview_entries,
+    };
+    use crate::fs::{CloudSyncState, Entry};
+    use std::path::PathBuf;
+
+    fn make_entry(name: &str, is_dir: bool, size: u64) -> Entry {
+        let name_lower = name.to_lowercase();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default()
+        };
+        Entry {
+            name: name.to_string(),
+            name_lower,
+            ext,
+            is_dir,
+            hidden: false,
+            system: false,
+            link: false,
+            broken: false,
+            encrypted: false,
+            size,
+            modified: None,
+            sync_state: CloudSyncState::None,
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn folder_preview_sorts_dirs_first_then_largest_files_and_caps() {
+        let mut entries = vec![
+            make_entry("small.txt", false, 10),
+            make_entry("zeta", true, 0),
+            make_entry("big.bin", false, 5000),
+            make_entry("alpha", true, 0),
+            make_entry("same_b.txt", false, 100),
+            make_entry("same_a.txt", false, 100),
+        ];
+        for i in 0..30 {
+            entries.push(make_entry(&format!("extra_{i:02}.log"), false, 1));
+        }
+        let (shown, omitted) = sort_and_cap_folder_entries(entries, FOLDER_PREVIEW_LIMIT);
+        assert_eq!(shown.len(), FOLDER_PREVIEW_LIMIT);
+        assert_eq!(omitted, 11);
+        assert_eq!(shown[0].name, "alpha");
+        assert!(shown[0].is_dir);
+        assert_eq!(shown[1].name, "zeta");
+        assert!(shown[1].is_dir);
+        assert_eq!(shown[2].name, "big.bin");
+        assert_eq!(shown[3].name, "same_a.txt");
+        assert_eq!(shown[4].name, "same_b.txt");
+        assert_eq!(shown[5].name, "small.txt");
+    }
+
+    #[test]
+    fn folder_preview_cache_round_trips() {
+        let dir = PathBuf::from("/__folderfox_test_preview_cache__");
+        let (items, omitted) = sort_and_cap_folder_entries(vec![make_entry("a.log", false, 42)], 25);
+        store_folder_preview_entries(dir.clone(), items.clone(), omitted);
+        let cached = folder_preview_entries(&dir);
+        assert_eq!(cached, Some((items, 0)));
+    }
+
+    #[test]
+    fn live_tail_ext_matches_case_insensitively() {
+        assert!(is_live_tail_ext("log"));
+        assert!(is_live_tail_ext("LOG"));
+        assert!(is_live_tail_ext("out"));
+        assert!(is_live_tail_ext("txt"));
+        assert!(is_live_tail_ext("jsonl"));
+        assert!(is_live_tail_ext("ndjson"));
+        assert!(!is_live_tail_ext("rs"));
+        assert!(!is_live_tail_ext("png"));
+        assert!(!is_live_tail_ext(""));
     }
 }

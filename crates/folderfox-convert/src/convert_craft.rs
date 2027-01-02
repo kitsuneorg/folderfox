@@ -147,7 +147,7 @@ pub fn targets(src_ext: &str) -> Vec<Target> {
         Kind::Image => &["png", "jpg", "webp", "avif", "jxl", "bmp", "tiff", "ico", "pdf"],
     };
     list.iter()
-        .filter(|t| **t != src)
+        .filter(|t| kind == Kind::Image || **t != src)
         .map(|t| {
             let lossy = match kind {
                 Kind::Text => text_rank(t) < text_rank(&src),
@@ -1330,3 +1330,34 @@ fn encode_image(
 #[cfg(test)]
 #[path = "convert_craft_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod same_format_tests {
+    use super::*;
+
+    #[test]
+    fn targets_include_same_format_for_images_only() {
+        assert!(targets("jpg").iter().any(|t| t.ext == "jpg" && t.lossy));
+        assert!(targets("jpeg").iter().any(|t| t.ext == "jpg"));
+        assert!(targets("png").iter().any(|t| t.ext == "png" && !t.lossy));
+        assert!(targets("webp").iter().any(|t| t.ext == "webp"));
+        assert!(targets("tif").iter().any(|t| t.ext == "tiff"));
+        assert!(!targets("docx").iter().any(|t| t.ext == "docx"));
+        assert!(!targets("xlsx").iter().any(|t| t.ext == "xlsx"));
+    }
+
+    #[test]
+    fn convert_same_format_image_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!("folderfox-same-fmt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("photo.png");
+        image::RgbImage::from_pixel(12, 8, image::Rgb([40, 120, 200])).save(&src).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(convert(&src, &src, &cancel).is_err());
+        let dst = dir.join("photo (2).png");
+        convert(&src, &dst, &cancel).unwrap();
+        assert_eq!(image::image_dimensions(&dst).unwrap(), (12, 8));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -44,6 +44,23 @@ pub(super) fn partition(pins: &[PathBuf], groups: &[PinGroup]) -> (Vec<PathBuf>,
     (ungrouped, grouped)
 }
 
+/// Moves `from` to the position of `to` within `pins`, preserving pin-group membership.
+/// Returns `true` if `pins` was modified.
+pub(super) fn reorder(pins: &mut Vec<PathBuf>, from: &Path, to: &Path) -> bool {
+    if crate::util::path_eq(from, to) {
+        return false;
+    }
+    let Some(from_ix) = pins.iter().position(|p| crate::util::path_eq(p, from)) else {
+        return false;
+    };
+    let Some(to_ix) = pins.iter().position(|p| crate::util::path_eq(p, to)) else {
+        return false;
+    };
+    let item = pins.remove(from_ix);
+    pins.insert(to_ix, item);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +106,21 @@ mod tests {
             assert_eq!(loose, no);
             assert_eq!(grouped, [yes]);
         }
+    }
+
+    #[test]
+    fn reorder_moves_pins_and_preserves_group_membership() {
+        let mut pins = group(&["a", "b", "c", "d"]).paths;
+        let groups = [group(&["b", "d"])];
+        assert!(reorder(&mut pins, Path::new("a"), Path::new("c")));
+        assert_eq!(pins, group(&["b", "c", "a", "d"]).paths);
+        assert!(reorder(&mut pins, Path::new("d"), Path::new("b")));
+        assert_eq!(pins, group(&["d", "b", "c", "a"]).paths);
+        let (loose, grouped) = partition(&pins, &groups);
+        assert_eq!(loose, group(&["c", "a"]).paths);
+        assert_eq!(grouped, [group(&["d", "b"]).paths]);
+
+        assert!(!reorder(&mut pins, Path::new("b"), Path::new("b")));
+        assert!(!reorder(&mut pins, Path::new("missing"), Path::new("a")));
     }
 }

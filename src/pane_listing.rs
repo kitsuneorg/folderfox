@@ -341,6 +341,10 @@ pub(super) struct Listing {
     pub(super) sort_desc: bool,
     /// Secondary sort column and direction (Shift+click in Details headers).
     pub(super) sort_secondary: Option<(usize, bool)>,
+    pub(super) folder_sort: crate::settings::FolderSortMode,
+    /// Counts of visible directories and files (excluding synthetic `..`).
+    pub(super) dir_count: usize,
+    pub(super) file_count: usize,
     /// See [`SortedRows`].
     pub(super) sorted: Option<Arc<SortedRows>>,
 }
@@ -355,6 +359,8 @@ impl Listing {
         self.row_disp.clear();
         self.groups.clear();
         self.row_index.clear();
+        self.dir_count = 0;
+        self.file_count = 0;
         self.sorted = None;
     }
 
@@ -382,6 +388,7 @@ impl Listing {
             sort_col: self.sort_col,
             sort_desc: self.sort_desc,
             sort_secondary: self.sort_secondary,
+            folder_sort: self.folder_sort,
             freeze,
         }
     }
@@ -394,7 +401,60 @@ impl Listing {
         self.groups = out.groups;
         self.row_index = out.row_index;
         self.longest = out.longest;
+        self.dir_count = out.dir_count;
+        self.file_count = out.file_count;
         self.sorted = out.sorted;
+    }
+
+    /// Re-sorts currently visible rows by a dynamic property column using typed comparison.
+    pub(super) fn apply_prop_sort(
+        &mut self,
+        canon: &str,
+        desc: bool,
+        prop_cols: &[folderfox_core::propcols::PropColumn],
+        prop_cache: &HashMap<PathBuf, Vec<folderfox_core::propcols::PropValue>>,
+        base_path: &Path,
+    ) {
+        if self.group != Group::None {
+            return;
+        }
+        let Some(col_ix) = prop_cols.iter().position(|c| c.canonical == canon) else {
+            return;
+        };
+        let has_parent = self.has_parent_row();
+        let start = usize::from(has_parent);
+        let view = &self.view;
+        let asc = !desc;
+        let dirs_first = matches!(self.folder_sort, crate::settings::FolderSortMode::AlwaysFirst);
+        let val_of = |i: usize| -> Option<&folderfox_core::propcols::PropValue> {
+            let e = view.get(i)?;
+            if e.is_dir {
+                return None;
+            }
+            let fp = if let Some(full) = e.full() {
+                full.clone()
+            } else if let Some(dir) = e.dir() {
+                dir.join(&e.name)
+            } else {
+                base_path.join(&e.name)
+            };
+            prop_cache.get(&fp).and_then(|vals| vals.get(col_ix))
+        };
+        if let Some(slice) = self.rows.get_mut(start..) {
+            slice.sort_by(|&a, &b| {
+                let (x, y) = (&view[a], &view[b]);
+                let dir_ord = if dirs_first { y.is_dir.cmp(&x.is_dir) } else { Ordering::Equal };
+                dir_ord
+                    .then_with(|| folderfox_core::propcols::cmp_optional_typed(val_of(a), val_of(b), asc))
+                    .then_with(|| fs::natural_cmp(&x.sort_name(), &y.sort_name()))
+            });
+        }
+        if self.group == Group::None {
+            self.display = (0..self.rows.len()).map(Disp::Item).collect();
+            self.row_disp = (0..self.rows.len()).collect();
+        }
+        self.row_index = row_index(self.view.as_slice(), &self.rows);
+        self.sorted = None;
     }
 
     #[cfg(test)]
@@ -568,6 +628,7 @@ pub(super) struct RebuildInput {
     pub(super) sort_desc: bool,
     /// Secondary sort column and direction (Shift+click in Details headers).
     pub(super) sort_secondary: Option<(usize, bool)>,
+    pub(super) folder_sort: crate::settings::FolderSortMode,
     /// Keep the entries' existing order instead of sorting.
     pub(super) freeze: bool,
     /// The order of an earlier rebuild, reused when it still applies.
@@ -583,6 +644,7 @@ pub(super) struct SortedRows {
     sort_col: usize,
     sort_desc: bool,
     sort_secondary: Option<(usize, bool)>,
+    folder_sort: crate::settings::FolderSortMode,
     show_hidden: bool,
     show_system: bool,
     /// Folder sizes the order depends on (empty unless sorted by size).
@@ -592,13 +654,18 @@ pub(super) struct SortedRows {
 
 impl SortedRows {
     fn key(&self) -> SortKey<'_> {
-        let order = (self.sort_col, self.sort_desc, self.sort_secondary);
+        let order = (self.sort_col, self.sort_desc, self.sort_secondary, self.folder_sort);
         (self.entries.as_ptr(), order, (self.show_hidden, self.show_system), &self.dir_sizes)
     }
 }
 
 /// Everything the order depends on.
-type SortKey<'a> = (*const Vec<Entry>, (usize, bool, Option<(usize, bool)>), (bool, bool), &'a HashMap<String, u64>);
+type SortKey<'a> = (
+    *const Vec<Entry>,
+    (usize, bool, Option<(usize, bool)>, crate::settings::FolderSortMode),
+    (bool, bool),
+    &'a HashMap<String, u64>,
+);
 
 pub(super) struct RebuildOutput {
     pub(super) view: Arc<Vec<Entry>>,
@@ -608,6 +675,8 @@ pub(super) struct RebuildOutput {
     pub(super) groups: Vec<GroupInfo>,
     pub(super) row_index: HashMap<String, usize>,
     pub(super) longest: usize,
+    pub(super) dir_count: usize,
+    pub(super) file_count: usize,
     pub(super) sorted: Option<Arc<SortedRows>>,
 }
 
@@ -678,6 +747,12 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
 
     let (col, desc) = (input.sort_col, input.sort_desc);
     let secondary = input.sort_secondary;
+    let folder_sort = input.folder_sort;
+    let dirs_first = match folder_sort {
+        crate::settings::FolderSortMode::AlwaysFirst => true,
+        crate::settings::FolderSortMode::FirstByNameOnly => col == COL_NAME,
+        crate::settings::FolderSortMode::Mixed => false,
+    };
     let dir_sizes = &input.dir_sizes;
     // What a folder's size sorts by once it has been counted: looked up
     // once per row, and only when the size column takes part.
@@ -686,7 +761,7 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
     let used_sizes = if by_size { dir_sizes } else { &no_sizes };
     let mut sorted = input.sorted.clone();
     let key: SortKey =
-        (Arc::as_ptr(entries), (col, desc, secondary), (show_hidden, show_system), used_sizes);
+        (Arc::as_ptr(entries), (col, desc, secondary, folder_sort), (show_hidden, show_system), used_sizes);
     let cached = sorted.clone().filter(|s| !input.freeze && s.key() == key);
     if let Some(cached) = cached {
         let mut shown = vec![false; entries.len()];
@@ -720,8 +795,8 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
         };
         sort_rows(&mut rows, |&a, &b| {
             let (x, y) = (&entries[a], &entries[b]);
-            // Folders always come first, as in Explorer.
-            y.is_dir.cmp(&x.is_dir).then_with(|| {
+            let dir_ord = if dirs_first { y.is_dir.cmp(&x.is_dir) } else { Ordering::Equal };
+            dir_ord.then_with(|| {
                 if let Some((sec_col, sec_desc)) = secondary {
                     let primary = sort_key(col, a, b);
                     let primary = if desc { primary.reverse() } else { primary };
@@ -743,6 +818,7 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
                 sort_col: col,
                 sort_desc: desc,
                 sort_secondary: secondary,
+                folder_sort,
                 show_hidden,
                 show_system,
                 dir_sizes: used_sizes.clone(),
@@ -804,10 +880,119 @@ pub(super) fn compute_rows(input: RebuildInput) -> RebuildOutput {
     } else {
         input.entries.clone()
     };
+    let mut dir_count = 0usize;
+    let mut file_count = 0usize;
+    for (pos, &i) in out_rows.iter().enumerate() {
+        if input.parent_row && pos == 0 {
+            continue;
+        }
+        if view[i].is_dir {
+            dir_count += 1;
+        } else {
+            file_count += 1;
+        }
+    }
     let row_index = row_index(view.as_slice(), &out_rows);
-    RebuildOutput { view, rows: out_rows, display, row_disp, groups, row_index, longest, sorted }
+    RebuildOutput { view, rows: out_rows, display, row_disp, groups, row_index, longest, dir_count, file_count, sorted }
 }
 
 pub(super) fn parent_row_entry_if(on: bool) -> Option<Entry> {
     on.then(parent_row_entry)
+}
+
+#[cfg(test)]
+mod folder_sort_tests {
+    // `gpui_kit::*` shadows `#[test]` via `use super::*`; use the std attribute.
+    use core::prelude::v1::test;
+    use super::*;
+    use crate::settings::FolderSortMode;
+
+    fn sample_entries() -> Arc<Vec<Entry>> {
+        Arc::new(vec![
+            Entry::new("b_file.txt".into(), false, false, 100, None),
+            Entry::new("z_dir".into(), true, false, 0, None),
+            Entry::new("a_file.txt".into(), false, false, 500, None),
+            Entry::new("m_dir".into(), true, false, 0, None),
+        ])
+    }
+
+    fn sort_names(mode: FolderSortMode, sort_col: usize) -> Vec<String> {
+        let entries = sample_entries();
+        let out = compute_rows(RebuildInput {
+            entries,
+            filter: String::new(),
+            tag_query: None,
+            tags: None,
+            base_path: PathBuf::new(),
+            spec: FilterSpec::default(),
+            group: Group::None,
+            collapsed: HashSet::new(),
+            dir_sizes: HashMap::new(),
+            show_hidden: true,
+            show_system: true,
+            parent_row: false,
+            sort_col,
+            sort_desc: false,
+            sort_secondary: None,
+            folder_sort: mode,
+            freeze: false,
+            sorted: None,
+        });
+        out.rows.iter().map(|&i| out.view[i].name.clone()).collect()
+    }
+
+    #[test]
+    fn folder_sort_modes_place_directories_as_configured() {
+        assert_eq!(
+            sort_names(FolderSortMode::AlwaysFirst, COL_NAME),
+            vec!["m_dir", "z_dir", "a_file.txt", "b_file.txt"]
+        );
+        assert_eq!(
+            sort_names(FolderSortMode::AlwaysFirst, COL_SIZE),
+            vec!["m_dir", "z_dir", "b_file.txt", "a_file.txt"]
+        );
+        assert_eq!(
+            sort_names(FolderSortMode::FirstByNameOnly, COL_NAME),
+            vec!["m_dir", "z_dir", "a_file.txt", "b_file.txt"]
+        );
+        assert_eq!(
+            sort_names(FolderSortMode::FirstByNameOnly, COL_SIZE),
+            vec!["m_dir", "z_dir", "b_file.txt", "a_file.txt"]
+        );
+        assert_eq!(
+            sort_names(FolderSortMode::Mixed, COL_NAME),
+            vec!["a_file.txt", "b_file.txt", "m_dir", "z_dir"]
+        );
+        assert_eq!(
+            sort_names(FolderSortMode::Mixed, COL_SIZE),
+            vec!["m_dir", "z_dir", "b_file.txt", "a_file.txt"]
+        );
+    }
+
+    #[test]
+    fn counts_exclude_synthetic_parent_row() {
+        let out = compute_rows(RebuildInput {
+            entries: sample_entries(),
+            filter: String::new(),
+            tag_query: None,
+            tags: None,
+            base_path: PathBuf::new(),
+            spec: FilterSpec::default(),
+            group: Group::None,
+            collapsed: HashSet::new(),
+            dir_sizes: HashMap::new(),
+            show_hidden: true,
+            show_system: true,
+            parent_row: true,
+            sort_col: COL_NAME,
+            sort_desc: false,
+            sort_secondary: None,
+            folder_sort: FolderSortMode::AlwaysFirst,
+            freeze: false,
+            sorted: None,
+        });
+        assert!(is_parent_entry(&out.view[out.rows[0]]));
+        assert_eq!(out.dir_count, 2);
+        assert_eq!(out.file_count, 2);
+    }
 }

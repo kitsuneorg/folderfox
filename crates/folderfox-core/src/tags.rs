@@ -15,6 +15,65 @@ pub struct TagDef {
     pub color: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TagError {
+    EmptyName,
+    InvalidColor,
+    NotFound,
+}
+
+impl std::fmt::Display for TagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TagError::EmptyName => f.write_str("Tag name cannot be empty"),
+            TagError::InvalidColor => f.write_str("Color must be a 6-digit hex value"),
+            TagError::NotFound => f.write_str("Tag not found"),
+        }
+    }
+}
+
+impl std::error::Error for TagError {}
+
+/// Validates a 6-digit RGB hex color, stripping a leading `#` and normalizing to lowercase.
+pub fn normalize_hex_color(raw: &str) -> Result<String, TagError> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TagError::InvalidColor);
+    }
+    Ok(hex.to_ascii_lowercase())
+}
+
+fn validate_tag_name(raw: &str) -> Result<String, TagError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(TagError::EmptyName);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn slugify_tag_name(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        "tag".to_string()
+    } else {
+        slug
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TagStore {
@@ -101,6 +160,73 @@ impl TagStore {
             }
         }
         out
+    }
+
+    fn unique_id(&self, name: &str) -> String {
+        let base = slugify_tag_name(name);
+        if !self.defs.iter().any(|d| d.id == base) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !self.defs.iter().any(|d| d.id == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Creates a new tag with a validated name, normalized 6-digit hex color, and unique slug id.
+    pub fn create_tag(&mut self, name: &str, hex_color: &str) -> Result<TagDef, TagError> {
+        let name = validate_tag_name(name)?;
+        let color = normalize_hex_color(hex_color)?;
+        let id = self.unique_id(&name);
+        let def = TagDef { id, name, color };
+        self.defs.push(def.clone());
+        Ok(def)
+    }
+
+    /// Renames an existing tag definition.
+    pub fn rename_tag(&mut self, id: &str, new_name: &str) -> Result<(), TagError> {
+        let name = validate_tag_name(new_name)?;
+        let def = self.defs.iter_mut().find(|d| d.id == id).ok_or(TagError::NotFound)?;
+        def.name = name;
+        Ok(())
+    }
+
+    /// Changes the color of an existing tag definition.
+    pub fn recolor_tag(&mut self, id: &str, hex_color: &str) -> Result<(), TagError> {
+        let color = normalize_hex_color(hex_color)?;
+        let def = self.defs.iter_mut().find(|d| d.id == id).ok_or(TagError::NotFound)?;
+        def.color = color;
+        Ok(())
+    }
+
+    /// Removes `id` from every tagged path while keeping its definition.
+    /// Returns the number of paths that had this tag removed.
+    pub fn clear_tag_everywhere(&mut self, id: &str) -> usize {
+        let mut removed = 0usize;
+        self.files.retain(|_, ids| {
+            let before = ids.len();
+            ids.retain(|x| x != id);
+            if ids.len() < before {
+                removed += 1;
+            }
+            !ids.is_empty()
+        });
+        removed
+    }
+
+    /// Deletes a tag definition and removes all of its assignments from files.
+    /// Returns `true` if the tag existed.
+    pub fn delete_tag(&mut self, id: &str) -> bool {
+        let Some(pos) = self.defs.iter().position(|d| d.id == id) else {
+            return false;
+        };
+        self.defs.remove(pos);
+        self.clear_tag_everywhere(id);
+        true
     }
 
     /// Evaluates a parsed `tag:` query against `path`: tag tokens match by id
@@ -530,5 +656,69 @@ mod tests {
         // A sibling that merely shares the name prefix is untouched.
         assert!(store.has_tag(Path::new("/d/dir2/z.txt"), "green"));
         assert!(!store.rename_path(Path::new("/nope"), Path::new("/nope2")));
+    }
+
+    #[test]
+    fn create_rename_recolor_and_unique_slug() {
+        let mut store = TagStore::default();
+        let first = store.create_tag("  My Project! ", "#1A2B3C").unwrap();
+        assert_eq!(first.id, "my-project");
+        assert_eq!(first.name, "My Project!");
+        assert_eq!(first.color, "1a2b3c");
+
+        let dup = store.create_tag("My Project", "00ffaa").unwrap();
+        assert_eq!(dup.id, "my-project-2");
+        assert_eq!(dup.color, "00ffaa");
+
+        let cyr = store.create_tag("Проект", "ff00aa").unwrap();
+        assert_eq!(cyr.id, "tag");
+        let cyr2 = store.create_tag("Важный проект", "00aaff").unwrap();
+        assert_eq!(cyr2.id, "tag-2");
+
+        store.rename_tag(&first.id, "  Renamed  ").unwrap();
+        assert_eq!(store.defs.iter().find(|d| d.id == first.id).unwrap().name, "Renamed");
+
+        store.recolor_tag(&first.id, "#ABCDEF").unwrap();
+        assert_eq!(store.defs.iter().find(|d| d.id == first.id).unwrap().color, "abcdef");
+    }
+
+    #[test]
+    fn crud_validation_rejects_bad_inputs() {
+        let mut store = TagStore::default();
+        assert_eq!(store.create_tag("", "112233"), Err(TagError::EmptyName));
+        assert_eq!(store.create_tag("   ", "112233"), Err(TagError::EmptyName));
+        assert_eq!(store.create_tag("Ok", "12345"), Err(TagError::InvalidColor));
+        assert_eq!(store.create_tag("Ok", "#1234567"), Err(TagError::InvalidColor));
+        assert_eq!(store.create_tag("Ok", "zzzzzz"), Err(TagError::InvalidColor));
+
+        assert_eq!(store.rename_tag("missing", "New"), Err(TagError::NotFound));
+        assert_eq!(store.rename_tag("red", "  "), Err(TagError::EmptyName));
+        assert_eq!(store.recolor_tag("missing", "112233"), Err(TagError::NotFound));
+        assert_eq!(store.recolor_tag("red", "bad"), Err(TagError::InvalidColor));
+    }
+
+    #[test]
+    fn clear_tag_everywhere_keeps_def_and_delete_removes_both() {
+        let mut store = store_with();
+        store.toggle(Path::new("/d/report.pdf"), "blue");
+        assert_eq!(store.counts().get("red"), Some(&2));
+        assert_eq!(store.counts().get("blue"), Some(&2));
+
+        // Clearing "red" keeps its definition, removes it from both files,
+        // and prunes `/d/work-report.docx` which has no remaining tags.
+        let cleared = store.clear_tag_everywhere("red");
+        assert_eq!(cleared, 2);
+        assert!(store.defs.iter().any(|d| d.id == "red"));
+        assert!(!store.has_tag(Path::new("/d/report.pdf"), "red"));
+        assert!(store.has_tag(Path::new("/d/report.pdf"), "blue"));
+        assert!(!store.files.contains_key(&TagStore::key(Path::new("/d/work-report.docx"))));
+        assert_eq!(store.clear_tag_everywhere("red"), 0);
+
+        // Deleting "blue" removes both the definition and all assignments.
+        assert!(store.delete_tag("blue"));
+        assert!(!store.delete_tag("blue"));
+        assert!(!store.defs.iter().any(|d| d.id == "blue"));
+        assert!(!store.has_tag(Path::new("/d/report.pdf"), "blue"));
+        assert!(!store.has_tag(Path::new("/d/notes.txt"), "blue"));
     }
 }

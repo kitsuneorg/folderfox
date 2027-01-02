@@ -23,8 +23,8 @@ fn targets_tables() {
     assert_eq!(exts("doc"), ["docx", "odt", "rtf", "md", "html"]);
     assert_eq!(exts("xlsx"), ["ods", "csv", "json", "md", "html"]);
     assert_eq!(exts("csv"), ["xlsx", "ods", "json", "md", "html"]);
-    assert_eq!(exts("jpeg"), ["png", "webp", "avif", "jxl", "bmp", "tiff", "ico", "pdf"]);
-    assert_eq!(exts("tif"), ["png", "jpg", "webp", "avif", "jxl", "bmp", "ico", "pdf"]);
+    assert_eq!(exts("jpeg"), ["png", "jpg", "webp", "avif", "jxl", "bmp", "tiff", "ico", "pdf"]);
+    assert_eq!(exts("tif"), ["png", "jpg", "webp", "avif", "jxl", "bmp", "tiff", "ico", "pdf"]);
     assert_eq!(exts("CR2").len(), 9);
     assert!(targets("exe").is_empty());
     assert!(targets("").is_empty());
@@ -358,8 +358,9 @@ fn photo_choices_are_applied() {
         let px = decode_image(&dir.join(format!("e.{ext}")), ext, 0).unwrap().img.to_rgb8();
         assert!(px.pixels().all(|p| p[0].abs_diff(p[1]) < 6 && p[1].abs_diff(p[2]) < 6), "{ext}");
     }
-    // Without the dialog the menu keeps to itself.
-    assert!(convert(&src, &dir.join("f.jpg"), &no).is_err());
+    // Same-format image re-encoding succeeds to a distinct path, but refuses in-place overwrite.
+    assert!(convert(&src, &dir.join("f.jpg"), &no).is_ok());
+    assert!(convert(&src, &src, &no).is_err());
     assert!(is_photo("HEIC") && !is_photo("mp4") && !is_photo("docx"));
     let _ = std::fs::remove_dir_all(&dir);
 }

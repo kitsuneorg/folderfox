@@ -8,6 +8,7 @@ pub(crate) mod av1_pipe;
 pub mod code;
 pub mod docrender;
 pub mod eml;
+pub mod epub;
 pub mod exe;
 pub mod ffmpeg;
 pub mod figma;

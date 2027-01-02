@@ -594,6 +594,7 @@ mod grid_edit_tests {
             sort_col: COL_NAME,
             sort_desc: false,
             sort_secondary: None,
+            folder_sort: crate::settings::FolderSortMode::AlwaysFirst,
             freeze: false,
             sorted: None,
         });
@@ -631,6 +632,7 @@ mod grid_edit_tests {
                 sort_col,
                 sort_desc,
                 sort_secondary,
+                folder_sort: crate::settings::FolderSortMode::AlwaysFirst,
                 freeze: false,
                 sorted: None,
             });
@@ -845,6 +847,7 @@ fn a_filter_over_the_kept_order_equals_a_fresh_sort() {
         sort_col,
         sort_desc: true,
         sort_secondary: None,
+        folder_sort: crate::settings::FolderSortMode::AlwaysFirst,
         freeze: false,
         sorted,
     };

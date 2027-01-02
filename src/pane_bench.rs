@@ -47,6 +47,7 @@ fn input(entries: &Arc<Vec<Entry>>, filter: &str, sort_col: usize) -> RebuildInp
         sort_col,
         sort_desc: false,
         sort_secondary: None,
+        folder_sort: crate::settings::FolderSortMode::AlwaysFirst,
         freeze: false,
         sorted: None,
     }

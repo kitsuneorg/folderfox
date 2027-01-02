@@ -37,6 +37,8 @@ struct LookWindow {
     preview: Entity<Preview>,
     pinned: bool,
     lock_view: bool,
+    /// When Space was pressed down inside DirectLook, for hold-to-peek on release.
+    space_down_at: Option<std::time::Instant>,
     /// Name and "size · 3/12" of the file shown.
     head: (SharedString, SharedString),
     /// What the window was last sized for; a size chosen by hand stays until
@@ -96,7 +98,11 @@ impl LookWindow {
                 }
                 "space" => {
                     cx.stop_propagation();
-                    cx.quit();
+                    let _ = weak.update(cx, |this, _| {
+                        if this.space_down_at.is_none() {
+                            this.space_down_at = Some(std::time::Instant::now());
+                        }
+                    });
                 }
                 "right" => {
                     cx.stop_propagation();
@@ -129,6 +135,7 @@ impl LookWindow {
             preview,
             pinned: false,
             lock_view: false,
+            space_down_at: None,
             head: Default::default(),
             fitted: None,
             focus_handle,
@@ -351,6 +358,11 @@ impl Render for LookWindow {
         v_flex()
             .id("folderfox-directlook-root")
             .track_focus(&self.focus_handle)
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
+                if ev.keystroke.key == "space" && this.space_down_at.take().is_some() {
+                    cx.quit();
+                }
+            }))
             .size_full()
             .bg(bg)
             .text_color(fg)

@@ -242,7 +242,7 @@ pub fn apply(t: &mut Theme, [bg, panel, fg, muted, border, hover]: [Hsla; 6]) {
 /// A theme file `<config>/FolderFox/themes/*.json`:
 /// `{"name": "Nord", "mode": "dark", "colors": {"bg": "#2e3440", ..., "accent": "#88c0d0"}}`.
 /// Roles left out come from the default palette of the mode.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UserTheme {
     pub name: String,
     pub dark: bool,
@@ -252,10 +252,16 @@ pub struct UserTheme {
     pub states: Option<ThemeStates>,
     /// Optional Design System v2 surface/layout spec.
     pub design: Option<crate::design::style::DesignSpec>,
+    /// Optional custom UI font family name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_font: Option<String>,
+    /// Optional custom monospace font family name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mono_font: Option<String>,
 }
 
 /// Extra roles explicitly supplied by a v1 theme.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ThemeStates {
     pub raised: u32,
     pub selection: u32,
@@ -277,6 +283,31 @@ fn rgb_of(v: &serde_json::Value) -> Result<u32, String> {
     crate::design::style::parse_hex_rgb(text)
 }
 
+fn parse_optional_font(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(val) => {
+            let raw = val
+                .as_str()
+                .ok_or_else(|| crate::i18n::trf("Поле «{}» должно быть строкой", &[&key]))?;
+            let font = raw.trim();
+            if font.is_empty() {
+                return Ok(None);
+            }
+            if font.chars().count() > 128 || font.chars().any(|c| c.is_control()) {
+                return Err(crate::i18n::trf(
+                    "Поле «{}» должно содержать 1–128 символов без управляющих символов",
+                    &[&key],
+                ));
+            }
+            Ok(Some(font.to_string()))
+        }
+    }
+}
+
 /// Parses a theme file; Err is a short reason for the settings page.
 pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
     if text.len() > crate::design::tokens::MAX_THEME_FILE_BYTES {
@@ -295,6 +326,8 @@ pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
             accent: Some(tokens.accent),
             states: Some(ThemeStates { raised: tokens.raised, selection: tokens.selection, danger: tokens.danger }),
             design: None,
+            ui_font: None,
+            mono_font: None,
         });
     }
     if v.get("design_version").is_some() {
@@ -328,7 +361,14 @@ pub fn parse_theme(text: &str) -> Result<UserTheme, String> {
         Some(c) => Some(rgb_of(c)?),
         None => None,
     };
-    Ok(UserTheme { name, dark, colors, accent, states: None, design: None })
+    let (ui_font, mono_font) = match v.as_object() {
+        Some(obj) => (
+            parse_optional_font(obj, "ui_font")?,
+            parse_optional_font(obj, "mono_font")?,
+        ),
+        None => (None, None),
+    };
+    Ok(UserTheme { name, dark, colors, accent, states: None, design: None, ui_font, mono_font })
 }
 
 fn parse_states_value(v: &serde_json::Value) -> Result<ThemeStates, String> {
@@ -357,8 +397,18 @@ fn parse_theme_v2(v: &serde_json::Value) -> Result<UserTheme, String> {
         return Err("unsupported design_version".into());
     }
     let obj = v.as_object().ok_or("theme json must be an object")?;
-    const ALLOWED: &[&str] =
-        &["design_version", "name", "author", "mode", "colors", "surface", "layout", "states"];
+    const ALLOWED: &[&str] = &[
+        "design_version",
+        "name",
+        "author",
+        "mode",
+        "colors",
+        "surface",
+        "layout",
+        "states",
+        "ui_font",
+        "mono_font",
+    ];
     for key in obj.keys() {
         if !ALLOWED.contains(&key.as_str()) {
             return Err(format!("unknown theme field \"{key}\""));
@@ -410,6 +460,8 @@ fn parse_theme_v2(v: &serde_json::Value) -> Result<UserTheme, String> {
         None | Some(serde_json::Value::Null) => None,
         Some(val) => Some(parse_states_value(val)?),
     };
+    let ui_font = parse_optional_font(obj, "ui_font")?;
+    let mono_font = parse_optional_font(obj, "mono_font")?;
     let design_spec = crate::design::style::DesignSpec { surface, layout };
     design_spec.validate()?;
     Ok(UserTheme {
@@ -419,6 +471,8 @@ fn parse_theme_v2(v: &serde_json::Value) -> Result<UserTheme, String> {
         accent,
         states,
         design: (!design_spec.is_empty()).then_some(design_spec),
+        ui_font,
+        mono_font,
     })
 }
 
@@ -478,6 +532,8 @@ fn fill_theme(name: String, dark: bool, given: [Option<u32>; 6], accent: Option<
         accent,
         states: None,
         design: None,
+        ui_font: None,
+        mono_font: None,
     }
 }
 
@@ -941,6 +997,12 @@ pub fn theme_to_json_value(theme: &UserTheme, author: Option<&str>) -> serde_jso
         if let Some(states) = theme.states {
             map.insert("states".into(), states_json(states));
         }
+        if let Some(font) = &theme.ui_font {
+            map.insert("ui_font".into(), font.as_str().into());
+        }
+        if let Some(font) = &theme.mono_font {
+            map.insert("mono_font".into(), font.as_str().into());
+        }
         return serde_json::Value::Object(map);
     }
     if author.is_none() && let Some(states) = theme.states {
@@ -970,6 +1032,12 @@ pub fn theme_to_json_value(theme: &UserTheme, author: Option<&str>) -> serde_jso
     }
     map.insert("mode".into(), mode.into());
     map.insert("colors".into(), colors_json(theme.colors, accent));
+    if let Some(font) = &theme.ui_font {
+        map.insert("ui_font".into(), font.as_str().into());
+    }
+    if let Some(font) = &theme.mono_font {
+        map.insert("mono_font".into(), font.as_str().into());
+    }
     serde_json::Value::Object(map)
 }
 
@@ -1004,6 +1072,8 @@ pub fn export(
         accent: Some(accent),
         states,
         design,
+        ui_font: None,
+        mono_font: None,
     };
     export_in(&dir, &theme).map_err(|e| e.to_string())
 }
@@ -1118,6 +1188,8 @@ pub fn migrate_legacy_preset_in(dir: &std::path::Path, key: &str, dark: bool) ->
         accent: preset.accent,
         states: None,
         design: None,
+        ui_font: None,
+        mono_font: None,
     };
     let slug: String = key
         .chars()
@@ -1166,3 +1238,52 @@ pub fn rgb_u32(c: Hsla) -> u32 {
 #[cfg(test)]
 #[path = "themes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn user_theme_fonts_serde_roundtrip_and_backwards_compat() {
+        let v2_without_fonts = r##"{
+            "design_version": 2,
+            "name": "No Fonts",
+            "mode": "dark",
+            "colors": { "bg": "#101418", "accent": "#e5714a" },
+            "layout": { "radius": 6.0 }
+        }"##;
+        let parsed = parse_theme(v2_without_fonts).unwrap();
+        assert_eq!(parsed.ui_font, None);
+        assert_eq!(parsed.mono_font, None);
+
+        let serialized = theme_to_json_value(&parsed, None);
+        assert!(serialized.get("ui_font").is_none());
+        assert!(serialized.get("mono_font").is_none());
+
+        let with_fonts = UserTheme {
+            ui_font: Some("Inter".into()),
+            mono_font: Some("JetBrains Mono".into()),
+            ..parsed
+        };
+        let v2_json = theme_to_json_value(&with_fonts, None);
+        assert_eq!(v2_json["ui_font"], "Inter");
+        assert_eq!(v2_json["mono_font"], "JetBrains Mono");
+        let reparsed = parse_theme(&v2_json.to_string()).unwrap();
+        assert_eq!(reparsed, with_fonts);
+
+        // Direct serde roundtrip and omission of None font fields.
+        let direct = serde_json::to_value(&with_fonts).unwrap();
+        assert_eq!(direct["ui_font"], "Inter");
+        assert_eq!(direct["mono_font"], "JetBrains Mono");
+        let direct_rt: UserTheme = serde_json::from_value(direct).unwrap();
+        assert_eq!(direct_rt, with_fonts);
+
+        let mut without = serde_json::to_value(&with_fonts).unwrap();
+        let obj = without.as_object_mut().unwrap();
+        obj.remove("ui_font");
+        obj.remove("mono_font");
+        let compat: UserTheme = serde_json::from_value(without).unwrap();
+        assert_eq!(compat.ui_font, None);
+        assert_eq!(compat.mono_font, None);
+    }
+}
